@@ -1,0 +1,325 @@
+{
+  "id": "vllm-sosp2023",
+  "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+  "authors": [
+    "Woosuk Kwon",
+    "Zhuohan Li",
+    "Siyuan Zhuang",
+    "Ying Sheng",
+    "Lianmin Zheng",
+    "Cody Hao Yu",
+    "Joseph E. Gonzalez",
+    "Hao Zhang",
+    "Ion Stoica"
+  ],
+  "year": 2023,
+  "conference": "SOSP",
+  "venue": "SOSP 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "nlp",
+    "systems",
+    "serving",
+    "inference",
+    "kv-cache",
+    "memory-management",
+    "llm"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2309.06180",
+  "pdf_url": "https://arxiv.org/pdf/2309.06180",
+  "code_url": "https://github.com/vllm-project/vllm",
+  "tldr": "Serving LLMs wastes most KV-cache memory to fragmentation and duplication. PagedAttention stores the cache in fixed-size non-contiguous blocks like OS paging, lifting serving throughput 2-4x at the same latency.",
+  "why_it_matters": "Every LLM API you have used runs on a serving stack shaped by this paper. By treating the KV cache with the operating-system trick of virtual memory and paging, vLLM turned memory waste into throughput: 2-4x higher request rates than FasterTransformer and Orca at the same latency. It also made advanced decoding (parallel sampling, beam search, shared prefixes) cheap by sharing physical memory blocks. vLLM became the de facto open-source LLM serving engine.",
+  "prerequisites": "You should know how autoregressive decoding works and what a KV cache is: the cached key and value vectors of earlier tokens that each new token attends to. Basic familiarity with GPU memory hierarchies helps. No operating-system knowledge is required, though the design is deliberately an analogy to virtual memory and paging, and the paper explains every OS concept it uses.",
+  "problem": "An LLM service generates tokens one at a time, and each step re-reads the key and value vectors of all previous tokens; caching those vectors is what makes generation affordable. But the KV cache is huge, grows and shrinks dynamically, and its final length is unknown in advance. Existing systems store each request's cache in one contiguous chunk, pre-allocated for the maximum possible sequence length. The result is severe waste: internal fragmentation from over-reserving the maximum length, external fragmentation from the allocator, and reserved-but-idle slots for tokens that never arrive. Profiling shows only 20.4% to 38.2% of KV-cache memory in existing systems holds actual token states. Wasted memory means smaller batches, and smaller batches mean low GPU utilization and high cost per request.",
+  "method": "The paper starts from a diagnosis. Existing serving systems such as FasterTransformer and Orca allocate the KV cache of a request as one contiguous region, pre-sized for the request's maximum possible length, because deep learning frameworks require contiguous tensors. Three wastes follow: reserved slots held for output tokens that may never be generated, internal fragmentation when the actual sequence is far shorter than the reserved maximum, and external fragmentation from the underlying allocator when requests of different sizes are interleaved. Measured on real traces, only 20.4% to 38.2% of KV-cache memory stores real token states. A second problem is duplication: parallel sampling, beam search, and shared system prefixes all produce sequences that partially share their KV cache, but contiguous per-request allocation makes sharing impossible, so systems copy memory that is identical.\n\nThe fix is borrowed wholesale from operating systems: virtual memory with paging. PagedAttention partitions each sequence's KV cache into fixed-size blocks of B tokens each. Blocks are the pages, tokens are the bytes, and requests are processes. A block table per request maps logical blocks (the sequence's own view) to physical blocks scattered anywhere in GPU memory. Memory is allocated on demand as generation proceeds: a new physical block is fetched only when the previous logical block fills, so per-request waste is capped at one block, and because all blocks are the same size, external fragmentation disappears entirely.\n\nThe attention kernel follows the block structure. Standard attention computes, for query position i, scores against all earlier keys and a weighted sum of values. PagedAttention rewrites this block-wise: scores are computed against one block of keys at a time, the softmax denominator accumulates across blocks, and the output accumulates a partial weighted sum per block. The kernel fetches each key and value block separately via the block table, so contiguity is never needed. Numerically the output is identical to standard attention, which the paper verifies: model accuracy is unaffected.\n\nThe same indirection delivers sharing for free. In parallel sampling, all samples of one request map their prompt's logical blocks to the same physical blocks, with copy-on-write on the last shared block, exactly like fork in an OS. In beam search, sharing patterns evolve as candidates diverge and die, with reference counts freeing dead blocks; the paper's example shows a k=4 search where candidates repeatedly share and split blocks like a process tree from compound forks. For shared prefixes, providers pre-cache the prefix's physical blocks and every request maps its prompt's start to them, the equivalent of a shared library.\n\nScheduling completes the design. Because output lengths are unknown, the block manager preempts requests all-or-nothing (a sequence's blocks are accessed together), either swapping KV cache to CPU memory or recomputing it later as a single prompt-phase pass. Gang scheduling keeps sequences that share blocks (beam candidates) preempted together. The distributed implementation uses Megatron-style tensor parallelism, and custom CUDA kernels fuse block-table lookups and cache writes to hold down overhead: the paged attention kernel runs 20-26% slower than FasterTransformer's, a cost the throughput gains overwhelm. Block size trades off kernel parallelism against fragmentation; 16 to 128 tokens work best on long-sequence traces.\n\nTwo implementation details keep the abstraction cheap in practice. First, the block engine on each GPU worker allocates one contiguous slab of DRAM and divides it into physical blocks, so the allocator itself is trivial, and the same scheme is mirrored in CPU RAM for swapping. Second, the extra GPU work that paging introduces is minimized by fusion: splitting new KV cache into blocks, reshaping it into a layout optimized for block reads, and writing it at the table-specified positions happen in a single fused kernel, and copy operations for many blocks are batched into one launch. The distributed version adds Megatron-style tensor model parallelism, with the memory manager extended across GPUs, since models like OPT-175B exceed a single GPU's capacity and must be partitioned. Together these choices keep the per-step overhead small enough that end-to-end throughput dominates the story.",
+  "key_equations": [
+    {
+      "latex": "a_{ij} = \\frac{\\exp(q_i^{\\top} k_j / \\sqrt{d})}{\\sum_{t=1}^{i} \\exp(q_i^{\\top} k_t / \\sqrt{d})}, \\qquad o_i = \\sum_{j=1}^{i} a_{ij} v_j",
+      "explanation": "Standard causal self-attention (Eq. 3 of the paper). Each query vector q_i, obtained by a linear transform of the hidden state, is scored against every earlier key k_j with a scaled dot product, softmaxed over positions, and used to weight the value vectors v_j. The KV cache exists because each generation step needs all past k_j and v_j; the memory management problem is where to store them.",
+      "intuition": "Every new token rereads all past keys and values; caching them is essential, and managing them is the paper.",
+      "symbols": [
+        {
+          "symbol": "q_i, k_j, v_j",
+          "meaning": "query, key, value vectors at positions i and j"
+        },
+        {
+          "symbol": "d",
+          "meaning": "head dimension used for the scaling"
+        },
+        {
+          "symbol": "o_i",
+          "meaning": "attention output at position i"
+        }
+      ]
+    },
+    {
+      "latex": "A_{ij} = \\frac{\\exp(q_i^{\\top} K_j / \\sqrt{d})}{\\sum_{t=1}^{\\lceil i/B \\rceil} \\exp(q_i^{\\top} K_t \\mathbf{1} / \\sqrt{d})}, \\qquad o_i = \\sum_{j=1}^{\\lceil i/B \\rceil} V_j A_{ij}^{\\top}",
+      "explanation": "The same attention rewritten block-wise (Eq. 4). Keys and values are grouped into blocks K_j and V_j of B consecutive tokens each; A_ij is the row vector of scores for query i against block j. The softmax denominator accumulates across all blocks covering positions up to i, and the output accumulates one partial weighted sum per block. Because each block contributes independently, the kernel can fetch blocks from anywhere in physical memory via the block table, which is what allows non-contiguous KV storage.",
+      "intuition": "Split attention into per-block chunks that sum to the same answer, so blocks need not sit next to each other.",
+      "symbols": [
+        {
+          "symbol": "K_j, V_j",
+          "meaning": "the key and value vectors of block j"
+        },
+        {
+          "symbol": "B",
+          "meaning": "KV block size in tokens"
+        },
+        {
+          "symbol": "A_{ij}",
+          "meaning": "row vector of attention scores for query i over block j"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nOPT models up to 175B and LLaMA-13B on A100 40GB GPUs (Google Cloud A2; OPT-175B uses 8xA100-80GB with tensor parallelism). Workloads synthesized from ShareGPT (real ChatGPT conversations) and Alpaca traces with Poisson request arrivals; ShareGPT has 8.4x longer prompts and 5.8x longer outputs than Alpaca. Baselines: FasterTransformer (latency-optimized, with a dynamic-batching scheduler) and three Orca variants - Oracle (knows true output lengths), Pow2 (reserves at most 2x), Max (reserves the full 2048 tokens). Metric: normalized latency (per-request end-to-end latency divided by output length) against increasing request rate; the system that sustains a higher rate at the same latency has higher throughput.\n\n## Basic sampling (Figure 12-13)\n\nOn ShareGPT with OPT-13B, vLLM sustains 1.7x-2.7x the request rate of Orca (Oracle) and 2.7x-8x that of Orca (Max), and up to 22x FasterTransformer. It batches 2.2x more concurrent requests than Orca (Oracle) and 4.3x more than Orca (Max). On Alpaca the advantage shrinks for OPT-175B because short sequences make the setup compute-bound.\n\n## Parallel sampling and beam search (Figures 14-15)\n\nSharing memory blocks turns decoding algorithms into wins: memory savings of 6.1%-9.8% on Alpaca parallel sampling and 37.6%-55.2% on beam search (ShareGPT: 16.2%-30.5% and 44.3%-66.3%). On OPT-13B/Alpaca the improvement over Orca (Oracle) grows from 1.3x in basic sampling to 2.3x at beam width 6.\n\n## Shared prefix (Figure 16)\n\nLLaMA-13B translating WMT16 English-to-German with a cached instruction prefix: 1.67x throughput over Orca (Oracle) with a one-shot prefix (80 tokens), 3.58x with a five-shot prefix (341 tokens) - the longer the shared prefix, the bigger the win.\n\n## Chatbot (Figure 17)\n\nOPT-13B serving ShareGPT-style conversations (1024-token context, 1024 max generation): vLLM sustains 2x the request rates of all three Orca baselines, which collapse together because buddy allocation must reserve 1024 tokens for outputs regardless of prediction.\n\n## Microbenchmarks (Section 7)\n\nThe paged attention kernel costs 20-26% more latency than FasterTransformer's, but only for the attention operator. Block size 16-128 tokens is best on ShareGPT; 16-32 on Alpaca, where sequences are shorter than large blocks.",
+  "limitations": "- **The attention kernel itself is slower.** Paged attention pays 20-26% kernel latency for block-table indirection; the system wins only because better memory use unlocks larger batches. On compute-bound setups with short sequences (OPT-175B on Alpaca), the advantage over well-informed Orca baselines nearly vanishes.\n- **Block size is a real knob.** Small blocks underuse GPU parallelism, large blocks reintroduce internal fragmentation; the best value is workload-dependent (16-128 on long traces, 16-32 on short ones), and no default is universally safe.\n- **Preemption policies are heuristic.** All-or-nothing eviction with recomputation or CPU swapping works, but the paper offers no optimality analysis, and gang scheduling of shared sequences adds constraints that grow with request complexity.\n- **Orca is a reimplementation.** Orca is not public; the baselines encode assumptions (buddy allocation, reservation policies) that the real system might handle differently, though the Oracle variant is deliberately an upper bound.\n- **Single-node memory model.** Swapping goes to CPU RAM on one machine; the paper does not address multi-node KV-cache migration, disaggregated prefill/decode, or prefix caches shared across GPUs, all of which later systems explored.\n- **No speculation or quantization.** PagedAttention manages storage layout only; kernel-level speedups like FlashAttention or quantized KV caches are orthogonal and were not combined here.",
+  "impact": "vLLM became the default open-source LLM serving engine and, with SGLang and successors, the reference point every commercial inference stack is measured against. PagedAttention's core idea - KV cache as pages with a block table, copy-on-write sharing, reference-counted prefixes - is now standard vocabulary in serving systems, and even closed providers use the same layout. The paper is a canonical example of operating-systems thinking rescuing an ML bottleneck, and it trained a generation of systems researchers: much of the follow-up work on disaggregation, speculative decoding, and prefix-aware scheduling builds directly on its abstraction. The 2-4x throughput claim translated directly into cheaper tokens per request industry-wide.",
+  "reading_guide": "1. Section 2 and Figure 1 give the economics: why generation is memory-bound and why KV-cache management, not FLOPs, caps batch size.\n2. Section 3 (Figures 2-3) is the diagnosis - read the three waste types and the 20.4%-38.2% effective-memory number before the fix.\n3. Section 4.1 plus Figure 5 is the core: the block-wise attention equation and how the kernel walks a block table. Figure 6 walks one full decoding step; follow it with a pencil.\n4. Section 4.4 (Figures 8-10) shows the payoff: parallel sampling, beam search, and shared prefixes as memory-sharing patterns. Copy-on-write and reference counting are worth mapping to OS concepts you know.\n5. Section 5's kernel notes are short but explain why the system does not lose more than it gains.\n6. Section 6 picks one scenario that matches your interest; Section 7's block-size sweep is the practical takeaway for anyone deploying.",
+  "discussion_questions": [
+    "Paging introduces indirection that makes the attention kernel 20-26% slower. When would you refuse this trade, and what workload characteristics make it always right?",
+    "The block table turns memory sharing into a mapping problem. What breaks when a single KV block must be shared across requests from different users, beyond the technical issue?",
+    "All-or-nothing preemption assumes a sequence's blocks are accessed together. Which future decoding schemes would violate that assumption?",
+    "Orca (Oracle) knows future output lengths and still loses 1.7x-2.7x. How much of vLLM's win is memory management versus batching policy?",
+    "If GPU memory grows (H100 onward) faster than KV caches per user, does fragmentation stay the binding constraint, or does it shift to bandwidth?"
+  ],
+  "glossary": [
+    {
+      "term": "KV cache",
+      "explanation": "Cached key and value vectors of earlier tokens, reread at every generation step."
+    },
+    {
+      "term": "PagedAttention",
+      "explanation": "Attention over KV cache stored in fixed-size non-contiguous blocks."
+    },
+    {
+      "term": "block table",
+      "explanation": "Per-request map from logical blocks to scattered physical blocks."
+    },
+    {
+      "term": "internal fragmentation",
+      "explanation": "Waste from reserving max-length space that generation never fills."
+    },
+    {
+      "term": "copy-on-write",
+      "explanation": "Share a block until one writer needs it, then duplicate that one block."
+    },
+    {
+      "term": "preemption",
+      "explanation": "Evict a running request's KV cache to CPU or recompute it later under memory pressure."
+    },
+    {
+      "term": "normalized latency",
+      "explanation": "End-to-end latency per output token; the paper's throughput proxy."
+    },
+    {
+      "term": "gang scheduling",
+      "explanation": "Preempting sequences that share blocks together, as one unit."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2309.06180"
+  ],
+  "verified": true,
+  "must_read": {
+    "reason": "PagedAttention made modern LLM serving affordable; the OS-paging abstraction now underlies every major inference engine.",
+    "citations": 13303,
+    "citations_source": "https://api.openalex.org/works/W4387321091?select=cited_by_count",
+    "checked": "2026-12-24"
+  },
+  "one_liner": "Store the KV cache in fixed-size non-contiguous blocks with a block table, like OS paging, freeing wasted memory for larger batches and 2-4x serving throughput.",
+  "keywords": [
+    {
+      "term": "PagedAttention",
+      "meaning": "Attention kernel over KV cache split into non-contiguous fixed-size blocks."
+    },
+    {
+      "term": "block table",
+      "meaning": "Per-request mapping from logical to scattered physical KV blocks."
+    },
+    {
+      "term": "KV-cache fragmentation",
+      "meaning": "Reserved, internal, and external waste: effective memory as low as 20.4%."
+    },
+    {
+      "term": "copy-on-write sharing",
+      "meaning": "Physical blocks shared by sampling, beam search, and prefixes."
+    },
+    {
+      "term": "all-or-nothing preemption",
+      "meaning": "Evict or recompute a whole sequence when memory runs short."
+    },
+    {
+      "term": "throughput per latency",
+      "meaning": "Higher sustainable request rates at unchanged normalized latency."
+    }
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 40
+  },
+  "read_first": [
+    "attention",
+    "decoding"
+  ],
+  "read_next": [
+    "flashattention-neurips2022",
+    "llama-arxiv2023",
+    "qlora-neurips2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Request arrives] --> B[Block table: logical blocks]\n  B --> C[Allocate physical blocks on demand]\n  C --> D[PagedAttention kernel reads blocks anywhere in GPU memory]\n  D --> E{Last logical block full?}\n  E -->|yes| F[Fetch new physical block, update table]\n  E -->|no| G[Write KV into free slot]\n  F --> G\n  G --> H{Shared prefix or sampling?}\n  H -->|yes| I[Map to shared physical block, copy-on-write]\n  H -->|no| J[Continue decoding]\n  I --> J",
+    "caption": "Generation writes KV cache into physical blocks fetched on demand; sharing happens by pointing logical blocks at the same physical ones."
+  },
+  "animation": {
+    "src": "assets/anim/vllm-sosp2023.js",
+    "caption": "Six animated steps: contiguous reservation wastes 62-79% of KV memory (toy: 10 reserved / 6 real), paging into 4-slot blocks via a block table caps waste at one partial block, prompt blocks shared across samples with copy-on-write and refcounts (beam saves up to 55%), preemption swaps to CPU or recomputes in one prompt pass under gang scheduling, the decode loop fills the last free slot then pages a new block while the kernel sums per-block scores, headline 1.7-2.7x vs Orca (Oracle), 2.7-8x vs Orca (Max), up to 22x vs FasterTransformer."
+  },
+  "idea_in_5": "LLM serving stores each request's KV cache in one contiguous block reserved for the maximum length. Real sequences are shorter, so only about a third of that memory ever holds real data. PagedAttention splits the cache into fixed-size blocks scattered across GPU memory, mapped by a block table like OS pages. Waste drops to near zero and identical blocks can be shared across samples, beams, and prompts. Throughput rises two to four times at the same latency.",
+  "analogy": "Like a library that stopped buying whole bookcases per reader: books live on any shelf, each reader gets an index card listing where their volumes sit, and two readers of the same reference book share one copy until someone wants to write in it.",
+  "toy_example": "**Illustrative toy values, not from the paper.** A request may generate up to 10 tokens, so a contiguous system reserves 10 slots. The actual sequence turns out to be 6 tokens, leaving 4 reserved slots unusable, and with block size 4 the waste can only reach 3 slots, one partial block. Two parallel samples of the same 4-token prompt map logical blocks 0 to the same physical block holding the prompt's KV cache; when sample one generates its fifth token inside the shared last block, that block is copied once and the sample writes to its private copy. When the request finishes, all its physical blocks return to the free pool for the next request.",
+  "walkthrough": [
+    {
+      "title": "Generation is memory-bound",
+      "what": "Each new token re-reads every past token's key and value vectors, so serving is limited by KV-cache memory traffic and capacity, not FLOPs.",
+      "why": "Batching many requests amortizes weight loading, but batch size is capped by however much KV-cache memory fits."
+    },
+    {
+      "title": "Contiguous allocation wastes most of the cache",
+      "what": "Systems reserve each request's maximum length upfront; profiling shows only 20.4%-38.2% of KV-cache memory holds real tokens.",
+      "why": "Reserved, internal, and external fragmentation starve the batch of the memory it needs."
+    },
+    {
+      "title": "Paging breaks the contiguity requirement",
+      "what": "KV cache is stored in fixed-size blocks; a block table maps each request's logical blocks to arbitrary physical blocks, and the attention kernel sums over blocks.",
+      "why": "On-demand allocation caps waste at one block per request and eliminates external fragmentation entirely."
+    },
+    {
+      "title": "The same indirection gives sharing",
+      "what": "Parallel samples, beam candidates, and system prefixes point logical blocks at shared physical blocks with copy-on-write and reference counts.",
+      "why": "Beam search saves up to 55% of KV memory, and shared prefixes skip prefix computation entirely."
+    },
+    {
+      "title": "Scheduling absorbs the uncertainty",
+      "what": "When memory runs out, whole sequences are preempted, swapped to CPU or recomputed as one prompt-phase pass; shared sequences are gang-scheduled.",
+      "why": "Output lengths are unknown a priori, so the system must reclaim memory without corrupting shared state."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def paged_attention_step(q, block_table, physical_blocks, B):  # Step 1: inputs\n    scores, numer = [], 0.0  # Step 2: accumulators over blocks\n    for jb in block_table:  # Step 3: walk logical to physical blocks\n        Kj, Vj = physical_blocks[jb].K, physical_blocks[jb].V\n        s = exp(q @ Kj.T / sqrt(d)) * mask  # Step 4: scores within block\n        scores.append(s)\n    denom = sum(scores)  # Step 5: softmax denominator across blocks\n    o = sum(Vj * (s / denom).T for Vj, s in zip(vals, scores))  # Step 6: accumulate output\n    return o\n\nfor step in decoding_loop():\n    logical, phys = allocate_next_block(request)  # Step 7: on-demand paging\n    o = paged_attention_step(q, logical, phys, B)\n    write_kv_to_last_free_slot(o)  # Step 8: fill block before paging again",
+    "caption": "The kernel sums attention over blocks fetched through the block table; the manager allocates the next block only when the current one fills."
+  },
+  "results_table": {
+    "caption": "Sustained request rates versus baselines at similar normalized latency (OPT-13B, ShareGPT).",
+    "columns": [
+      "System",
+      "Memory efficiency",
+      "Relative throughput"
+    ],
+    "rows": [
+      [
+        "vLLM (PagedAttention)",
+        "near-zero waste",
+        "1.0x baseline"
+      ],
+      [
+        "Orca (Oracle)",
+        "20-38% effective",
+        "0.4-0.6x (vLLM 1.7-2.7x)"
+      ],
+      [
+        "Orca (Max)",
+        "buddy-allocated, 2048 reserved",
+        "0.1-0.4x (vLLM 2.7-8x)"
+      ],
+      [
+        "FasterTransformer",
+        "no fine-grained scheduling",
+        "up to 22x slower"
+      ]
+    ],
+    "source": "Section 6.2, Figures 12-13"
+  },
+  "metrics": [
+    {
+      "name": "Normalized latency",
+      "meaning": "Per-request end-to-end latency divided by its output length.",
+      "better": "lower",
+      "context": "The paper's proxy for serving quality as request rate rises."
+    },
+    {
+      "name": "Effective KV-cache memory",
+      "meaning": "Share of allocated cache memory actually holding token states.",
+      "better": "higher",
+      "context": "20.4%-38.2% in existing systems versus near-zero waste in vLLM."
+    },
+    {
+      "name": "KV memory saved by sharing",
+      "meaning": "Blocks avoided by sharing instead of copying.",
+      "better": "higher",
+      "context": "6.1%-9.8% on parallel sampling, 37.6%-55.2% on beam search (Alpaca)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Paging turns memory waste into 2-4x throughput.",
+      "evidence": "vLLM sustains 1.7x-2.7x Orca (Oracle) rates on ShareGPT and batches 2.2x-4.3x more requests, at equal normalized latency.",
+      "source": "Section 6.2, Figures 12-13"
+    },
+    {
+      "claim": "Block sharing pays off exactly where duplication was worst.",
+      "evidence": "Beam search saves up to 55.2% of KV memory on Alpaca and lifts the Orca (Oracle) advantage from 1.3x to 2.3x at width 6.",
+      "source": "Section 6.3, Figures 14-15"
+    },
+    {
+      "claim": "Long shared prefixes compound the gains.",
+      "evidence": "Cached translation prefixes raise throughput 1.67x (80 tokens) to 3.58x (341 tokens) over Orca (Oracle).",
+      "source": "Section 6.4, Figure 16"
+    }
+  ],
+  "remember": [
+    "KV cache as OS pages: blocks, block tables, on-demand allocation.",
+    "Only 20-38% of old KV memory held real tokens.",
+    "Sharing is free once blocks are indirected: sampling, beams, prefixes."
+  ],
+  "self_check": [
+    {
+      "q": "Why does contiguous KV-cache allocation waste so much memory?",
+      "a": "Each request reserves its maximum possible length upfront, so slots for tokens never generated, over-reserved space beyond the real length, and allocator gaps between differently sized requests all sit idle; profiling shows only 20.4%-38.2% of the memory holds real token states."
+    },
+    {
+      "q": "How can attention produce the same result when keys and values live in scattered blocks?",
+      "a": "Attention is a sum over positions, so it can be regrouped as a sum over blocks: the kernel scores one block of keys at a time, accumulates the softmax denominator across blocks, and adds one partial weighted value sum per block. The mathematics is unchanged; only the memory access pattern is."
+    },
+    {
+      "q": "How does vLLM let beam search share KV cache without copying between candidates?",
+      "a": "Beam candidates point their logical blocks at shared physical blocks with reference counts; when candidates diverge, copy-on-write duplicates only the single block being written, and blocks whose reference count hits zero are freed - replacing the large inter-beam memory copies previous systems required."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Attention",
+      "one_line": "The computation PagedAttention reorganizes block by block.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Autoregressive decoding",
+      "one_line": "The generation loop whose KV cache the system manages.",
+      "learn": "decoding"
+    },
+    {
+      "concept": "Virtual memory and paging",
+      "one_line": "The OS technique this design borrows; the paper explains it as it goes.",
+      "learn": null
+    },
+    {
+      "concept": "GPU memory hierarchy",
+      "one_line": "Why batches are capped by memory capacity and bandwidth.",
+      "learn": null
+    }
+  ]
+}

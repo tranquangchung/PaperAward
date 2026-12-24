@@ -1,0 +1,432 @@
+{
+  "id": "voicebox-neurips2023",
+  "title": "Voicebox: Text-Guided Multilingual Universal Speech Generation at Scale",
+  "authors": [
+    "Matthew Le",
+    "Apoorv Vyas",
+    "Bowen Shi",
+    "Brian Karrer",
+    "Leda Sari",
+    "Rashel Moritz",
+    "Mary Williamson",
+    "Vimal Manohar",
+    "Yossi Adi",
+    "Jay Mahadeokar",
+    "Wei-Ning Hsu"
+  ],
+  "year": 2023,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2023",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "text-to-speech",
+    "flow matching",
+    "speech generation",
+    "infilling",
+    "zero-shot TTS",
+    "cross-lingual TTS",
+    "non-autoregressive",
+    "classifier-free guidance",
+    "continuous normalizing flow",
+    "speech editing",
+    "denoising",
+    "diverse sampling",
+    "synthetic data",
+    "Voicebox"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2306.15687",
+  "pdf_url": "https://arxiv.org/pdf/2306.15687",
+  "code_url": null,
+  "tldr": "Voicebox trains one flow-matching model to infill masked speech. Over 60K hours of audiobooks it beats VALL-E on zero-shot TTS (WER 1.9 vs 5.9), leads six-language cross-lingual TTS, and generates ASR data rivaling 960 real hours.",
+  "why_it_matters": "Voicebox is the paper that made 'speech generation as one infilling objective at web scale' a credible research program. Before it, speech generative models were either (a) task-specific systems trained on small curated corpora (VCTK-scale, ~100 studio speakers), (b) TTS trained on in-the-wild audio that catastrophically underfits (the paper's diagnosis of CommonVoice/LibriTTS-trained systems), or (c) autoregressive codec language models like VALL-E that match style from past context only, need one AR pass plus seven NAR passes, and fundamentally cannot edit or infill the middle of an utterance. Voicebox shows that a **stochastic** mapping — learn $p(\\text{missing speech} \\mid \\text{text}, \\text{audio context})$ via conditional flow matching — scales to 50K+ hours of raw audiobook data and subsumes denoising, editing, style transfer, and diverse sampling as context-construction tricks, with no style labels, no pre-trained embedders, and no task-specific heads. It also settles an objective question the field had been debating: flow matching with an optimal-transport path trains significantly faster (usable at 50K updates where diffusion-path objectives are still broken) and infills in 8–16 NFEs where score matching with diffusion paths needs 64+. The synthetic-data result is arguably its most provocative finding: an ASR model trained *only* on Voicebox-generated speech trails one trained on 960 hours of real audio by just 0.4/1.7 absolute WER points, versus ≥18-point gaps for prior TTS systems — reopening the door to TTS-scale data generation for speech. Finally, its metrics section (FSD, SIM-o vs SIM-r, fixed public ASR scorers) pushed the field toward reproducible model-based perceptual evaluation. Meta released audio samples and a detector study rather than weights, so the paper's influence is largely conceptual and has been independently reproduced by later open systems.",
+  "prerequisites": "## Background needed\n\n- **Mel-spectrogram TTS pipelines**: log-mel features as an intermediate representation, vocoders (HiFi-GAN) converting spectrograms to waveforms, and why modeling spectrograms (rather than waveforms or codec tokens) keeps the output continuous.\n- **Continuous normalizing flows / diffusion-style generative models**: a time-dependent vector field $v_t$ transporting samples from a Gaussian prior to the data distribution; the ODE view of sampling; classifier-free guidance from image diffusion (Ho & Salimans 2022).\n- **Flow matching basics** (Lipman et al. 2023): the conditional flow matching objective, the optimal-transport (straight-line) probability path, and number of function evaluations (NFE) as the inference-cost knob. Section 3.1 of the paper is a self-contained tutorial — read it first.\n- **Forced alignment and phonemization**: phone sequences, per-phone durations, and the Montreal Forced Aligner; the frame-level phone transcript $z = \\text{rep}(y, l)$ that replaces text conditioning in the audio model.\n- **Autoregressive codec LMs**, especially VALL-E (Encodec tokens, AR first codebook + NAR remaining seven) and AudioLM — the paper's main comparison point and the paradigm infilling replaces.\n- **Evaluation metrics vocabulary**: WER from a fixed public ASR scorer, speaker-embedding similarity (WavLM-TDCNN), Fréchet distance (FID) adapted to speech features (FSD), and MOS protocols (CrowdMOS).\n- Some familiarity with VITS/YourTTS (flow-based VITS variants) and A3T (regression-based infilling) helps, since both appear as baselines.",
+  "problem": "## The problem\n\nSpeech generative models in 2023 were 'primitive in terms of scale and task generalization' relative to GPT/DALL-E-style generalists. The paper identifies three concrete failures:\n\n1. **Small, curated training data.** Most TTS and style-conversion models were trained on tens to hundreds of hours of studio-clean speech (VCTK: ~100 speakers, little style or text variation). Such models cannot produce rich variation in emotion, voice, background noise, or acoustic conditions, and are never tested on tasks they weren't explicitly trained for.\n2. **In-the-wild data underfits.** Attempts to train TTS on CommonVoice/LibriSpeech/LibriTTS produced 'huge quality degradation' — the gap between synthesized and training speech was far larger than for curated-data models, evidence that previous models and objectives terribly underfit noisy, diverse audio.\n3. **Style labels and deterministic mappings don't scale.** Prior work conditioned on explicit labels or pre-trained embeddings (speaker IDs, emotion tags) to make text→speech mapping more deterministic and avoid underfitting — but prosody, emotion, and noise are hard to annotate, low-dimensional embeddings impose 'an overly simple distribution of speech given text and residual embedding', and noisy-reference conditioning degrades quality. Text-guided infilling models (A3T, VALL-E) move toward in-context learning but assume a deterministic mapping from text+context to target — realistic only for very short spans (the paper's §2 says such models 'could typically only infill segments up to 1 second', and counts A3T among them) — and VALL-E's autoregressive structure sees only past context, so it cannot denoise or edit a segment in the middle of an utterance (Table 1: VALL-E ✗ denoise, ✗ partial edit).\n\nThe goal: **one model and one training objective** that (a) scales to 50K+ hours of raw, unfiltered audiobook audio, (b) parameterizes a genuinely stochastic speech distribution so in-the-wild data doesn't underfit, (c) uses context in *both* temporal directions, and (d) reduces each downstream task — TTS, denoising, editing, style transfer, sampling — to a context-construction recipe.",
+  "method": "## 1. Flow-matching background (Section 3.1)\n\nA continuous normalizing flow (CNF) learns a time-dependent vector field $v_t$ whose integral curves (a flow $\\phi_t$) transport a simple prior $p_0$ (Gaussian) to the data distribution, via the ODE $d\\phi_t(x)/dt = v_t(\\phi_t(x))$, $\\phi_0(x)=x$ (Eq. 1). The flow-matching objective $\\mathcal{L}_{FM} = \\mathbb{E}\\,\\|u_t(x) - v_t(x;\\theta)\\|^2$ regresses the network onto the true vector field of a known probability path $p_t$ — but $p_t$ is unknown, so the loss and its gradients can't be computed directly. Conditional flow matching (CFM, Eq. 4) fixes this: construct the marginal path as a mixture of simple conditional paths $p_t(x \\mid x_1)$ with computable vector fields $u_t(x \\mid x_1)$; CFM and FM have **identical gradients** w.r.t. $\\theta$, giving an unbiased estimator. The paper adopts the **optimal-transport (OT) path** — points move at constant speed along straight lines from noise to data — because simpler trajectories learn faster and integrate more accurately; the diffusion-path (variance-preserving) variant is kept only for ablation.\n\n## 2. Text-guided speech infilling (Section 3.2)\n\nGiven transcribed speech $(x, y)$, a binary *temporal* mask $m$ splits $x$ into masked $x_{mis} = m \\odot x$ and context $x_{ctx} = (1-m) \\odot x$. The model learns $p(x_{mis} \\mid y, x_{ctx})$: generate the missing speech given surrounding audio and the full transcript. Style is inferred from the audio context; content is specified by the text — **no audio style labels of any kind**.\n\n## 3. Decoupled audio and duration models (Section 3.3)\n\nFor fine-grained alignment control, generation is split in two. Let $y$ be an $M$-phone sequence, $l$ the per-phone durations ($\\sum_j l^j = N$ frames), and $z = \\text{rep}(y, l)$ the frame-level phone transcript, estimated by forced alignment (Montreal Forced Aligner on an MFA phone set). The **audio model** learns $q(x_{mis} \\mid z, x_{ctx})$; the **duration model** learns $q(l_{mis} \\mid y, l_{ctx})$ with the mask $m'$ downsampled from $m$ (so $m = \\text{rep}(m', l)$).\n\n**Audio model.** Audio is an 80-dim log-mel spectrogram at 100 Hz. Masked context frames are zeroed ($x_{ctx}^i = 0$ where $m^i = 1$), and the model predicts the vector field for *all* frames, conditioned on $x_t$ (noisy sample at flow time $t$), $x_{ctx}$, and phone embeddings: the three sequences are concatenated frame-by-frame and projected by $W_p \\in \\mathbb{R}^{(2F+H)\\times D}$; the flow time $t$ is embedded sinusoidally and concatenated along the time dimension ($(N+1)\\times D$ input). A 24-layer Transformer (16 heads, 1024 embed / 4096 FFN, **330M params**) with convolutional positional embeddings and a symmetric bi-directional **ALiBi** attention bias (bias set to 0 for the flow-time token) parameterizes $v_t$; UNet-style skip connections join symmetric layers (first↔last, etc.) by channel-wise concatenation plus a linear projection. Two losses are studied: CFM on all frames (Eq. 5) and the **masked CFM loss** (Eq. 6) computed only on masked frames, which Appendix B.1 shows improves similarity and diversity.\n\n**Duration model.** Two options: a conditional vector field (flow-matching durations, swapping $(x, x_{ctx}, z) \\to (l, l_{ctx}, y)$), or **L1 regression** on masked phones (Eq. 7) — FastSpeech2-style but with duration context $l_{ctx}$ as input. The regression variant (8 heads, 512/2048, 8 layers English / 10 multilingual, 28M/34M params) is the default.\n\n## 4. Training\n\nVB-En: 60K hours of ASR-transcribed English audiobooks; VB-Multi: 50K hours of audiobooks in six languages (En/Fr/De/Es/Pl/Pt), with low-resource languages upsampled per Babu et al. (2022) at temperature $\\beta = 0.25$. Audio models train 500K (VB-En) / 750K (VB-Multi) updates at effective batch 240K frames, audio capped at 1,600 frames (random chunking beyond); duration models 600K updates at 60K-frame batches. Adam, peak LR 1e-4, 5K-step warmup, linear decay; gradient-norm clipping at 0.2 for audio models; FP16. Masking schedule: with probability $p_{drop}$ (0.3 audio / 0.2 duration) the *entire* conditioning is dropped (training the unconditional branch for guidance), otherwise a contiguous segment of $r\\%$ of the sequence is masked with $r \\sim U[70,100]$ (audio) or $U[10,100]$ (duration); $p_{uncond} = 0.2$ for classifier-free guidance. A HiFi-GAN vocoder trained on the same 60K hours converts spectrograms to waveforms.\n\n## 5. Inference and guidance (Sections 3.4–3.5)\n\nSampling solves the ODE from a prior sample $x_0$; the **number of function evaluations (NFE)** — how many times $v_t$ is evaluated — trades quality against runtime, and Voicebox produces very high-quality speech in **under 10 NFEs** (default: torchdiffeq midpoint solver, step 0.0625 → NFE=32; silence trimmed to 0.1 s per end). **Classifier-free guidance** is extended to flow matching (Eq. 8): the conditioner $(z, x_{ctx})$ is dropped with probability $p_{uncond}$ during training, and at inference the modified vector field extrapolates away from the unconditional one with strength $\\alpha$ ($\\alpha = 0.7$ English, $\\alpha = 1.0$ multilingual; separately $\\alpha_{dur}$) — at the cost of doubling computation per NFE.\n\n## 6. One objective, many tasks (Section 3.6)\n\nEvery application is a context-construction recipe. **Zero-shot TTS**: treat reference audio and target as one utterance with the target masked; sample target duration $\\hat{l}$ from duration context, then target speech given concatenated phones. **Alignment-preserving style transfer**: sample target speech given context and the target's frame-level phones $\\bar{z}$. **Transient noise removal**: mask the corrupted segment and regenerate it — clean context co-occurs with clean target in training, so the model emits clean speech. **Content editing**: copy durations of unchanged phones, set new phones' durations to 0 and sample them, fill unreplaced frames into $x_{ctx}$, sample the new frames. **Diverse sampling**: no audio context at all — sample $\\hat{l}$ from text, then $\\hat{x}$ from phones; **style shuffling** swaps the style of two clips while preserving alignment.",
+  "key_equations": [
+    {
+      "latex": "\\mathcal{L}_{\\text{audio}}(\\theta) = \\mathbb{E}_{t, m, x_0, x} \\big\\| m \\odot \\big( x - (1-\\sigma_{\\min})x_0 - v_t(x_t, x_{ctx}, z;\\theta) \\big) \\big\\|^2",
+      "explanation": "The masked conditional flow-matching loss (paper Eqs. 4-6) on the optimal-transport path: x_t interpolates straight from noise x_0 to real mels x, and the target velocity u_t = x - (1-sigma_min)x_0 is constant along the line. The mask m zeroes the loss on context frames, so capacity goes to the frames the model must actually generate — Appendix B.1 shows this lifts speaker similarity (0.597 vs 0.528 SIM-r) and diversity at equal WER.",
+      "intuition": "Noise slides in a straight line to real speech; the network only learns the velocity where it must paint.",
+      "symbols": [
+        {
+          "symbol": "m",
+          "meaning": "binary temporal mask; 1 on generated (masked) frames"
+        },
+        {
+          "symbol": "x_0",
+          "meaning": "Gaussian prior sample"
+        },
+        {
+          "symbol": "x",
+          "meaning": "target 80-dim log-mel spectrogram"
+        },
+        {
+          "symbol": "v_t(\\cdot;\\theta)",
+          "meaning": "predicted velocity field at state x_t, flow time t (330M Transformer)"
+        },
+        {
+          "symbol": "\\sigma_{\\min}",
+          "meaning": "small noise floor, typically 1e-5"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{v}_t(w, x_{mis}, z;\\theta) = (1+\\alpha)\\, v_t(w, x_{ctx}, z;\\theta) - \\alpha\\, v_t(w;\\theta)",
+      "explanation": "Classifier-free guidance extended to flow matching (paper Eq. 8): the conditioner (z, x_ctx) is dropped with probability p_uncond = 0.2 during training, and inference extrapolates the conditional vector field away from the unconditional one by strength alpha (0.7 English, 1.0 multilingual; alpha_dur separately for durations). Low alpha favors similarity and diversity at small NFE; WER stays stable (mean 2.0, variance 0.005) across settings. CFG doubles compute per NFE.",
+      "intuition": "Push the prediction harder toward 'follows the context', away from 'generic speech'.",
+      "symbols": [
+        {
+          "symbol": "\\alpha",
+          "meaning": "guidance strength; 0.7 English, 1.0 multilingual"
+        },
+        {
+          "symbol": "v_t(w, x_{ctx}, z;\\theta)",
+          "meaning": "conditional vector field given phones and audio context"
+        },
+        {
+          "symbol": "v_t(w;\\theta)",
+          "meaning": "unconditional vector field (conditioner dropped)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nTwo models: **VB-En** (60K h English audiobooks) and **VB-Multi** (50K h, six languages: En/Fr/De/Es/Pl/Pt, $\\beta=0.25$ upsampling). Test scorers: HuBERT-L (60K h Librilight, fine-tuned on 960 h Librispeech) for English WER; Whisper large-v2 for multilingual WER; WavLM-TDCNN speaker embeddings for SIM-o (vs original context; VALL-E's SIM-r is vs its own vocoder-resynthesized context and not comparable across vocoders); FSD = Fréchet distance over self-supervised wav2vec 2.0 features; QMOS/SMOS via CrowdMOS (50 samples, 10 ratings each). Baselines: VALL-E, YourTTS, A3T, Demucs (capability matrix in Table 1: Voicebox is the only system covering ZS-TTS + denoise + partial edit + sampling).\n\n## English zero-shot TTS (Table 2, filtered Librispeech test-clean)\n\n4–10 s samples; cross-sentence prompting (3 s clip from another utterance of the same speaker) and continuation (first 3 s).\n\n| Model | WER | SIM-o | SIM-r | QMOS | SMOS |\n|---|---|---|---|---|---|\n| Ground truth | 2.2 | 0.754 | – | 3.98 ± 0.14 | 4.01 ± 0.09 |\n| *cross-sentence:* A3T | 63.3 | 0.046 | 0.146 | – | – |\n| YourTTS | 7.7 | 0.337 | – | 3.27 ± 0.13 | 3.19 ± 0.14 |\n| VALL-E | 5.9 | – | 0.580 | – | – |\n| **VB-En** | **1.9** | **0.662** | **0.681** | 3.78 ± 0.10 | 3.71 ± 0.11 |\n| *continuation:* A3T | 18.7 | 0.058 | 0.144 | – | – |\n| VALL-E | 3.8 | 0.452* | 0.508 | – | – |\n| VB-En (α=0.7) | 2.0 | 0.593 | 0.616 | – | – |\n\n(*obtained through communication with VALL-E authors.) VB-En beats VALL-E on every metric in both settings — +0.101/+0.108 SIM-r in cross-sentence/continuation, +0.141 SIM-o over VALL-E's continuation — and WER 1.9 approaches ground-truth ASR WER 2.2; MOS studies confirm subjectively better quality/similarity than YourTTS.\n\n## Cross-lingual zero-shot TTS (Tables 3–4, filtered MLS)\n\n36 transfer directions (3-s context from each of six languages); VB-Multi never saw mixed-language utterances in training. YourTTS supports only En/Fr/Pt. On those three, VB-Multi achieves **3.1%/5.9%/8.1% lower WER and +0.136/+0.141/+0.160 higher similarity**, averaged over all six context languages; average WER across directions 10.9% (YourTTS) → 5.2% (Voicebox), similarity 0.335 → 0.481; SMOS 3.30 → 3.89, QMOS 3.23 → 3.50. Per-direction VB-Multi averages (α=1.0): WER 3.7–5.7, SIM-o 0.457–0.494 across targets De/En/Es/Fr/Pl/Pt (ground truth: WER 4.1–5.9, SIM-o 0.636–0.743).\n\n## Transient noise removal (Table 5)\n\nFiltered LS test-clean mixed with non-speech noise overlapping 50% of the duration at −10 dB SNR:\n\n| Model | WER | SIM-o | QMOS |\n|---|---|---|---|\n| Clean speech | 2.2 | 0.687 | 4.07 ± 0.15 |\n| Noisy speech | 41.2 | 0.287 | 2.50 ± 0.15 |\n| Demucs | 32.5 | 0.368 | 2.86 ± 0.17 |\n| A3T | 11.5 | 0.148 | 3.10 ± 0.15 |\n| **VB-En (α=0.7)** | **2.0** | **0.612** | **3.87 ± 0.17** |\n\n(A3T and Voicebox receive the transcript and noise location; Demucs does not.) Voicebox recovers clean-level intelligibility (2.0 WER) without being trained to denoise; A3T is more intelligible than Demucs but incoherent (SIM-o 0.148) because it was trained only on VCTK.\n\n## Diverse sampling and synthetic ASR data (Tables 6–7)\n\nDiverse sampling from LS test-other text (α=0, no audio conditioning): VB-En (dur=regr) WER 3.1 / FSD 155.7; VB-En (dur=FM) 5.6 / 159.8 — both **better FSD than the real LS test-other samples (171.1)**, whose diversity is limited to tens of speakers; baselines: VITS-LJ 5.6/344.2, VITS-VCTK 10.6/306.6, YourTTS 9.0/277.9, A3T 37.9/373.0.\n\nASR trained *solely* on synthetic speech (one sample per LS-train text, 281K utterances per system), tested on real speech (WER, no LM / 4-gram LM; test-clean / test-other):\n\n| Training data | No LM | 4-gram LM |\n|---|---|---|\n| Real audio (100 h) | 9.0 / 21.5 | 6.1 / 16.2 |\n| Real audio (960 h) | 2.6 / 6.3 | 2.2 / 5.0 |\n| VITS-LJ | 58.0 / 81.2 | 51.6 / 78.1 |\n| VITS-VCTK | 33.8 / 55.5 | 30.2 / 53.1 |\n| YourTTS (ref=LS train) | 25.0 / 54.6 | 20.4 / 51.2 |\n| VB-En (dur=regr) | 7.1 / 17.6 | 6.5 / 14.6 |\n| **VB-En (dur=FM)** | **3.1 / 8.3** | **2.6 / 6.7** |\n\nThe FM-duration Voicebox data yields an ASR system within **0.4 / 1.7 absolute WER points of the 960-hour real-data system** (with LM), reducing WERs by over 85% relative to prior synthetic-data systems — the first time synthetic-only training has come close to real-data ASR.\n\n## Efficiency (Section 5.6)\n\nAt NFE=2 without CFG, generating 10 s of audio takes ~0.31 s — **~20× faster than VALL-E** (re-implemented at 6.2 s, confirmed faster than the original 10 s by its authors); at NFE=64 Voicebox is only 4% slower. Zero-shot TTS WER stays stable (mean 2.0, variance 0.005) across NFE and α; low α favors similarity at NFE ≤ 4, high α from NFE = 8; low NFE + low α produces less diverse, ASR-friendly samples (fewer extreme styles like whispering), so WERs there can be misleadingly low (α=0: WER rises 2.8→3.1 as NFE goes 2→32).\n\n## Prompt-length effects (Section 5.7)\n\nMonolingual: SIM-r grows quickly and flattens with longer prompts; Voicebox matches VALL-E's similarity with roughly two-thirds the prompt audio. Cross-lingual (targets truncated to 4 s at word boundaries since MLS samples average 15 s vs 16 s training max): SIM-o improves consistently with prompt length, but **WER increases with prompt length, much more for En→non-En directions** — hypothesized cause: English is >90% of multilingual training data, so longer prompts bias pronunciation toward English.\n\n## Objective and data ablations (Section 5.8, Appendix B)\n\n**Generative objective** (Tables 8–9, reduced setup): FM-with-OT reaches the best zero-shot TTS at just 100K updates (WER 2.2 / SIM-o 0.487) and even beats score-matching-with-diffusion at 50K; at 150K updates, FM-OT needs only NFE=8 (2.2/0.481) where FM-diff needs ≥16 and SM-diff needs >64 (SM-diff at NFE=32 is still 5.1/0.349; at NFE=4, 94.5/0.054).\n\n**Masked vs all-frame loss** (Table B2, controlled 1K-h/12-layer setup): masked FM loss 2.1 WER / 0.597 SIM-r vs all-frame 2.0/0.528; regression objectives match WER but lose ~0.08 SIM-r and much diversity (FSD 278.8–282.8 vs 242.5), and sound subjectively much worse.\n\n**Data scaling** (Table B3, 0.1–100% of 60K h): zero-shot TTS improves constantly — SIM-r 0.151 (60 h) → 0.417 (600 h) → 0.573 (6K h) → 0.645 (60K h), WER 2.30 → 2.05; FSD regresses from 6K→60K, which the paper suggests may result from the reference distribution being computed on the less-diverse 1K-h subset.\n\n## Synthetic-speech detection (Section 6)\n\nA CNN classifier (6 blocks, sliding 250-ms windows, averaged) distinguishes original from Voicebox-generated audio with **accuracy 1.000** at all masking rates (30/50/90%); against vocoder-resynthesized real audio the task is harder: 0.704 (30% mask), 0.809 (50%), 0.907 (90%) — low-mask degradation partly an artifact of averaging mostly-non-synthetic windows.",
+  "limitations": "## Limitations (the paper's own, plus critical observations)\n\n- **Read audiobook speech only.** Training data covers up to six written languages in read (audiobook) style; the authors state the models 'may not transfer well to conversational speech', which is more casual and contains non-verbal sounds (laughing, back-channeling like 'um-hmm'). Their plan: scale data diversity.\n- **Dependence on phonemizer + forced aligner.** Frame-level phone transcripts require the Montreal Forced Aligner and word-based phonemizers, which cannot predict context-dependent pronunciations (e.g., French liaisons). End-to-end raw-text input is future work; this also constrains language coverage.\n- **No disentangled attribute control.** Style transfers as a bundle (voice + prosody + recording condition together); one cannot ask for the voice of one sample and the emotion of another. Disentangled control via prompting or text description is left to future work.\n- **English dominance inside VB-Multi.** English is >90% of the multilingual training data, producing the En→non-En WER inflation with longer prompts (Section 5.7) — a data-mixture bias the paper diagnoses but does not fix.\n- **No code or weights released.** Only audio samples (voicebox.metademolab.com) and the detector study; the field could not reproduce or build on the model directly, and later open systems re-derived the recipe.\n- **Evaluation reference-distribution sensitivity.** FSD depends on the real-data reference set; the 6K→60K h FSD regression (Table B3) may be an artifact of computing FSD against a 1K-h subset. Similarly, low-NFE samples get *lower* WERs because they avoid extreme styles — the paper itself warns WER can be misleading in the diversity direction.\n- **Detector robustness.** Real-vs-generated detection is trivial (accuracy 1.000), but resynthesized-vs-generated detection falls to 0.704 at 30% masking, and the authors note their sliding-window averaging undercuts detection; watermarking/fingerprinting is deferred.\n- **Denoising scope.** Like A3T, Voicebox removes *transient* noise (segments the user masks) but not stationary background noise across the whole utterance; and the denoising evaluation uses transcript + noise-location side information that Demucs lacks.\n- **Fixed-duration coupling.** The default regression duration model is deterministic given (y, l_ctx); diversity then relies on the audio model, and the FM-duration alternative — while better for synthetic ASR data — produces harder-to-recognize samples (WER 5.6 vs 3.1).",
+  "impact": "## Impact\n\n- **The infilling paradigm for speech.** Voicebox established text-guided infilling with a stochastic (flow/diffusion-style) mapping as a general alternative to autoregressive codec LMs: one objective covers TTS, editing, denoising, style transfer, and sampling, with future context available. Editing/infilling capabilities that VALL-E structurally lacks became expected features of subsequent generation research.\n- **Flow matching became the default for speech.** The controlled ablations (Tables 8–9, B4) made OT-path CFM the practical choice — faster training, 8–16 NFE inference — and speech generation stacks built afterward (and the broader audio-generation literature) largely adopted flow matching over score-based diffusion or discrete-token LMs.\n- **Synthetic data for ASR vindicated.** The Table 7 result — synthetic-only training within 0.4/1.7 WER of 960 h real data — reframed TTS as a viable data-augmentation engine for speech recognition, a direction that grew quickly afterward (including fully synthetic pipelines for ASR pre-training).\n- **Evaluation reform.** FSD (Fréchet distance on wav2vec 2.0 features), SIM-o vs SIM-r, and fixed public ASR scorers (HuBERT-L, Whisper large-v2) gave the field reproducible, comparable metrics in place of MOS-only or signal-level (MCD/SNR) evaluation; later speech-generation papers routinely adopt these.\n- **Scale + raw data as a lesson.** Training on 50–60K hours of 'neither filtered nor enhanced' audiobooks and beating curated-data systems (YourTTS on VCTK/LibriTTS) argued against heavy data curation for generative speech — echoing Whisper's data-scale thesis from the recognition side.\n- **Responsible-release practice.** The in-paper detector study (Section 6) and the Broader Impact section's bias discussion set an early template for how large speech-generation releases should document misuse risk — even as the lack of a release limited direct reuse.\n- **Citation footprint.** An influential NeurIPS 2023 paper (accepted as a poster), cited as a reference point for universal/unified speech generation alongside VALL-E and NaturalSpeech 2.",
+  "reading_guide": "## Reading guide\n\nA methods-heavy paper where the modeling section does the real work; the experiments are broad but each is compact.\n\n**Suggested path**:\n1. **Section 3.1 first** — it is a self-contained flow-matching tutorial (CNF → FM → CFM → OT path). If you internalize only the OT path's straight-line geometry and the NFE concept, the rest of the paper follows.\n2. **Section 3.2–3.3**: the infilling formulation ($p(x_{mis} \\mid y, x_{ctx})$) and the audio/duration split. Trace the definitions of $z = \\text{rep}(y, l)$ and the downsampled mask $m'$ once on paper; the architecture details (frame-wise concatenation, ALiBi, UNet skips) are secondary.\n3. **Section 3.6 + Figure 4**: the task recipes — this is where 'GPT-like in-context learning for speech' becomes concrete. Map each application (TTS, style transfer, denoising, editing, sampling) to its mask and context construction.\n4. **Section 4 (metrics)**: short but important — understand why SIM-o ≠ SIM-r and what FSD measures; it explains the evaluation choices in every table.\n5. **Sections 5.2–5.3**: the headline TTS results (Tables 2–4). Note the ASR-scorer caveat: lower WER means more intelligible to *that* ASR model, not necessarily better audio.\n6. **Section 5.5 + Table 7**: the synthetic-ASR-data result — the paper's most surprising number.\n7. **Section 5.6–5.8 + Appendix B**: efficiency, prompt-length pathologies (the En→X WER inflation), and the objective/masked-loss/data-scaling ablations (Tables 8, 9, B2–B4).\n8. **Section 6 + Limitations**: the detector study and the three self-declared limitations.\n\n**What to skim**: Section 2 (related work) — know VALL-E's two-stage AR+NAR codec LM, NaturalSpeech 2's latent diffusion, YourTTS's speaker-embedder VITS, and A3T's regression infilling; Section 5.1's baseline descriptions.\n\n**Companion papers**: VALL-E (Wang et al. 2023 — the main baseline), flow matching (Lipman et al. 2023), classifier-free guidance (Ho & Salimans 2022), NaturalSpeech 2 (Shen et al. 2023 — concurrent diffusion approach), A3T (Bai et al. 2022), HiFi-GAN (Kong et al. 2020 — the vocoder), and FSD's ingredients (wav2vec 2.0, FID).\n\n**If implementing**: note the paper releases no code; the essential recipe is 80-dim log-mel at 100 Hz, phone embeddings via forced alignment (MFA), a ~330M Transformer with masked-CFM loss, OT-path flow matching, CFG at α=0.7/1.0, and a regression duration model.",
+  "discussion_questions": [
+    "Voicebox parameterizes a *stochastic* mapping $p(x_{mis} \\mid y, x_{ctx})$ while prior infilling work (A3T) assumed a deterministic one. Table B2 shows the regression (deterministic-style) objective matches WER but loses ~0.08 SIM-r and large diversity (FSD 278.8 vs 242.5). Why does a deterministic mapping underfit in-the-wild data specifically — and what would the equivalent failure look like in an image diffusion model?",
+    "The masked loss (Eq. 6) removes gradient signal from context frames, which are trivially reconstructible. Formulate a hypothesis for why computing the CFM loss on *all* frames hurts similarity and diversity, and design an ablation that distinguishes 'wasted capacity' from 'gradient interference' as the mechanism.",
+    "FSD (Fréchet distance over wav2vec 2.0 features) is advocated as a distribution-level quality/diversity metric, yet the paper's own data-scaling table shows FSD regressing from 6K→60K hours — possibly because the reference distribution came from a less-diverse 1K-hour subset. What FSD protocol would make the metric robust to reference-set choice, and is distribution-level matching even the right target for tasks like denoising?",
+    "The synthetic-ASR result (Table 7: within 0.4/1.7 WER of real 960-h data) suggests a bootstrap loop: train TTS on real data, use it to synthesize ASR data, retrain, iterate. Identify the error modes most likely to compound across iterations (hint: Table 6 shows the FM-duration model's samples are more diverse but harder to recognize), and propose a measurement that would detect drift before ASR performance degrades.",
+    "Cross-lingual WER rises with prompt length, sharply for En→non-En directions, attributed to English being >90% of VB-Multi's data. Propose two training-side fixes that do *not* require collecting mixed-language utterances (the paper's stated data constraint), and predict how each would show up in Tables 3–4.",
+    "The OT-path ablation (Tables 8–9) shows flow matching with straight paths needs 8× fewer NFEs than score matching on diffusion paths (8 vs >64) and beats both diffusion-path objectives at every training budget (2.2 WER / 0.487 SIM-o at 100K updates, where FM-with-diffusion needs 150K and still trails). Decompose this advantage: how much comes from path geometry (straightness easing the ODE solve) versus objective properties (CFM's low-variance regression target)? Design the experiment that isolates each.",
+    "The detector achieves accuracy 1.000 on original-vs-generated but only 0.704 on resynthesized-vs-generated at 30% masking, with the authors blaming sliding-window averaging. If you were designing watermarking for an infilling model that generates arbitrary middle segments of user audio, where could a fingerprint survive — and what does this result say about detection after vocoder resynthesis as a general threat?"
+  ],
+  "glossary": [
+    {
+      "term": "Flow matching (FM) / Conditional flow matching (CFM)",
+      "explanation": "Lipman et al. (2023)'s training scheme for continuous normalizing flows: regress a neural vector field $v_t$ onto the vector field $u_t$ of a known probability path. CFM uses conditional paths given a data point $x_1$; it has identical gradients to FM but is directly estimable — the objective behind Voicebox."
+    },
+    {
+      "term": "Optimal-transport (OT) path",
+      "explanation": "A conditional probability path where samples move from noise to data along straight lines at constant speed, $p_t(x|x_1) = \\mathcal{N}(x \\mid tx_1, (1-(1-\\sigma_{\\min})t)^2 I)$. Straight paths learn faster and integrate accurately with few ODE steps — the source of Voicebox's <10-NFE inference."
+    },
+    {
+      "term": "NFE (number of function evaluations)",
+      "explanation": "How many times the vector field $v_t$ is evaluated while integrating the ODE from $t=0$ to $t=1$. The inference-time quality/speed dial: Voicebox reaches high quality at NFE < 10 (default 32, midpoint solver); score matching on diffusion paths needed 64+."
+    },
+    {
+      "term": "Text-guided speech infilling",
+      "explanation": "Voicebox's single training task: given a temporal mask $m$, generate $x_{mis} = m \\odot x$ from surrounding audio context $x_{ctx} = (1-m) \\odot x$ and the full transcript $y$. All downstream tasks are context-construction recipes over this objective."
+    },
+    {
+      "term": "Classifier-free guidance (CFG) for flows",
+      "explanation": "Extension of Ho & Salimans (2022) to flow matching: jointly train with conditioning dropped ($p_{uncond}=0.2$), then at inference extrapolate the conditional vector field away from the unconditional one, $\\tilde{v}_t = (1+\\alpha)v_t(\\cdot \\mid c) - \\alpha v_t(\\cdot)$, trading diversity for fidelity. Doubles compute per NFE."
+    },
+    {
+      "term": "Frame-level phone transcript $z$",
+      "explanation": "$z = \\text{rep}(y, l)$: each phone of the $M$-phone sequence $y$ repeated according to its duration $l$, giving one phone label per audio frame — the conditioning signal for the audio model, obtained via forced alignment (MFA)."
+    },
+    {
+      "term": "SIM-o vs SIM-r",
+      "explanation": "Speaker similarity (WavLM-TDCNN embeddings) against the **o**riginal audio context vs against the context **r**esynthesized through a vocoder. SIM-r (VALL-E's choice) is incomparable across models with different vocoders; the paper advocates SIM-o."
+    },
+    {
+      "term": "FSD (Fréchet Speech Distance)",
+      "explanation": "The speech analogue of FID: Fréchet distance between Gaussian fits of real and generated samples in a self-supervised wav2vec 2.0 feature space. Captures distribution-level quality and diversity jointly; sensitive to the choice of real-data reference set."
+    },
+    {
+      "term": "QMOS / SMOS",
+      "explanation": "Mean opinion scores for audio **q**uality and **s**imilarity (1–5 scale), collected via CrowdMOS with 50 samples and 10 ratings each, reported with 95% confidence intervals."
+    },
+    {
+      "term": "Duration model",
+      "explanation": "The component predicting per-phone frame durations $l$ from text and duration context. Voicebox implements both a flow-matching version and an L1-regression version (FastSpeech2-style plus $l_{ctx}$ input); regression is the default, FM durations produce more varied styles."
+    },
+    {
+      "term": "VALL-E",
+      "explanation": "Microsoft's autoregressive + non-autoregressive codec LM over Encodec tokens (8 codebooks at 75 Hz): AR predicts the first codebook from text and prompt, NAR predicts the remaining seven. Voicebox's main baseline — beaten on WER/similarity and ~20× faster, and structurally unable to edit mid-utterance since it conditions only on the past."
+    },
+    {
+      "term": "A3T",
+      "explanation": "Prior SOTA non-autoregressive infilling/editing model (regression loss, trained on VCTK). Could typically infill only short segments (~1 s, per the paper's related-work section); in the denoising test its output is intelligible but incoherent with the context (SIM-o 0.148)."
+    },
+    {
+      "term": "YourTTS",
+      "explanation": "Multilingual zero-shot TTS built on VITS with a pre-trained speaker embedder, trained on VCTK/LibriTTS/TTS-Portuguese/M-AILABS. The cross-lingual baseline Voicebox beats (average WER 10.9%→5.2%, similarity 0.335→0.481) without any style labels or embedders."
+    },
+    {
+      "term": "ALiBi (symmetric bi-directional)",
+      "explanation": "Attention-with-linear-biases: a per-head distance penalty added to attention logits. Voicebox uses a symmetric variant (bias grows with distance in both directions) to encourage local structure, with the bias zeroed for the flow-time token."
+    },
+    {
+      "term": "Masked CFM loss",
+      "explanation": "Computing the flow-matching regression only on masked frames ($m \\odot$ residual). Focuses the model's capacity on the frames it must generate; improves speaker similarity (0.597 vs 0.528 SIM-r) and diversity over the all-frames loss at equal WER (Table B2)."
+    },
+    {
+      "term": "In-the-wild audiobook data",
+      "explanation": "The 60K h English / 50K h multilingual training corpora: ASR-transcribed audiobooks, 'neither filtered nor enhanced'. Voicebox's central data claim is that a stochastic flow-matching objective can fit this diverse data where previous TTS objectives underfit it."
+    },
+    {
+      "term": "Synthetic-speech detector (Section 6)",
+      "explanation": "A 6-block CNN (time 3×1 + frequency 1×3 convolutions, max pooling, global pooling, BCE) with 250-ms sliding-window averaging that classifies audio as real vs Voicebox-generated — accuracy 1.000 against original audio, 0.704–0.907 against vocoder-resynthesized audio depending on mask rate."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2306.15687",
+    "https://openreview.net/forum?id=gzCS252hCO",
+    "https://voicebox.metademolab.com"
+  ],
+  "verified": true,
+  "one_liner": "One infilling objective over 60K raw audiobook hours: flow matching fills masked speech, beating VALL-E (WER 5.9 to 1.9) about 20x faster.",
+  "keywords": [
+    {
+      "term": "flow-matching TTS",
+      "meaning": "learn a velocity field moving noise to speech along straight paths",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "speech infilling",
+      "meaning": "one objective: regenerate masked spans from transcript and context",
+      "foundation": "masked-prediction"
+    },
+    {
+      "term": "log-mel spectrogram",
+      "meaning": "the 80-dim features at 100 Hz the model generates",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "duration model",
+      "meaning": "L1 regression of masked phone lengths from duration context"
+    },
+    {
+      "term": "classifier-free guidance",
+      "meaning": "extrapolate away from an unconditional vector field, strength alpha"
+    },
+    {
+      "term": "non-autoregressive generation",
+      "meaning": "all frames produced in parallel; future context available"
+    },
+    {
+      "term": "WER scoring",
+      "meaning": "fixed public ASR models (HuBERT-L, Whisper) rate intelligibility",
+      "foundation": "wer"
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 35
+  },
+  "read_first": [
+    "vits-icml2021",
+    "hifigan-neurips2020"
+  ],
+  "read_next": [
+    "naturalspeech2-iclr2024",
+    "effuse-interspeech2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Forced alignment: frame-level phone transcript z\"] --> D[\"Audio Transformer 330M: 24 layers, ALiBi, UNet skips\"]\n  B[\"Duration model: L1 regression on masked phones\"] --> A\n  C[\"Gaussian noise x_0: OT path draws straight lines to target\"] --> D\n  D --> F[\"ODE solver: midpoint, step 0.0625, NFE 32\"]\n  F --> G[\"Masked mel spectrogram, 80 dims at 100 Hz\"]\n  G --> H[\"HiFi-GAN vocoder trained on same 60K hours\"]\n  E[\"Training: masked CFM loss on generated frames only\"] -. train .-> D",
+    "caption": "Every task is context construction over one infilling objective: TTS masks the target, denoising masks the corrupted segment, editing masks replaced phones, diverse sampling drops the audio context entirely."
+  },
+  "idea_in_5": "The key idea: train one model to infill masked spans of speech, given the transcript and surrounding audio. A flow-matching network moves noise toward mel spectrograms along straight optimal-transport paths, so few solver steps suffice. Style comes from context, content from text, with no labels. Denoising, editing, and style transfer become context-construction recipes. On 60K raw audiobook hours it beats VALL-E (WER 1.9 vs 5.9) in under 10 NFEs.",
+  "analogy": "An art restorer fills a torn mural: the surviving edges (audio context) and the catalog description (text) say what the missing middle held. She repaints from noise, guided by both sides. The break: unlike a copyist working left to right, she sees the future edge too, so both seams vanish.",
+  "toy_example": "## Toy run: infilling 'hi there' (real structure, toy numbers)\n\n1. 'hi there' aligns to 6 phones over 40 mel frames (80-dim, 100 Hz).\n2. Mask 70% of frames (real training uses r uniform in [70,100]); zero out the context frames.\n3. The duration model L1-regresses masked phones' lengths from surrounding durations.\n4. Start from Gaussian noise x_0; the OT path draws straight lines toward the target mels at flow time t.\n5. The 330M Transformer sees noisy mels, context, and frame-level phones; it predicts the velocity field.\n6. Regress on masked frames only (masked CFM loss); drop all conditioning with probability 0.2 for guidance.\n7. At inference, integrate the ODE in a few midpoint steps (NFE=32 default); HiFi-GAN renders the waveform.",
+  "walkthrough": [
+    {
+      "title": "One objective: infill masked speech",
+      "what": "Mask a contiguous span; the model regenerates it from the transcript and surrounding audio.",
+      "why": "Every task becomes a context-construction recipe."
+    },
+    {
+      "title": "Split audio and duration models",
+      "what": "A duration model L1-regresses masked phone lengths; the audio model fills masked mel frames.",
+      "why": "Frame-level phones give fine-grained alignment control."
+    },
+    {
+      "title": "Flow along straight paths",
+      "what": "Optimal-transport flow matching moves noise to mels in straight lines at constant speed.",
+      "why": "Straight paths integrate accurately in few solver steps."
+    },
+    {
+      "title": "Score only masked frames",
+      "what": "The CFM loss drops context frames, focusing capacity on the generated span.",
+      "why": "Trivial frames waste capacity; masking lifts similarity."
+    },
+    {
+      "title": "Guide and solve fast",
+      "what": "Classifier-free guidance extrapolates with alpha 0.7; the midpoint ODE solver needs under 10 NFEs.",
+      "why": "High quality at about 20x less time than VALL-E."
+    }
+  ],
+  "pseudocode": "def train_step(wave, phones, l):                                # Step 1 - MFA phonemizes; z = rep(y, l) frame-level phones\n    x = log_mel(wave, dim=80, rate=100)                         # Step 1 - 80-dim log-mel at 100 Hz, capped at 1600 frames\n    m = span_mask(r=rand_uniform(70,100), p_drop=0.3)           # Step 1 - mask 70-100% span; drop conditioning w.p. 0.3\n    x_ctx = (1-m)*x                                             # Step 1 - context kept; masked frames zeroed\n    l_hat = dur_model(phones, l_ctx=l)                          # Step 2 - L1 regression, 8 heads, 512/2048, 8 layers\n    L_dur = l1_masked(m, l_hat, l)                              # Step 2 - duration loss on masked phones only\n    t = rand(); x_t = (1-(1-1e-5)*t)*randn_like(x) + t*x        # Step 3 - OT path: straight line, sigma_min = 1e-5\n    v = audio_tfmr(x_t, x_ctx, z, t_emb(t))                     # Step 3 - 24-layer 330M Transformer, ALiBi, UNet skips\n    L = mse_masked(m, v, x - (1-1e-5)*randn_like(x))            # Step 4 - masked CFM loss; p_uncond = 0.2 feeds guidance\n    (L + L_dur).backward()                                      # Step 4 - Adam lr 1e-4, warmup 5K, clip 0.2, batch 240K frames\ndef infer(text, ctx, alpha=0.7):                                # Step 5 - zero-shot TTS: target masked, context kept\n    l_hat = dur_model(phones(text), l_ctx=ctx_durs)             # Step 5 - durations sampled from context, dequantized\n    x = randn(frames(l_hat), 80)                                # Step 5 - Gaussian prior; midpoint solver, step 0.0625\n    for t in grid(0, 1, step=0.0625):                           # Step 5 - 16 steps, midpoint = 2 passes, NFE 32\n        v = (1+alpha)*model(x, ctx, z, t) - alpha*model(x, t)   # Step 5 - CFG: two forward passes per evaluation\n        x = midpoint_update(x, v)                               # Step 5 - integrate to t=1; high quality under 10 NFEs\n    return hifigan_vocoder(x)                                   # Step 5 - HiFi-GAN trained on the same 60K hours\n",
+  "results_table": {
+    "caption": "English zero-shot TTS, cross-sentence setting, filtered Librispeech test-clean (WER lower is better; MOS higher is better).",
+    "columns": [
+      "Model",
+      "WER",
+      "SIM-o",
+      "QMOS",
+      "SMOS"
+    ],
+    "rows": [
+      [
+        "Ground truth",
+        "2.2",
+        "0.754",
+        "3.98 ± 0.14",
+        "4.01 ± 0.09"
+      ],
+      [
+        "A3T",
+        "63.3",
+        "0.046",
+        "-",
+        "-"
+      ],
+      [
+        "YourTTS",
+        "7.7",
+        "0.337",
+        "3.27 ± 0.13",
+        "3.19 ± 0.14"
+      ],
+      [
+        "VALL-E",
+        "5.9",
+        "-",
+        "-",
+        "-"
+      ],
+      [
+        "VB-En (Voicebox)",
+        "1.9",
+        "0.662",
+        "3.78 ± 0.10",
+        "3.71 ± 0.11"
+      ]
+    ],
+    "source": "Table 2"
+  },
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "word error rate of generated speech under a fixed public ASR scorer",
+      "better": "lower",
+      "context": "HuBERT-L (fine-tuned on 960 h Librispeech) for English; Whisper large-v2 for multilingual. Lower means more intelligible to that model, not necessarily better audio."
+    },
+    {
+      "name": "SIM-o",
+      "meaning": "WavLM-TDCNN speaker similarity against the original audio context",
+      "better": "higher",
+      "context": "Preferred over VALL-E's SIM-r, which compares against vocoder-resynthesized context and is not comparable across vocoders."
+    },
+    {
+      "name": "FSD",
+      "meaning": "Fréchet distance between real and generated samples in wav2vec 2.0 feature space",
+      "better": "lower",
+      "context": "Distribution-level quality and diversity, the speech analogue of FID; sensitive to the real-data reference set."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "This proves one infilling objective beats the autoregressive codec-LM state of the art.",
+      "evidence": "VB-En cuts WER from VALL-E's 5.9 to 1.9 (ground truth scores 2.2) and raises SIM-r from 0.580 to 0.681, while generating 10 s of audio in about 0.31 s at NFE=2 — roughly 20x faster than VALL-E's 6.2 s.",
+      "source": "Table 2; Sec. 5.6 (Fig. 5a)"
+    },
+    {
+      "claim": "This proves synthetic-only training nearly matches 960 hours of real speech for ASR.",
+      "evidence": "An ASR trained solely on Voicebox audio reaches 3.1/8.3 WER (no LM, test-clean/other) versus 2.6/6.3 for 960-hour real data — within 0.5/2.0 points; prior synthetic-data systems trailed by 16+ points.",
+      "source": "Table 7"
+    },
+    {
+      "claim": "This proves denoising emerges from infilling with no denoising training.",
+      "evidence": "Masking the corrupted segment of speech mixed with noise at -10 dB, VB-En recovers WER 2.0 (clean speech: 2.2) at SIM-o 0.612 and QMOS 3.87, versus Demucs 32.5 WER / 2.86 QMOS and A3T 11.5 / 3.10.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "One infilling objective: mask speech, regenerate from transcript plus audio context.",
+    "Straight OT paths give high quality in under 10 NFEs, about 20x faster than VALL-E.",
+    "ASR trained only on Voicebox audio nears 960-hour real-data accuracy."
+  ],
+  "self_check": [
+    {
+      "q": "Why can Voicebox denoise mid-utterance when VALL-E cannot?",
+      "a": "VALL-E is autoregressive over codec tokens and conditions only on past context, so it cannot regenerate a corrupted middle segment. Voicebox infills: the corrupted frames are masked and regenerated conditioned on both past and future context, so clean context on both sides produces clean speech."
+    },
+    {
+      "q": "Why does the optimal-transport path matter for inference speed?",
+      "a": "OT paths move samples from noise to data along straight lines at constant speed, so the ODE integrator needs very few steps: high quality in under 10 NFEs. Score matching on diffusion (variance-preserving) paths needed 64+ evaluations (Tables 8-9)."
+    },
+    {
+      "q": "What do denoising, editing, and style transfer have in common in Voicebox?",
+      "a": "They are context-construction recipes over the same objective: denoising masks the corrupted segment, content editing keeps durations of unchanged phones and resamples the rest, style transfer conditions on the target's frame-level phones with the source as audio context. No task-specific heads or labels are trained."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Flow matching / diffusion models",
+      "one_line": "Learn a velocity field that transports noise into data.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Log-mel spectrograms",
+      "one_line": "The 80-dim time-frequency features Voicebox generates before vocoding.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "Masked prediction",
+      "one_line": "Reconstruct corrupted spans from context; infilling is speech masking.",
+      "learn": "masked-prediction"
+    },
+    {
+      "concept": "Transformers",
+      "one_line": "The 330M-parameter audio model backbone with ALiBi attention.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "WER",
+      "one_line": "Word error rate under fixed public ASR scorers (HuBERT-L, Whisper).",
+      "learn": "wer"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/voicebox-neurips2023.js",
+    "caption": "One infilling objective over 60K audiobook hours: flow matching pulls noise toward mels in straight lines — zero-shot TTS WER 1.9 vs VALL-E's 5.9, in under 10 NFEs."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/voicebox-neurips2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "One model, many tasks: give it some text plus a piece of reference audio (blue \"Ref\") and it fills in the missing part (red \"Target\") in the same voice.",
+      "caption": "Figure 1: Voicebox task generalization through in-context learning."
+    },
+    {
+      "file": "assets/figs/voicebox-neurips2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Bottom: training inputs — aligned phones z, speech x with a random span masked, and a noisy sample x_t at flow step t. Top: the Transformer predicts the flow v_t that turns noise into the masked speech.",
+      "caption": "Figure 2: Illustration of the Voicebox audio model. The lower half illustrates how inputs are created during training. N denotes the number of frames, H for the phone embedding dimension, F for the spectral feature dimension, and D for the Transformer input dimension. Solid dark gray blocks denote trainable components, and light gray blocks with dashed border are frozen components or operations without trainable parameters."
+    },
+    {
+      "file": "assets/figs/voicebox-neurips2023/fig3.png",
+      "label": "Figure 3",
+      "section": "article",
+      "what_to_see": "Sampling walks an ODE solver forward in time: each step feeds the current spectrogram estimate, the time step, and the conditions (text embedding z, visible context frames) into the audio model, which predicts how to move; the walk ends at x1, a complete speech spectrogram.",
+      "caption": "Figure 3: Inference is equivalent to solving an ODE with an initial condition x0 sampled from the prior, a derivative dxt dt specified by the audio model, and conditional inputs (z, xctx). At each step, the ODE solver estimate xt+1 given t, xt from the previous step, the audio model, and the conditional inputs. In the end, it produces x1, which is a sample drawn from the learned distribution p1."
+    },
+    {
+      "file": "assets/figs/voicebox-neurips2023/fig5.png",
+      "label": "Figure 5",
+      "section": "article",
+      "what_to_see": "As the number of function evaluations grows, WER falls fast early then flattens — a handful of steps is already near-optimal — while inference time grows linearly; enabling CFG doubles the time for the same NFE.",
+      "caption": "Figure 5: Trade-off between NFE and different metrics. Inference time will be doubled with CFG."
+    }
+  ],
+  "article": "### One task for every speech job\n\nVoicebox is a text-to-speech system, but its design choice is the opposite of the usual one. Instead of building a model per task, the paper trains a single model on a single task: **speech infilling**. Give it text plus a spectrogram with a hole in it, and it fills the hole. Zero-shot TTS is infilling where the whole target is missing. Pronunciation or prosody editing is infilling the frames of one word. Speech denoising is infilling the entire utterance. One task, one model, no task-specific decoders — the paper calls this task generalization through in-context learning.\n\nThe signal is a log-mel spectrogram: every frame is 80-dimensional and there are 100 frames per second, so an utterance is $x \\in \\mathbb{R}^{N \\times 80}$ with $N$ frames. The condition $z$ is built from the phone sequence $y$ and the per-phone durations $l$ (with $\\sum_j l^j = N$), obtained by forced alignment with the Montreal Forced Aligner. A frame mask $m$ decides what gets generated: masked frames $x_{mis} = m \\odot x$ are hidden, unmasked frames $x_{ctx} = (1 - m) \\odot x$ stay visible as context.\n\n### Why autoregressive TTS struggles here\n\nMost strong TTS systems of the time (VALL-E, YourTTS, A3T) generate audio autoregressively, left to right. That has two costs. Errors compound: one bad early frame derails everything after it, and every frame needs its own forward pass, which is slow. And a left-to-right decoder can only produce audio in one direction, so each new task — editing, denoising, style transfer — needs its own fine-tuned model. Voicebox replaces the autoregressive decoder with a **conditional flow matching** model that generates all frames in parallel and treats every task as the same infilling problem.\n\n### The key idea: learn a velocity field, not a decoder\n\nA continuous normalizing flow (CNF) moves noise to data along an ODE. Voicebox learns the velocity field $v_t$ of that flow:\n\n$$\\frac{d}{dt}\\phi_t(x) = v_t(\\phi_t(x)), \\qquad \\phi_0(x) = x$$\n\nHere $t \\in [0,1]$ is flow time, $\\phi_t(x)$ is the point at time $t$ of the particle that started at $x$, and $v_t(\\cdot)$ is the neural network being trained. Sampling means: draw $x_0 \\sim \\mathcal{N}(0, I)$ and integrate this ODE from $t = 0$ to $t = 1$. Training means: teach $v_t$ the velocity of a transport we already know. That is flow matching:\n\n$$\\mathcal{L}_{FM} = \\mathbb{E}_{t,\\, p_t(x)} \\left\\| u_t(x) - v_t(x;\\theta) \\right\\|^2$$\n\n$\\theta$ is the Transformer's parameters, $p_t(x)$ is the distribution of intermediate points at time $t$, and $u_t(x)$ is the target velocity field that pushes the noise distribution $p_0$ onto the data distribution $p_1$.\n\nWhich transport? The paper picks the **optimal-transport (OT) path**: each data point travels along a nearly straight line from a noise sample:\n\n$$p_t(x \\mid x_1) = \\mathcal{N}\\!\\left(x \\;\\middle|\\; t\\, x_1,\\; \\left(1-(1-\\sigma_{min})t\\right)^2 I\\right)$$\n\n$x_1$ is a data point (a speech spectrogram), $I$ is the identity covariance, so the standard deviation shrinks from $1$ at $t=0$ toward $\\sigma_{min} \\approx 10^{-5}$ at $t=1$; $\\sigma_{min}$ is a tiny constant that keeps the variance from ever hitting zero. Differentiating this path gives the target velocity in closed form:\n\n$$u_t(x \\mid x_1) = \\frac{x_1 - (1-\\sigma_{min})\\,x}{1-(1-\\sigma_{min})\\,t}$$\n\nSo one training step is just: sample noise $x_0 \\sim \\mathcal{N}(0, I)$, data $x$, and time $t$; build the intermediate point; regress the network onto the straight-line velocity:\n\n$$x_t = \\left(1-(1-\\sigma_{min})t\\right) x_0 + t\\, x, \\qquad u_t(x_t \\mid x) = x - (1-\\sigma_{min})\\, x_0$$\n\nStraight paths matter more than they look: an ODE solver follows them with very few steps, which is why Voicebox generates 10 seconds of audio in a fraction of a second (below).\n\n### Masking turns infilling into the training objective\n\nThe same regression trains every task. A random contiguous span of frames is masked, and the loss is computed only on the masked frames:\n\n$$\\mathcal{L} = \\mathbb{E}_{t,\\, x_0,\\, x,\\, m} \\left\\| m \\odot \\left( u_t(x_t \\mid x_0) - v_t(x_t, t, z;\\theta) \\right) \\right\\|^2$$\n\n$m$ is the frame mask ($1$ = generate, $0$ = context), $\\odot$ is the elementwise product, and the whole sequence is noised everywhere — the mask only selects where the loss applies. Mask the entire utterance and you are doing zero-shot TTS; mask one word and you are editing it; mask everything of a noisy input and you are denoising it. The paper also masks randomly-sized spans with $r \\sim \\mathcal{U}[70, 100]$ frames for the 60K-hour English model and $\\mathcal{U}[10, 100]$ for the multilingual one, and drops the condition with probability $0.3$ / $0.2$ so the model also learns to run unconditioned (needed for guidance below).\n\nDurations cannot be read off the audio, and they fix the output length, so they get their own small network $g$ (28M parameters, trained separately from the 330M-parameter audio model):\n\n$$\\mathcal{L}_{dur} = \\mathbb{E} \\left\\| m' \\odot \\left( l_{mis} - g(l_{ctx}, y;\\theta) \\right) \\right\\|_1$$\n\n$l_{mis}$ are the true durations of the masked phones, $l_{ctx}$ the durations of the context phones, $y$ the phone sequence, $m'$ the phone-level mask, and $\\|\\cdot\\|_1$ the L1 norm. Because the two models are decoupled, the audio model never has to reason about length — and at inference the durations can come from regression or from a second flow-matching model, which the ASR experiment below shows matters.\n\n### Inference: solving an ODE in 32 steps\n\n[[fig:3]]\n\nSampling integrates the learned ODE from $x_0 \\sim \\mathcal{N}(0, I)$ to $t = 1$ with the midpoint solver at step size $0.0625$ — 32 function evaluations (NFE). At each step the network is run twice, once conditioned on $(z, x_{ctx})$ and once with the condition dropped, and the outputs are combined by classifier-free guidance:\n\n$$\\tilde{v}_t = (1+\\alpha)\\, v_t(w, x_{ctx}, z;\\theta) - \\alpha\\, v_t(w;\\theta)$$\n\n$\\alpha$ is the guidance scale ($0.7$ for English, $1.0$ for multilingual): it extrapolates away from the unconditioned velocity, sharpening fidelity to the text and the reference voice. CFG doubles the cost per step, but the trade-off is gentle — going from NFE $2$ to NFE $64$ costs about $20\\times$ time while quality barely moves, and even NFE $2$ without CFG renders 10 seconds of audio in roughly $0.31$ s, about $20\\times$ faster than VALL-E.\n\n```python\n# Training step (one gradient update)\nm = random_mask(n_frames)                    # contiguous span of frames to generate\nx0 = randn_like(x); t = uniform(0, 1)        # noise sample and a flow time\nx_t = (1 - (1 - smin) * t) * x0 + t * x      # straight OT path from noise to data\nv = model(x_t, t, z, x_ctx=(1 - m) * x)      # predicted velocity field\nloss = mean(m * (x - (1 - smin) * x0 - v) ** 2)   # masked flow-matching loss\nloss.backward()\n\n# Inference (midpoint solver, CFG on)\nx = randn(n_frames, 80)                      # x ~ N(0, I), all frames masked\nfor t in timesteps(0, 1, step=0.0625):       # 32 steps -> NFE = 64 with CFG\n    dx1 = model(x, t, z, x_ctx)              # conditioned velocity\n    dx0 = model(x, t, None, None)            # unconditioned velocity\n    dx = (1 + alpha) * dx1 - alpha * dx0     # classifier-free guidance\n    x = x + step * dx                        # midpoint / Euler update\nmel = x                                       # x_1: 80-dim log-mel -> HiFi-GAN -> audio\n```\n\n[[fig:5]]\n\n### What the numbers show\n\nEnglish zero-shot TTS, cross-sentence setting, Librispeech test-clean (Table 2). Speaker similarity is SIM-o except VALL-E, whose number is SIM-r; \"–\" means not reported.\n\n| System | WER ↓ | Speaker similarity | QMOS ↑ | SMOS ↑ |\n|---|---|---|---|---|\n| Ground truth | 2.2 | 0.754 | 3.98 ± 0.14 | 4.01 ± 0.09 |\n| A3T | 63.3 | 0.046 | – | – |\n| YourTTS | 7.7 | 0.337 | 3.27 ± 0.13 | 3.19 ± 0.14 |\n| VALL-E | 5.9 | 0.580 | – | – |\n| **Voicebox (VB-En)** | **1.9** | **0.662** | 3.78 ± 0.10 | 3.71 ± 0.09 |\n\nVoicebox beats every baseline on word error rate and comes close to ground truth on quality — from a model that was never trained for TTS specifically.\n\nThe same model, re-purposed by changing only the mask. Transient noise removal where noise overlaps 50% of the speech at −10 dB SNR (Table 5):\n\n| Model | WER ↓ | SIM-o ↑ | QMOS ↑ |\n|---|---|---|---|\n| Clean speech (upper bound) | 2.2 | 0.687 | 4.07 ± 0.15 |\n| Noisy speech (input) | 41.2 | 0.287 | 2.50 ± 0.15 |\n| Demucs (denoiser) | 32.5 | 0.368 | 2.86 ± 0.17 |\n| A3T | 11.5 | 0.148 | 3.10 ± 0.15 |\n| **Voicebox (α = 0.7)** | **2.0** | **0.612** | **3.87 ± 0.17** |\n\nVoicebox reconstructs the clean speech from noisy audio better than a dedicated denoiser — again, just by infilling.\n\nThe strongest evidence that the samples are *real* speech comes from training an ASR model on them. Each TTS system generates one sample per Librispeech training text — 281K utterances — and a Conformer RNN-T is trained only on that synthetic data, then tested on real speech (Table 7):\n\n| ASR training data | WER test-c, no LM ↓ | WER test-o, no LM ↓ | WER test-c, 4-gram ↓ | WER test-o, 4-gram ↓ |\n|---|---|---|---|---|\n| Real audio (100 hr) | 9.0 | 21.5 | 6.1 | 16.2 |\n| Real audio (960 hr) | 2.6 | 6.3 | 2.2 | 5.0 |\n| VITS-LJ | 58.0 | 81.2 | 51.6 | 78.1 |\n| VITS-VCTK | 33.8 | 55.5 | 30.2 | 53.1 |\n| YourTTS | 25.0 | 54.6 | 20.4 | 51.2 |\n| **Voicebox (FM durations)** | **3.1** | **8.3** | **2.6** | **6.7** |\n\nASR trained on Voicebox audio is within 0.5 WER points of ASR trained on 960 hours of real speech — over an 85% WER reduction versus the baseline TTS systems, which had never worked as ASR training data before. The catch is the duration model: with the regression duration model the same experiment gives 7.1 / 17.6, because varied speaking styles need durations sampled from a distribution, not regressed to a mean.\n\nTwo ablations pin down the design. Against a diffusion-style path (Table 8, updates 50K → 150K), the OT path starts far ahead: 2.5 WER / 0.424 SIM at 50K updates versus 76.0 / 0.066, and stays ahead at 2.1 / 0.508 versus 2.6 / 0.478. And the straighter the path, the fewer solver steps it needs (Table 9): at NFE $= 4$ the OT model already gets 2.4 / 0.410 while the diffusion-path model needs 11.5 / 0.171 and the score-matching variant collapses at 94.5 / 0.054.\n\n### Limitations\n\nThe models are trained on read audiobook speech in up to six written languages, so conversational phenomena — laughing, back-channeling, disfluencies — are out of distribution. Everything depends on the phonemizer and the forced aligner: a word-based phonemizer misses context-dependent pronunciation such as French liaisons, and misalignment corrupts the durations. The authors' stated next step is dropping the text front-end entirely and conditioning on raw text."
+}

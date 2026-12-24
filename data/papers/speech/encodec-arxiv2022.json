@@ -1,0 +1,324 @@
+{
+  "id": "encodec-arxiv2022",
+  "title": "High Fidelity Neural Audio Compression",
+  "authors": [
+    "Alexandre Défossez",
+    "Jade Copet",
+    "Gabriel Synnaeve",
+    "Yossi Adi"
+  ],
+  "year": 2022,
+  "conference": "arXiv",
+  "venue": "arXiv 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "audio-codec",
+    "neural-compression",
+    "vector-quantization",
+    "entropy-coding",
+    "transformer"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2210.13438",
+  "pdf_url": "https://arxiv.org/pdf/2210.13438",
+  "code_url": "https://github.com/facebookresearch/encodec",
+  "tldr": "EnCodec is Meta's production-grade neural codec: a streaming conv encoder-decoder with residual vector quantization, a single multi-scale STFT discriminator, a gradient-based loss balancer, and a small Transformer that entropy-codes the tokens for another 25-40% bitrate savings.",
+  "why_it_matters": "EnCodec turned the neural codec into a practical tool: open-source, real-time, 24/48 kHz mono and stereo, with discrete audio tokens at any bandwidth. Those tokens became the standard 'vocabulary' for audio language models — VALL-E, AudioLM-style generation, and much of the speech-audio LLM work trains on EnCodec codes.",
+  "prerequisites": "## Background needed\n\n- **Residual vector quantization** as introduced in SoundStream — EnCodec assumes you know RVQ codebooks and quantizer dropout.\n- **GAN training of audio models**: multi-scale STFT and multi-period discriminators, as in HiFi-GAN.\n- **Transformers and language modeling**: the optional Transformer LM for bitrate extension and range coding.\n- **STFT spectrograms**: mel spectrograms are the main perceptual loss target.",
+  "problem": "SoundStream showed a neural codec could beat Opus and EVS, but shipping one requires answering engineering questions it left open: how to train stably when five loss terms have wildly different gradient scales, whether you really need the complicated multi-discriminator setup, how to stream with bounded latency, how to handle 48 kHz stereo music, and how to squeeze the bits further after quantization. Each choice interacts — the discriminator design changes what the balancer must handle, the quantizer shape determines what a language model can compress. This paper systematically resolves the design space and releases the whole system.",
+  "method": "## Architecture: conv stack with an LSTM core\n\nEnCodec keeps SoundStream's fully convolutional skeleton and inserts sequence modeling. The encoder is a 1D convolution (32 channels, kernel 7), then 4 blocks of [one residual unit with kernel-3 convolutions + a strided down-sampling convolution with kernel twice the stride], strides (2, 4, 5, 8) as in SoundStream — 75 latent steps per second at 24 kHz, 150 at 48 kHz. A two-layer LSTM then models the latent sequence, and a final 1D convolution maps to D channels. The decoder mirrors the encoder with transposed convolutions and reversed strides. Activations are ELU. Two variants exist: a non-streamable mode that processes 1-second overlapping chunks with per-chunk normalization and layer normalization (tiny bandwidth overhead to transmit the scale), and a streamable mode where all padding is causal, weight normalization replaces layer normalization, and the model emits 320 samples (13 ms) as soon as it has received 320 samples. The streamable version loses almost nothing: at 6 kbps, ViSQOL 4.35 vs 4.39 and SI-SNR 6.67 vs 7.46.\n\n## RVQ with variable bandwidth\n\nThe quantizer is SoundStream's residual vector quantizer: up to 32 codebooks of 1024 entries (16 for 48 kHz), 10 bits each, entries updated by exponential moving average (decay 0.99), dead entries re-seeded from the batch, gradients passed through a straight-through estimator, plus an MSE commitment loss pulling encoder outputs toward their quantized values. The variable-bandwidth trick: during training, draw a number of codebooks — always a multiple of 4 — so one model covers 1.5, 3, 6, 12 or 24 kbps at 24 kHz. The discrete output is a [B, Nq, T] index tensor; decoding sums the selected codebook entries.\n\n## One discriminator instead of three\n\nThe adversarial setup is simplified to a single family: a multi-scale STFT discriminator (MS-STFT). Five identical sub-networks operate on complex-valued STFTs (real and imaginary parts concatenated) at window lengths 2048, 1024, 512, 256, 128; each is a 2D convolution (3x8, 32 channels), then dilated 2D convolutions (rates 1, 2, 4; stride 2 in frequency), then a final 3x3 convolution. The generator minimizes a hinge loss plus a relative feature-matching loss; discriminators use hinge loss and are updated with probability 2/3 (24 kHz) or 0.5 (48 kHz) because they overpower the decoder easily. A dedicated discriminator is trained per bandwidth (one bandwidth per batch). Ablation: MS-STFT alone reaches MUSHRA 77.5 vs 62.9 for SoundStream's MSD+Mono-STFT combo; adding the period discriminator (MPD) buys only a small gain (79.0) for extra complexity and training time.\n\n## Loss balancer: weights as gradient fractions\n\nTraining mixes five losses — time-domain L1, multi-scale mel-spectral L1+L2 (scales 2^5 to 2^11, 64-bin mel, hop 2^i/4), adversarial, feature matching, and RVQ commitment — whose gradient scales drift apart and destabilize training. The balancer rescales each gradient by the exponential moving average of its own norm (decay 0.999) and by lambda_i / sum(lambda_j), with reference norm R = 1. With the weights summing to 1, each lambda_i literally means 'this loss should contribute i% of the total gradient', decoupling the hyper-parameter from each loss's natural scale. The commitment loss is excluded since it does not depend on the model output. The balancer visibly stabilizes training.\n\n## Entropy coding with a tiny Transformer\n\nThe quantized indices are redundant, so a small Transformer language model predicts them: 5 layers, 8 heads, 200 channels, 800-dim feed-forward, no dropout, causal receptive field 3.5 s, trained on 5-second sequences. Per-codebook embedding tables are summed into one input vector per time step, and Nq linear heads predict the distribution over each codebook independently (mutual information between codebooks at one step is ignored — a speed/quality trade). A range-based arithmetic coder turns the predicted probabilities into bits, cutting bandwidth by 25-40%: the 3 kbps model becomes 1.9 kbps. Probabilities are rounded to 1e-6 precision so encoder and decoder arithmetic agree bit-for-bit — floating-point drift between batch and streaming evaluation caused decoding errors otherwise.",
+  "key_equations": [
+    {
+      "latex": "$$\\tilde{g}_{i}=R\\frac{\\lambda_{i}}{\\sum_{j}\\lambda_{j}}\\cdot\\frac{g_{i}}{\\langle\\|g_{i}\\|_{2}\\rangle_{\\beta}}$$",
+      "explanation": "The loss balancer: each loss's gradient g_i is divided by the running average of its own norm (beta = 0.999) and multiplied by its share of the weights. Backprop uses the sum of these rescaled gradients instead of the raw weighted sum.",
+      "intuition": "Like a mixing desk with automatic gain control: however loud each loss happens to be, the fader lambda_i sets exactly how much of the final gradient it contributes.",
+      "symbols": [
+        {
+          "symbol": "g_i",
+          "meaning": "gradient of loss i with respect to the model output"
+        },
+        {
+          "symbol": "lambda_i",
+          "meaning": "weight for loss i; with sum = 1, its fraction of total gradient"
+        },
+        {
+          "symbol": "R, beta",
+          "meaning": "reference norm (1) and EMA decay (0.999)"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\ell_{f}=\\frac{1}{|\\alpha|\\cdot|s|}\\sum_{\\alpha_{i}\\in\\alpha}\\sum_{i\\in e}\\|\\mathcal{S}_{i}(\\bm{x})-\\mathcal{S}_{i}(\\hat{\\bm{x}})\\|_{1}+\\alpha_{i}\\|\\mathcal{S}_{i}(\\bm{x})-\\mathcal{S}_{i}(\\hat{\\bm{x}})\\|_{2}$$",
+      "explanation": "Multi-scale mel-spectral reconstruction loss: L1 plus L2 distances between real and reconstructed mel-spectrograms at scales i = 5...11 (STFT windows 2^i, hop 2^i/4, 64 mel bins), with alpha_i = 1.",
+      "intuition": "Checking the spectrogram at seven different zoom levels catches both blurry fine structure (small windows) and warped long-range harmonics (large windows).",
+      "symbols": [
+        {
+          "symbol": "S_i",
+          "meaning": "mel-spectrogram at scale i"
+        },
+        {
+          "symbol": "x, x-hat",
+          "meaning": "original and reconstructed waveforms"
+        },
+        {
+          "symbol": "e",
+          "meaning": "set of scales {5, ..., 11}"
+        }
+      ]
+    }
+  ],
+  "experiments": "### Setup\n\nTraining data mixes four sources at 24 kHz: DNS Challenge 4 and Common Voice for clean speech, AudioSet and FSD50K for general audio, Jamendo plus a proprietary set for music. Each training clip is either one source (probabilities 0.32 each for Jamendo and the rest) or an on-the-fly mix of two or three sources (0.24 and 0.12). Evaluation: crowd-sourced MUSHRA with hidden reference and low anchor, 50 five-second samples per category (clean speech, noisy speech, two music sets), at least 10 annotations per sample; objective metrics ViSQOL and SI-SNR. Baselines: Opus, EVS, Lyra-v2 (neural), and MP3 for stereo.\n\n### State of the art at every bandwidth\n\nEnCodec beats every baseline at the same bandwidth. At 3 kbps it averages better than Lyra-v2 at 6 kbps and Opus at 12 kbps: clean-speech MUSHRA 67.0 at 3 kbps vs 53.1 for Lyra-v2 at 3 kbps and 76.5 for Opus at 12 kbps across categories, and on music sets EnCodec 3 kbps scores 89.6/87.8 where Opus 12 kbps gets 77.8/65.4. Entropy coding cuts the average bitrate 25-40% (3 kbps becomes 1.9 kbps) with no perceptible loss. Stereo at 48 kHz: EnCodec at 6 kbps (4.2 kbps entropy coded, 256x compression) scores MUSHRA 82.9 — matching Opus at 24 kbps (82.9) and MP3 at 64 kbps (82.7) — and 12 kbps reaches 88.0.\n\n### Discriminators: simpler is better\n\nThe single MS-STFT discriminator reaches MUSHRA 77.5 (ViSQOL 4.35, SI-SNR 6.67) versus 62.9 for SoundStream's MSD+Mono-STFT combination, while simplifying training and cutting its cost. Adding MPD on top gives only a small gain (79.0). Streaming costs almost nothing: at 6 kbps, streamable ViSQOL 4.35/SI-SNR 6.67 vs 4.39/7.46 non-streamable.\n\n### Speed\n\nOn a single thread of a MacBook Pro 2019 at 6 kbps: EnCodec 24 kHz runs at RTF 9.8 (encode) and 10.4 (decode), still 1.6 with entropy coding — roughly 10x faster than real time, with 13.3 ms initial latency. The 48 kHz model is slower than real time once entropy coding is included (0.68/0.66) due to its 1-second non-streaming normalization window.",
+  "limitations": "The 48 kHz stereo model runs below real time (RTF 0.68/0.66) once entropy coding is active, so low-latency deployment is limited to the 24 kHz path. Training mixes in a proprietary music dataset, so results are not fully reproducible from open data alone. MUSHRA panels were crowd-sourced with only 50 samples per category, giving ±2-3 point confidence intervals; some ablation gaps fall inside that noise. The transformer language model is a side contribution — the paper does not evaluate codec-language-model coupling the way the follow-up work does.",
+  "impact": "EnCodec became Meta's open neural audio codec and the de facto discrete representation layer for a wave of generative-audio models: AudioLM, MusicGen, and VALL-E all tokenize audio with EnCodec-style RVQ streams, making this paper the bridge between neural compression and language-model-based audio generation. The finding that one multi-band STFT discriminator beats SoundStream's two-discriminator stack simplified every codec that followed, and variable-bandwidth RVQ became the standard trick for one-model-multiple-bitrate deployments.",
+  "reading_guide": "Start with Figure 1 (the codec architecture), then Section 3.2 for RVQ and variable bandwidth, Section 3.3 for the discriminator and loss balancing, and Table 1 for the headline MUSHRA results. Skip the appendix derivations unless you are reproducing the loss balancer. If you came from AudioLM or VALL-E, you mainly need Section 2 (how tokens are produced) and the bandwidth/token-rate table.",
+  "discussion_questions": [
+    "Why does the single MS-STFT discriminator match or beat the MSD+Mono-STFT combination from SoundStream despite being cheaper — what does the multi-scale complex STFT view capture that periodic and raw-waveform discriminators miss?",
+    "Variable bandwidth trains by randomly dropping codebooks in multiples of four. How does this interact with entropy coding, and what breaks if you instead train one model per bitrate?",
+    "The loss balancer normalizes each gradient by its running norm. What failure mode does this prevent compared to fixed loss weights, and what does the paper's ablation show when it is removed?",
+    "EnCodec's 3 kbps quality reportedly beats Lyra-v2 at 6 kbps. Given that Lyra targets a different (much lower) operating point, is this a fair comparison, and what would you measure to settle it?"
+  ],
+  "glossary": [
+    {
+      "term": "MUSHRA",
+      "explanation": "Multi-Stimulus with Hidden Reference and Anchor: the standard subjective listening test (0-100 scale) for comparing audio codecs with a hidden original and a low-quality anchor."
+    },
+    {
+      "term": "Residual vector quantization (RVQ)",
+      "explanation": "Quantizing the encoder output in stages: each codebook quantizes what the previous ones left as residual, so N codebooks of K entries give (K)^N combinations at N·log2(K) bits per frame."
+    },
+    {
+      "term": "Quantizer dropout",
+      "explanation": "EnCodec's variable-bandwidth training trick: a random multiple of the trailing codebooks is dropped per batch, so one model serves all bitrates."
+    },
+    {
+      "term": "MS-STFT discriminator",
+      "explanation": "A discriminator operating on complex STFTs at five window scales (2048 to 128), using 2D convolutions; the paper's key finding is that this single critic suffices."
+    },
+    {
+      "term": "Loss balancer",
+      "explanation": "Gradient-normalization scheme (from the unit-level speech synthesis literature) that rescales each loss contribution by the inverse of its running gradient norm, stabilizing the adversarial training mix."
+    },
+    {
+      "term": "ViSQOL",
+      "explanation": "Virtual Speech Quality Objective Listener: an objective speech-quality metric; higher is better, roughly 5 being near-transparent."
+    },
+    {
+      "term": "SI-SNR",
+      "explanation": "Scale-invariant signal-to-noise ratio in dB between original and reconstructed waveform; higher means less reconstruction error."
+    },
+    {
+      "term": "Range coding",
+      "explanation": "Entropy-coding arithmetic-coding variant used to compress the discrete code indices toward their true entropy (about 25-40% savings here), with probabilities rounded to 1e-6."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2210.13438"
+  ],
+  "verified": true,
+  "one_liner": "Neural codec streaming 1.5-24 kbps by dropping RVQ codebooks; beats Opus, EVS, and Lyra-v2 at equal bitrate; hands language models discrete audio tokens.",
+  "keywords": [
+    {
+      "term": "variable-bandwidth RVQ",
+      "meaning": "One codec, every bitrate: training randomly drops trailing RVQ codebooks, so 4 codebooks = 3 kbps up to 32 = 24 kbps from the same model."
+    },
+    {
+      "term": "MS-STFT discriminator",
+      "meaning": "A single critic on complex STFTs at five window scales (2048-128) that matches SoundStream's two-discriminator stack and is cheaper to train.",
+      "foundation": "gan"
+    },
+    {
+      "term": "loss balancer",
+      "meaning": "Gradient-norm equalization across adversarial and reconstruction losses, keeping the training mix stable.",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "entropy coding",
+      "meaning": "Range coding of the token streams shaves 25-40% off the average bitrate (3 kbps becomes 1.9 kbps).",
+      "foundation": "tokenization"
+    },
+    {
+      "term": "streamable encoder",
+      "meaning": "Causal convolutions with layer normalization emit 13 ms of audio per 320 samples, no lookahead; the non-streaming variant is marginally better.",
+      "foundation": "convolution"
+    }
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 35
+  },
+  "read_first": [
+    "soundstream-taslp2022"
+  ],
+  "read_next": [
+    "audiolm-arxiv2022",
+    "vall-e-arxiv2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"24 kHz waveform\"] --> B[\"Causal Conv encoder\\nstrides 2,4,5,8\"]\n  B --> C[\"75 frames/s\\ncontinuous\"]\n  C --> D[\"RVQ\\nN codebooks x 1024\"]\n  D --> E[\"tokens\\nN x 75/s\"]\n  E --> F[\"Causal Conv decoder\\n+ LSTM\"]\n  F --> G[\"24 kHz waveform\"]\n  E -.-> H[\"optional: Transformer LM\\nor range coder\"]",
+    "caption": "EnCodec turns audio into a grid of RVQ tokens — 75 frames per second, N codebooks deep — and back. The same tokens feed a decoder, a range coder, or a language model."
+  },
+  "idea_in_5": "Classic codecs commit to one bitrate at design time. EnCodec instead trains one RVQ autoencoder where the model randomly uses only the first k codebooks, so a single network serves 1.5/3/6/12/24 kbps. One multi-scale STFT discriminator replaces SoundStream's critic stack, and a gradient-normalizing loss balancer keeps half a dozen competing losses stable. Entropy coding then removes another quarter to 40% of the bits. The payoff beyond compression: audio becomes tokens a language model can consume, which is how MusicGen and VALL-E were born.",
+  "analogy": "Think of a painter who works in layered glazes: the first layer is a coarse color wash (3 codebooks = 1.5 kbps), each extra layer adds detail (up to 32 = 24 kbps). A buyer who can only afford three layers still gets a finished painting — the same canvas, just fewer glazes. EnCodec trains all layer combinations at once so no single layer ever depends on the ones it skipped.",
+  "toy_example": "Take 1 second of audio at 24 kHz = 24,000 samples. The encoder's strides (2, 4, 5, 8) multiply to 320, so you get 75 frames per second. With 4 codebooks of 1024 entries each, each frame becomes 4 integers in [0, 1024) — one 10-bit index per codebook, so 4 x 10 x 75 = 3,000 bits per second, i.e. the 3 kbps setting. Want 6 kbps? Keep 8 codebooks; 1.5 kbps? Only the first 2. The decoder always knows how many layers it is given, because the encoder never let a dropped layer's residual leak into the kept ones.",
+  "walkthrough": [
+    {
+      "title": "Encode",
+      "what": "The waveform passes through a causal 1D-conv encoder (kernel 7, then four residual+strided blocks with strides 2, 4, 5, 8, plus a 2-layer LSTM), producing 75 frames/s.",
+      "why": "Strides multiplying to 320 make each frame cover exactly 13.3 ms of audio at 24 kHz — the same chunk the decoder emits per step, so streaming latency is one frame."
+    },
+    {
+      "title": "Quantize with RVQ",
+      "what": "Codebook 1 finds the nearest of 1024 entries; codebook 2 quantizes the leftover residual; and so on for up to 32 codebooks. EMA updates and straight-through gradients keep this trainable.",
+      "why": "RVQ gives fine bitrate granularity, and because variable-bandwidth training exposes the model to every truncation, dropping tail layers costs only bitrate."
+    },
+    {
+      "title": "Variable-bandwidth training",
+      "what": "Each batch samples a random number of codebooks to actually use, from 2 (1.5 kbps) up to 32 (24 kbps).",
+      "why": "One model then works at every bitrate; the paper's ablation shows per-bitrate training is not needed."
+    },
+    {
+      "title": "Discriminate on spectrograms",
+      "what": "One MS-STFT critic looks at complex STFTs with windows 2048, 1024, 512, 256, 128, using 2D convs and hinge loss; the generator is also pushed to match its features (relative feature matching).",
+      "why": "This single critic reached MUSHRA 77.5 vs 62.9 for SoundStream's MSD+Mono-STFT pair — the paper's cleanest ablation win."
+    },
+    {
+      "title": "Balance and compress",
+      "what": "Half a dozen losses are combined with running-gradient-norm normalization, then a small Transformer predicts each codebook's next-token distribution for range coding.",
+      "why": "The balancer removes the usual adversarial-training babysitting, and entropy coding turns the nominal 3 kbps into a measured 1.9 kbps."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def encode_step(wav_24khz):\n    # Step 1: causal conv encoder -> 75 frames/s\n    frames = encoder(wav_24khz)          # strides (2,4,5,8), ELU, causal\n    # Step 2: sample which codebooks this batch uses\n    n_q = 4 * uniform_int(1, N_q // 4)   # variable bandwidth trick\n    # Step 3: residual vector quantization\n    resid, tokens = frames, []\n    for k in range(n_q):\n        idx = codebook[k].nearest(resid) # 1024 entries, EMA-updated\n        tokens.append(idx)\n        resid = resid - codebook[k](idx)\n    return tokens                        # n_q x 75 ints per second\n\ndef decode_step(tokens):\n    x = sum(codebook[k](tokens[k]) for k in range(len(tokens)))\n    return decoder(x)                    # 13 ms of audio per frame",
+    "caption": "One training step of the codec path: variable codebook count, then the RVQ residual cascade. The discriminator and loss balancer wrap around this loop."
+  },
+  "results_table": {
+    "caption": "Clean-speech MUSHRA scores (0-100, higher is better) from the paper's listening tests; EnCodec entropy-coded bitrates in parentheses.",
+    "columns": [
+      "Codec",
+      "Bitrate",
+      "Clean speech MUSHRA"
+    ],
+    "rows": [
+      [
+        "EnCodec",
+        "1.5 kbps (0.9 EC)",
+        "49.2"
+      ],
+      [
+        "EnCodec",
+        "3 kbps (1.9 EC)",
+        "67.0"
+      ],
+      [
+        "Lyra-v2",
+        "3 kbps",
+        "53.1"
+      ],
+      [
+        "EnCodec",
+        "6 kbps (4.1 EC)",
+        "83.1"
+      ],
+      [
+        "Opus",
+        "12 kbps",
+        "76.5"
+      ],
+      [
+        "EVS",
+        "9.6 kbps",
+        "84.4"
+      ]
+    ]
+  },
+  "metrics": [
+    {
+      "name": "MUSHRA",
+      "meaning": "Crowd-sourced subjective quality, 0-100, with hidden reference and low anchor",
+      "better": "higher",
+      "context": "50 samples per category, >=10 annotations each; differences of ~2 points are inside noise"
+    },
+    {
+      "name": "ViSQOL",
+      "meaning": "Objective speech-quality estimate",
+      "better": "higher",
+      "context": "around 5 is near-transparent; EnCodec 6 kHz model reaches 4.35"
+    },
+    {
+      "name": "SI-SNR",
+      "meaning": "Scale-invariant signal-to-noise ratio between waveforms, in dB",
+      "better": "higher",
+      "context": "pure reconstruction-fidelity view, ignores perceptual weighting"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "One model serves all bitrates",
+      "evidence": "Quantizer dropout over multiples of 4 codebooks gives 1.5-24 kbps from a single network; clean-speech MUSHRA runs 49.2 (1.5 kbps) to 90.6 (12 kbps).",
+      "source": "Section 3.2, Table 1"
+    },
+    {
+      "claim": "A single MS-STFT discriminator beats SoundStream's stack",
+      "evidence": "MUSHRA 77.5 for MS-STFT vs 62.9 for MSD+Mono-STFT, with cheaper and simpler training; adding MPD moves it only to 79.0.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Streaming is nearly free",
+      "evidence": "At 6 kbps the streamable model scores ViSQOL 4.35 / SI-SNR 6.67 vs 4.39 / 7.46 non-streamable, at ~10x real time on one CPU thread.",
+      "source": "Tables 3 and 5"
+    }
+  ],
+  "remember": [
+    "One RVQ autoencoder + quantizer dropout = one codec for every bitrate from 1.5 to 24 kbps.",
+    "A single multi-scale STFT discriminator beat SoundStream's two-critic stack at lower cost.",
+    "EnCodec's real legacy is as the token generator for MusicGen and VALL-E."
+  ],
+  "self_check": [
+    {
+      "q": "Why can EnCodec drop trailing codebooks without retraining or breaking the decoder?",
+      "a": "Each codebook quantizes only the residual the previous ones left, so kept layers are already complete on their own; training explicitly randomizes how many layers are used, so the model learns every prefix configuration."
+    },
+    {
+      "q": "What does entropy coding change, and what does it not?",
+      "a": "Range coding of the token streams cuts the average bitrate 25-40% (3 kbps measured as 1.9 kbps) by exploiting the token distribution predicted by a small Transformer; it does not change reconstruction quality, which is fixed by the codec itself."
+    },
+    {
+      "q": "Which single change most improved the codec in the ablations, and by how much?",
+      "a": "Swapping SoundStream's MSD+Mono-STFT discriminators for one MS-STFT critic: MUSHRA rose from 62.9 to 77.5 (+14.6 points) while training became simpler and cheaper."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Residual vector quantization",
+      "one_line": "Stacked codebooks each quantize the leftover residual of the previous layer.",
+      "learn": "soundstream-taslp2022"
+    },
+    {
+      "concept": "Adversarial training for audio",
+      "one_line": "A discriminator pushes reconstructions toward the real-audio distribution.",
+      "learn": "hifigan-neurips2020"
+    },
+    {
+      "concept": "Mel spectrograms",
+      "one_line": "The perceptual time-frequency space where most reconstruction and discrimination losses live.",
+      "learn": "tacotron-interspeech2017"
+    },
+    {
+      "concept": "Gradient normalization across losses",
+      "one_line": "Equalize each loss's gradient contribution by its running norm.",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "Meta's streaming neural codec; its tokens became the de facto language for audio language models.",
+    "citations": 1532,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2210.13438?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "animation": {
+    "src": "assets/anim/encodec-arxiv2022.js",
+    "caption": "Stride funnel 24,000 samples -> 75 frames, RVQ residual chase (4cb toy = 3,000 bps), drop codebooks for any bitrate, MS-STFT 77.5 vs 62.9, 83.1 MUSHRA at 6 kbps beats Opus 12 kbps"
+  }
+}

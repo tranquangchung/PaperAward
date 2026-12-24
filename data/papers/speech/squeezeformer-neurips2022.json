@@ -1,0 +1,419 @@
+{
+  "id": "squeezeformer-neurips2022",
+  "title": "Squeezeformer: An Efficient Transformer for Automatic Speech Recognition",
+  "authors": [
+    "Sehoon Kim",
+    "Amir Gholami",
+    "Albert Shaw",
+    "Nicholas Lee",
+    "Karttikeya Mangalam",
+    "Jitendra Malik",
+    "Michael W. Mahoney",
+    "Kurt Keutzer"
+  ],
+  "year": 2022,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "ASR",
+    "Conformer",
+    "efficient architecture",
+    "model compression",
+    "CTC",
+    "LibriSpeech",
+    "temporal U-Net",
+    "LayerNorm",
+    "speech recognition"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2206.00888",
+  "pdf_url": "https://arxiv.org/pdf/2206.00888",
+  "code_url": "https://github.com/kssteven418/squeezeformer",
+  "tldr": "Squeezeformer redesigns the Conformer for efficiency: a temporal U-Net squeezes the frame rate mid-network, a Transformer-style block replaces the macaron FFN, and a simplified LayerNorm drops redundant normalizations — better accuracy at roughly half the FLOPs.",
+  "why_it_matters": "Conformer was the 2020-2022 state of the art for speech recognition, but it is expensive: every one of its 12-24 blocks runs full self-attention over the same frame rate set by a single upfront subsampling layer, and its block design (preLN + postLN + macaron FFN) carries heavy, partly redundant normalization and activation machinery. Squeezeformer showed that this recipe is unnecessarily wasteful and fixed it with four simple, drop-in changes: (1) a temporal U-Net that downsamples the sequence to half resolution in the middle of the network and upsamples it back before the last blocks — motivated by a measured cosine-similarity study showing top Conformer layers barely distinguish neighboring frames; (2) a Transformer-style block that drops the macaron (sandwich) FFN because the Conformer's wide convolution module already mixes information globally; (3) unified Swish activations; (4) a Simplified LayerNorm that replaces block-boundary pre/post LayerNorm pairs with a single learnable scaling. The result: Squeezeformer-SM beats Conformer-CTC-M by 0.41/1.01 WER on LibriSpeech test-clean/test-other with 1.70x fewer FLOPs, and Squeezeformer-L reached 2.47/5.97 — the best published LibriSpeech CTC-only numbers at the time — at the same FLOPs as Conformer-CTC-L. Because every change is an orthogonal, ablation-verified component, the paper became the standard recipe for 'make the Conformer cheaper' and a template for efficiency-driven architecture search in speech (and beyond).",
+  "prerequisites": "## Background needed\n\n- **Conformer**: the baseline architecture — interleaved self-attention, convolution, and feed-forward modules with macaron (half-and-half) FFN placement and preLN/postLN pairs. If you know Conformer-CTC, you know this paper's starting point.\n- **CTC (Connectionist Temporal Classification)**: frame-level outputs mapped to label sequences; relevant because Squeezeformer keeps a constant output rate for the CTC decoder.\n- **Layer normalization vs scaling**: knowing what LayerNorm computes (mean/variance normalization plus learnable gain and bias) makes the Simplified LayerNorm section click immediately.\n- **Convolution basics**: stride, kernel size, depthwise separable convolutions — the downsampling/upsampling operators are small conv layers.\n- **Self-attention cost**: attention is quadratic in sequence length $T$, so halving the frame rate cuts attention work per block by $4\\times$.\n- **Speech basics**: mel filterbank features, frame rate (10 ms hop), LibriSpeech dev/test-clean/test-other splits, word error rate (WER).\n\nNo knowledge of NAS (the related Conformer search line of the same group) is required, though the authors reference it as complementary.",
+  "problem": "The Conformer is powerful but heavy. Its self-attention blocks cost $O(T^2)$ in the number of frames $T$, and in a standard Conformer the frame rate is set once — by a strided convolution that subsamples 10 ms filterbank features to 40 ms — and then held constant through every one of the 12 to 24 blocks. The authors measured why this is wasteful: on 100 LibriSpeech dev-other utterances, embedding vectors of neighboring speech frames are already 95% similar at the topmost Conformer layer, and still above 80% similar four frames apart. In other words, the deep half of the network spends full-resolution quadratic attention on frames that barely differ from each other. Meanwhile the block itself is over-instrumented: every Conformer block ends with a postLN and the next begins with a preLN — back-to-back normalizations at every block boundary — and each block pays for a macaron feed-forward pair whose second half the authors found unnecessary. Finally, the subsampling layer itself is not free: it can account for up to 28% of Conformer-CTC-M's FLOPs for a 30-second input. The paper asks: can you redesign the Conformer so that (a) compute is spent where the signal actually needs it — full resolution early, reduced resolution in the middle — (b) the block design keeps only what earns its cost, and (c) all of this is verifiable by clean ablations? The answer, Squeezeformer, must not just be cheaper but better: the same training recipe, same data, no external language model.",
+  "method": "## Baseline: Conformer-CTC\n\nSqueezeformer starts from Conformer-CTC-M: a convolutional subsampling layer turns 10 ms filterbank frames into 40 ms embeddings, then $N$ Conformer blocks run at that constant rate, then a linear CTC head predicts 128 SentencePiece symbols. Each block is MHSA -> module 1 (macaron half: convolution + feed-forward) -> module 2 (feed-forward), with postLN at the block end and preLN at the start of the next. Two observations motivate every change that follows.\n\n## Temporal U-Net: squeeze and restore the frame rate\n\n**The cosine study.** On 100 LibriSpeech dev-other signals, the authors measure cosine similarity between embedding vectors of neighboring speech frames at different adjacency distances across Conformer blocks. Neighboring frames are 95% similar at the topmost layer and remain above 80% similar even four frames apart — the deep blocks are processing near-redundant sequences at a resolution the task does not need.\n\n**Downsampling.** Squeezeformer keeps the 40 ms rate through the 7th block, then halves it to 80 ms with a depthwise separable convolution (stride 2, kernel 3) — mimicking a U-Net encoder bottleneck. The subsampling layer of the original Conformer is replaced by this cheaper operator.\n\n**Why the rate can drop at all.** Naively downsampling anywhere makes training diverge: the decoder maps each frame embedding to one CTC label and needs enough resolution, and divergence occurs even at the peak learning rates $\\{0.5, 1.0, 1.5\\}\\times10^{-3}$. The fix is positional: the rate must be restored before the output side.\n\n**Upsampling.** Before the 16th block, a U-Net-style skip connection adds the 40 ms embeddings (from before the bottleneck) back to the 80 ms stream, restoring full resolution for the final blocks. This prevents later blocks' embeddings from collapsing into near-duplicates (visible as the dashed lines in the paper's cosine-similarity figure) and makes training stable.\n\n**The payoff.** The U-Net structure alone cuts total FLOPs by 20% (the attention-block-only FLOPs drop $2.31\\times$ and $2.53\\times$ for 30 s and 60 s inputs respectively, versus Conformer-CTC-M) while improving test-other WER from 7.90 to 7.28.\n\n## Transformer-style block: drop the macaron FFN\n\nThe Conformer's convolution module uses kernel size 31 over a 40 ms rate — a receptive field wide enough to act like global mixing, similar to what attention provides. Running the macaron feed-forward (a full FFN before and after the convolution block) therefore duplicates work; the authors state back-to-back FFN-and-convolution 'does not seem prudent'. They replace the block with a Transformer-style layout (multi-head self-attention, then one convolution/feed-forward sandwich simplified to MF/CF), dropping the Macaron design. Test-other improves from 7.28 to 7.12 with unchanged FLOPs.\n\n## Unified activations\n\nThe mixed activation choices (GLU in some places, Swish elsewhere in Conformer variants) are unified to Swish everywhere. Without Swish the same models get 2.53/6.73 dev-clean/dev-other versus 2.43/6.51 with it.\n\n## Simplified LayerNorm\n\nConformer puts postLN at the end of a block and preLN at the start of the next — two normalizations at every boundary. The authors observe that in trained models the scale norms of preLN and postLN differ by orders of magnitude, so the pair is redundant. They replace preLN with a learnable scaling $\\mathrm{Scaling}(x)=\\gamma x+\\beta$ that readjusts activation magnitude, and apply postLN-then-scaling everywhere. Ablations: PostLN-only without scaling degrades to 5.60/14.00 dev-clean/dev-other (degradation of 3.17/7.49); PreLN-only without scaling gives 3.02/8.27 (degradation 0.59/1.76); keeping both without the replacement fails to converge at all.\n\n## Final recipe and training\n\nSqueezeformer-SM (16 blocks, 256 dim) adds the cheap depthwise separable subsampling for a further 22% FLOP saving over its own baseline, giving 2.79/6.89 test WER at 42.7 GFLOPs versus Conformer-CTC-M's 7.90 at 71.7 — a 1.01 WER gain with 40% fewer FLOPs, 1.34x throughput. Scaling up the same design gives SF-L: 22 blocks, 640 dim, 2.47/5.97 test WER at 277.9 GFLOPs — better than Conformer-CTC-L's 2.80/6.55 at 280.6 GFLOPs. Training: LibriSpeech 960 h, 500 epochs, TPU v3, batch 1024 (S/M) or 2048 (L), AdamW with weight decay $5\\times10^{-4}$, SpecAugment only (2 frequency masks up to 27 bins, 5/7/10 time masks, ratio up to 0.05), CTC loss, no external language model, SentencePiece 128-symbol vocabulary. Conformer baseline numbers are the authors' own reproductions, marked with an asterisk in Table 3.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{Scaling}(x)=\\gamma x+\\beta",
+      "explanation": "The Simplified LayerNorm's replacement for preLN. Instead of re-normalizing at every block boundary, the network applies postLN once and then a learned affine readjustment: $x$ is the activation entering the next module, $\\gamma$ is a learnable per-channel gain, and $\\beta$ a learnable per-channel bias. The scaling is fused into the following linear layer, so it costs nothing at inference.",
+      "intuition": "One normalization per boundary, plus a free learned knob to fix the magnitude — instead of two normalizations that mostly undo each other.",
+      "symbols": [
+        {
+          "symbol": "$x$",
+          "meaning": "The activation vector entering the next module (after postLN)"
+        },
+        {
+          "symbol": "$\\gamma$",
+          "meaning": "Learnable per-channel gain that rescales activations"
+        },
+        {
+          "symbol": "$\\beta$",
+          "meaning": "Learnable per-channel additive bias"
+        },
+        {
+          "symbol": "$\\mathrm{Scaling}(x)$",
+          "meaning": "Output of the scaling; replaces the preLN of the next block"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{lr}(t)=\\frac{\\mathrm{lr}_{\\mathrm{peak}}\\, t}{T_{0}}",
+      "explanation": "Linear warmup schedule used in training (and its Noam-style generalization). $t$ is the current epoch, $T_{0}=20$ epochs is the warmup length, and $\\mathrm{lr}_{\\mathrm{peak}}$ is the peak learning rate: $2\\times10^{-3}$ for the small model, $1.5\\times10^{-3}$ medium, $\\{1, 0.5\\}\\times10^{-3}$ large. After 20 epochs of linear rise the rate holds at peak for 160 epochs, then decays.",
+      "intuition": "Start the learning rate near zero and grow it linearly for the first 20 epochs so the deep U-Net structure can stabilize before taking big steps.",
+      "symbols": [
+        {
+          "symbol": "$\\mathrm{lr}(t)$",
+          "meaning": "Learning rate at epoch $t$"
+        },
+        {
+          "symbol": "$t$",
+          "meaning": "Current training epoch (during warmup, $t \\le T_{0}$)"
+        },
+        {
+          "symbol": "$T_{0}$",
+          "meaning": "Warmup length in epochs; 20 for LibriSpeech runs"
+        },
+        {
+          "symbol": "$\\mathrm{lr}_{\\mathrm{peak}}$",
+          "meaning": "Peak learning rate: 2e-3 small, 1.5e-3 medium, 1e-3/5e-4 large"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Benchmarks\n\nLibriSpeech 960 h (train-clean/other-100/360) for training; dev-clean/dev-other and test-clean/test-other for evaluation. CTC-only decoding (no external LM, no language model rescoring), SentencePiece 128-symbol vocabulary, SpecAugment as the only augmentation. WER in %.\n\n## Main results (Table 3)\n\nSqueezeformer vs size-matched Conformer-CTC baselines (authors' reproductions marked *): SF-XS 3.74/9.09 vs Conformer-CTC-S* 4.06/10.58 (1.66x fewer FLOPs); SF-SM 2.79/6.89 vs Conformer-CTC-M* 3.20/7.90 (1.70x fewer FLOPs); SF-M 2.56/6.50 vs Conformer-CTC-L* 2.80/6.55 at 2.18x/3.90x fewer FLOPs; SF-ML 2.61/6.05 similar size with 1.66x fewer FLOPs. SF-L (22 blocks, 640 dim) reaches 2.47/5.97 at 277.9 GFLOPs — same FLOPs as Conformer-CTC-L (280.6) but 0.33/0.58 WER better. Versus Efficient Conformer-CTC (3.58/8.88 at 32.5 GFLOPs), SF-XS wins by 0.79/1.99 at the same FLOP class. The SF-L numbers were the best published LibriSpeech CTC results at the time. Throughput on A100: SF-XS 763 ex/s, SF-S 602, SF-SM 558, SF-M 431, SF-ML 268, SF-L 207 — up to 1.34x Conformer.\n\n## Architecture ladder ablation (Table 1)\n\nStarting from Conformer-CTC-M (3.20/7.90, 71.7 GFLOPs): + Temporal U-Net 2.97/7.28 at 57.0 GFLOPs; + Transformer-style block 2.93/7.12; + unified activations 2.88/7.09; + Simplified LayerNorm 2.85/6.89 (= SF-SM); + depthwise separable subsampling 2.79/6.89 at 42.7 GFLOPs. Scaling the final design to SF-M adds model scale-up: 2.56/6.50 at 55.6M params, 72.0 GFLOPs.\n\n## Component ablations (Table 4, SF-M)\n\nFull Squeezeformer: 2.43/6.51 dev-clean/dev-other. Temporal U-Net without skip connection: 2.78/7.38 (0.35/0.87 worse). No upsampling: fails to converge even at peak LRs {0.5, 1.0, 1.5}e-3. PostLN-only LayerNorm: 5.60/14.00 (degradation 3.17/7.49). PreLN-only: 3.02/8.27 (degradation 0.59/1.76). No Swish in convolution module: 2.53/6.73.\n\n## FLOP accounting\n\nThe U-Net cut total FLOPs 20% (attention-only blocks: 2.31x/2.53x reduction for 30 s/60 s inputs). The original subsampling layer can be up to 28% of Conformer-CTC-M FLOPs (30 s input); the depthwise separable replacement saves an additional 22% of baseline FLOPs with no test-other WER drop and a 0.06% test-clean gain.",
+  "limitations": "Every number is CTC-only: no language-model fusion, so absolute WERs (2.47 test-clean) look high next to 2022 SOTA systems that fuse external LMs — the comparison inside the paper is apples-to-apples (no LM anywhere), but readers should not read 5.97 test-other as the LibriSpeech record. The temporal U-Net's block boundaries (downsample after block 7, upsample before block 16) are hand-placed for the specific 16-22 block configurations studied; the paper does not search for optimal placement automatically. The Simplified LayerNorm and unified-activation findings are empirically motivated (scale-norm observations) rather than derived from theory. Validation is on LibriSpeech (read English speech) plus a TIMIT transfer note; other domains (noisy far-field, multilingual, streaming) are untested, and the constant-rate-throughout design choice interacts with latency in ways the paper does not discuss. Conformer baselines are the authors' own reproductions, so small deltas (0.05 WER vs Conformer-CTC-L on test-other) are within the usual seed-to-seed noise band.",
+  "impact": "Squeezeformer became the reference 'efficient Conformer' recipe: the temporal U-Net idea (run attention at reduced frame rate in the middle of a deep speech Transformer) was reused in Conformer variants, Whisper-era optimizations, and streaming ASR work, and the Simplified LayerNorm finding (back-to-back preLN/postLN at block boundaries is redundant; fold a learned scaling into the next linear layer) spread beyond speech into general Transformer engineering. Its ablation-discipline — one component, one measured WER/FLOP delta, a cosine-similarity study explaining *why* — set a template that the speech community followed for the rest of the decade. In production terms, 1.34x throughput and ~2x FLOP reductions at equal accuracy translate directly into serving cost for ASR at scale. The SF-L CTC-only numbers (2.47/5.97) held as the best published LibriSpeech CTC results when the paper appeared.",
+  "reading_guide": "Read Sections 3.1.1 (Temporal U-Net) and 3.1.2 (Transformer-style block) first — they carry the ideas. Figure 2 is the architecture map; Figure 3 (cosine similarity) is the empirical justification for squeezing. Skim Section 3.1.3-3.1.4 (activations, LayerNorm) for the two cheap wins. Tables 1, 3, 4 give the ladder, the benchmark, and the ablations respectively. Section 4.2's size-matched comparisons are the payoff; the footnote on attention-only FLOPs quantifies the U-Net. Skip TIMIT transfer details unless you need the recipe.",
+  "discussion_questions": [
+    "The cosine study shows neighboring frames are 95% similar at the top Conformer layer — is frame-rate redundancy the only waste, or does full-resolution attention early in the network also process redundant context?",
+    "Squeezeformer restores 40 ms resolution before the last blocks because CTC needs output resolution — would a connectionist-free or subsampling output head (like QuartzNet-style) allow keeping 80 ms all the way to the end?",
+    "The U-Net block boundaries (after 7th, before 16th) are hand-tuned for these depths; could an automated search (NAS) find better placements per model size?",
+    "Simplified LayerNorm replaces preLN with scaling fused into the next linear layer — does this interact badly with very deep networks (30+ blocks) where activation drift compounds?"
+  ],
+  "glossary": [
+    {
+      "term": "Temporal U-Net",
+      "explanation": "U-Net pattern applied to the time axis: downsample the frame sequence at a bottleneck (after block 7), process at half rate, upsample back (before block 16) via a skip connection."
+    },
+    {
+      "term": "Macaron FFN",
+      "explanation": "Conformer's 'sandwich' feed-forward design: half an FFN before and half after the convolution module. Squeezeformer drops it — the wide convolution already mixes globally."
+    },
+    {
+      "term": "Simplified LayerNorm",
+      "explanation": "Replacing back-to-back preLN/postLN at block boundaries with postLN plus a learned affine Scaling(x)=gamma*x+beta folded into the next linear layer."
+    },
+    {
+      "term": "Cosine similarity study",
+      "explanation": "Measurement of similarity between embedding vectors of neighboring speech frames across layers; 95% similar at the top layer motivates mid-network downsampling."
+    },
+    {
+      "term": "Depthwise separable convolution",
+      "explanation": "Cheap convolution: spatial mixing per channel then a 1x1 pointwise mix. Used for the U-Net's down/up operators and the subsampling layer."
+    },
+    {
+      "term": "CTC (Connectionist Temporal Classification)",
+      "explanation": "Loss that aligns frame-level network outputs to label sequences without frame annotations; requires enough temporal resolution, hence the upsampling."
+    },
+    {
+      "term": "FLOPs / GFLOPs",
+      "explanation": "Floating-point operations per (forward) second of input; the paper's efficiency currency — SF-SM uses 42.7 GFLOPs vs Conformer-CTC-M's 71.7."
+    },
+    {
+      "term": "WER (word error rate)",
+      "explanation": "Substitutions + deletions + insertions over reference words; lower is better. Reported as dev/test clean and other splits."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2206.00888",
+    "https://proceedings.neurips.cc/paper_files/paper/2022/hash/f5a547cc81891b3c41afeaa93ce5c415-Abstract-Conference.html",
+    "https://github.com/kssteven418/squeezeformer"
+  ],
+  "verified": true,
+  "one_liner": "A Conformer redesign that squeezes the frame rate mid-network, deletes redundant blocks of machinery, and gets better LibriSpeech accuracy at roughly half the FLOPs.",
+  "keywords": [
+    {
+      "term": "temporal U-Net",
+      "meaning": "Downsample then upsample the frame sequence around a mid-network bottleneck",
+      "foundation": "u-net"
+    },
+    {
+      "term": "frame-rate squeezing",
+      "meaning": "Deep layers process 80 ms frames because neighbors are 95% similar",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "Simplified LayerNorm",
+      "meaning": "postLN plus learned scaling $\\gamma x+\\beta$ replaces back-to-back pre/post norms",
+      "foundation": "normalization"
+    },
+    {
+      "term": "macaron FFN removal",
+      "meaning": "Wide conv kernel 31 already mixes globally; half-FFNs are dropped",
+      "foundation": "convolution"
+    },
+    {
+      "term": "Swish unification",
+      "meaning": "One activation everywhere; mixed choices cost 0.10-0.22 dev WER",
+      "foundation": "activation-functions"
+    },
+    {
+      "term": "CTC output resolution",
+      "meaning": "Decoder needs 40 ms frames, so resolution is restored before the head",
+      "foundation": "ctc"
+    },
+    {
+      "term": "WER-FLOPs Pareto",
+      "meaning": "Better accuracy with 1.7x fewer FLOPs at matched model size",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "conformer-interspeech2020"
+  ],
+  "read_next": [
+    "e-branchformer-slt2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Filterbank frames, 10 ms hop\"] --> B[\"Conv subsampling to 40 ms\"]\n  B --> C[\"Blocks 1-7 at 40 ms\"]\n  C --> D[\"Depthwise conv pool, stride 2: 80 ms bottleneck\"]\n  D --> E[\"Upper blocks at 80 ms (attention 2.31x cheaper)\"]\n  E --> F[\"U-Net skip: add 40 ms embeddings back before block 16\"]\n  F --> G[\"Final blocks at 40 ms\"]\n  G --> H[\"Linear head: 128 SentencePiece symbols, CTC\"]",
+    "caption": "The temporal U-Net: full 40 ms resolution early, squeezed to 80 ms in the middle, restored before the CTC head."
+  },
+  "idea_in_5": "Deep Conformer layers waste quadratic attention on nearly identical neighboring frames — embeddings 95% similar at the top layer. Squeezeformer halves the frame rate after block 7 with a cheap depthwise convolution. A skip connection restores 40 ms resolution before block 16, because CTC needs it. Three more fixes: drop the macaron FFN, unify Swish activations, and replace pre/post LayerNorm pairs with one norm plus learned scaling. Result: better WER at about half the FLOPs.",
+  "analogy": "Like an editor who drafts a long report at full detail, then reviews the middle chapters in summary form to catch big-picture problems, then returns to the manuscript for a final full-resolution pass before printing.",
+  "toy_example": "**Toy numbers.** Take 30 s of audio at the 40 ms rate: $30/0.04 = 750$ frames. A flat 20-block Conformer pays $20 \\times 750^2 = 11.25$M attention pairs. Squeezeformer's shape — 7 blocks at 750 frames, 8 at 375 (the squeezed 80 ms rate), 5 back at 750 — pays $7 \\times 750^2 + 8 \\times 375^2 + 5 \\times 750^2 = 7.875$M pairs, about $1.4\\times$ less attention work (toy accounting; the paper measures $2.31\\times$ attention-FLOP reduction vs its Conformer-CTC-M baseline). The measured totals: 71.7 $\\to$ 57.0 GFLOPs ($-20\\%$), test-other $7.90 \\to 7.28$. Warmup check: at epoch $t=5$, $\\mathrm{lr}(5) = 2\\times10^{-3} \\times 5/20 = 5\\times10^{-4}$.",
+  "walkthrough": [
+    {
+      "title": "Subsample once, cheaply",
+      "what": "A conv block maps 10 ms filterbank frames to 40 ms embeddings; the rate stays constant through the first blocks.",
+      "why": "The original subsampling layer can cost up to 28% of Conformer-CTC-M FLOPs on 30 s input."
+    },
+    {
+      "title": "Blocks 1-7 at full resolution",
+      "what": "The lower half of the network runs standard Conformer-style blocks at the 40 ms rate.",
+      "why": "Early layers see fine acoustic detail; the cosine study shows redundancy only builds up deeper."
+    },
+    {
+      "title": "Squeeze: depthwise conv pool after block 7",
+      "what": "A depthwise separable convolution (stride 2, kernel 3) halves the rate to 80 ms — the U-Net bottleneck.",
+      "why": "Neighboring frames are 95% similar at top layers, so full-rate attention there is wasted work."
+    },
+    {
+      "title": "Upper blocks at 80 ms",
+      "what": "The squeezed blocks run attention over half as many frames; each attention map is 4x smaller.",
+      "why": "Attention-block-only FLOPs drop 2.31x/2.53x for 30 s/60 s inputs vs Conformer-CTC-M."
+    },
+    {
+      "title": "Restore: U-Net skip before block 16",
+      "what": "40 ms embeddings from before the bottleneck are added back to the 80 ms stream, restoring full resolution.",
+      "why": "Without upsampling training diverges even at peak LRs {0.5, 1.0, 1.5}e-3; CTC needs resolution."
+    },
+    {
+      "title": "Final blocks at 40 ms, then CTC head",
+      "what": "The last blocks run at full rate and a linear head predicts 128 SentencePiece symbols via CTC.",
+      "why": "Each frame embedding maps to one label; full resolution keeps the decoder's alignment feasible."
+    },
+    {
+      "title": "Drop the macaron FFN",
+      "what": "Blocks become Transformer-style: the wide conv (kernel 31) already mixes globally, so the extra FFN half is removed.",
+      "why": "Test-other improves 7.28 to 7.12 at unchanged FLOPs; back-to-back FFN+conv is wasteful."
+    },
+    {
+      "title": "Unify activations to Swish",
+      "what": "All GLU/Swish mixes are replaced by Swish everywhere in the model.",
+      "why": "No-Swish dev WER is 2.53/6.73 vs 2.43/6.51 with unified Swish."
+    },
+    {
+      "title": "Simplified LayerNorm",
+      "what": "Back-to-back preLN/postLN at block boundaries becomes postLN plus a learned Scaling(x) folded into the next linear.",
+      "why": "Pre/post scale norms differ by orders of magnitude in trained models; the pair is redundant."
+    },
+    {
+      "title": "Train with the standard CTC recipe",
+      "what": "LibriSpeech-960, 500 epochs, TPU v3, AdamW wd 5e-4, SpecAugment only, warmup $\\mathrm{lr}(t)=\\mathrm{lr}_{\\mathrm{peak}}t/T_{0}$ for 20 epochs.",
+      "why": "No external LM or extra augmentation: every gain must come from the architecture itself."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Squeezeformer forward pass (SF-SM: 16 blocks, dim 256, 40 ms base rate)\nx = subsample_conv(filterbank)              # Step 1: 10 ms frames -> 40 ms embeddings\nfor i, block in enumerate(blocks[0:7]):\n    x = block(x)                            # Step 2: blocks 1-7 at 40 ms\nskip = x\nx = depthwise_sep_conv(x, stride=2, k=3)    # Step 3: bottleneck -> 80 ms frames\nfor block in blocks[7:14]:\n    x = block(x)                            # Step 4: upper blocks at 80 ms\nx = x + upsample(skip)                      # Step 5: skip-add before block 16 -> 40 ms\nfor block in blocks[14:16]:\n    x = block(x)                            # Step 6: final blocks at 40 ms\nlogits = linear_head(x)                     # Step 6: 128 SentencePiece symbols, CTC loss\n# each block: MHSA -> conv module (kernel 31) -> Swish, no macaron FFN  # Step 7\n# all activations are Swish                                   # Step 8\n# block boundary: postLN, then Scaling(x)=gamma*x+beta fused into next linear  # Step 9\noptimizer = AdamW(lr=1.5e-3, weight_decay=5e-4)  # Step 10: warmup 20 epochs, hold 160",
+    "caption": "The U-Net frame-rate schedule is the whole trick: 40 ms, squeeze to 80 ms, restore before the head."
+  },
+  "results_tables": [
+    {
+      "caption": "Main benchmark: Squeezeformer vs size-matched Conformer-CTC (authors' reproductions marked *), LibriSpeech WER %.",
+      "columns": ["Model", "dev-clean", "dev-other", "test-clean", "test-other", "GFLOPs"],
+      "rows": [
+        ["Conformer-CTC-S*", "4.21", "10.54", "4.06", "10.58", "26.2"],
+        ["Squeezeformer-XS", "3.63", "9.30", "3.74", "9.09", "15.8"],
+        ["Conformer-CTC-M*", "2.94", "7.80", "3.20", "7.90", "71.7"],
+        ["Squeezeformer-SM", "2.71", "6.98", "2.79", "6.89", "42.7"],
+        ["Conformer-CTC-L*", "2.61", "6.45", "2.80", "6.55", "280.6"],
+        ["Squeezeformer-L", "2.27", "5.77", "2.47", "5.97", "277.9"]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "The Squeezeformer ladder: scaling up the same design (throughput measured on A100).",
+      "columns": ["Model", "dev-clean", "dev-other", "test-clean", "test-other", "Params (M)", "GFLOPs", "Thp (ex/s)"],
+      "rows": [
+        ["SF-XS", "3.63", "9.30", "3.74", "9.09", "9.0", "15.8", "763"],
+        ["SF-S", "2.80", "7.49", "3.08", "7.47", "18.6", "26.3", "602"],
+        ["SF-SM", "2.71", "6.98", "2.79", "6.89", "28.2", "42.7", "558"],
+        ["SF-M", "2.43", "6.51", "2.56", "6.50", "55.6", "72.0", "431"],
+        ["SF-ML", "2.34", "6.08", "2.61", "6.05", "125.1", "169.2", "268"],
+        ["SF-L", "2.27", "5.77", "2.47", "5.97", "236.3", "277.9", "207"]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Architecture ladder: each change added on top of Conformer-CTC-M (test WER %).",
+      "columns": ["Design change", "test-clean", "test-other", "Params (M)", "GFLOPs"],
+      "rows": [
+        ["Conformer-CTC-M baseline", "3.20", "7.90", "27.4", "71.7"],
+        ["+ Temporal U-Net", "2.97", "7.28", "27.5", "57.0"],
+        ["+ Transformer-style block", "2.93", "7.12", "27.5", "57.0"],
+        ["+ Unified activations", "2.88", "7.09", "28.7", "58.4"],
+        ["+ Simplified LayerNorm (= SF-SM)", "2.85", "6.89", "28.7", "58.4"],
+        ["SF-SM + depthwise sep. subsampling", "2.79", "6.89", "28.2", "42.7"]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Component ablations on SF-M (dev WER %): remove each piece and measure.",
+      "columns": ["Ablation", "dev-clean", "dev-other"],
+      "rows": [
+        ["Squeezeformer (SF-M, full)", "2.43", "6.51"],
+        ["Temporal U-Net without skip connection", "2.78", "7.38"],
+        ["No upsampling", "fails to converge (peak LRs {0.5, 1.0, 1.5}e-3)", ""],
+        ["PostLN only, no scaling", "5.60", "14.00"],
+        ["PreLN only, no scaling", "3.02", "8.27"],
+        ["Convolution module without Swish", "2.53", "6.73"]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Squeezeformer model configurations (blocks / hidden dim / attention heads).",
+      "columns": ["Model", "Layers", "Dim", "Heads"],
+      "rows": [
+        ["SF-XS", "16", "144", "4"],
+        ["SF-S", "18", "196", "4"],
+        ["SF-SM", "16", "256", "4"],
+        ["SF-M", "20", "324", "4"],
+        ["SF-ML", "18", "512", "8"],
+        ["SF-L", "22", "640", "8"]
+      ],
+      "source": "Table 2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "% of words transcribed wrong (substitutions, deletions, insertions)",
+      "better": "lower",
+      "context": "LibriSpeech dev/test clean and other splits; CTC-only, no external LM."
+    },
+    {
+      "name": "GFLOPs",
+      "meaning": "Giga floating-point operations per second of input audio",
+      "better": "lower",
+      "context": "SF-SM uses 42.7 vs Conformer-CTC-M's 71.7; SF-L matches Conformer-CTC-L's 280.6."
+    },
+    {
+      "name": "Throughput",
+      "meaning": "Seconds of audio decoded per second on one A100 GPU (ex/s)",
+      "better": "higher",
+      "context": "Up to 1.34x Conformer: SF-XS 763, SF-SM 558, SF-L 207 ex/s."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Size-matched, Squeezeformer wins with far fewer FLOPs.",
+      "evidence": "SF-SM beats Conformer-CTC-M by 0.41/1.01 WER (test-clean/other) with 42.7 vs 71.7 GFLOPs — a 1.70x reduction.",
+      "source": "Table 3; Sec. 4.2"
+    },
+    {
+      "claim": "SF-L sets a CTC-only LibriSpeech record at the time.",
+      "evidence": "2.47/5.97 test-clean/other WER at 277.9 GFLOPs — the same cost as Conformer-CTC-L, which gets 2.80/6.55.",
+      "source": "Table 3; Sec. 4.2"
+    },
+    {
+      "claim": "Every component earns its place in ablation.",
+      "evidence": "Removing upsampling diverges at every peak LR in {0.5, 1.0, 1.5}e-3; removing the learned scaling costs +3.17/+7.49 dev WER; the skip connection is worth 0.35/0.87.",
+      "source": "Table 4; Sec. 3.3"
+    }
+  ],
+  "remember": [
+    "Squeeze the frame rate where frames are redundant; restore it before the CTC head.",
+    "Delete redundant machinery — macaron FFN, double LayerNorm — and accuracy improves.",
+    "SF-L: 2.47/5.97 CTC-only, same FLOPs as Conformer-CTC-L."
+  ],
+  "self_check": [
+    {
+      "q": "Why can the middle of the network run at 80 ms while a plain Conformer cannot just downsample everywhere?",
+      "a": "Because the CTC decoder maps each frame embedding to one output label and needs 40 ms resolution at the end. Downsampling throughout makes training diverge even at peak LRs {0.5, 1.0, 1.5}e-3; the U-Net restores resolution via a skip connection before block 16."
+    },
+    {
+      "q": "What measurement justifies the bottleneck at all?",
+      "a": "A cosine-similarity study on 100 LibriSpeech dev-other utterances: embedding vectors of neighboring frames are 95% similar at the topmost Conformer layer and above 80% similar four frames apart — deep blocks pay quadratic attention on near-duplicates."
+    },
+    {
+      "q": "What exactly does Simplified LayerNorm replace, and why is it free at inference?",
+      "a": "It replaces the back-to-back preLN/postLN pair at block boundaries with postLN plus a learned affine Scaling(x)=gamma*x+beta; the scaling folds into the following linear layer, adding no inference cost. Dropping the scaling entirely costs 3.17/7.49 dev-clean/dev-other WER."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Conformer / Transformer encoder",
+      "one_line": "The baseline architecture this paper redesigns block by block.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "CTC",
+      "one_line": "Frame-to-label alignment loss; its resolution needs force the upsampling.",
+      "learn": "ctc"
+    },
+    {
+      "concept": "Convolution & depthwise separable conv",
+      "one_line": "The operators used for subsampling and the U-Net bottleneck.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Layer normalization",
+      "one_line": "Needed to see why back-to-back pre/post norms are redundant.",
+      "learn": "normalization"
+    },
+    {
+      "concept": "U-Net",
+      "one_line": "The downsample-bottleneck-upsample pattern borrowed for the time axis.",
+      "learn": "u-net"
+    },
+    {
+      "concept": "Cosine similarity",
+      "one_line": "The metric behind the study that motivates squeezing.",
+      "learn": "cosine-similarity"
+    },
+    {
+      "concept": "Learning-rate schedules",
+      "one_line": "Warmup-then-hold-then-decay used in all runs.",
+      "learn": "learning-rate-schedules"
+    }
+  ],
+  "must_read": {
+    "reason": "The definitive efficiency study of the Conformer: four ablation-verified changes that halve FLOPs while improving WER.",
+    "citations": 256,
+    "citations_source": "https://api.openalex.org/works/W7133208400",
+    "checked": "2026-12-24"
+  },
+  "animation": {
+    "src": "assets/anim/squeezeformer-neurips2022.js",
+    "caption": "Follow one utterance through the U-Net frame-rate schedule: 40 ms frames, a depthwise-conv squeeze to 80 ms after block 7, a skip-connection restore before block 16, and the CTC head decoding at 40 ms — then the headline: SF-L hits 2.47/5.97 WER at the same FLOPs as Conformer-CTC-L."
+  }
+}

@@ -1,0 +1,329 @@
+{
+  "id": "e-branchformer-slt2022",
+  "title": "E-Branchformer: Branchformer with Enhanced merging for speech recognition",
+  "authors": [
+    "Kwangyoun Kim",
+    "Felix Wu",
+    "Yifan Peng",
+    "Jing Pan",
+    "Prashant Sridhar",
+    "Kyu J. Han",
+    "Shinji Watanabe"
+  ],
+  "year": 2022,
+  "conference": "SLT",
+  "venue": "IEEE Spoken Language Technology Workshop (SLT) 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "automatic speech recognition",
+    "encoder architecture",
+    "Conformer",
+    "Branchformer",
+    "depth-wise convolution",
+    "self-attention",
+    "merge module",
+    "macaron FFN"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2210.00077",
+  "pdf_url": "https://arxiv.org/pdf/2210.00077",
+  "code_url": "https://github.com/espnet/espnet/tree/master/egs2/librispeech/asr1",
+  "tldr": "Conformer stacks convolution and self-attention one after another; Branchformer runs them as two parallel branches and merges them with a single point-wise linear projection. E-Branchformer keeps the parallel branches but makes the merge temporal — a depth-wise convolution over the concatenated branch outputs — and re-adds macaron-style FFNs around each block, reaching 1.81%/3.65% WER on LibriSpeech test-clean/other with no external training data.",
+  "why_it_matters": "By 2022 the Conformer was the default speech encoder, but its sequential conv-then-attention design was only one of several ways to mix local and global context, and the paper that proposed parallel branches (Branchformer) merged them with a merge that looked at each frame independently. E-Branchformer isolates exactly that weakness: the two branches compute local and global context in parallel, yet their combination is point-wise and linear, so the merge itself never sees neighboring frames. Adding one depth-wise convolution at the merge (plus revisiting the FFN that Branchformer had dropped) beats both Conformer and Branchformer on LibriSpeech at similar or smaller size, and it does so with only 41M parameters in the Base variant — evidence that *where* you fuse local and global information matters as much as *whether* you fuse them. The paper also contributes the first AED Conformer baseline matching Google's published Conformer accuracy and an improved Branchformer baseline, which made encoder comparisons in the ESPnet recipe fair for the first time, and its merge-module ablation (Table 4) is a compact map of what does and does not work when fusing branches.",
+  "prerequisites": "## Background needed\n\n- **End-to-end ASR and the AED model**: an attention-based encoder-decoder maps an audio spectrogram straight to a text sequence; the encoder is the part this paper changes.\n- **Self-attention / Transformer**: multi-head self-attention mixes information across the whole sequence at once (global context); layer norm and residual connections stabilize training.\n- **Convolution basics**: a *depth-wise* convolution applies one small filter per channel over time — cheap, local context only. Kernel size = filter length in frames.\n- **Conformer**: combines a self-attention block and a convolution module *sequentially* in each layer; was the state of the art for ASR encoders.\n- **Branchformer** (the direct parent): runs a self-attention branch and a convolutional-gated MLP branch *in parallel* per layer and merges them.\n- **Macaron-style FFN**: stacking a Transformer feed-forward network both below and above a block (from the Noam transformer), to add capacity at fixed depth.\n\nWord error rate (WER) and the LibriSpeech dataset (≈1000 h of read English audiobooks, test-clean/test-other splits) are explained in the paper itself.",
+  "problem": "Two architectures compete to give an ASR encoder both local and global context. Conformer stacks a convolution module and a self-attention block *sequentially* inside each layer, and was the published state of the art (Conformer-Transducer). Branchformer instead runs the two extractors as *parallel branches* — a Transformer-style global extractor and a convolutionally gated MLP (cgMLP) local extractor — and reaches comparable accuracy. But Branchformer's merge module is the weak point: it concatenates the two branch outputs and applies one linear projection across channels only (Eq. 6). The local and global views are computed side by side, then fused frame-by-frame with no temporal interaction at the fusion point itself — the paper calls this 'point-wise and linear' and argues it is suboptimal. Meanwhile Branchformer, for efficiency, has *no* FFN blocks at all, even though FFNs refine point-wise information after temporal aggregation in every Transformer variant. Two questions follow: (1) can a cheap merge that sees neighboring frames beat both Conformer and Branchformer? (2) does re-introducing an FFN (or a macaron-style one) around the branch block pay for itself at fixed model size? A third practical problem: published Conformer-Transducer results were not reproducible from open code, so AED-model encoder comparisons in the literature were unfair — the paper first rebuilds fair baselines.",
+  "method": "## Overview\n\nE-Branchformer changes two things about a Branchformer block: the **merge module** gains temporal context via a depth-wise convolution, and the block is **stacked with point-wise FFNs** (including macaron-style variants) instead of standing alone. Everything else — parallel global/local branches, the AED framework — is inherited.\n\n## The Branchformer block (preliminaries)\n\nA block has three parts (Figure 1). The **global extractor** is a conventional pre-norm self-attention block: layer norm, multi-head self-attention with relative positional embeddings, dropout (Eq. 1). The **local extractor** is a cgMLP (Figure 2): layer norm, a linear projection up to an intermediate dimension $d_{\\mathrm{inter}} = 6d$, GELU, then a Convolutional Spatial Gating Unit (CSGU). The CSGU splits the features in half; one half passes through layer norm and a depth-wise convolution (kernel 31) and multiplies the other half element-wise (Eq. 4) — this is where local temporal context enters. A final linear projection returns to $d$ dimensions (Eqs. 2-5). The **merge** concatenates the two branch outputs and projects back to $d$ (Eq. 6); a weighted-average alternative (Eq. 7) exists but concatenation was found simpler and more accurate. Note the key property: both branches see the *full* input (unlike Lite-Transformer or Conformer's in-parallel variants, which split channels), and the merge is purely across channels.\n\n## The enhanced merge module\n\nThe paper's core claim: combining the branches 'point-wise and linearly' ignores time, so the merge should look at adjacent frames (Figure 3). The enhanced merge (Eqs. 8-10) is three lines: concatenate the branch outputs ($Y_C$), run a *depth-wise convolution over time* on that concatenation ($Y_D$), then add $Y_D$ to $Y_C$ and project with the same linear $W$ as before. The depth-wise convolution costs almost nothing — Base model MACs stay at 10.8 G whether or not it is present (Table 4) — and with kernel size 31 it improves every evaluation set by 0.1-0.3 WER absolute (Table 4, Table 3). The idea is borrowed from Inception-Transformer, but there it repaired over-smoothed pooled attention; here there is no smoothing problem, yet spatial refinement of the merged context still helps — the fusion step itself now exchanges information across neighboring frames. The paper also tries four more elaborate merges: a second parallel depth-wise convolution with kernel 3 (d, harmful), a squeeze-and-excitation gate computed from the time-pooled convolution output (e, Eqs. 11-14; marginal on test sets only), and replacing the depth-wise convolution with Conformer's full convolution module, inside (f, severely degrading) or outside the merge (also poor). The authors read the failures as redundancy: the cgMLP branch already extracts local context, so a second convolver inside the merge double-counts it. The simple additive depth-wise convolution (c) is what survives.\n\n## Revisiting the FFN\n\nBranchformer has no FFN because cgMLP already contains two linear projections. The authors argue those projections play a different role: an FFN refines point-wise information *after* temporal aggregation. So they interleave an FFN (or a macaron-style FFN with $4d$ intermediate dimension, narrowed to $2d$ to hold model size) with the E-Branchformer blocks, adjusting depth to keep parameters comparable. At Large size with no LM: 25 Branchformer-only layers give 2.25/4.83 (dev-clean/dev-other → test-clean/test-other is 2.01/4.99 → 2.25/4.83); 17 layers + FFN give 2.18/4.87; 13 layers + macaron FFN 2.26/4.74; 17 layers + narrowed macaron FFN 2.10/4.79 — the narrow macaron variant is best at similar size (Table 2), and it is what the Large model ships with.\n\n## Model and training setup\n\nAll experiments are AED (ESPnet): 80-dim log-mel inputs (32 ms window, 10 ms stride), 5K BPE output tokens, a two-layer $3 \\times 3$ convolutional subsampling frontend (stride $2 \\times 2$) (÷4), and a 6-layer Transformer decoder with the encoder's hidden dimension. Two sizes: Base = 16 layers, $d = 256$; Large = 17 layers, $d = 512$; attention heads $d/64$; cgMLP intermediate $6d$, FFN $4d$ ($2d$ when narrowed). Training: 8 NVIDIA A100s, ≤3 days for Large; SpecAug (2 frequency masks $F = 27$, 10 time masks $p = 0.05$) plus speed perturbation at 0.9/1.0/1.1; joint CTC-attention loss with CTC weight 0.3; label smoothing 0.1; Adam, weight decay $10^{-6}$; 40K warmup steps, 80 epochs (~220K steps); final model = average of the 10 best validation checkpoints.\n\n## Decoding\n\nJoint CTC-attention decoding, plus shallow fusion with an external Transformer LM (16 layers, 128-dim embeddings, 512-dim attention, 8 heads; 53.71M parameters, from the ESPnet recipe). On top of that, Internal Language Model Estimation (ILME): the AED decoder is re-run with source attention masked so it estimates an internal language model over text alone, and the hypothesis score becomes $\\log P(Y|X) - \\lambda_{\\mathrm{ilm}}\\log P(Y) + \\lambda_{\\mathrm{elm}}\\log P(Y^{\\mathrm{LM}})$ with $\\lambda_{\\mathrm{ilm}} = 0.2$ and $\\lambda_{\\mathrm{elm}} = 0.6$. ILME is what carries the final number from 1.85/3.71 to 1.81/3.65.",
+  "key_equations": [
+    {
+      "latex": "\\bm{Y_{G}} = \\mathrm{Dropout}(\\mathrm{MHSA}(\\mathrm{LN}(\\bm{X})))",
+      "explanation": "The global extractor branch: a pre-norm multi-head self-attention block. Layer norm first, then attention over the whole sequence with relative positional embeddings, then dropout. This is where global context enters the block.",
+      "intuition": "Let every frame look at every other frame once, cheaply and in parallel, regardless of distance.",
+      "symbols": [
+        {"symbol": "\\bm{X}", "meaning": "Block input features, shape $T \\times d$"},
+        {"symbol": "\\bm{Y_{G}}", "meaning": "Global extractor branch output, shape $T \\times d$"},
+        {"symbol": "T", "meaning": "Sequence length (number of frames after subsampling)"},
+        {"symbol": "d", "meaning": "Hidden feature dimension (256 for Base, 512 for Large)"},
+        {"symbol": "\\mathrm{MHSA}", "meaning": "Multi-head self-attention with relative positional embeddings; heads = $d/64$"},
+        {"symbol": "\\mathrm{LN}", "meaning": "Layer normalization (pre-norm placement)"},
+        {"symbol": "\\mathrm{Dropout}", "meaning": "Dropout, rate 0.1 in the encoder"}
+      ]
+    },
+    {
+      "latex": "\\bm{Z} = \\mathrm{GELU}(\\mathrm{LN}(\\bm{X})\\bm{U})",
+      "explanation": "First half of the local extractor (cgMLP): layer norm, project up to an intermediate dimension, GELU non-linearity. The projection up is learned and doubles as capacity.",
+      "intuition": "Expand to a wider space first so the gating step below has room to work.",
+      "symbols": [
+        {"symbol": "\\bm{Z}", "meaning": "Intermediate features, shape $T \\times d_{\\mathrm{inter}}$"},
+        {"symbol": "\\bm{U}", "meaning": "Trainable up-projection weights, shape $d \\times d_{\\mathrm{inter}}$"},
+        {"symbol": "d_{\\mathrm{inter}}", "meaning": "Intermediate dimension, $6d$"},
+        {"symbol": "\\mathrm{GELU}", "meaning": "Gaussian error linear unit activation"},
+        {"symbol": "\\bm{X}", "meaning": "Block input features, $T \\times d$"}
+      ]
+    },
+    {
+      "latex": "[\\bm{A}\\;\\bm{B}] = \\bm{Z}",
+      "explanation": "The CSGU splits the expanded features into two equal halves, A and B, which play different roles in the gating step.",
+      "intuition": "One half will carry the signal, the other half will learn where to look.",
+      "symbols": [
+        {"symbol": "\\bm{Z}", "meaning": "Expanded intermediate features, $T \\times d_{\\mathrm{inter}}$"},
+        {"symbol": "\\bm{A}", "meaning": "First half of Z, $T \\times d_{\\mathrm{inter}}/2$ (signal path)"},
+        {"symbol": "\\bm{B}", "meaning": "Second half of Z, $T \\times d_{\\mathrm{inter}}/2$ (gate path)"}
+      ]
+    },
+    {
+      "latex": "\\bm{\\tilde{Z}} = \\mathrm{CSGU}(\\bm{Z}) = \\bm{A} \\odot \\mathrm{DwConv}(\\mathrm{LN}(\\bm{B}))",
+      "explanation": "The Convolutional Spatial Gating Unit: half B goes through layer norm and a depth-wise convolution (kernel 31), and the result multiplies half A element-wise. This element-wise product is where local temporal context enters the block — the gate at frame t is informed by frames around t.",
+      "intuition": "A convolution reads the neighborhood, then uses it as a switch on the signal half: keep what the local context confirms.",
+      "symbols": [
+        {"symbol": "\\bm{\\tilde{Z}}", "meaning": "CSGU output, $T \\times d_{\\mathrm{inter}}/2$"},
+        {"symbol": "\\odot", "meaning": "Element-wise (channel-wise) product"},
+        {"symbol": "\\mathrm{DwConv}", "meaning": "Depth-wise convolution over time, kernel size 31"},
+        {"symbol": "\\bm{A}, \\bm{B}", "meaning": "The two halves of Z from the split"},
+        {"symbol": "\\mathrm{LN}", "meaning": "Layer normalization applied to the gate path"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{L}} = \\mathrm{Dropout}(\\tilde{\\bm{Z}}\\bm{V})",
+      "explanation": "The local branch output: project the gated features back down to the model dimension and dropout. Together with Eq. 1 this gives the two parallel branch outputs $Y_G$ and $Y_L$.",
+      "intuition": "Collapse the wide gated space back to $d$ so the two branches can be compared and merged.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{L}}", "meaning": "Local extractor branch output, $T \\times d$"},
+        {"symbol": "\\tilde{\\bm{Z}}", "meaning": "CSGU output, $T \\times d_{\\mathrm{inter}}/2$"},
+        {"symbol": "\\bm{V}", "meaning": "Trainable down-projection weights, shape $d_{\\mathrm{inter}}/2 \\times d$"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{\\text{Merge}}} = \\mathrm{Concat}(\\bm{Y_{G}}, \\bm{Y_{L}})\\bm{W}",
+      "explanation": "The original Branchformer merge: concatenate the two branch outputs along channels and apply one linear projection back to d. The fusion is across channels only — each output frame is merged using nothing but its own two branch vectors. This is the weakness E-Branchformer attacks.",
+      "intuition": "Two experts speak; the old merge just averages their words at each frame, never letting them consult each other's neighbors.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{\\text{Merge}}}", "meaning": "Merged block output, $T \\times d$"},
+        {"symbol": "\\mathrm{Concat}", "meaning": "Channel-wise concatenation of the two branch outputs, $T \\times 2d$"},
+        {"symbol": "\\bm{W}", "meaning": "Trainable linear projection, shape $2d \\times d$"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{\\text{Merge}}} = w_{g}\\bm{Y_{G}} + w_{l}\\bm{Y_{L}}",
+      "explanation": "The weighted-average alternative to concatenation: one scalar weight per branch, possibly computed by attention pooling, possibly with branch drop (a weight set to 0). Weights double as an interpretability probe of each branch's importance per layer — but on accuracy, concatenation (Eq. 6) was simpler and better, so the paper builds on it.",
+      "intuition": "A dial per expert instead of a learned matrix; useful for measuring, weaker for merging.",
+      "symbols": [
+        {"symbol": "w_{g}, w_{l}", "meaning": "Scalar weights for the global and local branches (in R; can come from attention pooling)"},
+        {"symbol": "\\bm{Y_{G}}, \\bm{Y_{L}}", "meaning": "The two parallel branch outputs, each $T \\times d$"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{C}} = \\mathrm{Concat}(\\bm{Y_{G}}, \\bm{Y_{L}})",
+      "explanation": "First step of the enhanced merge: concatenate the branch outputs as before, but keep the concatenation as an object that the next step can act on in time, not just in channels.",
+      "intuition": "Lay the two experts' reports side by side, frame by frame, as one table the merge can now re-read.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{C}}", "meaning": "Concatenated branch outputs, $T \\times 2d$"},
+        {"symbol": "\\bm{Y_{G}}, \\bm{Y_{L}}", "meaning": "Global and local branch outputs"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{D}} = \\mathrm{DwConv}(\\bm{Y_{C}})",
+      "explanation": "Second step: a depth-wise convolution over time applied to the concatenation. Each of the $2d$ channels gets its own length-31 filter, so the merged representation at frame t now depends on frames t-15..t+15. Costs almost nothing: Base-model MACs are unchanged at 10.8 G with or without it (Table 4).",
+      "intuition": "Before the two experts are combined, let a tiny filter whisper to each frame what its neighbors said.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{D}}", "meaning": "Depth-wise convolution output, $T \\times 2d$ (same shape as $Y_C$)"},
+        {"symbol": "\\mathrm{DwConv}", "meaning": "Depth-wise convolution over the time axis, kernel size 31"},
+        {"symbol": "\\bm{Y_{C}}", "meaning": "Concatenated branch outputs, $T \\times 2d$"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{\\text{Merge}}} = (\\bm{Y_{C}} + \\bm{Y_{D}})\\bm{W}",
+      "explanation": "The enhanced merge, and the paper's one-line contribution: add the temporally-refined copy to the raw concatenation, then project to d with the same linear W as the original merge. Self-attention and convolution are now combined *sequentially and in parallel* at once — parallel branches, sequential refinement at the fusion point. Kernel size 31 is best by a large margin on the other splits (Table 3: test-other 5.61 vs 5.87-5.97 for kernels 3/15/63).",
+      "intuition": "Fuse, but let the fusion see a short window of time first; the residual addition keeps the original signal intact.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{\\text{Merge}}}", "meaning": "Merged block output, $T \\times d$"},
+        {"symbol": "\\bm{Y_{C}}", "meaning": "Raw concatenation of branch outputs ($T \\times 2d$)"},
+        {"symbol": "\\bm{Y_{D}}", "meaning": "Depth-wise-convolution refinement of the concatenation ($T \\times 2d$)"},
+        {"symbol": "\\bm{W}", "meaning": "Trainable linear projection, $2d \\times d$ (same as the original merge)"}
+      ]
+    },
+    {
+      "latex": "\\bm{\\bar{y}_{D}} = \\frac{1}{T}\\sum_{t=1}^{T}{\\bm{Y_{D}}}_{t}",
+      "explanation": "Squeeze step of the tried-and-rejected SE-block merge: global average pooling of the convolution output over the time dimension, producing one vector per channel that summarizes the whole utterance.",
+      "intuition": "Ask the merged features 'overall, what did you hear?' to get a whole-sentence statistic.",
+      "symbols": [
+        {"symbol": "\\bm{\\bar{y}_{D}}", "meaning": "Time-pooled summary of $Y_D$, $2d$"},
+        {"symbol": "T", "meaning": "Sequence length"},
+        {"symbol": "{\\bm{Y_{D}}}_{t}", "meaning": "$Y_D$ at frame $t$"}
+      ]
+    },
+    {
+      "latex": "\\bm{g} = \\sigma(\\mathrm{MLP}(\\bm{\\bar{y}_{D}})) = \\sigma(\\mathrm{Swish}(\\bm{\\bar{y}_{D}}\\bm{W_{1}}))\\bm{W_{2}}",
+      "explanation": "Excitation step: a tiny two-layer FFN (with Swish) turns the pooled summary into a channel-wise gate vector g. In Table 4 this SE merge (Figure 3e) helps test sets marginally but not dev sets — the gate's global information is already present in the global branch channels, so its effect is diluted.",
+      "intuition": "A whole-sentence vote on which channels to boost — elegant, but redundant here.",
+      "symbols": [
+        {"symbol": "\\bm{g}", "meaning": "Channel-wise gate vector"},
+        {"symbol": "\\sigma", "meaning": "Sigmoid non-linearity"},
+        {"symbol": "\\mathrm{Swish}", "meaning": "Swish activation inside the gate MLP"},
+        {"symbol": "\\bm{W_{1}}", "meaning": "First gate-MLP weights, $d \\times d/8$"},
+        {"symbol": "\\bm{W_{2}}", "meaning": "Second gate-MLP weights, $d/8 \\times d$"},
+        {"symbol": "\\bm{\\bar{y}_{D}}", "meaning": "Time-pooled convolution output"}
+      ]
+    },
+    {
+      "latex": "{\\bm{Y^{\\prime}_{D}}}_{i} = \\bm{g}_{i} \\odot {\\bm{Y_{D}}}_{i} \\quad \\forall i \\in \\{1,\\dots,d\\}",
+      "explanation": "Re-scaling step: multiply each channel of the convolution output by its gate value.",
+      "intuition": "Turn the vote into volume knobs on each channel.",
+      "symbols": [
+        {"symbol": "{\\bm{Y^{\\prime}_{D}}}_{i}", "meaning": "Gated output of channel i"},
+        {"symbol": "\\bm{g}_{i}", "meaning": "Gate value for channel i"},
+        {"symbol": "\\odot", "meaning": "Element-wise product"}
+      ]
+    },
+    {
+      "latex": "\\bm{Y_{\\text{Merge}}} = (\\bm{Y_{C}} + \\bm{Y^{\\prime}_{D}})\\bm{W}",
+      "explanation": "The SE-variant merge: same additive structure as the enhanced merge but with the gated convolution output. Marginal gains on test sets only (Table 4: test-clean 2.42 vs 2.49 without SE, but dev-clean 2.27 vs 2.25 worse), at 28.9M/10.9G vs 27.8M/10.8G — not worth the complexity, so the plain depth-wise convolution (c) ships.",
+      "intuition": "The enhanced merge plus a global volume knob; the knob barely moves the needle.",
+      "symbols": [
+        {"symbol": "\\bm{Y_{\\text{Merge}}}", "meaning": "Merged output, $T \\times d$"},
+        {"symbol": "\\bm{Y^{\\prime}_{D}}", "meaning": "SE-gated convolution output"},
+        {"symbol": "\\bm{Y_{C}}", "meaning": "Raw concatenation"},
+        {"symbol": "\\bm{W}", "meaning": "Linear projection, $2d \\times d$"}
+      ]
+    },
+    {
+      "latex": "\\log P(Y) = \\log P(Y|X;\\theta^{\\mathrm{AED}}) - \\lambda_{\\mathrm{ilm}}\\log P(Y;\\theta^{\\mathrm{AED}}) + \\lambda_{\\mathrm{elm}}\\log P(Y;\\theta^{\\mathrm{LM}})",
+      "explanation": "Internal Language Model Estimation (ILME) decoding score. The AED decoder is run twice: once with the audio ($P(Y|X)$) and once with source attention masked, so it predicts text alone ($P(Y)$) — an estimate of the model's *internal* language model. Subtracting the internal LM and adding the external LM sharpens shallow fusion. With $\\lambda_{\\mathrm{ilm}} = 0.2$ and $\\lambda_{\\mathrm{elm}} = 0.6$ this turns 1.85/3.71 into the headline 1.81/3.65.",
+      "intuition": "Remove the part of the acoustic model's guess that is just 'what sentences look like', then re-add a better dictionary of language.",
+      "symbols": [
+        {"symbol": "Y", "meaning": "Candidate hypothesis (token sequence)"},
+        {"symbol": "X", "meaning": "Input acoustic features"},
+        {"symbol": "\\theta^{\\mathrm{AED}}", "meaning": "The E-Branchformer AED model's parameters"},
+        {"symbol": "\\theta^{\\mathrm{LM}}", "meaning": "External Transformer LM parameters (53.71M)"},
+        {"symbol": "\\lambda_{\\mathrm{ilm}}", "meaning": "Internal-LM interpolation weight, 0.2"},
+        {"symbol": "\\lambda_{\\mathrm{elm}}", "meaning": "External-LM interpolation weight, 0.6"}
+      ]
+    }
+  ],
+  "experiments": "## Main results (Table 1; LibriSpeech test WER, AED; 'with LM' = shallow fusion with the 53.71M ESPnet Transformer LM)\n\nPublished AED encoders for context: Transformer (270M) 2.9/7.0 → 2.3/5.2; Conformer [Gulati et al. AED, 116.2M] 2.1/4.9; SRU++ (114.6M) 2.0/4.7; Branchformer [29] (116.2M) 2.4/5.5 → 2.1/4.5.\n\nThe paper first rebuilds fair baselines with the encoder configured like Conformer-Transducer's: **Conformer-AED** (147.8M enc) 2.16/4.74 without LM → **1.84/3.95** with LM, matching Google's published Conformer-Transducer accuracy (contribution 1); **Branchformer-AED** (146.7M enc) 2.25/4.83 → **1.93/4.00**, a 0.2/0.5 absolute-WER improvement over published Branchformer (contribution 2).\n\nThen the proposed models: **E-Branchformer (B)** (41.12M enc / 27.8M total) 2.49/5.61 without LM — similar to the much larger published Branchformer — and 1.97/4.26 with LM, better than Branchformer by 0.1/0.2. **E-Branchformer (L)** (148.9M / 116.0M) 2.14/4.55 without LM → **1.85/3.71** with LM, better than the published state of the art (1.9/3.9). Adding **ILME** decoding gives the headline **1.81% / 3.65%** on test-clean/other — new state of the art with no external training data (footnote: W2v-BERT's 1.4/2.5 uses 60K extra hours of unlabelled LibriLight).\n\n## FFN ablation (Table 2; Large encoder, no LM; dev clean/other → test clean/other)\n\n25 layers Branchformer-only: 113.8M/43.7G, 2.01/4.99 → 2.25/4.83. + FFN, 17 layers: 115.4M/42.6G, 1.98/4.83 → 2.18/4.87. + macaron FFN, 13 layers: 117.3M/42.3G, 1.97/4.74 → 2.26/4.74. + narrowed macaron FFN ($2d$), 17 layers: 115.5M/42.6G, 1.97/4.78 → **2.10/4.79** — best at similar size, and what Large ships with. + macaron FFN at full size (151.1M/51.5G): 2.15/4.47.\n\n## Kernel size of the merge depth-wise convolution (Table 3; Base + FFN, no LM)\n\nKernel 3: 2.33/5.99 → 2.64/5.97. Kernel 15: 2.40/5.89 → 2.69/5.87. Kernel **31**: 2.25/5.68 → **2.49/5.61**. Kernel 63: 2.40/5.81 → 2.53/5.78. 31 wins by a large margin on dev-other and test-other.\n\n## Merge-module variants (Table 4; Base + FFN, no LM; letters = Figure 3 panels)\n\n(b) no depth-wise conv: 27.5M/10.8G, 2.34/5.99 → 2.57/5.79. (c) + depth-wise conv: 27.8M/10.8G, 2.25/5.68 → 2.49/5.61 — 0.1-0.3 better on *every* split at identical MACs. (d) + second parallel kernel-3 conv: 36.2M/12.9G, 2.34/5.87 → 2.58/5.90 (harmful). (e) + SE block: 28.9M/10.9G, 2.27/5.82 → 2.42/5.59 (marginal, test only). (f) Conformer conv module inside the merge: 40.4M/14.0G, 2.66/6.40 → 2.84/6.35 (severely degraded); stacked outside the merge: 30.8M/11.6G, 2.36/5.87 → 2.64/5.88 (still poor). The authors read the (f) failure as redundancy with the cgMLP branch.",
+  "limitations": "- **One dataset, one language**: everything is LibriSpeech (read English audiobooks); no multilingual, noisy (other than test-other), or low-resource evaluation.\n- **AED only**: the encoder is validated inside an attention-based encoder-decoder; Transducer and CTC encoders are left to future work, and the Conformer-Transducer comparison relies on *published* numbers because Google never open-sourced that recipe.\n- **The clean-split tie**: with LM, E-Branchformer (L) gets 1.85 on test-clean vs 1.84 for the paper's own Conformer-AED baseline — the encoder's gain concentrates on test-other (3.71 vs 3.95) and on the no-external-data comparison; on clean speech the baselines are already saturated.\n- **Base model is not cheap *and* accurate without LM**: E-Branchformer (B) is 2.49/5.61 without LM, behind both AED baselines (2.16-2.25/4.74-4.83); its efficiency story only lands with the LM.\n- **Narrow merge design space**: only convolution-based merges were studied; the SE gate and multi-kernel variants failed, and the paper offers a redundancy hypothesis but no decisive test.\n- **Decoding stack matters**: part of the headline number comes from ILME + external-LM shallow fusion, i.e. decoder-side tricks on top of the encoder change.\n- **Small absolute deltas**: 0.04-0.30 WER differences demand the careful checkpoint-averaging protocol (10 best checkpoints) the paper uses; single-run comparisons would be noise.",
+  "impact": "E-Branchformer became the reference 'enhanced branch' encoder in the open-source speech world: its recipe lives in ESPnet's LibriSpeech example, so every ESPnet-based reproduction and many industrial pipelines train it as a default strong encoder. Its four contributions outlived the SOTA claim: (1) the first AED Conformer baseline matching Google's published Conformer accuracy made encoder comparisons inside AED fair; (2) the improved Branchformer baseline (+0.2/+0.5 absolute WER) reset the branch-family bar; (3) Table 4's merge ablation is a reusable map — temporal fusion at the merge works, redundant convolvers inside it do not; (4) the architecture itself (parallel branches + depth-wise-conv merge + macaron FFN) is a template for hybrid local/global designs beyond speech, echoing the Inception-Transformer and vision-hybrid literature the paper cites. The ILME decoding combination (1.85/3.71 → 1.81/3.65) is also standard in ESPnet recipes. Later self-supervised encoders (wav2vec 2.0, W2v-BERT, Whisper-scale systems) moved past supervised LibriSpeech SOTA with far more data, but for *supervised, no-external-data* LibriSpeech, E-Branchformer's numbers stood as the benchmark for years and remain the usual 'strong classical encoder' comparison point.",
+  "reading_guide": "**First pass (5 min):** one-liner, keywords, diagram, Figure 1 (block layout), Figure 3 panel (c) (the whole idea), Table 1's last three rows (B / L / +ILME). **Second pass (25 min):** Figure 2 and Eqs. 1-5 (the two branches), Eqs. 6 vs 8-10 (old merge vs enhanced merge), Table 4 (which merges work), Table 2 (why the FFN returns), Section 5.3 + the ILME equation (how decoding finishes the job). **Skip on first pass:** the SE-block equations (11-14) unless you care about rejected designs, and the related-work taxonomy of sequential vs parallel hybrids.",
+  "discussion_questions": [
+    "The cgMLP branch already contains a depth-wise convolution with kernel 31, and the merge adds a *second* one — yet Table 4(f) shows Conformer's full convolution module inside the merge collapses accuracy (2.84/6.35 test). Why is the merge's cheap depth-wise convolution complementary while a stronger convolver is redundant or harmful?",
+    "Table 3: kernel 31 wins on all four splits, but its margin over kernel 3 is small on clean speech (dev-clean 2.25 vs 2.33) and large on noisy speech (dev-other 5.68 vs 5.99). What does that split-dependent margin suggest about what the merge's convolution is actually fixing?",
+    "With LM, the paper's own Conformer-AED baseline reaches 1.84/3.95 and E-Branchformer (L) reaches 1.85/3.71 — a wash on clean, a real gain on other. Where should an encoder architect spend the next parameter budget: clean-speech accuracy or robustness to noise and channel?",
+    "ILME subtracts the AED model's own text-prediction ($\\lambda_{\\mathrm{ilm}} = 0.2$) before adding the external LM ($\\lambda_{\\mathrm{elm}} = 0.6$). Why does shallow fusion double-count language, and what would happen to 1.81/3.65 if $\\lambda_{\\mathrm{ilm}}$ were 0?",
+    "Table 2: 13 layers + macaron FFN beats 25 layers of Branchformer-only on dev (1.97/4.74 vs 2.01/4.99) but loses slightly on test-clean (2.26 vs 2.25). Is 'capacity per layer' or 'depth of temporal aggregation' the binding constraint at this model size, and how would you test it?"
+  ],
+  "glossary": [
+    {"term": "WER (word error rate)", "explanation": "Percentage of words wrong (substitutions + deletions + insertions) over reference words; the standard ASR score, lower is better."},
+    {"term": "AED (attention-based encoder-decoder)", "explanation": "E2E ASR framework where an encoder maps audio to features and an attention decoder emits text tokens autoregressively."},
+    {"term": "Conformer", "explanation": "ASR encoder that stacks a self-attention block and a convolution module sequentially in each layer; the prior state of the art."},
+    {"term": "Branchformer", "explanation": "ASR encoder with parallel global (self-attention) and local (cgMLP) branches per layer, merged by a point-wise linear projection."},
+    {"term": "cgMLP / CSGU", "explanation": "Convolution-gated MLP: the local branch. Project up, then split and multiply one half by a depth-wise-convolved, normalized copy of the other half."},
+    {"term": "Depth-wise convolution", "explanation": "One independent filter per channel sliding over time; cheap (MACs scale with channels, not channels $\\times$ channels) and purely local."},
+    {"term": "Merge module", "explanation": "The unit that fuses the two branch outputs; in Branchformer a Concat+Linear, in E-Branchformer Concat + depth-wise conv + add + Linear."},
+    {"term": "Macaron-style FFN", "explanation": "Feeding a Transformer-style FFN both below and above a block (the 'macaron' sandwich); adds point-wise capacity at fixed depth."},
+    {"term": "ILME", "explanation": "Internal Language Model Estimation: decode twice (with and without source attention) to subtract the model's internal language prior, then add the external LM."},
+    {"term": "SpecAug", "explanation": "Augmentation that masks random frequency and time bins of the spectrogram; used here with $F = 27$ and 10 time masks."}
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2210.00077",
+    "https://github.com/espnet/espnet/tree/master/egs2/librispeech/asr1"
+  ],
+  "verified": true,
+  "one_liner": "Attention and convolutional-MLP branches run in parallel; one depth-wise convolution added at their merge sets new state-of-the-art LibriSpeech WER without external data.",
+  "keywords": [
+    {"term": "speech recognition", "meaning": "transcribing audio to text; scored by word error rate", "foundation": "wer"},
+    {"term": "AED encoder", "meaning": "the acoustic encoder inside an attention-based encoder-decoder ASR model", "foundation": "encoder-decoder"},
+    {"term": "self-attention", "meaning": "global context: every frame attends to every other frame", "foundation": "attention"},
+    {"term": "depth-wise convolution", "meaning": "one filter per channel over time; cheap local context", "foundation": "convolution"},
+    {"term": "parallel branches", "meaning": "local and global extractors run side by side, then a merge fuses them", "foundation": "transformer"},
+    {"term": "macaron FFN", "meaning": "feed-forward net stacked below and above a block for extra capacity", "foundation": "mlp"},
+    {"term": "ILME", "meaning": "decoding that subtracts the model's internal language prior, then adds an external LM", "foundation": "language-modeling"}
+  ],
+  "time_to_read": {"quick": 5, "full": 25},
+  "read_first": ["conformer-interspeech2020"],
+  "read_next": ["wav2vec2-neurips2020", "whisper-icml2023"],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"Input X (T x d)\"] --> A[\"Global branch: LN + MHSA\"]\n  X --> B[\"Local branch: LN + linear up + GELU\"]\n  B --> C[\"CSGU: split, DwConv gate, element-wise product\"]\n  A --> M[\"Concat (Y_G, Y_L)\"]\n  C --> M\n  M --> D[\"DwConv over time, kernel 31\"]\n  M --> E[\"Add + Linear projection W\"]\n  D --> E\n  E --> F[\"Residual + FFN / macaron FFN\"]\n  F --> G[\"Next E-Branchformer block\"]",
+    "caption": "One block: two parallel branches on the left, then the enhanced merge — concatenate, refine across time with a depth-wise convolution, add and project, then FFN and residual."
+  },
+  "idea_in_5": "Conformer mixes local and global context one layer after another; Branchformer runs the two as parallel branches. But Branchformer merges the branches frame-by-frame, with a linear projection that never sees neighboring frames. E-Branchformer adds one depth-wise convolution at the merge so the fusion itself looks at time, and re-adds macaron FFNs around each block. Result: 1.81%/3.65% WER on LibriSpeech with no external data.",
+  "analogy": "Two reporters file stories from the same event; the old editor staples their paragraphs together frame by frame. The new editor first lets a junior reader smooth the two drafts across neighboring paragraphs, then combines them. The fix is one extra reader, not a new newsroom.",
+  "toy_example": "## What the merge's convolution changes (toy numbers)\n\nTake one channel of the concatenation over 5 frames: $[0.5, 0.9, 0.1, 0.7, 0.3]$, and a length-3 depth-wise filter $[0.25, 0.5, 0.25]$.\n\n1. **Old merge (Branchformer)**: the middle frame is fused using only its own value, $0.1$ — a dip that survives into the output.\n2. **Enhanced merge**: the filter reads the window $0.9, 0.1, 0.7$, giving $Y_D = 0.25 \\cdot 0.9 + 0.5 \\cdot 0.1 + 0.25 \\cdot 0.7 = 0.45$.\n3. The merge adds them before projecting: $0.1 + 0.45 = 0.55$, so the neighborhood's opinion repairs the dip.\n4. Cost: one multiply-add per channel per frame (10.8 G MACs before and after, Table 4); kernel 31 (±15 frames) is what the ablation prefers.\n\n(Real model: $2d = 512$ channels at Base; the toy shows one channel alone.)",
+  "walkthrough": [
+    {"title": "Global branch: one attention layer", "what": "Each block feeds its input through layer norm, then multi-head self-attention with relative positional embeddings, then dropout (Eq. 1).", "why": "Every frame attends to every other frame, so long-range context arrives in a single layer."},
+    {"title": "Local branch: cgMLP with a conv gate", "what": "In parallel: layer norm, linear up-projection to $6d$, GELU, then the CSGU — split in half, depth-wise-convolve one half, multiply element-wise, project back to $d$ (Eqs. 2-5).", "why": "Keeps convolutional locality without Conformer's channel splitting; both branches see the full input."},
+    {"title": "Enhanced merge: conv across time", "what": "Concatenate the branch outputs ($2d$ channels), depth-wise convolve the concatenation over time (kernel 31), add it back, project to $d$ with one linear layer (Eqs. 8-10).", "why": "The old merge fused frames independently; this lets the fusion see ±15 neighboring frames at identical MACs."},
+    {"title": "Macaron FFNs around the block", "what": "Stack an FFN below and above each block, intermediate dimension narrowed from $4d$ to $2d$, and re-tune the layer count to hold encoder size.", "why": "Branchformer dropped FFNs entirely; the ablation shows they pay for themselves at fixed parameters."},
+    {"title": "Train as an AED with augmentation", "what": "80-dim log-mel in, 5K BPE out; joint CTC-attention loss (CTC weight 0.3), SpecAug, speed perturbation; 80 epochs on 8× A100.", "why": "Standard ESPnet AED recipe — the encoder is the only variable against the fair baselines."},
+    {"title": "Decode with shallow fusion + ILME", "what": "Beam search with the 53.71M ESPnet Transformer LM by shallow fusion, then ILME: decode once with attention masked to estimate the internal LM and subtract it.", "why": "The AED decoder already predicts text-like tokens; removing that prior lets the external LM add real information."}
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# One E-Branchformer block, Base size (d = 256)\ny_g = dropout(mhsa(ln(x)))                        # # Step 1 - global branch, Eq. 1\nz = gelu(ln(x) @ U); a, b = z.chunk(2, -1)       # # Step 2 - local branch up-projection, Eqs. 2-3\ny_l = dropout((a * dwconv(ln(b), k=31)) @ V)     # # Step 2 - CSGU gate + down-projection, Eqs. 4-5\ny_c = torch.cat([y_g, y_l], -1)                  # # Step 3 - enhanced merge: concat, Eq. 8\ny_d = dwconv(y_c, k=31)                          # # Step 3 - temporal refinement, Eq. 9\ny = (y_c + y_d) @ W                              # # Step 3 - add + project, Eq. 10\nx = x + ffn(y); x = x + ffn(y)                   # # Step 4 - macaron FFN + residuals\nloss = 0.7 * ce_attn + 0.3 * ce_ctc              # # Step 5 - joint CTC-attention training\nscore = logp(y|x) - 0.2*logp(y) + 0.6*logp(y|lm) # # Step 6 - decode: ILME + shallow fusion",
+    "caption": "Two parallel branches, then the three-line enhanced merge; FFNs and residuals wrap the block; ILME finishes at decode time."
+  },
+  "results_table": {
+    "caption": "LibriSpeech test WER (clean/other) from Table 1. 'With LM' = shallow fusion with the 53.71M ESPnet Transformer LM; ILME additionally subtracts the internal LM. Lower is better.",
+    "columns": ["Model (encoder params, M)", "test WER, no LM", "test WER, with LM"],
+    "rows": [
+      ["Branchformer, published (116.2)", "2.4 / 5.5", "2.1 / 4.5"],
+      ["Conformer-AED baseline (147.8)", "2.16 / 4.74", "1.84 / 3.95"],
+      ["Branchformer-AED baseline (146.7)", "2.25 / 4.83", "1.93 / 4.00"],
+      ["E-Branchformer (B) (41.12)", "2.49 / 5.61", "1.97 / 4.26"],
+      ["E-Branchformer (L) (148.9)", "2.14 / 4.55", "1.85 / 3.71"],
+      ["E-Branchformer (L) + ILME", "-", "1.81 / 3.65"]
+    ],
+    "source": "Table 1"
+  },
+  "metrics": [
+    {"name": "WER", "meaning": "word error rate on LibriSpeech test-clean/test-other; substitutions + deletions + insertions over reference words", "better": "lower", "context": "Headline 1.81/3.65 with no external data; published SOTA was 1.9/3.9."},
+    {"name": "MACs", "meaning": "multiply-accumulate operations of the encoder; compute cost", "better": "lower", "context": "The merge's depth-wise convolution adds essentially nothing: Base stays 10.8 G with or without it (Table 4)."},
+    {"name": "Encoder params", "meaning": "parameter count of the encoder stack", "better": "lower", "context": "Base variant is 41.12M encoder params vs 146.7M for the Branchformer-AED baseline, at similar-with-LM accuracy."}
+  ],
+  "results_takeaways": [
+    {"claim": "This proves the merge point, not the branches, holds the cheap win.", "evidence": "Adding one depth-wise convolution at the merge improves all four splits by 0.1-0.3 WER at identical MACs (10.8 G); putting Conformer's full conv module inside the merge instead collapses to 2.84/6.35 test.", "source": "Table 4"},
+    {"claim": "This proves fusing sequentially and in parallel beats either layout alone.", "evidence": "E-Branchformer (L) + ILME reaches 1.81/3.65, better than published SOTA 1.9/3.9 and better than both fair AED baselines on test-other (3.71 vs 3.95/4.00).", "source": "Table 1"},
+    {"claim": "This proves the dropped FFN pays for itself at fixed size.", "evidence": "17 layers + narrowed macaron FFN: test 2.10/4.79 at 115.5M/42.6G vs 25 layers Branchformer-only 2.25/4.83 at 113.8M/43.7G.", "source": "Table 2"}
+  ],
+  "remember": [
+    "Branchformer runs branches in parallel; E-Branchformer fixes how they merge.",
+    "One depth-wise convolution (kernel 31) at the merge buys 0.1-0.3 WER.",
+    "1.81% / 3.65% LibriSpeech WER with no external training data."
+  ],
+  "self_check": [
+    {"q": "Why is the merge's depth-wise convolution not redundant with the cgMLP's own depth-wise convolution?", "a": "Different jobs: the cgMLP's conv gates the local branch's features *before* merging; the merge's conv reads across the *concatenated pair*, letting global and local channels exchange neighborhood information at the fusion point. Table 4 shows the gain survives (test 2.49/5.61 vs 2.57/5.79), while Conformer's full conv module inside the merge — which re-extracts local context — degrades badly (2.84/6.35)."},
+    {"q": "Table 1 shows the paper's Conformer-AED baseline already reaches 1.84/3.95 with LM. Does E-Branchformer really beat Conformer?", "a": "On test-clean it is a tie without ILME (1.85 vs 1.84); the win is on test-other (3.71 vs 3.95) and under the no-external-data constraint, plus beating published Conformer-Transducer 1.9/3.9. The honest reading: the enhanced merge helps most on noisy speech."},
+    {"q": "Why does ILME subtract the model's own language model before adding the external one?", "a": "The AED decoder already predicts text-like continuations on its own (its internal LM), so plain shallow fusion double-counts language. Removing $\\lambda_{\\mathrm{ilm}} \\cdot$ internal log-prob leaves more acoustic evidence in the score, and adding $\\lambda_{\\mathrm{elm}} \\cdot$ external LM injects better language knowledge — 1.85/3.71 becomes 1.81/3.65."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "Self-attention", "one_line": "Every frame attends to every other frame; global context in one layer.", "learn": "attention"},
+    {"concept": "Depth-wise convolution", "one_line": "One filter per channel over time; cheap local context.", "learn": "convolution"},
+    {"concept": "Conformer encoder", "one_line": "The sequential conv + self-attention ASR encoder this paper improves on.", "learn": "conformer-interspeech2020"}
+  ],
+  "animation": {
+    "src": "assets/anim/e-branchformer-slt2022.js",
+    "caption": "Six animated steps: sequential Conformer vs parallel branches, the cgMLP local branch, the point-wise merge's blind spot, the depth-wise-conv enhanced merge, macaron FFNs, and the Table 1 results."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/e-branchformer-slt2022/fig1.png",
+      "label": "Fig. 1",
+      "section": "idea",
+      "what_to_see": "Left: features → convolutional subsampling → N stacked blocks. Right, expanded: each block runs Global (self-attention) and Local extractors in parallel on the same input, then Merge fuses them; a residual line skips around both branches.",
+      "caption": "Fig. 1: A figure of the Branchformer-based Encoder and a single Branchformer Block. There are two parallel branches to extract global and local context, and the merge module combines outputs of branches."
+    },
+    {
+      "file": "assets/figs/e-branchformer-slt2022/fig2.png",
+      "label": "Fig. 2",
+      "section": "method",
+      "what_to_see": "The local branch: LayerNorm → Linear (up to $6d$) → GELU → CSGU. Inside CSGU the features split in two; one half passes LayerNorm + Depth-wise Conv and multiplies the other half element-wise (the ⊗), then Linear projects back to $d$.",
+      "caption": "Fig. 2: A figure of the Local extractor branch in Branchformer. This branch uses the Multi-Layer Perceptron (MLP) with convolutional gating (cgMLP) [44]."
+    },
+    {
+      "file": "assets/figs/e-branchformer-slt2022/fig3.png",
+      "label": "Fig. 3",
+      "section": "method",
+      "what_to_see": "(a) the E-Branchformer block: macaron FFNs wrap the Global/Local branches and the enhanced Merge. (b)-(f) merge variants: (c) Concat → Depth-wise Conv → Linear is the shipped one; (d) adds a kernel-3 twin, (e) an SE gate, (f) Conformer's conv module — (f) collapses accuracy in Table 4.",
+      "caption": "Fig. 3: A figure of (a) the proposed E-Branchformer block and different methods for the merge module: (b) is used in Branchformer, (c) is applying a depth-wise convolution, and (d) uses multiple convolutions with different kernel size, e.g., 31 and 3. (e) employs a squeeze-and-excitation block, and (f) replaces a depth-wise convolution with the convolution module in Conformer [28]."
+    }
+  ]
+}

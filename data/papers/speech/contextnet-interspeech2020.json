@@ -1,0 +1,277 @@
+{
+  "id": "contextnet-interspeech2020",
+  "title": "ContextNet: Improving Convolutional Neural Networks for Automatic Speech Recognition with Global Context",
+  "authors": ["Wei Han", "Zhengdong Zhang", "Yu Zhang", "Jiahui Yu", "Chung-Cheng Chiu", "James Qin", "Anmol Gulati", "Ruoming Pang", "Yonghui Wu"],
+  "year": 2020,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2020",
+  "domain": "speech",
+  "award": null,
+  "tags": ["asr", "cnn", "squeeze-and-excitation", "rnn-transducer", "librispeech", "efficient-models"],
+  "difficulty": 2,
+  "arxiv_id": "2005.03191",
+  "pdf_url": "https://arxiv.org/pdf/2005.03191",
+  "code_url": null,
+  "tldr": "CNN ASR models trailed RNN/Transformer models because a small convolution kernel only sees a narrow time window. ContextNet fixes this with squeeze-and-excitation modules that pool the whole utterance into per-channel gates and re-weight every frame, plus progressive 8x downsampling and a single width knob. On LibriSpeech a 112.7M ContextNet reaches 1.9%/4.1% WER with LM, and a 10.8M model beats the 19M QuartzNet.",
+  "why_it_matters": "ContextNet showed that the CNN-vs-Transformer WER gap was a context problem, not a capacity problem, and fixed it with a cheap add-on (SE gates) instead of a new architecture family. Its width-scaling recipe (one scalar alpha over channel counts) and progressive downsampling became the standard way to trade compute against accuracy in streaming ASR, and the SE idea carried into Conformer, UASR-era production models and QuartzNet's successors. For anyone building small, fast speech models, this is the paper that made CNNs competitive again.",
+  "prerequisites": "## Background needed\n\n- **End-to-end ASR and RNN-Transducer**: the encoder/decoder split, frame-level predictions, and why RNN-T decodes without frame-level alignment (see the rnn-t and ctc entries here).\n- **Convolution basics**: 1D convolutions over time, kernel size, stride, depthwise separable convolutions, receptive field.\n- **ResNet-style blocks**: skip connections with projection, batch normalization, activation functions.\n- **Squeeze-and-excitation (SE)**: originally from image classification (Hu et al., CVPR 2018) — global average pooling, a channel bottleneck, sigmoid gates, re-weighting.\n- **WER**: word error rate on LibriSpeech test-clean / test-other, with and without a language model.\n\n## Not needed\n\n- Self-attention or Transformers in detail — ContextNet is fully convolutional; the paper only uses Transformers as comparison points.\n- Language modeling — the fused 3-layer LSTM LM is a side component; shallow fusion is all you need to know.",
+  "problem": "By 2020, end-to-end CNN ASR models (Jasper, QuartzNet) were parameter-efficient but consistently worse than RNN- and Transformer-based models on LibriSpeech — the best CNN, QuartzNet, sat at 3.90/11.28 WER (test-clean/other) without LM versus 2.4/5.6 for a 139M Transformer Transducer. The paper's diagnosis: the difference is context length. A bidirectional RNN cell can in principle access the whole sequence, self-attention explicitly connects distant timesteps, but a plain convolution with a limited kernel covers only a small window in time, so global information never enters the model. The question is whether a CNN can be given global context without becoming an RNN or a Transformer — and how small such a model can get while keeping the accuracy.",
+  "method": "ContextNet is a CNN-RNN-Transducer: a fully convolutional audio encoder, an LSTM label encoder and joint network reused from the streaming RNN-T recipe, and transducer decoding. The paper's claim is diagnostic before it is architectural: CNN ASR models such as Jasper and QuartzNet were parameter-efficient but trailed RNN- and Transformer-based systems, and the authors argue the culprit is context length. A bidirectional RNN theoretically sees the whole utterance at every cell; self-attention explicitly connects distant timesteps; a plain convolution with a small kernel only covers a narrow window, so global information never enters. The architectural response is to give each convolution layer access to utterance-level statistics through squeeze-and-excitation (SE) modules borrowed from image classification.\n\nSE works in three steps. First, average pooling collapses the T-frame feature sequence into a single global vector by averaging each channel over time. Second, a small bottleneck — two fully connected layers with an activation, narrowing to $C/8$ channels as shown in Figure 2 — maps that vector to per-channel weights, and a Sigmoid squashes them into $(0,1)$, producing a gate. Third, the gate is tiled across time and multiplied element-wise with the convolution output. Channels that deserve emphasis are amplified; irrelevant ones are suppressed — and because the gate was computed from the whole utterance, every local frame now carries global information. The SE module adds only two small FC layers per block, so most of the parameter budget stays in the convolutions.\n\nEach block follows a ResNet-style pattern: m stacked layers of depthwise separable 1D convolutions with batch normalization and Swish activation, then SE on the output of the last layer, addition of a pointwise-projected skip connection, and a final activation. All depthwise convolutions use kernel size 5; the first layer of a block changes the channel count and, when the block downsamples, the last layer carries stride 2 while the other layers keep stride 1. Swish, $x\\cdot\\sigma(x)$ with $\\beta=1$, was consistently slightly better than ReLU.\n\nDepth comes from 23 blocks (C0...C22): C0 and C22 are single-layer blocks (256-alpha and 640-alpha output channels, no residual), and every block in between has five convolutions. Channel widths are 256-alpha for C1-C10, 512-alpha for C11-C21, and 640-alpha at the output; a single global scalar alpha scales every width, which the paper exploits to trade model size against accuracy (alpha in {0.5, 1, 2} gives the small/medium/large models at 10.8M/31.4M/112.7M parameters).\n\nThe second design pillar is progressive downsampling. Stride-2 convolutions at blocks C3, C7 and C14 shorten the sequence eight times in total. Because FLOPs scale with sequence length, this halves encoder compute (2.14 to 1.04 GFLOPS per second of audio at kernel 5) while accuracy slightly improves; and because each downsample doubles the receptive field per kernel step, a kernel of 5 remains effective, so no layer needs a large kernel.\n\nTraining uses 80-dimensional filterbanks (25 ms window, 10 ms stride), Adam with a transformer learning-rate schedule (15k warmup, peak 0.0025), L2 weight 1e-6, SpecAugment (F=27, ten time masks, max ratio 0.05, no warping), and a single-layer LSTM decoder (input dim 640) with variational noise. A 3-layer LSTM language model (width 4096, perplexity 63.9 on dev) is shallow-fused for the with-LM numbers. Everything is implemented in Lingvo.",
+  "key_equations": [
+    {
+      "name": "Global pooling context (squeeze)",
+      "intuition": "Collapses the whole utterance into one vector: each channel is averaged over all time steps, so the summary describes the entire recording, not a local window.",
+      "symbols": [
+        {"symbol": "x_t", "meaning": "the C-channel feature vector at time frame t (output of a conv layer)"},
+        {"symbol": "T", "meaning": "number of time frames in the utterance"},
+        {"symbol": "x̄", "meaning": "the single global context vector, one number per channel, averaged over time"},
+        {"symbol": "Σ_t", "meaning": "sum over all time frames of the utterance"}
+      ],
+      "latex": "x̄ = (1/T) Σ_t x_t",
+      "explanation": "This is the 'squeeze' step: local features become one utterance-level description that every later gate is computed from."
+    },
+    {
+      "name": "Squeeze-and-excitation gating",
+      "intuition": "Turns the global vector into per-channel importance weights and re-scales every frame by them — the mechanism that injects global context into a purely local operation.",
+      "symbols": [
+        {"symbol": "x̄", "meaning": "global pooled vector from the previous equation (input to the gate)"},
+        {"symbol": "W₁, b₁", "meaning": "first fully connected layer: weights and bias, projecting $\\bar{x}$ down to the $C/8$ bottleneck shown in Figure 2"},
+        {"symbol": "Act", "meaning": "an activation function inside the bottleneck (Swish elsewhere in the encoder)"},
+        {"symbol": "W₂, b₂", "meaning": "second fully connected layer: weights and bias, projecting back up to C channel weights"},
+        {"symbol": "Sigmoid(·)", "meaning": "maps each weight into (0,1), so gates can only scale features down-or-up by a bounded factor"},
+        {"symbol": "θ(x)", "meaning": "the learned per-channel gate vector, one weight in (0,1) per channel"},
+        {"symbol": "∘", "meaning": "element-wise multiplication, applied after tiling $\\theta(x)$ across all $T$ frames"},
+        {"symbol": "SE(x)", "meaning": "the re-weighted conv output — every frame now carries utterance-level information"}
+      ],
+      "latex": "θ(x) = Sigmoid(W₂(Act(W₁x̄ + b₁)) + b₂),   SE(x) = θ(x) ∘ x",
+      "explanation": "The 'excitation' step: two small FC layers act as a learned function of the whole utterance, deciding which channels to boost for this recording. Cost is negligible next to the convolutions."
+    },
+    {
+      "name": "Convolution layer",
+      "intuition": "One depthwise separable 1D convolution followed by batch normalization and Swish — the cheap, local feature extractor that SE then globalizes.",
+      "symbols": [
+        {"symbol": "Conv(·)", "meaning": "depthwise separable 1D convolution across time (kernel size 5 everywhere); depthwise-first keeps parameters small"},
+        {"symbol": "BN(·)", "meaning": "batch normalization, stabilizing training of the deep stack"},
+        {"symbol": "Act(·)", "meaning": "activation; Swish throughout, which the paper found consistently better than ReLU"},
+        {"symbol": "f(x)", "meaning": "the output of one such conv layer"}
+      ],
+      "latex": "f(x) = Act(BN(Conv(x)))",
+      "explanation": "Stacking m of these inside a block builds local features; kernel size can stay 5 because progressive downsampling widens the effective receptive field."
+    },
+    {
+      "name": "Convolution block with SE and residual",
+      "intuition": "A ResNet-style block: stack local conv layers, gate their output with utterance-level SE, add a projected skip connection, activate. SE output is where global context enters the residual stream.",
+      "symbols": [
+        {"symbol": "C(x)", "meaning": "output of one convolution block"},
+        {"symbol": "f^m", "meaning": "$m$ stacked conv layers $f(\\cdot)$; $m=5$ for interior blocks, $m=1$ for the first (C0) and last (C22) blocks"},
+        {"symbol": "SE(·)", "meaning": "the squeeze-and-excitation module applied to the output of the last conv layer"},
+        {"symbol": "P(·)", "meaning": "pointwise (1x1) projection on the skip connection; same stride as the block's first layer, used when channels or length change"},
+        {"symbol": "+", "meaning": "residual addition of the skip path"},
+        {"symbol": "stride", "meaning": "when a block downsamples, its last conv layer has stride 2 and the other m−1 layers stride 1; the first layer also changes channel count $D_{in} \\to D_{out}$"}
+      ],
+      "latex": "C(x) = Act(SE(f^m(x)) + P(x))",
+      "explanation": "Figure 3 draws exactly this: Conv1→BN→Act, repeated convs, SE on the last conv, skip with projection, final Act."
+    },
+    {
+      "name": "Swish activation",
+      "intuition": "A smooth, self-gated version of ReLU: small negative inputs pass a little signal, large inputs pass almost linearly. Consistently (slightly) beat ReLU here.",
+      "symbols": [
+        {"symbol": "Act(x)", "meaning": "the activation applied after BN(Conv(x))"},
+        {"symbol": "σ(βx)", "meaning": "sigmoid evaluated at $\\beta x$ — a soft gate on the input value $x$"},
+        {"symbol": "β", "meaning": "sharpness of the gate; fixed at 1 for all experiments in this paper"},
+        {"symbol": "exp(·)", "meaning": "the exponential function in the sigmoid denominator"}
+      ],
+      "latex": "Act(x) = x · σ(βx) = x / (1 + exp(−βx)),  β = 1",
+      "explanation": "The same functional form is used for the nonlinearity inside the SE bottleneck, keeping one activation vocabulary across the model."
+    },
+    {
+      "name": "Encoder as a chain of blocks",
+      "intuition": "The whole audio encoder is a composition of 23 convolution blocks; no attention, no recurrence — global context arrives only through the SE modules inside the blocks.",
+      "symbols": [
+        {"symbol": "x", "meaning": "input sequence of 80-dim filterbank frames ($x_1 \\ldots x_T$)"},
+        {"symbol": "h", "meaning": "output representation ($h_1 \\ldots h_{T'}$), with $T' \\le T$ frames after progressive downsampling"},
+        {"symbol": "C_k(·)", "meaning": "the k-th convolution block as defined above"},
+        {"symbol": "K", "meaning": "number of blocks; 23 in ContextNet (C0 ... C22), strides of 2 at C3, C7, C14 giving 8x total reduction"}
+      ],
+      "latex": "h = AudioEncoder(x) = C_K(C_{K−1}(… C_1(x)))",
+      "explanation": "Equation (1) of the paper. Everything contextual is inside each $C_k$; the chain itself is plain feed-forward convolution."
+    }
+  ],
+  "experiments": "## Main results (Table 2, LibriSpeech WER %)\n\n| System | Params | no LM clean/other | with LM clean/other |\n|---|---|---|---|\n| QuartzNet (CNN, CTC) | 19M | 3.90 / 11.28 | 2.69 / 7.25 |\n| Transformer (LAS, 270M) | 270M | 2.89 / 6.98 | 2.33 / 5.17 |\n| LSTM (LAS) | 360M | 2.6 / 6.0 | 2.2 / 5.2 |\n| Transformer Transducer | 139M | 2.4 / 5.6 | 2.0 / 4.6 |\n| **ContextNet(S)** | 10.8M | **2.9 / 7.0** | **2.3 / 5.5** |\n| **ContextNet(M)** | 31.4M | **2.4 / 5.4** | **2.0 / 4.5** |\n| **ContextNet(L)** | 112.7M | **2.1 / 4.6** | **1.9 / 4.1** |\n\nContextNet(L) improves over the previous SOTA by 13% relatively on test-clean and 18% relatively on test-other. ContextNet(S) at 10.8M beats the 19M QuartzNet by a wide margin (2.9/7.0 vs 3.90/11.28 without LM), and ContextNet(M) at 31.4M matches the 139M Transformer Transducer (2.4/5.4 vs 2.4/5.6 without LM; 2.0/4.5 vs 2.0/4.6 with LM).\n\n## Context-size ablation (Table 3, α = 1.25)\n\nRemoving all SE modules gives test clean/other 2.6/6.9. Adding SE with a pooling window of 256 frames: 2.3/5.5; 512: 2.3/5.2; 1024: 2.3/5.1; the full utterance (global): 2.3/4.9. The gain grows monotonically with context length, and the biggest single jump comes from having any global context at all — direct evidence for the paper's diagnosis.\n\n## Downsampling and kernel size (Table 4)\n\nWith only 2x reduction, encoder GFLOPS (per second of audio) range 2.131–2.194 for kernels 3/5/11/21 and test clean/other from 2.7/6.3 (kernel 3) to 2.3/5.0 (kernel 21). With 8x progressive reduction, the same sweep costs only 1.036–1.071 GFLOPS and reaches 2.3/5.0 at kernel 5 — half the compute of the 2x model at kernel 21's accuracy. Progressive downsampling both saves FLOPS and slightly helps accuracy, and it is what makes kernel 5 sufficient.\n\n## Width scaling (Table 5)\n\nα = 0.5 / 1 / 1.5 / 2 give 10.8M / 31.4M / 65.4M / 112.7M parameters and test clean/other (no LM) 2.9/7.0, 2.4/5.4, 2.2/4.8, 2.1/4.6. Gains diminish at the top end: going from α=1.5 to α=2 doubles parameters for 0.1 WER on test-other.\n\n## Large-scale YouTube experiment (Table 6)\n\nOn 117 challenging YouTube videos (24.12 hours, semi-supervised transcripts), ContextNet reaches 8.2 WER with 112M params and 2.647 GFLOPS versus 9.3 for the previous best TDNN system (192M params, 3.834 GFLOPS) — 12% relatively better with fewer parameters and less compute.",
+  "limitations": "## Limitations\n\n- **Still a supervised, LibriSpeech-centric study.** All headline numbers come from 960h labeled speech plus a shallow-fused LSTM LM; the paper does not test self-supervised pre-training or semi-supervised audio (that came later with wav2vec 2.0 and its successors).\n- **Non-streaming by default.** The SE module pools the whole utterance, so the encoder as described needs the full utterance before it can gate — a tension with the streaming RNN-T decoder it is paired with. The authors do not discuss chunked or causal SE.\n- **No official code.** Implementation was in Lingvo (internal); reproducing exact numbers requires re-deriving details from the paper.\n- **α scales everything uniformly.** Width is the only capacity knob studied; depth is fixed at 23 blocks, and there is no joint depth/width exploration.\n- **Single-domain evaluation of the scaling claim.** Table 5's trade-off curve is measured on LibriSpeech only; whether α generalizes across domains is left open (the YouTube experiment uses one fixed configuration).",
+  "impact": "ContextNet made fully convolutional ASR competitive with Transformers again and framed the CNN-vs-RNN gap as a context problem with a cheap fix. The SE-in-encoder idea fed directly into the Conformer recipe and Google's production streaming models; the α width-scaling and progressive-downsampling design became the template for size-constrained ASR (QuartzNet's successors, UASR-style small models). Its LibriSpeech numbers (1.9/4.1 with LM at 112.7M) stood as reference points well into the wav2vec 2.0 / Conformer era, and the paper is a standard citation whenever someone asks 'do we still need attention for ASR?' — the honest answer this paper seeded is: not if you give convolutions global context.",
+  "reading_guide": "## Reading guide\n\nA short, extremely readable Interspeech paper — one idea, well isolated.\n\n**Suggested path**:\n1. **Figure 2** (SE module) and the three SE equations in Section 2.2.1 — the entire method fits on one figure.\n2. **Figure 3** + Section 2.2.4: how a block composes conv → SE → skip.\n3. **Table 1**: the 23-block configuration; notice strides at C3/C7/C14 (the 8x downsampling) and the 256α → 512α → 640α channel plan.\n4. **Table 3** first among results: it is the evidence for the paper's central claim (context length drives WER).\n5. **Figure 1** and **Table 2**: the size/accuracy trade-off and the headline comparison.\n6. Tables 4–5 (downsampling, width) if you care about deploying small models; Table 6 for the out-of-domain check.\n\nSections 2.2.2 (depthwise conv), 2.2.3 (Swish) and 3 (training setup) are reference material, not argument. Skip the related-work citations unless you want the Jasper/QuartzNet lineage.",
+  "discussion_questions": [
+    "SE pools the whole utterance to compute gates, which conflicts with streaming decoding. How would you make this causal or chunked — and what would that cost in WER, given Table 3 shows the gap between window-256 (5.5) and global (4.9) on test-other?",
+    "The width knob α scales all channels uniformly. Would a non-uniform allocation (e.g., widening only early blocks, or only the 512α section) give a better size/WER curve? Design the experiment and say which Table you would extend.",
+    "ContextNet(L) at 112.7M reaches 2.1/4.6 without LM while Conformer(L) at 118M reaches 2.1/4.3 (companion Interspeech 2020 paper). Both beat the 139M Transformer Transducer at similar cost. What does this say about where the remaining WER actually lives — architecture family, or training data and recipe?",
+    "Table 4 shows 8x downsampling beats 2x on both FLOPS and WER at kernel 5. But downsampling throws away temporal resolution before the decoder sees it. Where is the point at which progressive downsampling starts to hurt RNN-T decoding, and how would you measure it?"
+  ],
+  "glossary": [
+    {"term": "Squeeze-and-excitation (SE)", "explanation": "A module that averages features over time into one global vector, passes it through a small FC bottleneck and sigmoid to get per-channel weights in (0,1), and multiplies those weights back onto every frame. Origin: Hu et al., 'Squeeze-and-excitation networks' (CVPR 2018) for images; ContextNet adapts it to 1D speech."},
+    {"term": "Depthwise separable convolution", "explanation": "A convolution split into a per-channel (depthwise) filter over time and a pointwise 1x1 mixing across channels. Far fewer parameters than a full convolution for the same output shape — the reason CNN ASR models stay small."},
+    {"term": "Swish", "explanation": "Activation $x\\cdot\\sigma(\\beta x) = x/(1+\\exp(-\\beta x))$, a smooth self-gated ReLU variant. With $\\beta=1$ it consistently (slightly) beat ReLU throughout ContextNet."},
+    {"term": "RNN-Transducer (RNN-T)", "explanation": "An end-to-end ASR framework with an audio encoder, a label encoder and a joint network that emits characters one at a time; streamable and needs no frame-level alignment. ContextNet reuses the LSTM label encoder and joint network from Google's streaming RNN-T work."},
+    {"term": "Progressive downsampling", "explanation": "Inserting stride-2 convolutions at a few early-to-middle blocks (C3, C7, C14) to shorten the sequence 8x total. Cuts encoder FLOPS roughly in half while each downsample also doubles the receptive field, letting all kernels stay at size 5."},
+    {"term": "α (alpha) width scaling", "explanation": "A single scalar multiplying every convolution's channel count (256α, 512α, 640α). α = 0.5/1/2 yields the 10.8M/31.4M/112.7M small/medium/large ContextNets — one knob for the whole size/accuracy trade-off."},
+    {"term": "Shallow fusion", "explanation": "Combining an external language model with the transducer decoder at inference by adding log-probabilities with a tuned weight λ; here a 3-layer LSTM LM (width 4096, perplexity 63.9 on dev) provides the with-LM numbers."},
+    {"term": "SpecAugment", "explanation": "Data augmentation that masks frequency bands (F=27) and time segments (ten masks, max ratio 0.05) of the spectrogram during training; no time warping in this paper."}
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2005.03191",
+    "https://arxiv.org/pdf/2005.03191"
+  ],
+  "verified": true,
+  "one_liner": "Give CNNs the whole utterance: squeeze-and-excitation gates turn local convolutions into a globally-aware ASR encoder that beats Transformers with fewer parameters.",
+  "keywords": [
+    {"term": "squeeze-and-excitation", "meaning": "pool the utterance to one vector, learn per-channel gates, reweight every frame"},
+    {"term": "depthwise separable convolution", "meaning": "per-channel filter over time plus 1x1 channel mixing; tiny and cheap", "foundation": "convolution"},
+    {"term": "Swish", "meaning": "$x\\cdot\\sigma(x)$, a smooth self-gated ReLU; beat ReLU in every ContextNet setup", "foundation": "activation-functions"},
+    {"term": "batch normalization", "meaning": "normalizes each layer's activations so the 23-block stack trains stably", "foundation": "normalization"},
+    {"term": "residual connection", "meaning": "skip path adds the block input to its output; keeps deep nets trainable", "foundation": "residual-connection"},
+    {"term": "RNN-Transducer", "meaning": "frame-level predictions plus a label decoder emit characters; streamable ASR loss", "foundation": "ctc"},
+    {"term": "filterbank features", "meaning": "80-dim log-filterbank frames, 25 ms window, 10 ms stride: the model's input", "foundation": "spectrogram"},
+    {"term": "WER", "meaning": "word error rate; the paper's only quality metric, always on LibriSpeech", "foundation": "wer"}
+  ],
+  "time_to_read": {"quick": 5, "full": 20},
+  "read_first": ["ctc-icml2006", "rnn-t-arxiv2012"],
+  "read_next": ["conformer-interspeech2020", "hubert-taslp2021"],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"80-dim filterbank frames, 10 ms apart\"] --> B[\"C0: 1 conv block, 256-alpha channels\"]\n  B --> C[\"C1-C10: five-conv blocks at 256-alpha; stride-2 at C3 and C7\"]\n  C --> D[\"C11-C21: five-conv blocks at 512-alpha; stride-2 at C14\"]\n  D --> E[\"C22: 1 conv block to 640-alpha — sequence is 8x shorter\"]\n  C -. \"average over all T frames\" .-> G[\"SE gate: squeeze, C/8 bottleneck FC, Sigmoid\"]\n  D -. \"per-channel weights in (0,1)\" .-> G\n  G -. \"re-weight every conv output\" .-> C\n  E --> F[\"1-layer LSTM label encoder + joint network\"]\n  F --> H[\"RNN-T decode: 1.9 / 4.1 WER with LM (ContextNet-L, 112.7M)\"]",
+    "caption": "Read top to bottom: the 23-block CNN encoder with progressive downsampling, decoded by a tiny RNN-T. The dashed path is the SE side-channel: every block asks the whole utterance what matters."
+  },
+  "animation": {
+    "src": "assets/anim/contextnet-interspeech2020.js",
+    "caption": "6 scenes: a local kernel vs the whole utterance; the SE pipeline squeeze -> bottleneck -> gate -> reweight with toy numbers (x-bar = [1.5, 1.0, 1.0], gates [0.9, 0.1, 0.622]); inside one conv block (Conv-BN-Act x5, SE, skip); the 23-block encoder with stride at C3/C7/C14 and alpha width scaling; Table 3 context ablation bars (test-other 6.9 -> 4.9); headline Table 2 - a 10.8M ContextNet beats the 19M QuartzNet."
+  },
+  "idea_in_5": "CNN ASR trailed RNN/Transformers because small kernels only see a narrow time window. The fix borrows squeeze-and-excitation: pool the whole utterance to one vector, learn per-channel gates, multiply them back onto every frame. ContextNet is a 23-block CNN-RNN-Transducer where SE gives every conv global context. One width parameter alpha trades size against accuracy. On LibriSpeech, 112.7M ContextNet hits 1.9%/4.1% WER with LM; 10.8M beats 19M QuartzNet.",
+  "analogy": "Like a photo editor working on a zoomed crop: the convolutions sharpen the details, then someone glances at the entire photo and whispers per-channel priorities — 'boost these tones, mute those' — which the crop then applies. SE is that glance, computed once per utterance.",
+  "toy_example": "## One squeeze-and-excitation step on a toy utterance\n\nThree channels, four frames (toy numbers):\n\n```python\nimport math\nx = [[2.0, 0.0, 1.0], [1.0, 2.0, 0.0],\n     [0.0, 1.0, 2.0], [3.0, 1.0, 1.0]]\nT = len(x)\nxbar = [sum(r[c] for r in x) / T for c in range(3)]\ngates = [round(1 / (1 + math.exp(-z)), 3) for z in (2.2, -2.2, 0.5)]\nprint('xbar  =', xbar)               # squeeze:  [1.5, 1.0, 1.0]\nprint('gates =', gates)              # gate:     [0.9, 0.1, 0.622]\nprint('frame 0 after SE =', [round(gates[c] * x[0][c], 3)\n                             for c in range(3)])   # [1.8, 0.0, 0.622]\nprint('test-other WER gain from global context: {:.0f}%'\n      .format(100 * (6.9 - 4.9) / 6.9))            # 29%\n```\n\nPooling ($x$-bar) averages each channel over all 4 frames — the whole utterance in one number per channel. The gates say: boost channel 0 (×0.9), suppress channel 1 (×0.1), keep channel 2 mostly (×0.622), and apply them to every frame. The last line is the real payoff from Table 3: going from no context to global context cut test-other WER from 6.9 to 4.9 — a 29% relative gain.",
+  "walkthrough": [
+    {"title": "Frame the audio", "what": "Turn the waveform into 80-dim filterbank frames: 25 ms window, 10 ms stride.", "why": "Frames are the time axis every convolution reads."},
+    {"title": "Enter through C0", "what": "A single convolution block widens the input to 256-alpha channels; no residual on this block.", "why": "Sets the base width before the deep stack begins."},
+    {"title": "Extract locally", "what": "Each interior block stacks 5 depthwise separable convolutions (kernel 5) with batch normalization and Swish.", "why": "Cheap local sound-pattern features; depthwise separable keeps parameters small."},
+    {"title": "Squeeze and excite", "what": "Average all T frames per channel into one vector, pass it through a $C/8$ bottleneck of two FC layers plus Sigmoid, and multiply the per-channel gates onto every frame.", "why": "This is where global context enters the purely local stack."},
+    {"title": "Skip and stack", "what": "Add a projected skip connection, activate, and repeat for C1-C21: width 256-alpha through C10, 512-alpha after.", "why": "Residuals make 23 blocks trainable; width grows as resolution shrinks."},
+    {"title": "Exit with 8x downsampling", "what": "Stride-2 on the last layer of C3, C7 and C14 shortens the sequence 8x in total; C22 is a single conv to 640-alpha.", "why": "Halves encoder FLOPS, and each downsample doubles the receptive field so kernel 5 suffices."},
+    {"title": "Decode with RNN-T", "what": "A 1-layer LSTM label encoder plus joint network emits characters; a 3-layer LSTM LM can be shallow-fused at inference.", "why": "Streaming-friendly decoding with no forced alignment."}
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def contextnet(wav):                                          # 10 s clip, 16 kHz\n    x = filterbank(wav, win_ms=25, hop_ms=10, dim=80)          # Step 1 - frame the audio\n    h = conv_block(x, out=256*a, layers=1, residual=False)     # Step 2 - C0: enter at 256a\n    for i in range(1, 22):                                     # Step 5 - stack C1..C21\n        stride = 2 if i in (3, 7, 14) else 1                   # Step 6 - 8x downsampling\n        width = 512*a if i >= 11 else 256*a                    # Step 5 - C11 widens to 512a\n        h = conv_block(h, out=width, layers=5,                 # Step 3 - five conv layers,\n                       stride=stride, residual=True)           #   f = Act(BN(Conv(x))) x m\n    h = conv_block(h, out=640*a, layers=1, residual=False)     # Step 6 - C22 exits at 640a\n    # Step 4 - SE inside every block: xbar = mean_t(x);\n    #   theta = Sigmoid(W2(Act(W1 xbar + b1)) + b2);\n    #   out = Act(theta * f^m(x) + P(x))  # gates, then skip\n    return transducer_decode(h)                                # Step 7 - LSTM label enc + joint"
+  },
+  "results_tables": [
+    {
+      "caption": "Main benchmark: LibriSpeech WER % (test-clean / test-other), lower is better. 'No LM' is the model alone; 'With LM' shallow-fuses a 3-layer LSTM language model (perplexity 63.9 on dev).",
+      "columns": ["System", "Params (M)", "No LM (clean / other)", "With LM (clean / other)"],
+      "source": "Table 2",
+      "rows": [
+        ["QuartzNet (CNN, CTC)", "19", "3.90 / 11.28", "2.69 / 7.25"],
+        ["Transformer (LAS)", "270", "2.89 / 6.98", "2.33 / 5.17"],
+        ["LSTM (LAS)", "360", "2.6 / 6.0", "2.2 / 5.2"],
+        ["Transformer Transducer", "139", "2.4 / 5.6", "2.0 / 4.6"],
+        ["ContextNet(S)", "10.8", "2.9 / 7.0", "2.3 / 5.5"],
+        ["ContextNet(M)", "31.4", "2.4 / 5.4", "2.0 / 4.5"],
+        ["ContextNet(L)", "112.7", "2.1 / 4.6", "1.9 / 4.1"]
+      ]
+    },
+    {
+      "caption": "Context ablation: effect of the pooling context window on WER (all models alpha=1.25, no LM). 'None' removes all SE modules — the zero-context baseline.",
+      "columns": ["Context", "dev clean", "dev other", "test clean", "test other"],
+      "source": "Table 3",
+      "rows": [
+        ["None", "2.6", "7.0", "2.6", "6.9"],
+        ["256", "2.1", "5.4", "2.3", "5.5"],
+        ["512", "2.1", "5.1", "2.3", "5.2"],
+        ["1024", "2.1", "5.0", "2.3", "5.1"],
+        ["global", "2.0", "4.9", "2.3", "4.9"]
+      ]
+    },
+    {
+      "caption": "Efficiency: average encoder GFLOPS per second of audio and LibriSpeech test WER vs temporal reduction and depthwise kernel size.",
+      "columns": ["Reduction", "Kernel", "GFLOPS/s", "test clean", "test other"],
+      "source": "Table 4",
+      "rows": [
+        ["2x", "3", "2.131", "2.7", "6.3"],
+        ["2x", "5", "2.137", "2.6", "5.8"],
+        ["2x", "11", "2.156", "2.4", "5.4"],
+        ["2x", "21", "2.194", "2.3", "5.0"],
+        ["8x", "3", "1.036", "2.3", "5.1"],
+        ["8x", "5", "1.040", "2.3", "5.0"],
+        ["8x", "11", "1.050", "2.3", "5.0"],
+        ["8x", "21", "1.071", "2.3", "5.2"]
+      ]
+    },
+    {
+      "caption": "Scaling: one global width knob alpha multiplies every channel count (Table 1 configuration swept; no LM).",
+      "columns": ["alpha", "Params (M)", "dev clean", "dev other", "test clean", "test other"],
+      "source": "Table 5",
+      "rows": [
+        ["0.5", "10.8", "2.7", "7.0", "2.9", "7.0"],
+        ["1", "31.4", "2.2", "5.1", "2.4", "5.4"],
+        ["1.5", "65.4", "2.0", "4.7", "2.2", "4.8"],
+        ["2", "112.7", "2.0", "4.6", "2.1", "4.6"]
+      ]
+    },
+    {
+      "caption": "Out-of-domain: YouTube test set (117 challenging videos, 24.12 hours, semi-supervised transcripts). ContextNet is 12% relatively better than the previous best conv+BLSTM system.",
+      "columns": ["Model", "Params (M)", "GFLOPS/s", "YouTube WER"],
+      "source": "Table 6",
+      "rows": [
+        ["TDNN (conv + BLSTM)", "192", "3.834", "9.3"],
+        ["ContextNet", "112", "2.647", "8.2"]
+      ]
+    }
+  ],
+  "metrics": [
+    {"name": "WER", "meaning": "word error rate: substitutions + deletions + insertions over total words", "better": "lower", "context": "LibriSpeech test-clean / test-other; ContextNet(L): 2.1/4.6 without LM, 1.9/4.1 with."},
+    {"name": "parameters", "meaning": "total model size, the currency of the efficiency claim", "better": "lower (at equal WER)", "context": "10.8M (S) / 31.4M (M) / 112.7M (L) via one alpha knob; M matches a 139M Transformer Transducer."},
+    {"name": "encoder GFLOPS / s", "meaning": "multiply-adds the audio encoder runs per second of input audio", "better": "lower", "context": "8x progressive downsampling halves it: 2.137 -> 1.040 at kernel 5 (Table 4)."}
+  ],
+  "results_takeaways": [
+    {"claim": "Global context is the missing piece that kept CNNs behind.", "evidence": "Same network without SE gives 2.6/6.9 (test clean/other); adding global SE gives 2.3/4.9 — capacity unchanged, context added (Table 3, alpha=1.25).", "source": "Table 3"},
+    {"claim": "One width knob alpha sweeps the size/accuracy trade-off.", "evidence": "alpha 0.5 -> 2 scales 10.8M -> 112.7M params and test-other WER 7.0 -> 4.6 without LM; ContextNet(M) at 31.4M matches the 139M Transformer Transducer.", "source": "Tables 2, 5"},
+    {"claim": "8x progressive downsampling halves compute and even helps accuracy.", "evidence": "Kernel-5 encoder drops from 2.137 to 1.040 GFLOPS/s while test WER improves from 2.6/5.8 to 2.3/5.0 (Table 4).", "source": "Table 4"}
+  ],
+  "remember": [
+    "CNNs lost to RNNs on context, not capacity; SE gates fix it.",
+    "Pool the utterance, learn per-channel weights, multiply every frame by them.",
+    "Progressive 8x downsampling halves compute and lets kernels stay at 5."
+  ],
+  "self_check": [
+    {"q": "Which single table proves the paper's diagnosis that CNNs lacked context, not capacity?", "a": "Table 3 (alpha=1.25): removing all SE modules gives 2.6/6.9 on test-clean/other; adding global SE gives 2.3/4.9. The only thing changed is the context path — the conv stack is identical — so context length, not capacity, was the bottleneck."},
+    {"q": "What does alpha actually do, and where does scaling stop paying?", "a": "Alpha multiplies every convolution's channel count: 0.5 -> 2 gives 10.8M -> 112.7M parameters and test-other WER 7.0 -> 4.6 without LM. Diminishing returns: alpha 1.5 -> 2 doubles parameters for 0.2 WER (4.8 -> 4.6, Table 5)."},
+    {"q": "Why can every kernel stay at size 5?", "a": "Stride-2 blocks at C3, C7 and C14 reduce the sequence 8x, so each conv step covers 8x more raw audio. Table 4: at 8x reduction, kernel 5 reaches 2.3/5.0 with 1.040 GFLOPS — matching what kernel 21 needs at 2x reduction (2.3/5.0, 2.194 GFLOPS) at half the compute."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "1D convolution", "one_line": "A filter slides over time to detect local sound patterns.", "learn": "convolution"},
+    {"concept": "Depthwise separable convolution", "one_line": "Per-channel filter plus 1x1 mixing keeps convolutions tiny.", "learn": "convolution"},
+    {"concept": "Batch normalization", "one_line": "Normalizes layer activations so a 23-block stack trains stably.", "learn": "normalization"},
+    {"concept": "Residual connection", "one_line": "Skip paths let deep blocks train without vanishing signal.", "learn": "residual-connection"},
+    {"concept": "RNN-Transducer", "one_line": "Emits characters with a label encoder; no forced alignment needed.", "learn": "ctc"},
+    {"concept": "WER", "one_line": "The only quality metric: word errors over all words.", "learn": "wer"}
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/contextnet-interspeech2020/fig2.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "The conv output (T frames) branches: average-pool to one C-vector, squeeze to C/8 and back through two FC layers, Sigmoid gates in (0,1), tile and multiply onto every frame.",
+      "caption": "Figure 2: 1D Squeeze-and-excitation module. The input first goes through a convolution layer followed by batch normalization and activation. Then average pooling is applied to condense the conv result into a 1D vector, which is then processed by a bottleneck structure formed by two fully connected (FC) layers with activation functions. The output goes through a Sigmoid function to be mapped to (0, 1), and then tiled and applied on the conv output using pointwise multiplications."
+    },
+    {
+      "file": "assets/figs/contextnet-interspeech2020/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Inside one block: Conv -> BN -> Act, repeated; SE on the last conv output; skip connection with projection added; final Act. Stride appears only in the last layer when downsampling.",
+      "caption": "Figure 3: A convolution block $C_i$ contains a number of convolutions, each followed by batch normalization and activation. A squeeze-and-excitation (SE) block operates on the output of the last convolution layer. A skip connection with projection is applied on the output of the squeeze-and-excitation block."
+    },
+    {
+      "file": "assets/figs/contextnet-interspeech2020/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Red stars are ContextNet at five widths: around 20M it beats QuartzNet on test-other and sits left of the RNN/Transformer systems; the largest reaches 4.6.",
+      "caption": "Figure 1: LibriSpeech test-other WER vs. model size. All numbers for E2E models are without external LM. For the Transformer-Hybrid model we use the encoder size. ContextNet numbers are highlighted in red, and $\\alpha$ is the model scaling parameter discussed in Section 2.2.6. Detailed results are in Table 2."
+    }
+  ]
+}

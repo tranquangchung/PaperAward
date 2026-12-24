@@ -1,0 +1,333 @@
+{
+  "id": "speechllm-xl-icassp2025",
+  "title": "Efficient Streaming LLM for Speech Recognition",
+  "authors": [
+    "Junteng Jia",
+    "Gil Keren",
+    "Wei Zhou",
+    "Egor Lakomkin",
+    "Xiaohui Zhang",
+    "Chunyang Wu",
+    "Frank Seide",
+    "Jay Mahadeokar",
+    "Ozlem Kalinli"
+  ],
+  "year": 2025,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2025",
+  "domain": "speech",
+  "award": "ICASSP 2025 Best Industry Paper Award",
+  "tags": [
+    "streaming ASR",
+    "speech-LLM",
+    "chunk-based decoding",
+    "linear-complexity attention",
+    "CTC forced alignment",
+    "Emformer",
+    "long-form speech"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2410.03752",
+  "pdf_url": "https://arxiv.org/pdf/2410.03752",
+  "code_url": null,
+  "tldr": "SpeechLLM-XL streams a decoder-only speech LLM: audio comes in 1.28-second chunks, each prompting transcript tokens until EOS, with a bounded attention window. Cost scales linearly, and WER holds at 10x training length where the baseline hits 80%.",
+  "why_it_matters": "Prompting a text-pretrained LLM with speech encodings gives state-of-the-art ASR, but the recipe as published is unusable in production: it only works on utterances shorter than training length (it terminates early or rambles otherwise), its attention cost grows quadratically with audio length, and nothing is emitted until the utterance ends. SpeechLLM-XL removes all three obstacles at once, with each fix measured by a dedicated ablation. The result is a decoder-only ASR model that streams with 1.28s chunks, keeps full-length accuracy (no degradation at 10x training length), and needs only a small sliding attention window - so cost scales linearly. For industry this matters because it lets a single model serve live captions, dictation, and meeting transcription without separate long-form machinery, and because a decoder-only design drops cleanly onto pretrained LLM infrastructure. For researchers it is a clean, reproducible demonstration that chunked generation with CTC-alignment-based text segmentation is enough to convert an offline speech-LLM into a streaming one - the paper's ablations (chunk size, context window, alignment source) form a ready-made checklist for anyone building on it. The ICASSP Best Industry Paper award reflects exactly this: a simple mechanism, honestly benchmarked against both classic streaming ASR and recent speech-LLM alternatives.",
+  "prerequisites": "## Background needed\n\n- **Speech-LLM / audio-prompted LLM ASR**: an audio encoder turns speech into embeddings that prompt a decoder-only LLM to transcribe autoregressively (the Whisper-style setup, but with a text-pretrained LLM as decoder); see the Whisper and Qwen-Audio-style entries for context.\n- **CTC and forced alignment**: how a CTC model's posterior over frames can be decoded to find each token's end time without labels at inference; the paper leans on this to segment transcripts into chunks during training.\n- **Streaming vs non-streaming ASR**: chunk-based encoders (Emformer), lookahead, and latency budgets.\n- **Attention complexity and KV caching**: why full self-attention over a growing transcript is quadratic in audio length, and how a bounded context window makes it linear.\n- **Beam search**, ideally with familiarity with alignment-synchronous decoding for transducers.\n- **SentencePiece** subword vocabularies.",
+  "problem": "SpeechLLMs - systems where a log-mel audio encoder prompts a decoder-only LLM to autoregressively emit a transcript - achieve state-of-the-art accuracy on benchmarks like LibriSpeech, but the paper identifies three concrete deployment failures. First, length extrapolation: the model is trained to predict an EOS after the transcript it has seen; on utterances longer than anything in training it terminates early or degrades badly, and the authors' own baseline shows WER more than tripling on 2x-concatenated test audio and reaching 80% at 10x. Second, cost: per-token inference cost grows linearly with audio length because decoder self-attention sees the whole prefix, so total cost is quadratic - fine for 10-second clips, prohibitive for hour-long meetings. Third, latency: a non-streaming model emits nothing until the whole utterance arrives, so user-perceived latency grows with utterance length and is further inflated by the quadratic cost. Increasing training length fixes the first problem only by worsening the second and third. The paper asks whether a decoder-only speech-LLM can be restructured to stream at low latency, scale linearly, and hold accuracy on audio far longer than training - without abandoning the LLM-decoder design that makes the approach attractive.",
+  "method": "## Chunked generation\n\nSpeechLLM-XL segments input audio into static-length chunks, so each chunk carries a variable number of transcript tokens. Given the audio/text pair, the transcript is likewise split into K chunks with an EOS appended after each: the extended target becomes y-tilde = (y_1, EOS, ..., y_K, EOS). The model then generates chunk by chunk: the encoding of audio chunk k prompts the decoder, which autoregressively emits transcript tokens for that chunk until it predicts EOS, at which point chunk k+1 is processed with the previous audio encodings and decoded tokens as context. Two hyper-parameters trade off the three failure modes: audio chunk size controls latency, and the LLM context (attention window) controls computation. In the paper's configuration the window covers the previous chunk plus the current one.\n\n## Bounded attention window\n\nWhen computing self-attention for tokens of the current chunk, the decoder attends only to cached attention values of the previous b chunks, giving a window of b x c tokens rather than the full prefix. This is what turns quadratic inference cost into linear: each chunk's attention work is constant, regardless of total audio length. The context ablation shows the window can be shrunk to about 1.28s with no accuracy loss, but removing all previous chunks entirely degrades test-other WER from ~6.7 to ~7.2, so some history is genuinely needed - naively segmenting and decoding chunks independently does not work.\n\n## Training with CTC forced alignment\n\nChunk-wise text segmentation needs audio/text alignment. When reference alignments are unavailable, the encoder carries an auxiliary CTC loss and a CTC forced aligner estimates each token's end time from encoder output, which is then used to cut the transcript into chunks. Empirically this approximation matches reference hybrid alignment in downstream quality: CTC token end times run on average 52ms ahead of the hybrid reference (alignment delay), with a mean absolute delta of 63ms, and models trained either way differ by ~0.2 WER.\n\n## Architecture and training recipe\n\nFeatures are 80-dim log-mel filterbanks (25ms window, 10ms shift) stacked with stride 4 into 320-dim vectors. The encoder is a 20-layer streaming Emformer (240ms lookahead, 8 heads, dim 512, FFN 2048) with a linear projection to 768, totaling 107M parameters; its segment size equals the audio chunk size. The decoder is a 12-layer LLM downsized from Llama2 (12 heads, dim 768, FFN 2048), 92M parameters, with a 4096-token unigram SentencePiece vocabulary plus the CTC blank. The encoder is pretrained with CTC on LibriSpeech 960h, the decoder on text, then they are jointly trained with cross-entropy plus a 0.5-weight CTC auxiliary loss, Adam, tri-stage learning rate schedule peaking at 1e-4, best checkpoint chosen by dev-clean WER. Inference uses beam search in the alignment-synchronous style: at each step all hypotheses carry the same number of tokens including EOS, matching the chunk structure. Two implementation choices make this recipe practical in production. Because Emformer computes attention memory per segment, the encoder segment size is set equal to the audio chunk size, so each chunk is encoded in a single forward pass whose outputs are cached for the decoder to consume; nothing is recomputed when later chunks arrive, and steady-state cost per second of audio stays constant. The EOS token does double duty: during training it marks transcript boundaries created by the aligner, and at inference it signals the decoder to stop emitting for the current chunk, so the system knows when a chunk is finished and the next audio encoding can be fed in. The interleaving of audio encodings and text tokens follows the CTC alignment of each chunk: tokens whose aligned end time falls inside a chunk are appended to that chunk, and the extended target is simply the chunk transcripts concatenated with EOS separators. The design maps onto three deployment obstacles: chunk size controls user-perceived latency, the bounded attention window controls computation, and per-chunk EOS generation with cached context is what lets accuracy survive audio lengths ten times the training maximum. All LibriSpeech experiments deliberately avoid state-of-the-art ingredients - no self-supervised pre-training, no pseudo-labeling, no external language model - so that the measured differences isolate the streaming architecture itself rather than data or scale effects.",
+  "key_equations": [
+    {
+      "latex": "P_{\\theta}(\\mathbf{\\tilde{y}}|\\mathbf{X})=\\prod_{k=1}^{K}P_{\\theta}(\\mathbf{\\tilde{y}}_{k}\\,|\\,\\mathbf{X}_{k},\\,\\{\\mathbf{\\tilde{y}}_{1:k-1},\\mathbf{X}_{1:k-1}\\})",
+      "explanation": "Chunked factorization: with the target transcript extended to \\tilde{y} = (y_1, EOS, ..., y_K, EOS), chunk k's tokens are predicted from chunk k's audio plus the previous chunks' text and audio. In practice the dependency set is truncated to a bounded window of b x c tokens.",
+      "intuition": "Each chunk is transcribed from its own audio plus a short memory of earlier chunks, so no token ever attends to the whole past.",
+      "symbols": [
+        {
+          "symbol": "K",
+          "meaning": "number of audio/text chunks"
+        },
+        {
+          "symbol": "\\mathbf{X}_{k}",
+          "meaning": "encoder output of audio chunk k"
+        },
+        {
+          "symbol": "\\mathbf{\\tilde{y}}_{k}",
+          "meaning": "transcript tokens of chunk k, closed by EOS"
+        },
+        {
+          "symbol": "b \\times c",
+          "meaning": "size of the bounded left-context window in tokens"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{1}{U}\\sum_{u=1}^{U} t(y_{u}) - \\hat{t}(y_{u})",
+      "explanation": "Alignment delay: mean over all U tokens of (hybrid-reference end time minus CTC-forced-alignment end time). The paper measures -52ms — CTC token end times run slightly early — with an absolute-mean delta of 63ms between the two aligners.",
+      "intuition": "A timing-gap check that the cheap CTC aligner, used to cut training transcripts, agrees with the careful reference aligner.",
+      "symbols": [
+        {
+          "symbol": "t(y_{u})",
+          "meaning": "token end time under the reference hybrid alignment"
+        },
+        {
+          "symbol": "\\hat{t}(y_{u})",
+          "meaning": "token end time under CTC forced alignment"
+        },
+        {
+          "symbol": "U",
+          "meaning": "total number of transcript tokens"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Headline results\n\nAll experiments use LibriSpeech (960h, English audiobooks); WER (%) on dev/test clean/other, greedy-free comparison via beam search, best checkpoint by dev-clean. The authors deliberately exclude SSL pre-training, pseudo-labeling, and LM fusion, so numbers are not LibriSpeech SOTA.\n\n**Chunk size (LLM context fixed at 5.12s).** Non-streaming SpeechLLM baseline: test 3.4/5.5. Streaming chunks of 2.56s: 2.5/6.5; 1.28s: 2.7/6.7; 0.64s: 2.9/7.4; 0.32s: 3.1/7.8. Latency buys accuracy on clean speech until chunks get too small; 1.28s is the chosen trade-off. On the 50 longest dev-clean utterances the baseline collapses (WER 16.4, deletion rate 13.9) while the 2.56s-chunk model gets 2.2/0.1.\n\n**LLM context (chunk fixed at 1.28s).** Full context: test 2.7/6.7. Truncating to 5.12s, 2.56s, or even 1.28s changes nothing (2.7/6.7-6.8) - the attention window can be aggressively cut, making inference linear in audio length. Zero context (decode each chunk independently) degrades to 3.0/7.2, so minimal history is required.\n\n**Length extrapolation (concatenated test utterances).** The baseline SpeechLLM degrades from 3.4/5.5 at 1x to 15.8/15.1 at 2x and 80.6/80.0 at 10x training length. SpeechLLM-XL holds at 2.7/6.7 (1x), 2.7/6.6 (2x), 2.7/6.5 (10x) - no degradation at all, even slightly better at 2x/10x on test-other.\n\n**CTC vs hybrid alignment.** CTC-forced-alignment training: -52ms delay, 63ms delta, test 2.7/6.7; reference hybrid alignment: 2.7/6.5. The cheap aligner is nearly as good.\n\n**Streaming baselines at similar latency (test clean/other).** LAS+SpecAugment (270M+, non-streaming): 2.8/6.8. Emformer CTC (246M, 0.24s lookahead, 1.28s chunk): 3.6/8.8. Transducer (256M): 3.0/7.7. SpeechLLM-XL: 2.7/6.7. Chunked AED (0.30s lookahead, 1.20s chunk): -/6.7. ReaLLM 82M (0.96s lookahead, 1.92s chunk): 3.0/7.4. CTC-prompt-LM 52M (0.64s/0.64s): 3.2/7.9. SpeechLLM-XL beats the same-latency CTC/Transducer models by 0.9-2.1 WER points and the recent speech-LLM alternatives, while being a drop-in for LLM infrastructure.",
+  "limitations": "Everything is measured on LibriSpeech - single-domain English audiobooks, single-speaker-per-utterance training data - with no noisy, far-field, multi-speaker, or non-English evaluation, so the streaming and extrapolation claims are untested outside read English speech. The deliberately conservative recipe (no SSL pre-training, pseudo-labels, or LM fusion) means the absolute WERs are far from LibriSpeech state of the art; the paper's claims are architectural, not leaderboard claims. The 92M decoder is downsized from Llama2, leaving open how a full-size pretrained LLM would interact with the chunked objective - the payoff of the decoder-only design (inheriting LLM knowledge) is never actually measured. The CTC aligner runs 52ms early on average, and the hybrid-alignment variant is consistently ~0.2 WER better, so alignment quality is a real (if small) ceiling; the paper does not test alignment-free chunking alternatives. Per-chunk EOS generation can interact badly with words straddling chunk boundaries, and the paper does not analyze boundary errors. Finally, as an industry paper it omits deployment details: no streaming latencies in wall-clock terms beyond chunk size, no production scaling numbers, and no code release.",
+  "impact": "SpeechLLM-XL is the reference design for making speech-LLMs stream: fixed audio chunks, per-chunk EOS, bounded attention window, CTC-forced-alignment training segmentation. Each component showed up in subsequent work on deploying LLM-based ASR under latency and cost budgets, and the paper is frequently cited whenever a speech-LLM claims linear-cost inference. Its negative results are as valuable as its architecture: the demonstration that a non-streaming speech-LLM's WER triples at 2x training length (and reaches 80% at 10x) is the canonical evidence for why long-form ASR needs structural changes rather than longer training, and the zero-context ablation shows why naive chunk-independent decoding fails. Within Meta the recipe feeds production streaming systems, and the Best Industry Paper award (Speech and Language Processing track) put the chunked speech-LLM pattern on the map as an industry-validated design. For students, it is the cleanest short paper connecting three literatures - streaming transducer/Emformer inference, CTC forced alignment, and LLM prompting - around one engineering question.",
+  "reading_guide": "Five pages plus references; read once, end to end. Figure 1 (panel A: architecture and interleaving; panel B: the limited attention window; panel C: CTC forced alignment) is the whole method - study it before Section III. Section II is background you can skim if you know autoregressive ASR; the chunked factorization equation at the start of Section III is the one formula to internalize. In Section IV, Tables I-IV are the four ablations that justify each design choice (chunk size, context, alignment, extrapolation) - read the prose around Tables II and IV most carefully, since those carry the paper's two strongest claims (linear cost, perfect extrapolation). Section V positions the model against streaming baselines; Table V's look-ahead/chunk columns matter for fair comparison. Skip the related-work list on first pass.",
+  "discussion_questions": [
+    "The attention window can shrink to 1.28s with no loss, but zero context costs ~0.5 WER. What information is actually carried by one chunk of history, and would a learned compression of it beat a raw window?",
+    "Training segments transcripts with CTC forced alignment, which runs 52ms early. Does that bias the model toward predicting token boundaries early, and would a bidirectional or hybrid aligner close the 0.2-WER gap to reference alignment?",
+    "Per-chunk EOS means chunk boundaries can split words or phrases. How would you measure boundary-induced errors, and does the alignment-synchronous beam search hide them?",
+    "The decoder is a downsized Llama2 trained from text only. If you swapped in a full speech-adapted LLM, would the chunked objective still hold, or would richer priors change the optimal chunk size?",
+    "Length extrapolation is perfect on concatenated audiobooks - same speaker, same domain, continuous audio. What breaks extrapolation in practice (topic shift, speaker change, noise), and how would you benchmark it?",
+    "Compared at equal latency, SpeechLLM-XL beats a 256M transducer by ~1 WER point at 2x the parameter count of its decoder. Is the decoder-only LLM design winning on ASR merit, or on infrastructure reuse - and how would you separate the two effects?"
+  ],
+  "glossary": [
+    {
+      "term": "SpeechLLM",
+      "explanation": "General term in the paper for ASR systems where an audio encoder's embeddings prompt a decoder-only (text-pretrained) LLM to transcribe autoregressively. The baseline variant is non-streaming and fails on long inputs."
+    },
+    {
+      "term": "SpeechLLM-XL",
+      "explanation": "The paper's model: a streaming, linear-scaling speech-LLM built from audio chunking, per-chunk EOS generation, and a bounded LLM attention window; 107M Emformer encoder + 92M Llama2-derived decoder."
+    },
+    {
+      "term": "audio chunking",
+      "explanation": "Segmenting input audio into static-length pieces (1.28s in the paper). Each chunk prompts the decoder to emit its transcript tokens until EOS; chunk size is the primary latency knob."
+    },
+    {
+      "term": "LLM context / attention window",
+      "explanation": "The bounded set of cached previous-chunk audio encodings and decoded tokens the decoder attends to (b x c tokens). Truncating it makes inference cost linear in audio length; the ablation shows ~1.28s of window suffices."
+    },
+    {
+      "term": "CTC forced alignment",
+      "explanation": "Decoding a CTC model's frame posteriors to assign each transcript token an end time without external labels. Used here to segment transcripts into chunks for training; matches hybrid reference alignment within 63ms on average."
+    },
+    {
+      "term": "Emformer",
+      "explanation": "Memory-equipped Transformer encoder for streaming ASR: chunked self-attention with cached memory across chunks and limited lookahead (240ms here). SpeechLLM-XL's encoder; its segment size equals the audio chunk size."
+    },
+    {
+      "term": "EOS token",
+      "explanation": "End-of-sequence symbol. In the baseline it terminates the whole transcript (the source of early-termination failures on long audio); in SpeechLLM-XL it terminates one chunk and generation continues with the next."
+    },
+    {
+      "term": "alignment-synchronous beam search",
+      "explanation": "Decoding rule from neural transducer literature adopted here: at every step all beam hypotheses contain the same number of tokens including EOS, matching the chunk-wise generation structure."
+    },
+    {
+      "term": "length extrapolation",
+      "explanation": "Ability to decode audio longer than anything seen in training. The baseline speech-LLM's WER triples at 2x training length; SpeechLLM-XL shows none at 10x, because each chunk's computation is independent of total length."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2410.03752",
+    "https://2025.ieeeicassp.org/paper-awards/"
+  ],
+  "verified": true,
+  "one_liner": "Stream a speech-LLM by cutting audio into 1.28-second chunks with a small attention window: linear cost, no degradation at 10x training length.",
+  "keywords": [
+    {
+      "term": "streaming ASR",
+      "meaning": "transcribing audio as it arrives, in small fixed chunks"
+    },
+    {
+      "term": "speech-LLM",
+      "meaning": "an audio encoder prompting a decoder-only LLM to transcribe"
+    },
+    {
+      "term": "audio chunking",
+      "meaning": "cutting audio into fixed 1.28-second pieces; the latency knob"
+    },
+    {
+      "term": "bounded attention window",
+      "meaning": "attend only to a fixed span of cached previous chunks",
+      "foundation": "attention"
+    },
+    {
+      "term": "CTC forced alignment",
+      "meaning": "finding token end times from CTC posteriors, no labels needed",
+      "foundation": "ctc"
+    },
+    {
+      "term": "length extrapolation",
+      "meaning": "handling audio far longer than anything seen in training"
+    },
+    {
+      "term": "WER",
+      "meaning": "word error rate: percentage of words transcribed wrong",
+      "foundation": "wer"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "whisper-icml2023",
+    "las-icassp2016"
+  ],
+  "read_next": [
+    "wav2vec2-neurips2020",
+    "owsm-v4-interspeech2025"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Audio stream arrives in 1.28s chunks\"] --> B[\"Emformer encodes each chunk once, output cached\"]\n  B --> C[\"LLM decoder attends to a bounded window of previous chunks\"]\n  C --> D[\"Generates the chunk text until EOS\"]\n  D --> E[\"Text out: low latency, cost linear in length\"]\n  D --> F[\"EOS ends the chunk; the next audio chunk enters\"]\n  F --> A",
+    "caption": "Each chunk is encoded once, decoded to its text with a short look-back window, and closed by EOS — so cost never grows with total audio length."
+  },
+  "animation": {
+    "src": "assets/anim/speechllm-xl-icassp2025.js",
+    "caption": "Seven animated steps: 3 s of audio cut into 1.28 s chunks with 240 ms lookahead, CTC forced alignment cuts a toy transcript and appends EOS, the decoder emits chunk by chunk until EOS, a bounded cache window keeps per-chunk cost O(1), window ablation (3.0/7.2 zero-ctx vs 2.7/6.7), then headlines: baseline collapses at 10x length (80.6/80.0) while XL holds 2.7/6.5 and 2.7/6.7 at 0.24 s lookahead."
+  },
+  "idea_in_5": "A speech-LLM prompts a text LLM with audio embeddings: great accuracy, but it chokes on long audio and costs quadratically. Split audio into 1.28-second chunks; the LLM emits each chunk's transcript until an EOS token. CTC forced alignment marks where each chunk's text ends during training. A bounded attention window over cached previous chunks keeps per-chunk cost constant. The result: 2.7% and 6.7% WER with no degradation at 10x training length.",
+  "analogy": "Reading a novel aloud, live: you transcribe each paragraph before turning the page, occasionally glancing back at the previous one. You never re-read the whole book per paragraph. The break: real paragraphs end at word boundaries; audio chunks split words, so the model must finish a half-spoken word from context.",
+  "toy_example": "## Streaming a 3-second utterance (policy values are real)\n\n1. The audio splits into chunks of 1.28s: 1.28s + 1.28s + 0.44s. (Chunk count is illustrative; 1.28s is real.)\n2. During training, CTC forced alignment gives each token an end time; the transcript is cut at those times and EOS is appended: say chunk 1 covers 'the cat sat', chunk 2 'on the', chunk 3 'mat' (toy words).\n3. The training target becomes 'the cat sat EOS on the EOS mat EOS'.\n4. At inference the encoder runs once per chunk (240ms lookahead); the LLM decoder emits tokens until it predicts EOS, then the next chunk's embedding enters.\n5. Attention looks back over cached previous chunks — shrinking the window to 1.28s leaves WER unchanged (2.7/6.7), while zero context degrades it to 3.0/7.2.\n\n(Real: 1.28s chunks, 240ms lookahead, 2.7/6.7 and 3.0/7.2 WER. Toy: words and chunk split.)\n",
+  "walkthrough": [
+    {
+      "title": "Encode audio in fixed chunks",
+      "what": "A streaming Emformer encodes audio in 1.28-second chunks with 240ms of lookahead.",
+      "why": "Fixed chunks cap latency and make per-chunk work constant."
+    },
+    {
+      "title": "Cut the transcript to match",
+      "what": "CTC forced alignment finds each token's end time and splits the transcript into chunks.",
+      "why": "Training needs to know which text belongs to which chunk."
+    },
+    {
+      "title": "Generate chunk by chunk",
+      "what": "The Llama2-derived decoder reads chunk k's audio and emits its text until EOS.",
+      "why": "Per-chunk EOS means output starts before the utterance ends."
+    },
+    {
+      "title": "Look back a little",
+      "what": "Each new chunk attends only to a bounded window of cached previous chunks.",
+      "why": "Constant attention work makes total cost linear in length."
+    },
+    {
+      "title": "Keep the window small",
+      "what": "Truncate the LLM context to about 1.28 seconds; zero context costs accuracy.",
+      "why": "A tiny window loses nothing; no history hurts ~0.5 WER."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1 - features: 80 log-mel channels, 25ms window, 10ms shift; Emformer segment = 1.28s chunk\n# Step 2 - training: CTC forced alignment splits transcripts; append EOS after each chunk's text\ndef stream_transcribe(audio, window_chunks=1):\n    cache = []                                          # previous-chunk embeddings + decoded tokens\n    for chunk in fixed_chunks(audio, seconds=1.28):     # Step 1 - latency knob\n        emb = emformer(chunk)                           # 20 layers, dim 512, 240ms lookahead, 107M\n        prompt = cache[-window_chunks:] + emb           # Step 4 - bounded left context -> linear cost\n        toks = []\n        for tok in aligned_beam(decoder, prompt):       # Step 3 - 92M Llama2-derived LLM\n            if tok == EOS: break                        # Step 3 - chunk done; feed next chunk\n            toks.append(tok); emit(tok)\n        cache.append((emb, toks))\n    # Step 5 - ablation: 1.28s window matches full context (2.7/6.7); zero context -> 3.0/7.2\n    # Step 2 - training loss: cross-entropy + 0.5 x CTC aux, Adam, tri-stage LR schedule",
+    "caption": "'# Step N' comments match the numbered steps; numbers are real values from the paper."
+  },
+  "results_table": {
+    "caption": "WER (%), test-clean / test-other. Top: length extrapolation on concatenated utterances; bottom: streaming models at similar latency.",
+    "columns": [
+      "Setting",
+      "Model",
+      "WER %"
+    ],
+    "rows": [
+      [
+        "Extrapolation 1x",
+        "Baseline SpeechLLM",
+        "3.4 / 5.5"
+      ],
+      [
+        "Extrapolation 10x",
+        "Baseline SpeechLLM",
+        "80.6 / 80.0"
+      ],
+      [
+        "Extrapolation 10x",
+        "SpeechLLM-XL",
+        "2.7 / 6.5"
+      ],
+      [
+        "Streaming, 0.24s lookahead",
+        "Emformer CTC, 246M",
+        "3.6 / 8.8"
+      ],
+      [
+        "Streaming, 0.24s lookahead",
+        "Transducer, 256M",
+        "3.0 / 7.7"
+      ],
+      [
+        "Streaming, 0.24s lookahead",
+        "SpeechLLM-XL",
+        "2.7 / 6.7"
+      ]
+    ],
+    "source": "Tables IV and V"
+  },
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "word error rate on LibriSpeech test-clean/other; lower is better",
+      "better": "lower",
+      "context": "SpeechLLM-XL with 1.28s chunks: 2.7/6.7; non-streaming baseline: 3.4/5.5; same-latency Emformer CTC: 3.6/8.8."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "This proves chunked generation extrapolates while the baseline speech-LLM collapses.",
+      "evidence": "At 2x training length the baseline's WER more than triples (15.8/15.1) and hits 80.6 at 10x, while SpeechLLM-XL holds 2.7/6.5 at 10x.",
+      "source": "Table IV"
+    },
+    {
+      "claim": "This proves a 1.28-second attention window loses nothing versus full context.",
+      "evidence": "Shrinking the LLM left context from 5.12s to 1.28s leaves test WER at 2.7/6.7-6.8; only removing all previous chunks degrades it, to 3.0/7.2.",
+      "source": "Table II"
+    },
+    {
+      "claim": "This proves at equal latency the LLM decoder beats classic streaming ASR.",
+      "evidence": "2.7/6.7 versus Emformer CTC's 3.6/8.8 and the transducer's 3.0/7.7, all with 0.24s lookahead and 1.28s chunks, without SSL or LM tricks.",
+      "source": "Table V"
+    }
+  ],
+  "remember": [
+    "Chunk audio at 1.28s; emit each chunk's text until EOS.",
+    "A bounded left-context window makes speech-LLM inference linear, not quadratic.",
+    "Per-chunk EOS is what saves long audio from early termination."
+  ],
+  "self_check": [
+    {
+      "q": "Why not just decode each chunk independently?",
+      "a": "Zero context degrades test-other WER from about 6.7 to 7.2 — one chunk of cached history is genuinely needed. The surprise is how little: a 1.28s window already matches full context."
+    },
+    {
+      "q": "Where do chunk boundaries come from during training?",
+      "a": "CTC forced alignment: the encoder carries an auxiliary CTC loss (weight 0.5), and token end times cut the transcript into chunks. CTC ends run 52ms early with a 63ms absolute delta versus hybrid alignment; models trained either way differ by ~0.2 WER."
+    },
+    {
+      "q": "Why does the baseline speech-LLM collapse on 10x audio?",
+      "a": "It was trained to predict EOS after transcripts of training length, so on much longer input it terminates early or rambles. Chunking removes the 'whole utterance' from the model's view — no decision depends on total length."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Autoregressive decoding",
+      "one_line": "Predict text tokens one at a time, conditioning on everything so far.",
+      "learn": "decoding"
+    },
+    {
+      "concept": "CTC and forced alignment",
+      "one_line": "Frame-level posteriors that reveal each token's end time without labels.",
+      "learn": "ctc"
+    },
+    {
+      "concept": "Self-attention and KV caching",
+      "one_line": "Cost grows with the attended prefix; caching bounded history makes it linear.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Audio-prompted LLM ASR (Whisper-style)",
+      "one_line": "An encoder turns audio into embeddings that prompt a decoder-only LLM.",
+      "learn": "encoder-decoder"
+    }
+  ]
+}

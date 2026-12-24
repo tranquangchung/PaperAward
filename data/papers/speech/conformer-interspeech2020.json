@@ -1,0 +1,543 @@
+{
+  "id": "conformer-interspeech2020",
+  "title": "Conformer: Convolution-augmented Transformer for Speech Recognition",
+  "authors": [
+    "Anmol Gulati",
+    "James Qin",
+    "Chung-Cheng Chiu",
+    "Niki Parmar",
+    "Yu Zhang",
+    "Jiahui Yu",
+    "Wei Han",
+    "Shibo Wang",
+    "Zhengdong Zhang",
+    "Yonghui Wu",
+    "Ruoming Pang"
+  ],
+  "year": 2020,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2020",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "ASR",
+    "transformer",
+    "convolution",
+    "self-attention",
+    "transducer",
+    "LibriSpeech",
+    "speech encoder",
+    "end-to-end"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2005.08100",
+  "pdf_url": "https://arxiv.org/pdf/2005.08100",
+  "code_url": null,
+  "tldr": "Conformer fuses self-attention and convolution in one block: attention sees the whole sentence, convolution sharpens local sound patterns. On LibriSpeech a 118M model hits 1.9%/3.9% WER with a language model — better than bigger Transformers.",
+  "why_it_matters": "Conformer became the dominant encoder architecture for speech recognition and, after a few years, for a large slice of speech and audio ML generally: most streaming ASR systems, speaker verification, speech translation, and many audio transformers use Conformer-style blocks. It settled a practical design question — how to mix attention and convolution — with a simple, ablation-backed recipe (convolution AFTER attention, gated depthwise convolution, Macaron FFNs, relative positional encoding, Swish). Its parameter efficiency is striking: the 30M Conformer(M) already beats the 139M Transformer Transducer, and the small 10M model beats same-size ContextNet. For a PhD student, it is the canonical example of careful architecture ablation (Tables 3–7) turning a plausible hybrid idea into a definitive empirical result.",
+  "prerequisites": "## Background needed\n\n- **Transformer encoder blocks**: multi-headed self-attention (MHSA), position-wise feed-forward networks (FFN), residual connections, layer normalization, pre-norm vs post-norm residual units.\n- **Relative positional encoding**: the sinusoidal relative-position scheme from Transformer-XL that lets attention generalize across input lengths.\n- **Depthwise convolution and gating**: 1-D depthwise convolutions (one filter per channel, cheap local mixing) and gated linear units (GLU) that gate a projection with a sigmoid.\n- **Activation functions**: Swish (x·sigmoid(x)) and ReLU.\n- **Connectionist Temporal Classification / Transducer**: the RNN-T loss and how a small LSTM decoder emits tokens autoregressively given the encoder output (the paper trains Conformer Transducers).\n- **ASR setup**: log mel filterbank features, WER, test-clean/test-other splits of LibriSpeech, external language models combined via shallow fusion, SpecAugment.\n- **Model scaling vocabulary**: parameter budgets (10M/30M/118M), depth, model dimension, number of attention heads.",
+  "problem": "## The problem\n\nBy 2020, end-to-end ASR had two competing backbones, each with a complementary blind spot:\n\n- **Transformers** (self-attention) capture **long-range, content-based global interactions** and train efficiently (no recurrence), but are **poor at extracting fine-grained local feature patterns** — attention is content-addressed and permutation-friendly, so precise local temporal structure (formant transitions, plosion bursts) must be learned indirectly.\n- **CNNs** (Jasper, QuartzNet, ContextNet lineage) exploit **local information** with shared position-based kernels and translation equivariance, but local connectivity means **many more layers or parameters are needed to see global context**. ContextNet addressed this with squeeze-and-excitation modules, yet its global context is only a **global average over the sequence** — static, not dynamic, and unable to model content-dependent long-range interactions.\n\nConcurrent work showed that combining convolution and self-attention beats either alone (e.g., Attention-Augmented Convolutional Networks; Lite Transformer's parallel multi-branch design for machine translation; relative-position attention networks). But for **speech**, nobody had studied the right way to interleave the two: what order, what kind of convolution, how to integrate them with the feed-forward structure.\n\nThe open question: can a single architecture learn **both position-based local correlations and content-based global interactions parameter-efficiently**, and if so, what exact combination works best for ASR? Conformer's answer — a convolution module sandwiched inside a Macaron-style half-step-FFN arrangement around self-attention — became that recipe.",
+  "method": "## Overall architecture\n\nThe model is a **Conformer Transducer**: a Conformer encoder feeding a small recurrent decoder trained with transducer (RNN-T) loss. The encoder first processes the input with a **convolutional subsampling layer**, then with a stack of **Conformer blocks** placed where Transformer blocks would be in prior work (Zhang et al.'s Transformer Transducer, Karita et al.). Three model sizes are defined by parameter budgets — **10M, 30M, 118M** — found by sweeping depth, model dimension, and attention-head count within each budget (Table 1): Conformer(S) 10.3M params / 16 layers / dim 144 / 4 heads; Conformer(M) 30.7M / 16 / 256 / 4; Conformer(L) 118.8M / 17 / 512 / 8. All models use a **single-LSTM-layer decoder** (dim 320 for S, 640 for M/L), and a depthwise-convolution **kernel size of 32** in every layer of every model.\n\n## The Conformer block\n\nThe distinctive design: a Conformer block stacks **four modules** — feed-forward, multi-headed self-attention, convolution, feed-forward — i.e., the attention and convolution modules are **sandwiched between a pair of feed-forward modules**. This 'Macaron' structure comes from Macaron-Net, which replaces the Transformer's single post-attention FFN with **two half-step FFNs** (each contributing half-weight through its residual). For input $x_i$ to block $i$, the output is:\n\n$$\\tilde{x}_i = x_i + \\tfrac{1}{2}\\mathrm{FFN}(x_i)$$\n$$x'_i = \\tilde{x}_i + \\mathrm{MHSA}(\\tilde{x}_i)$$\n$$x''_i = x'_i + \\mathrm{Conv}(x'_i)$$\n$$y_i = \\mathrm{LayerNorm}\\bigl(x''_i + \\tfrac{1}{2}\\mathrm{FFN}(x''_i)\\bigr)$$\n\nThe final layernorm closes the block (post-norm at the block level, pre-norm inside each module). The ablation (Table 5) shows both the FFN pair and the half-step residuals matter: single FFN and full-step residuals each cost 0.2 WER on test-other (4.5 vs 4.3).\n\n## Multi-headed self-attention module\n\nStandard MHSA with one important addition: the **relative sinusoidal positional encoding** from Transformer-XL. Because speech utterances vary widely in length, relative (rather than absolute) positional information lets the attention **generalize across input lengths** and makes the encoder robust to utterance-length variance. The module is built as a **pre-norm residual unit with dropout** (layernorm inside the residual path, applied to the input before the attention computation), which the authors credit with helping training and regularization of deeper models.\n\n## Convolution module\n\nInspired by Lite Transformer's convolution branch, the module is deliberately lightweight and proceeds in four steps:\n\n1. **Pointwise convolution with expansion factor 2** — projects channels up by 2× (a 1×1 conv).\n2. **Gated Linear Unit (GLU)** — gates the expanded representation, giving the module a data-dependent selection mechanism (following Dauphin et al.'s gated convolution).\n3. **A single 1-D depthwise convolution** (kernel size 32 in all reported models) — mixes information across time within each channel, at minimal parameter cost; this is where the *local, relative-offset* modeling happens.\n4. **BatchNorm then Swish activation** — batchnorm after the depthwise conv 'to aid training deep models'.\n\nThe hypothesis driving the whole design: self-attention learns **content-based global interactions** (dynamic, position-agnostic), while the depthwise convolution efficiently captures **relative-offset-based local correlations** (static, position-aware) — together covering both kinds of dependency parameter-efficiently. Kernel-size sweep (Table 7): performance improves with larger kernels up to 17–32 and worsens at 65; kernel 32 wins on the second decimal of dev WER.\n\n## Feed-forward module\n\nThe classic Transformer FFN (two linear layers with a nonlinearity between) adapted to the Macaron style: **expansion factor 4** in the first linear layer, projection back to model dimension in the second, **Swish activation**, **dropout**, and **pre-norm residual units** — layer normalization within the residual unit and on the input before the first linear layer. Swish was found to give **faster convergence** than ReLU (Table 3).\n\n## Ordering matters: convolution AFTER attention\n\nThe paper systematically tests alternatives (Table 4): replacing the depthwise conv with **lightweight convolutions** (Wu et al.) significantly degrades performance, especially dev-other (4.8 vs 4.4); placing the **convolution module before MHSA** degrades dev-other by 0.1 (4.5 vs 4.4); the **parallel multi-branch** design (split input into MHSA and conv branches, concatenate outputs, as in Lite Transformer) worsens results (4.9 vs 4.4). Sequential attention-then-convolution wins for speech — the paper's stated conclusion is that the convolution module stacked after the self-attention module works best.\n\n## Training setup\n\n**Data/features**: LibriSpeech (970 h labeled speech + an 800M-word text-only corpus for the LM); **80-channel filter banks from a 25 ms window with 10 ms stride**; **SpecAugment** with $F = 27$, ten time masks, and maximum time-mask ratio $p_S = 0.05$ (mask width capped at 5% of utterance length).\n\n**Regularization**: dropout $P_{drop} = 0.1$ applied in each residual unit (to each module's output before adding it back); variational noise; $\\ell_2$ regularization weight $10^{-6}$ on all trainable weights.\n\n**Optimization**: Adam with $\\beta_1 = 0.9$, $\\beta_2 = 0.98$, $\\epsilon = 10^{-9}$; the standard Transformer learning-rate schedule with **10k warmup steps** and **peak LR $0.05/\\sqrt{d}$** ($d$ = encoder model dimension). Implemented in the Lingvo toolkit.\n\n**Language model for evaluation**: a 3-layer LSTM LM of width 4096 trained on the LibriSpeech LM corpus plus the LibriSpeech-960h transcripts, tokenized with the 1k WPM built from 960h; word-level perplexity **63.9** on dev transcripts; shallow-fusion weight $\\lambda$ tuned by grid search on dev.\n\n**Model-choice discipline**: every architectural claim below is backed by an ablation that mutates the Conformer block toward a Transformer block **while keeping total parameter count fixed** — the 'disentangling' study (Table 3) attributes the gains in order of measured importance: relative positional encoding ≻ Macaron FFN pair ≻ convolution module ≻ Swish.",
+  "key_equations": [
+    {
+      "latex": "\\begin{aligned} \\tilde{x}_i &= x_i + \\tfrac{1}{2}\\,\\mathrm{FFN}(x_i) \\\\ x'_i &= \\tilde{x}_i + \\mathrm{MHSA}(\\tilde{x}_i) \\\\ x''_i &= x'_i + \\mathrm{Conv}(x'_i) \\\\ y_i &= \\mathrm{LayerNorm}\\bigl(x''_i + \\tfrac{1}{2}\\,\\mathrm{FFN}(x''_i)\\bigr) \\end{aligned}",
+      "explanation": "The complete Conformer block (Equation 1 of the paper). Four sub-layers in sequence — half-step FFN, multi-headed self-attention, convolution module, half-step FFN — each with a residual connection, the FFNs contributing only half their transformation to the residual (Macaron-style), and a final layernorm closing the block.",
+      "intuition": "Four measures per layer: a taste of FFN, a global look, a local sharpen, another taste.",
+      "symbols": [
+        {
+          "symbol": "x_i",
+          "meaning": "Input frames to block i"
+        },
+        {
+          "symbol": "\\mathrm{FFN}",
+          "meaning": "Feed-forward layer, added at half weight (Macaron style)"
+        },
+        {
+          "symbol": "\\mathrm{MHSA}",
+          "meaning": "Self-attention: sees the whole utterance"
+        },
+        {
+          "symbol": "\\mathrm{Conv}",
+          "meaning": "Gated depthwise convolution: sharpens neighbors"
+        },
+        {
+          "symbol": "y_i",
+          "meaning": "Block output, after the closing layernorm"
+        }
+      ]
+    },
+    {
+      "latex": "\\begin{aligned} \\mathrm{head}_i &= \\mathrm{Attention}\\bigl(XW_i^{Q},\\, XW_i^{K},\\, XW_i^{V}\\bigr) \\\\ \\mathrm{Attention}(Q,K,V) &= \\mathrm{softmax}\\Bigl(\\frac{QK^{\\top}}{\\sqrt{d_k}}\\Bigr)\\,V \\\\ \\mathrm{MHSA}(X) &= \\mathrm{Concat}(\\mathrm{head}_1,\\dots,\\mathrm{head}_h)\\,W^{O} \\end{aligned}",
+      "explanation": "The global-reading engine of the block (Conformer takes the module from Transformer-XL with relative position encoding). Each head projects every frame into queries, keys and values; the score between frames i and j is their dot product divided by the square root of the head dimension, so the softmax cannot saturate; a relative-position bias makes the score depend on the distance between i and j, so the fan knows how far apart frames are, not only who matches whom. The h heads are concatenated and projected back by W^O.",
+      "intuition": "Every frame asks every other frame 'do we rhyme?' - distance-aware, in parallel, across all ~1000 frames of the utterance at once.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "input frame vectors to the MHSA sub-layer"
+        },
+        {
+          "symbol": "W_i^{Q}, W_i^{K}, W_i^{V}",
+          "meaning": "per-head projection matrices for queries, keys, values"
+        },
+        {
+          "symbol": "Q, K, V",
+          "meaning": "query, key, value matrices of one head"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "head dimension; the softmax divisor"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "turns scores into per-frame attention weights"
+        },
+        {
+          "symbol": "relative position encoding",
+          "meaning": "bias depending on frame distance i-j (Transformer-XL style)"
+        },
+        {
+          "symbol": "h",
+          "meaning": "number of attention heads"
+        },
+        {
+          "symbol": "W^{O}",
+          "meaning": "output projection mixing the heads"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{FFN}(x) = W_2\\,\\mathrm{Swish}(W_1 x + b_1) + b_2, \\qquad \\text{inner dim} = 4d",
+      "explanation": "The position-wise feed-forward network applied to every frame independently: expand to four times the model dimension, pass through the smooth Swish activation, project back. In the Macaron schedule the block adds only half of this transformation to the residual stream, twice (once per side of the block).",
+      "intuition": "A per-frame mixer: channels talk to channels while time stands still - the 'taste' of nonlinearity in the macaron.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "one frame vector entering the FFN"
+        },
+        {
+          "symbol": "W_1, b_1",
+          "meaning": "expansion (d to 4d) linear layer"
+        },
+        {
+          "symbol": "W_2, b_2",
+          "meaning": "projection (4d to d) linear layer"
+        },
+        {
+          "symbol": "\\mathrm{Swish}",
+          "meaning": "x * sigmoid(x), smooth gated activation"
+        },
+        {
+          "symbol": "d",
+          "meaning": "model dimension (144 / 256 / 512)"
+        },
+        {
+          "symbol": "4d",
+          "meaning": "expansion factor 4 inner width"
+        }
+      ]
+    },
+    {
+      "latex": "\\begin{aligned} U, V &= \\mathrm{Split}\\bigl(\\mathrm{PW}_1(x)\\bigr) \\\\ X &= \\mathrm{Swish}\\bigl(\\mathrm{BN}(\\mathrm{DW}(U))\\bigr) \\odot \\mathrm{Swish}(V) \\\\ y &= \\mathrm{PW}_2\\bigl(\\mathrm{Swish}(\\mathrm{BN}(X))\\bigr) \\end{aligned}",
+      "explanation": "The local-sharpening engine (convolution module). A pointwise conv expands the channels, then a GLU splits them into a content half U and a gate half V. U is smoothed by a depthwise conv whose kernel spans 32 frames (~0.3 s of sound) per channel, batch-normalized and Swished, then multiplied elementwise with the Swished gate; a final pointwise conv projects back to the model dimension. This is the 'conv' half of Conformer: local sound shapes survive the stack.",
+      "intuition": "A 0.3-second learned moving average per channel, with a gate deciding how much of it to keep.",
+      "symbols": [
+        {
+          "symbol": "x, y",
+          "meaning": "module input and output frame vectors"
+        },
+        {
+          "symbol": "\\mathrm{PW}_1, \\mathrm{PW}_2",
+          "meaning": "pointwise (1x1) convs expanding and projecting channels"
+        },
+        {
+          "symbol": "\\mathrm{Split}",
+          "meaning": "GLU split into content U and gate V halves"
+        },
+        {
+          "symbol": "U, V",
+          "meaning": "content half and multiplicative gate half"
+        },
+        {
+          "symbol": "\\mathrm{DW}",
+          "meaning": "depthwise conv, kernel 32 frames (~0.3 s), one kernel per channel"
+        },
+        {
+          "symbol": "\\mathrm{BN}",
+          "meaning": "batch normalization over frames"
+        },
+        {
+          "symbol": "\\mathrm{Swish}",
+          "meaning": "smooth gated activation x*sigmoid(x)"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "elementwise (gated) product"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{LayerNorm}(x) = \\frac{x - \\mu}{\\sqrt{\\sigma^2 + \\epsilon}} \\odot \\gamma + \\beta",
+      "explanation": "Pre-normalization applied before every sub-layer and once more at the block output: each frame vector is centered and scaled to unit variance across its own channels, then rescaled by learned gain and bias. This keeps all 16 stacked blocks trainable without activations drifting.",
+      "intuition": "A volume knob per frame: same loudness in, same loudness out, so the deep stack never drifts.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input vector (one frame, or a sub-layer output)"
+        },
+        {
+          "symbol": "\\mu, \\sigma^2",
+          "meaning": "mean and variance across the channels of x"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "tiny constant for numerical stability"
+        },
+        {
+          "symbol": "\\gamma, \\beta",
+          "meaning": "learned per-channel gain and bias"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "elementwise product"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\mathrm{RNN\\text{-}T}} = -\\log \\sum_{\\pi \\in \\mathcal{B}^{-1}(y)} \\; \\prod_{t=1}^{T+U} p\\bigl(\\pi_t \\mid u, z_{<t}\\bigr)",
+      "explanation": "The transducer's training objective, used for the 1-layer LSTM decoder. At each of T+U steps the joint network predicts either the next character or a blank; an alignment pi is a monotonic sequence of steps over the T encoder frames and U target characters that spells exactly y once blanks are dropped. The loss is minus the log of the total probability of every such alignment, so the model sums over all ways the sound could have spelled the text: no external aligner is needed and decoding stays monotonic, hence streamable.",
+      "intuition": "Add up every way 'hi' could have been spelled from the sound; the loss punishes the ones that miss.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{RNN\\text{-}T}}",
+          "meaning": "transducer loss to minimize"
+        },
+        {
+          "symbol": "y, z",
+          "meaning": "target character sequence and the characters emitted so far"
+        },
+        {
+          "symbol": "u",
+          "meaning": "encoder frame sequence from the Conformer"
+        },
+        {
+          "symbol": "\\pi",
+          "meaning": "monotonic alignment: blank/character prediction path"
+        },
+        {
+          "symbol": "\\mathcal{B}^{-1}(y)",
+          "meaning": "set of alignments that collapse to y after blanks"
+        },
+        {
+          "symbol": "T, U",
+          "meaning": "number of encoder frames and of target characters"
+        },
+        {
+          "symbol": "p(\\pi_t \\mid u, z_{<t})",
+          "meaning": "joint-network probability of step t's prediction"
+        }
+      ]
+    },
+    {
+      "latex": "\\eta_{\\text{peak}} = \\frac{0.05}{\\sqrt{d}}",
+      "explanation": "Peak learning rate for the Transformer-style schedule used to train all Conformer models: 0.05 divided by the square root of the encoder model dimension d (144 for S, 256 for M, 512 for L), after 10,000 warmup steps. The scaling keeps effective update sizes comparable across the three model sizes.",
+      "intuition": "Bigger models take smaller steps: the learning rate shrinks with the square root of width.",
+      "symbols": [
+        {
+          "symbol": "\\eta_{\\text{peak}}",
+          "meaning": "Peak learning rate after warmup"
+        },
+        {
+          "symbol": "d",
+          "meaning": "Encoder model dimension: 144 / 256 / 512"
+        },
+        {
+          "symbol": "0.05",
+          "meaning": "The schedule's fixed constant"
+        },
+        {
+          "symbol": "\\sqrt{d}",
+          "meaning": "Why wider models need smaller updates"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Main results (Table 2, LibriSpeech test-clean/test-other WER %)\n\n| Method | Params (M) | No LM | With LM |\n|---|---|---|---|\n| Hybrid Transformer (Wang et al.) | – | – | 2.26 / 4.85 |\n| QuartzNet (CTC) | 19 | 3.90 / 11.28 | 2.69 / 7.25 |\n| LAS Transformer (Synnaeve et al.) | 270 | 2.89 / 6.98 | 2.33 / 5.17 |\n| Transformer (Karita et al.) | – | 2.2 / 5.6 | 2.6 / 5.7 |\n| LSTM (360M, Karita et al.) | 360 | 2.6 / 6.0 | 2.2 / 5.2 |\n| Transformer Transducer (Zhang et al.) | 139 | 2.4 / 5.6 | 2.0 / 4.6 |\n| ContextNet(S) | 10.8 | 2.9 / 7.0 | 2.3 / 5.5 |\n| ContextNet(M) | 31.4 | 2.4 / 5.4 | 2.0 / 4.5 |\n| ContextNet(L) | 112.7 | 2.1 / 4.6 | 1.9 / 4.1 |\n| **Conformer(S)** | **10.3** | **2.7 / 6.3** | **2.1 / 5.0** |\n| **Conformer(M)** | **30.7** | **2.3 / 5.0** | **2.0 / 4.3** |\n| **Conformer(L)** | **118.8** | **2.1 / 4.3** | **1.9 / 3.9** |\n\nHeadline claims, all supported by the table: **Conformer(L) is the new state of the art** — 2.1%/4.3% without LM and 1.9%/3.9% with LM, a **15% relative improvement** over Transformer Transducer's 4.6% on test-other with LM, at *fewer* parameters (118.8M vs 139M). **Conformer(M) at 30.7M already outperforms the 139M Transformer Transducer**. **Conformer(S) at 10.3M beats same-size ContextNet(S)** by 0.7% on test-other (6.3 vs 7.0). All evaluation results are rounded to one decimal place.\n\n## Ablation 1: disentangling the Conformer block (Table 3)\n\nMutating a Conformer block toward a vanilla Transformer block **at constant parameter count** (WER %, no external LM; dev-clean/dev-other, test-clean/test-other):\n\n| Variant | dev | test |\n|---|---|---|\n| Conformer (full) | 1.9 / 4.4 | 2.1 / 4.3 |\n| – Swish → ReLU | 1.9 / 4.4 | 2.0 / 4.5 |\n| – Convolution block | 2.1 / 4.8 | 2.1 / 4.9 |\n| – Macaron FFN (single FFN) | 2.1 / 5.1 | 2.1 / 5.0 |\n| – Relative positional emb. | 2.3 / 5.8 | 2.4 / 5.6 |\n\nRanking of contributions: **relative positional encoding** is the single most important ingredient (removing it costs +1.4 dev-other / +1.3 test-other), then the **Macaron FFN pair** (+0.7 dev-other), then the **convolution module** (+0.4 dev-other); **Swish** mainly affects convergence speed (test-clean 2.0 vs 2.1 when swapped). The paper's own summary: 'among all differences, convolution sub-block is the most important feature, while having a Macaron-style FFN pair is also more effective than a single FFN of the same number of parameters.'\n\n## Ablation 2: how to combine conv and attention (Table 4)\n\n| Architecture | dev-clean | dev-other |\n|---|---|---|\n| Conformer (conv after MHSA, depthwise) | 1.9 | 4.4 |\n| Lightweight conv instead of depthwise | 2.0 | 4.8 |\n| Convolution block **before** MHSA | 1.9 | 4.5 |\n| Parallel MHSA + conv branches, concatenated (Lite Transformer style) | 2.0 | 4.9 |\n\nSequential attention-then-convolution with **depthwise** convolution wins; lightweight convolutions hurt especially on dev-other, and the parallel multi-branch design is clearly worse for speech.\n\n## Ablation 3: Macaron FFN details (Table 5)\n\nFull Conformer: 1.9/4.4 dev, 2.1/4.3 test. Replacing the FFN pair with a **single FFN**: 1.9/4.5 dev, 2.1/4.5 test. Using **full-step residuals** instead of half-step: 2.1/4.5 test. Both Macaron ingredients pay for themselves at equal parameters.\n\n## Ablation 4: attention heads (Table 6, Conformer L)\n\n4 heads (128/head): dev 1.9/4.6, test 2.0/4.5 · 8 heads (64/head): 1.9/4.4, 2.1/4.3 · 16 heads (32/head): 2.0/4.3, 2.2/4.4 · 32 heads (16/head): 1.9/4.4, 2.1/4.5. The paper reports increasing heads up to 16 improves accuracy, especially on dev-other; the final L model uses 8 heads (the best test-other in the sweep).\n\n## Ablation 5: convolution kernel size (Table 7, Conformer L)\n\nSweeping {3, 7, 17, 32, 65} on dev/test (WER %): 3 → 1.88/4.41, 1.99/4.39; 7 → 1.88/4.30, 2.02/4.44; 17 → 1.87/4.31, 2.04/4.38; **32 → 1.83/4.30, 2.03/4.29**; 65 → 1.89/4.47, 1.98/4.46. Larger kernels help up to ~17–32 then hurt; comparing the second decimal on dev WER, **32 performs best** and is used everywhere.\n\n## Evaluation LM\n\n3-layer LSTM (width 4096) on LibriSpeech LM corpus + 960h transcripts, 1k WPM, word-level perplexity **63.9** on dev; shallow-fusion weight $\\lambda$ grid-searched on dev.",
+  "limitations": "## Limitations\n\n- **Single benchmark, single domain**: all results are on LibriSpeech (read audiobooks, English). No evaluation on conversational speech (Switchboard), far-field, multilingual, or low-resource settings — the paper itself only claims SOTA 'on the widely used LibriSpeech benchmark'. (Generalization was later demonstrated by the community, e.g., Conformer in big-vocabulary and multilingual models, but not in this paper.)\n- **One architecture family, one task**: Conformer is evaluated as a Transducer encoder for ASR only. Whether the same block wins for speech translation, TTS, speaker tasks, or self-supervised encoders was left open (it later did well broadly, but the paper provides no evidence there).\n- **No official code release**: models are implemented in Lingvo (Google-internal); reproduction depends on community re-implementations. Training recipes (SpecAugment settings, LR schedules, weight noise) are described but the exact data ordering/seeds are not given.\n- **Ablations are single-seed**: differences of 0.1–0.2 WER (e.g., Swish vs ReLU on test-clean; heads 8 vs 32 on test-other) are within plausible run-to-run noise; the paper itself resorts to comparing 'the second decimal in dev WER' for the kernel-size decision.\n- **Compute cost unreported**: the paper gives no training-time/hardware/FLOPs accounting, so the 'parameter-efficient' claim is about parameters, not total compute; the L model trains with SpecAugment on 970h for an unstated duration.\n- **Streaming not addressed**: the Conformer block uses bidirectional self-attention over the whole utterance, so the architecture as described is non-streaming; streaming variants (chunked attention, cache-aware convolutions) required significant follow-up work.\n- **Decoder left minimal**: the single-LSTM-layer transducer decoder is a placeholder relative to the encoder's sophistication; no study of decoder capacity or of alternative decoding (e.g., CTC/attention hybrid, masked LM scoring) is provided.",
+  "impact": "## Impact\n\n- **The default speech encoder for years**: Conformer blocks became the backbone of state-of-the-art ASR after 2020 — inside Google's own streaming/on-device systems and most competitive LibriSpeech/Switchboard submissions. It also spread far beyond ASR: speech translation, speaker verification, speech enhancement, keyword spotting, and audio spectrogram transformers adopt the same block.\n- **Settled an architecture debate**: by ablation, the paper showed that for speech, *sequential* attention→convolution with a gated depthwise conv beats parallel multi-branch hybrids (Lite Transformer style) and plain Transformer blocks at equal parameters. That ordering is now a default design choice in many speech and audio models.\n- **Parameter-efficiency argument**: Conformer(M) (30.7M) beating Transformer Transducer (139M) and Conformer(S) (10.3M) beating ContextNet(S) made the case that mixing local convolution with global attention is a *scaling* strategy, not just an accuracy tweak — important for on-device ASR.\n- **Methodological template**: the 'disentangling' ablation (mutate the block toward a Transformer at constant parameter count) is a widely imitated protocol for architecture papers; Tables 3–7 are cited as a model of careful component attribution.\n- **Ecosystem artifacts**: although no official code was released, community implementations (ESPnet, SpeechBrain, NeMo, HuggingFace) made Conformer one of the most-reimplemented speech architectures; the paper's hyperparameter tables (Table 1) are a standard starting point for new projects.\n- **Citation footprint**: it is among the most-cited speech papers of the 2020s, and 'Conformer-style block' appears as a named component in systems that never cite the original directly — a rare case of an architecture becoming vocabulary.",
+  "reading_guide": "## Reading guide\n\nA short, dense, well-organized Interspeech paper — ideal first 'architecture paper' for a speech PhD student.\n\n**Suggested path**:\n1. **Figure 1** (block diagram) and **Equation (1)**: memorize the four-module order and the half-step residuals; everything else in the paper hangs off this.\n2. **Sections 2.1–2.3** (MHSA, convolution, FFN modules): note the specific choices — relative sinusoidal positional encoding (Transformer-XL), GLU + depthwise conv + BatchNorm + Swish (conv module), expansion factor 4 + pre-norm (FFN).\n3. **Section 3.2 + Table 1**: the S/M/L configuration table; see how depth, dim, and heads trade off within parameter budgets.\n4. **Section 3.3 + Table 2**: main results; check the parameter-efficiency claims yourself (M vs Transformer Transducer; S vs ContextNet S).\n5. **Sections 3.4 + Tables 3–7**: the ablations — read each table's caption first (they state what is mutated), then the numbers. This is the paper's real contribution: component attribution at constant parameters.\n\n**What to skim**: the introduction's related-work paragraphs (Bello et al., Wu et al., Lu et al.) — know only that parallel-branch and relative-position hybrids existed before this paper.\n\n**Companion papers**: Transformer-XL (relative positional encoding source), Lite Transformer (the parallel-branch design this paper rejects for speech), SpecAugment (the augmentation used throughout), Transformer Transducer (the prior SOTA and training-loss baseline), and ContextNet (the convolutional competitor).\n\n**If implementing**: the HuggingFace/ESPnet Conformer implementations track this paper closely; diff Table 1 against your config before trusting any numbers.",
+  "discussion_questions": [
+    "The 'disentangling' ablation (Table 3) removes one component at a time at constant parameter count and finds relative positional encoding the biggest single contributor (+1.4 dev-other WER), while the convolution module contributes less than the Macaron FFN pair — yet the paper's headline emphasizes convolution. Reconcile these: what is the convolution module buying that positional encoding and FFN doubling are not, and why might both be necessary?",
+    "Why does sequential attention→convolution beat the parallel multi-branch design (Lite Transformer style) for speech? Formulate a hypothesis in terms of what information each ordering exposes to the next module (e.g., convolution refining attention-selected content vs attention aggregating conv-filtered local features).",
+    "The convolution module uses kernel size 32 at a 10 ms feature stride (~320 ms of local context). How does that compare to the receptive field needs of phonemes vs words vs sentences, and what does the degradation at kernel 65 suggest about the interaction between local kernels and self-attention's global reach?",
+    "Conformer(S) at 10.3M beats ContextNet(S) at 10.8M by 0.7 WER on test-other. If you had a 10M-parameter on-device budget, what experiments would you run to check whether the Conformer advantage holds under streaming constraints (chunked attention, causal convolution), where its bidirectional modules must be truncated?",
+    "The paper trains a Conformer Transducer and evaluates with shallow fusion against an external LSTM LM. How would conclusions change if the encoder were instead evaluated with CTC/attention hybrid decoding or with a transformer LM, and which parts of the ablation (Tables 3–7) are likely decoder-independent?",
+    "Half-step (Macaron) residuals and pre-norm units are borrowed from other fields. Trace one of these design choices (e.g., pre-norm residual units) from its origin to its effect here — what training-stability problem does each solve, and how would you verify its contribution independently of this paper's numbers?"
+  ],
+  "glossary": [
+    {
+      "term": "Conformer block",
+      "explanation": "The paper's core unit: FFN → MHSA → convolution module → FFN, with half-step (Macaron-style) FFN residuals and a closing layernorm. Replaces Transformer blocks in the encoder."
+    },
+    {
+      "term": "Macaron-style FFN",
+      "explanation": "Two half-step feed-forward layers sandwiching the attention/convolution modules (from Macaron-Net), each adding only ½·FFN(x) to the residual stream; beats a single full-step FFN at equal parameters."
+    },
+    {
+      "term": "MHSA (multi-headed self-attention)",
+      "explanation": "Content-based global interaction module; here combined with Transformer-XL's relative sinusoidal positional encoding inside pre-norm residual units with dropout."
+    },
+    {
+      "term": "Depthwise convolution",
+      "explanation": "A convolution with one filter per input channel — cheap local mixing along time. The Conformer conv module applies a single 1-D depthwise conv (kernel 32) after pointwise expansion + GLU gating."
+    },
+    {
+      "term": "GLU (gated linear unit)",
+      "explanation": "A gating mechanism that multiplies one linear projection element-wise by a sigmoid-gated another, letting the convolution module select information data-dependently."
+    },
+    {
+      "term": "Swish",
+      "explanation": "The smooth activation x·sigmoid(x); used in FFN and conv modules, found to accelerate convergence vs ReLU."
+    },
+    {
+      "term": "Pre-norm residual unit",
+      "explanation": "Layer normalization applied inside/before the residual branch (rather than after it), which stabilizes training of deep transformers."
+    },
+    {
+      "term": "Transducer (RNN-T) loss",
+      "explanation": "Joint acoustic-model/blank-emission loss enabling streaming frame-synchronous decoding; the Conformer encoder here feeds a single-LSTM-layer transducer decoder."
+    },
+    {
+      "term": "Relative positional encoding",
+      "explanation": "Positional information expressed as offsets between positions (Transformer-XL style), letting attention generalize across different utterance lengths — the highest-impact single ingredient in the ablation."
+    },
+    {
+      "term": "Shallow fusion",
+      "explanation": "Combining the model's output distribution with an external LM at decoding time via a weighted log-probability sum; the LM weight λ is grid-searched on dev."
+    },
+    {
+      "term": "Parameter budget sweep",
+      "explanation": "The paper's model-selection protocol: fix a parameter limit (10M/30M/118M), sweep depth/dimension/heads, keep the best — producing S/M/L variants for fair size-matched comparisons."
+    },
+    {
+      "term": "WER (Word Error Rate)",
+      "explanation": "ASR metric: (substitutions+deletions+insertions)/reference words. LibriSpeech test-clean is read audiobook speech; test-other is noisier/harder material."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2005.08100"
+  ],
+  "verified": true,
+  "one_liner": "Give a speech model both eyes: attention reads the whole sentence at once, convolution sharpens the local sounds between them.",
+  "keywords": [
+    {
+      "term": "conformer block",
+      "meaning": "one layer mixing attention, convolution, and two half-FFNs",
+      "foundation": "transformer"
+    },
+    {
+      "term": "self-attention",
+      "meaning": "every frame looks at every other frame to build context",
+      "foundation": "attention"
+    },
+    {
+      "term": "depthwise convolution",
+      "meaning": "cheap filter mixing neighbors along time, one per channel",
+      "foundation": "convolution"
+    },
+    {
+      "term": "Macaron FFN",
+      "meaning": "two half-weight feed-forward layers instead of one full one",
+      "foundation": "mlp"
+    },
+    {
+      "term": "relative positional encoding",
+      "meaning": "position info as offsets, so any utterance length works",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "filterbank features",
+      "meaning": "the sound picture fed in: 80 frequency bands over time",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "WER",
+      "meaning": "word error rate: share of words the transcript gets wrong",
+      "foundation": "wer"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "las-icassp2016",
+    "wav2vec2-neurips2020"
+  ],
+  "read_next": [
+    "hubert-taslp2021",
+    "whisper-icml2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"80-dim filterbank frames, 10 ms apart\"] --> B[\"Half-step FFN: a taste of processing\"]\n  B --> C[\"Self-attention: read the whole utterance\"]\n  C --> D[\"Depthwise convolution: sharpen neighbors, kernel 32\"]\n  D --> E[\"Half-step FFN again, then layernorm\"]\n  E --> F[\"Stack 16 blocks: Conformer(M), 30.7M params\"]\n  F --> G[\"1-layer LSTM transducer decoder\"]\n  G --> H[\"Text: 1.9 / 3.9 WER with LM\"]",
+    "caption": "Read top to bottom: one Conformer block, stacked into an encoder, decoded by a tiny LSTM. Attention first, convolution after — an order chosen by ablation."
+  },
+  "animation": {
+    "src": "assets/anim/conformer-interspeech2020.js",
+    "caption": "5 scenes: filterbank frames feed the Macaron block (half-FFN, MHSA, conv, half-FFN) with toy frame math [1.0,-2.0] to [1.4,-2.2]; one frame attends to all ~1000 frames while a kernel-32 conv window smooths locally; 16 blocks dim 256 plus LSTM transducer decoder with RNN-T loss; LibriSpeech table - 30.7M Conformer M beats 139M TT."
+  },
+  "idea_in_5": "Speech recognition needed two kinds of context at once: what sounds connect across the whole sentence, and how tiny sound patterns shape each other. Transformers see the whole sentence but blur local details. CNNs sharpen local patterns but need many layers to see far. Conformer stacks attention and a small convolution in one block, attention first. On LibriSpeech it set a new record, and a 30M model beat a 139M one.",
+  "analogy": "Like editing a photo: zoom out to judge the whole composition, then zoom in to sharpen edges. Conformer does both in one pass, attention first, convolution after. The break: that order came from experiments, not taste.",
+  "toy_example": "## One Conformer block on a toy frame\n\nTake one frame of the sound picture: **[1.0, −2.0]** (toy numbers).\n\n1. **Half-step FFN.** The FFN wants to add [0.8, −0.4]; Macaron adds only half: [0.4, −0.2]. New frame: **[1.4, −2.2]**.\n2. **Attention.** This frame also looks at all ~1000 frames of a 10-second clip and blends in what relates.\n3. **Convolution.** A filter 32 frames wide (~0.3 s, real kernel size) smooths each channel across neighbors.\n4. **Half-step FFN again**, then layernorm. One block done.\n5. **Stack 16 blocks** (Conformer M, dim 256 — real config) and a 1-layer LSTM decoder writes text.\n\n(Frame values [1.0, −2.0] and the FFN output are toy; kernel 32, 16 blocks, and dim 256 are real.)\n",
+  "walkthrough": [
+    {
+      "title": "Frame the sound",
+      "what": "Turn audio into 80-dim filterbank frames, one every 10 ms.",
+      "why": "Frames are the tokens the Transformer reads."
+    },
+    {
+      "title": "Process in a block",
+      "what": "Half-FFN, then attention, then convolution, then half-FFN again.",
+      "why": "Attention sees far; convolution sharpens locally."
+    },
+    {
+      "title": "Stack the blocks",
+      "what": "Repeat the block 16–17 times; sizes S/M/L sweep parameters.",
+      "why": "Size was chosen inside fixed budgets by search."
+    },
+    {
+      "title": "Decode with a transducer",
+      "what": "A 1-layer LSTM decoder emits characters; RNN-T loss trains all.",
+      "why": "No frame-level alignment needed for training."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def asr(wav):                                          # 10 s clip, 16 kHz\n    # Step 1 - 80-dim filterbank frames, one every 10 ms\n    x = filterbank(wav, n_mel=80, hop_ms=10)\n    for _ in range(16):                                 # Step 3 - stack (M: 16 layers, dim 256)\n        # Step 2 - Macaron block: half-weight FFN first\n        x = x + 0.5 * ffn(x)                            # expansion 4, Swish, pre-norm\n        x = x + mhsa(x)                                 # relative position encoding\n        # Step 2 - then gated depthwise conv (kernel 32), then half-FFN + norm\n        x = x + conv(x)                                 # pointwise x2 -> GLU -> depthwise -> BN+Swish\n        x = layer_norm(x + 0.5 * ffn(x))\n    # Step 4 - 1-layer LSTM decoder; RNN-T loss, 970 h LibriSpeech + SpecAugment\n    return transducer_loss(lstm_decoder(x), text)",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_table": {
+    "caption": "LibriSpeech WER % (test-clean / test-other), lower is better. 'LM' = shallow fusion with an external LSTM language model.",
+    "columns": [
+      "Model",
+      "Params (M)",
+      "No LM",
+      "With LM"
+    ],
+    "rows": [
+      [
+        "Transformer Transducer",
+        "139",
+        "2.4 / 5.6",
+        "2.0 / 4.6"
+      ],
+      [
+        "ContextNet(S)",
+        "10.8",
+        "2.9 / 7.0",
+        "2.3 / 5.5"
+      ],
+      [
+        "ContextNet(L)",
+        "112.7",
+        "2.1 / 4.6",
+        "1.9 / 4.1"
+      ],
+      [
+        "Conformer(S)",
+        "10.3",
+        "2.7 / 6.3",
+        "2.1 / 5.0"
+      ],
+      [
+        "Conformer(M)",
+        "30.7",
+        "2.3 / 5.0",
+        "2.0 / 4.3"
+      ],
+      [
+        "Conformer(L)",
+        "118.8",
+        "2.1 / 4.3",
+        "1.9 / 3.9"
+      ]
+    ],
+    "source": "Table 2"
+  },
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "word error rate: (substitutions + deletions + insertions) / words",
+      "better": "lower",
+      "context": "LibriSpeech test-clean vs test-other; Conformer(L): 2.1/4.3 without LM, 1.9/3.9 with."
+    },
+    {
+      "name": "parameters",
+      "meaning": "number of learned weights; fewer means cheaper to run",
+      "better": "lower",
+      "context": "Conformer(M) at 30.7M already beat the 139M Transformer Transducer."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The hybrid beats both pure families.",
+      "evidence": "Conformer(L) reached 1.9%/3.9% WER with LM, beating the 139M Transformer Transducer (2.0%/4.6%) with fewer parameters.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Size-matched comparisons favor the mix, not just scale.",
+      "evidence": "Conformer(S) at 10.3M beat ContextNet(S) at 10.8M by 0.7 WER on test-other (6.3 vs 7.0); Conformer(M) at 30.7M beat the 139M Transformer Transducer.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Ingredient importance was measured, not guessed.",
+      "evidence": "At fixed parameter count, relative positional encoding was the biggest single contributor (test-other 4.3 → 5.6 without it); convolution and the Macaron FFN pair each added more too.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Attention sees the whole utterance; convolution sharpens local sounds.",
+    "Convolution goes after attention — the order was ablated, not guessed.",
+    "Half-step FFNs at equal parameters beat one full FFN."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Conformer put convolution after attention, not before or in parallel?",
+      "a": "The paper tested all three at equal parameters (Table 4, dev-other WER). Convolution-after gave 4.4; convolution-before 4.5; parallel branches 4.9; lightweight convolutions 4.8. The reading: attention first selects relevant content, then the small filter refines it locally."
+    },
+    {
+      "q": "What does the 'disentangling' ablation control for?",
+      "a": "Parameter count. Each variant — drop convolution, single FFN, no relative positions, ReLU instead of Swish — keeps the same budget, so WER changes measure the ingredient's value, not the model's size. Relative positional encoding mattered most (test-other 4.3 → 5.6 without it)."
+    },
+    {
+      "q": "Why did the 30M model matter more than the 118M headline?",
+      "a": "Conformer(M) at 30.7M already beat the 139M Transformer Transducer, and Conformer(S) at 10.3M beat ContextNet(S). That is evidence the attention+convolution mix scales efficiently — the property on-device ASR needs — rather than just 'bigger is better'."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformers",
+      "one_line": "Attention lets every frame look at all others to build context.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Self-attention",
+      "one_line": "Content-based matching between frames, with heads for different relations.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Convolution",
+      "one_line": "A small filter shared across positions captures local patterns.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Transducer / CTC",
+      "one_line": "Losses that align frame outputs to text without frame-level labels.",
+      "learn": "ctc"
+    },
+    {
+      "concept": "WER",
+      "one_line": "The score: share of words a transcript gets wrong.",
+      "learn": "wer"
+    }
+  ]
+}

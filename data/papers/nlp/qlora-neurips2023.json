@@ -1,0 +1,336 @@
+{
+  "id": "qlora-neurips2023",
+  "title": "QLoRA: Efficient Finetuning of Quantized LLMs",
+  "authors": [
+    "Tim Dettmers",
+    "Artidoro Pagnoni",
+    "Ari Holtzman",
+    "Luke Zettlemoyer"
+  ],
+  "year": 2023,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "nlp",
+    "quantization",
+    "parameter-efficient-finetuning",
+    "lora",
+    "llm",
+    "efficiency"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2305.14314",
+  "pdf_url": "https://arxiv.org/pdf/2305.14314",
+  "code_url": "https://github.com/artidoro/qlora",
+  "tldr": "Finetune a frozen 4-bit quantized LLM through LoRA adapters, with a NormalFloat data type, double quantization, and paged optimizers. A 65B model trains on one 48GB GPU with no loss versus 16-bit.",
+  "why_it_matters": "QLoRA turned LLM finetuning from a cluster-scale activity into a single-GPU one. By finetuning through 4-bit weights instead of storing them in 16 bits, it cut the memory to finetune a 65B model from more than 780GB to under 48GB without degrading task performance versus full 16-bit finetuning. The Guanaco models trained this way reached 99.3% of ChatGPT on the Vicuna chatbot benchmark. Almost every consumer-grade finetuning toolkit since inherits these ideas.",
+  "prerequisites": "You should know what transformer weights and matrix multiplications are, and why 16-bit floating point costs two bytes per parameter. If you have used LoRA (frozen base model plus trainable low-rank adapters), you already have the key context; this paper is LoRA with a quantized base. Some exposure to quantization (mapping weights to fewer bits via scaling constants) helps but is explained here.",
+  "problem": "Finetuning a 65B-parameter model in 16-bit precision requires more than 780GB of GPU memory: weights, gradients, optimizer states, and activations all scale with the parameter count. That puts the strongest open models out of reach of everyone without a multi-GPU server. LoRA already shrinks the trainable part to a small fraction of the weights, but it still keeps the frozen base model in full 16-bit precision in GPU memory, and its memory analysis shows the base model dominates: for a 7B LLaMA model, the 4-bit base alone consumes 5,048 MB while LoRA parameters take only 26 MB. Can gradients flow through a 4-bit base model so precisely that finetuned performance matches 16-bit training?",
+  "method": "QLoRA attacks the memory of the frozen base model, not the trainable adapters. Its design starts from an anatomy of where LoRA's memory actually goes. For a 7B LLaMA model finetuned on FLAN v2 at batch size 1, LoRA parameters occupy about 26 MB while input gradients to those parameters occupy 567 MB; gradient checkpointing cuts the latter to 18 MB per sequence, still more than the adapters themselves. Meanwhile the base model, even stored in 4 bits, consumes 5,048 MB. The conclusion is that adapter count is nearly free and the base model is the enemy, so QLoRA stores the base in a new 4-bit data type while keeping everything computed in BFloat16.\n\nThe first ingredient is 4-bit NormalFloat (NF4). Quantile quantization assigns each bin an equal share of values and is information-theoretically optimal, but estimating quantiles empirically is expensive and its fast approximations handle outliers poorly. The authors observe that pretrained weights are approximately zero-centered normal with standard deviation sigma, so rescaling by an absolute maximum maps every weight tensor to the same fixed distribution. Quantiles can then be computed exactly from the theoretical standard normal N(0,1): the k-bit data type takes the midpoint of adjacent quantiles at evenly spaced cumulative probabilities, giving equal expected values per bin. A symmetric construction cannot represent zero exactly, which matters for padding, so the negative and positive halves are estimated separately with 2^(k-1) values each and merged, dropping one duplicate zero. The result is information-theoretically optimal for zero-mean normal data in [-1, 1].\n\nThe second ingredient is double quantization. Small quantization blocks are needed for precise 4-bit representation, but each block carries 32-bit constants: at blocksize 64 that is 32/64 = 0.5 bits of overhead per parameter. DQ quantizes the constants themselves: the per-block FP32 scale and zero-point are mean-centered and quantized to 8-bit floats with blocksize 256, leaving only one FP32 constant per weight tensor. Overhead drops from 0.5 to 8/64 + 32/(64·256) = 0.127 bits per parameter, saving 0.373 bits on average, roughly 3 GB for a 65B model.\n\nThe third ingredient is paged optimizers. Finetuning large models with gradient checkpointing hits sudden memory spikes when a minibatch contains a long sequence, which traditionally causes out-of-memory crashes. QLoRA allocates optimizer states in NVIDIA unified memory, which pages optimizer state between CPU RAM and GPU RAM automatically: states are evicted when the GPU runs out and paged back in for the update step. At batch size 16 on a 48GB GPU, a 65B model trains at the same speed as with regular optimizers.\n\nPutting it together, each linear layer's output is computed as Y = X · doubleDequant(c1, c2, W_NF4) + X · L1 · L2: the NF4 weights are dequantized to BFloat16 on the fly for the matrix multiplication, and the trainable LoRA product is added in full precision. Gradients never update the 4-bit weights; they flow through the dequantization to the adapters only. In practice adapters are placed on every linear layer with rank 64 and alpha 16, Adam with beta2 0.999, gradient clipping at 0.3, and dropout 0.1 (0.05 for 33B/65B).\n\nThe training protocol deserves its own note. All finetuning uses cross-entropy supervised learning with no reinforcement learning, even for datasets that contain human preference judgments: for OASST1 and HH-RLHF, the top-ranked response is selected at every turn of the conversation tree and the full selected conversation is trained on. Where a dataset separates instruction from response, loss is applied only to the response. Hyperparameters tuned at 7B generalize to larger models except for learning rate and batch size, which are halved and doubled respectively for 33B and 65B, and examples are grouped by length within batches. The validation is a scale study: more than 1,000 finetuned models across LLaMA and T5, from 80M to 65B parameters, over 8 instruction datasets, benchmarked on GLUE, Super-NaturalInstructions, 5-shot MMLU, and chatbot evaluations on the Vicuna and OASST1 validation benchmarks with both GPT-4 and human raters.",
+  "key_equations": [
+    {
+      "latex": "\\mathbf{Y}^{\\text{BF16}} = \\mathbf{X}^{\\text{BF16}}\\, \\text{doubleDequant}(c_1^{\\text{FP32}}, c_2^{\\text{k-bit}}, \\mathbf{W}^{\\text{NF4}}) + \\mathbf{X}^{\\text{BF16}} \\mathbf{L}_1^{\\text{BF16}} \\mathbf{L}_2^{\\text{BF16}}",
+      "explanation": "The QLoRA forward pass for one linear layer. The frozen base weights W are stored in 4-bit NormalFloat with quantization constants c1 (per-tensor, FP32) and c2 (per-block, itself quantized to 8-bit by double quantization); they are dequantized to BFloat16 on the fly for the multiplication with X. The trainable LoRA adapters L1 L2 (low-rank matrices in BFloat16) are added in full precision. Gradients flow through the dequantization to L1 and L2 only; W is never updated.",
+      "intuition": "Storage and compute are different things: keep the heavy base in 4 bits on disk, unfold it to 16 bits inside the kernel.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{W}^{\\text{NF4}}",
+          "meaning": "frozen base weights in 4-bit NormalFloat storage"
+        },
+        {
+          "symbol": "c_1, c_2",
+          "meaning": "per-tensor and per-block quantization constants"
+        },
+        {
+          "symbol": "\\mathbf{L}_1, \\mathbf{L}_2",
+          "meaning": "trainable low-rank LoRA adapter matrices in BFloat16"
+        }
+      ]
+    },
+    {
+      "latex": "q_i = \\frac{1}{2}\\left(Q_{N}\\left(\\frac{i}{2^k+1}\\right) + Q_{N}\\left(\\frac{i+1}{2^k+1}\\right)\\right)",
+      "explanation": "The NF4 data type's 2^k representable values. Q_N is the quantile function (inverse CDF) of the standard normal distribution N(0,1): each value q_i sits at the midpoint of the interval between two adjacent evenly spaced quantiles, so every quantization bin receives an equal expected share of weights. Because pretrained weights rescale to N(0,1) via absolute-maximum normalization, this quantile grid is information-theoretically optimal for 4-bit weight storage. The negative and positive halves are built separately so that zero is exactly representable.",
+      "intuition": "Space the 16 representable values where normal weights actually cluster, not on a uniform grid.",
+      "symbols": [
+        {
+          "symbol": "q_i",
+          "meaning": "the i-th representable value of the 4-bit data type"
+        },
+        {
+          "symbol": "Q_N",
+          "meaning": "quantile function of the standard normal distribution"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of bits (4 for NF4, so 16 values)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## 4-bit finetuning matches 16-bit (Sections 4.1-4.3)\n\nThree architectures (encoder RoBERTa-large on GLUE, encoder-decoder T5 on Super-NaturalInstructions, decoder-only LLaMA on MMLU) up to 3B parameters: QLoRA matches 16-bit full finetuning and 16-bit LoRA. At 7B-65B, LLaMA finetuned on Alpaca and FLAN v2 and evaluated on 5-shot MMLU shows NF4 with double quantization matching BFloat16 exactly, while FP4 lags by about one percentage point (Table 4). Language-modeling and zero-shot evaluations across OPT, BLOOM, Pythia, and LLaMA from 125M to 65B show NF4 significantly better than FP4 and Int4.\n\n## Scale of the instruction-tuning study (Section 5)\n\nMore than 1,000 models trained across 8 instruction datasets (OASST1, HH-RLHF, Alpaca, self-instruct, unnatural-instructions, FLAN v2, Chip2, Longform), LLaMA and T5, 80M to 65B. Data quality beats size: the 9k-sample OASST1 set outperforms the 450k-sample subsampled FLAN v2 on chatbot ability. Strong MMLU performance does not imply strong Vicuna performance, and vice versa.\n\n## Guanaco chatbot results (Tables 5-6)\n\nOn the Vicuna benchmark scored by GPT-4 as a percentage of ChatGPT: Guanaco 65B reaches 99.3% (41 GB memory, 24 hours on one professional GPU), Guanaco 33B reaches 97.8% (21 GB, under 12 hours on a consumer GPU), Guanaco 13B reaches 90.4%. Reference points: Open Assistant 33B (16-bit, RLHF, 66 GB) scores 94.9%, Vicuna 13B scores 94.9%, GPT-4 scores 114.5%, Bard 94.8%, Alpaca 65B 70.7%. On the MMLU side (Table 5), the Guanaco 65B finetune lands at 62.2 five-shot versus 63.4 untuned and 63.9 for FLAN v2 - chatbot quality does not track MMLU. In human-annotated Elo tournaments, Guanaco 65B and 33B beat GPT-4 in 30% of matches, the highest reported at the time. The deployed 7B Guanaco needs only 5 GB of memory and outperforms the 26 GB Alpaca 13B by more than 20 points.\n\n## Evaluation methodology (Section 5.2)\n\nGPT-4 ratings correlate with human ratings closely enough to serve as a cheap proxy, though ordering effects exist (GPT-4 favors the earlier response), so mean-over-both-orders is recommended. The authors also show current chatbot benchmarks are not fully trustworthy and run a lemon-picked qualitative analysis of Guanaco's failure modes.",
+  "limitations": "- **Memory savings are for finetuning, not serving.** The 4-bit base is dequantized to BFloat16 during computation; inference optimization is vLLM-style territory, not this paper.\n- **Paged optimizers are rarely exercised.** Paging only triggers on long-sequence minibatches, so the paper gives no hard slowdown measurements; at batch size 16 speed matches regular optimizers, but when and how much paging hurts is left to future work.\n- **NF4's optimality is distributional.** It is optimal for zero-mean normal weights after rescaling; architectures or layers whose weights deviate from that assumption are not covered by the guarantee, and the paper does not test such cases.\n- **Guanaco is supervised finetuning only.** Even on preference datasets like HH-RLHF, training uses cross-entropy on selected top responses, not RL; the Open Assistant RLHF model beating Guanaco 13B hints at what the missing ingredient costs.\n- **GPT-4-based evaluation.** Chatbot rankings lean on GPT-4 as judge, which the paper itself shows has ordering effects and imperfect agreement with humans; 95% confidence intervals are around 4-5 points, so close rankings are noisy.\n- **Benchmark trust.** The authors explicitly state current chatbot benchmarks cannot accurately rank chatbots; the lemon-picked analysis shows where Guanaco still fails versus ChatGPT.",
+  "impact": "QLoRA is the reason 'finetune a 65B model' became a feasible sentence for labs and individuals with one GPU. The Guanaco models were, for a period, the best open-source chatbots in existence, trained for about a day on one machine, and the recipe spread immediately: bitsandbytes NF4 kernels, the Unsloth and Axolotl ecosystems, and every consumer-GPU finetuning tutorial inherit its data type and tricks. It also settled a scientific question - that 4-bit storage with 16-bit computation loses nothing measurable in finetuning - which de-risked quantization for everyone downstream. The dataset-quality finding (9k curated beats 450k aggregated) shaped instruction-tuning practice as much as the systems work did.",
+  "reading_guide": "1. Start with the memory anatomy in Section 2 and Figure 1: the 5,048 MB base versus 26 MB of adapters explains why quantizing the base is the whole game.\n2. Section 3 introduces the three ingredients in order: NF4 (with the quantile equation), double quantization (with the 0.5 to 0.127 bits arithmetic), paged optimizers. The QLoRA definition equation ties them together.\n3. Section 4 is the fidelity evidence; Table 4 (NF4 plus DQ matches BFloat16, FP4 lags a point) is the one table to memorize.\n4. Section 5's dataset study rewards rereading: quality over quantity, and MMLU versus chatbot divergence.\n5. Tables 1 and 6 plus Section 5.3 are the Guanaco story; the evaluation-protocol subsection is short but its caveats about GPT-4 judging matter.\n6. Appendix E lists the actual NF4 constants; Appendix G has the memory breakdown if you want to reproduce the arithmetic.",
+  "discussion_questions": [
+    "Gradients flow through dequantization to the adapters but never update W. Why is it acceptable to treat the 4-bit weights as a fixed function during optimization, and what would break if W were trainable?",
+    "NF4 is information-theoretically optimal for normal weights. Which real layers deviate from that distribution most, and does that explain any of the observed gaps?",
+    "Double quantization trades constant-precision for memory. Where is the point at which quantizing the quantization constants becomes its own source of error?",
+    "Guanaco 13B trails Open Assistant 33B (90.4 vs 94.9) despite identical data. How much of that gap is model size, and how much is RLHF that QLoRA's supervised recipe omits?",
+    "If GPT-4 judging has ordering effects and 4-5 point confidence intervals, how should the field interpret rankings like Guanaco 65B at 99.3% of ChatGPT?"
+  ],
+  "glossary": [
+    {
+      "term": "NF4",
+      "explanation": "4-bit NormalFloat data type: quantile grid optimal for normally distributed weights, with an exact zero."
+    },
+    {
+      "term": "double quantization",
+      "explanation": "Quantizing the per-block quantization constants themselves to 8-bit, saving 0.373 bits per parameter."
+    },
+    {
+      "term": "paged optimizers",
+      "explanation": "Optimizer states in NVIDIA unified memory, paged between CPU and GPU to absorb memory spikes."
+    },
+    {
+      "term": "quantile quantization",
+      "explanation": "Choosing bin boundaries so each bin holds an equal share of values; information-theoretically optimal."
+    },
+    {
+      "term": "storage vs compute dtype",
+      "explanation": "Weights live in 4-bit but every matmul runs in BFloat16 after on-the-fly dequantization."
+    },
+    {
+      "term": "gradient checkpointing",
+      "explanation": "Trade compute for memory by recomputing activations; its spikes motivate paged optimizers."
+    },
+    {
+      "term": "LoRA",
+      "explanation": "Frozen base model plus trainable low-rank adapter matrices; QLoRA's trainable path."
+    },
+    {
+      "term": "Vicuna benchmark",
+      "explanation": "80 diverse prompts scored against ChatGPT, here by GPT-4 ratings."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2305.14314"
+  ],
+  "verified": true,
+  "must_read": {
+    "reason": "Made finetuning 65B models possible on one GPU; NF4 and double quantization are now standard in every consumer finetuning stack.",
+    "citations": 6988,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2305.14314?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "one_liner": "Finetune through 4-bit quantized weights with NormalFloat, double quantization, and paged optimizers; 65B training on one 48GB GPU, matching 16-bit quality.",
+  "keywords": [
+    {
+      "term": "NF4",
+      "meaning": "4-bit data type whose values are quantiles of a normal distribution."
+    },
+    {
+      "term": "double quantization",
+      "meaning": "Quantizing the quantization constants to save another third of a bit per parameter."
+    },
+    {
+      "term": "paged optimizers",
+      "meaning": "CPU-GPU paged optimizer states that absorb long-sequence memory spikes."
+    },
+    {
+      "term": "frozen 4-bit base",
+      "meaning": "The base model never updates; gradients only reach the adapters."
+    },
+    {
+      "term": "Guanaco",
+      "meaning": "Chatbot family reaching 99.3% of ChatGPT on the Vicuna benchmark."
+    },
+    {
+      "term": "data quality over size",
+      "meaning": "9k curated samples beat 450k aggregated ones for chatbot ability."
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "lora-iclr2022",
+    "language-modeling"
+  ],
+  "read_next": [
+    "vllm-sosp2023",
+    "llama-arxiv2023",
+    "flashattention-neurips2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Pretrained weights, BFloat16] --> B[Rescale by absmax to fit N01]\n  B --> C[Snap to NF4 grid: 16 normal-quantile values]\n  C --> D[Per-block constants FP32, quantized to FP8 by DQ]\n  D --> E[Dequantize to BFloat16 inside kernel]\n  E --> F[Matmul with X]\n  F --> G[Add LoRA adapter output L1 L2]\n  G --> H[Gradients reach adapters only]\n  H --> I[Paged optimizer states absorb spikes]",
+    "caption": "Weights are stored in 4-bit, unfolded to 16-bit per layer for compute, and only the adapters ever receive gradients."
+  },
+  "idea_in_5": "Finetuning a 65B model needs more than 780GB of memory, mostly for the frozen base weights. LoRA shrinks the trainable part but leaves the base in 16-bit. QLoRA stores the base in a new 4-bit NormalFloat type built from normal-distribution quantiles, quantizes the quantization constants themselves, and pages optimizer states between CPU and GPU. Gradients flow through dequantization into full-precision LoRA adapters, so 16-bit quality survives. A 65B model now finetunes on one 48GB GPU.",
+  "analogy": "Like learning a craft by annotating a library rather than buying books: the 4-bit base is the shelf of compressed microfilm that unfolds on demand, and the adapters are sticky notes you are allowed to move around. The library stays frozen; only your notes change.",
+  "toy_example": "**Toy block of 5 weights; the NF4 grid is the paper's.** Weights are roughly normal; take absmax 2.0 (toy). Each weight is divided by 2.0, mapping it into [-1, 1], and snapped to the nearest of NF4's 16 values: 1.3 -> 0.65 -> 0.723 (dequantizes to 1.446); 0.4 -> 0.2 -> 0.161 (dequantizes to 0.322). The block stores 4-bit codes plus one FP32 absmax constant: 32/5 = 6.4 bits per weight. Double quantization quantizes that constant to 8 bits, dropping the overhead to 8/5 = 1.6 bits per weight (paper: blocksize 64, 0.5 -> 0.127, saving 0.373). In the forward pass the kernel unfolds codes back to BFloat16 (0.161 x 2.0 = 0.322) and multiplies. Gradient descent updates only the adapter matrices; the codes never change.",
+  "walkthrough": [
+    {
+      "title": "The base model is the memory problem",
+      "what": "For 7B LLaMA, adapters take 26 MB while the 4-bit base takes 5,048 MB and gradients dominate even with checkpointing.",
+      "why": "If the base is where memory lives, finetuning must shrink the base, not the adapters."
+    },
+    {
+      "title": "Weights are normal, so build a normal-optimal grid",
+      "what": "Rescaling by absmax maps weights to a standard normal, whose quantiles are known exactly; NF4 places its 16 values at bin midpoints of that distribution.",
+      "why": "Equal expected values per bin is information-theoretically optimal 4-bit storage, beating FP4 and Int4."
+    },
+    {
+      "title": "Quantize the bookkeeping too",
+      "what": "Per-block 32-bit constants (blocksize 64) cost 0.5 bits per parameter; quantizing them to 8-bit over 256 shared centroid values cuts that to 0.127.",
+      "why": "A third of a bit per parameter is about 3 GB on a 65B model, the difference between fitting and not."
+    },
+    {
+      "title": "Paging absorbs the spikes",
+      "what": "Optimizer states live in unified memory and are evicted or restored automatically when long-sequence batches spike.",
+      "why": "Out-of-memory crashes, not average memory, are what block single-GPU training of 33B and 65B models."
+    },
+    {
+      "title": "Quality survives the compression",
+      "what": "Across GLUE, T5 instruction tasks, and 5-shot MMLU up to 65B, NF4 plus DQ matches BFloat16 finetuning; FP4 trails by a point.",
+      "why": "This is the paper's core claim: 4-bit storage costs nothing measurable when compute stays in 16-bit."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def qlora_linear(x, W_nf4, c1, c2, L1, L2):  # Step 1: layer inputs and state\n    W_bf16 = double_dequantize(c1, c2, W_nf4)  # Step 2: unfold 4-bit to 16-bit\n    y = x @ W_bf16 + (x @ L1) @ L2  # Step 3: matmul plus adapter path\n    return y\n\nfor batch in dataloader:\n    for layer in model.linear_layers:\n        layer.W_nf4.requires_grad = False  # Step 4: base weights frozen\n        layer.L1.requires_grad = True\n        layer.L2.requires_grad = True\n    loss = model(batch)  # Step 5: forward through dequantization\n    loss.backward()  # Step 6: gradients flow to adapters only\n    paged_optimizer.step()  # Step 7: states page between CPU and GPU\n    paged_optimizer.zero_grad()",
+    "caption": "Every layer dequantizes on the fly; only the LoRA factors receive gradients; optimizer states live in paged memory."
+  },
+  "results_table": {
+    "caption": "Vicuna benchmark, GPT-4-rated as percentage of ChatGPT, with deployment memory.",
+    "columns": [
+      "Model",
+      "Precision",
+      "Memory",
+      "Score vs ChatGPT"
+    ],
+    "rows": [
+      [
+        "Guanaco 65B (QLoRA)",
+        "4-bit",
+        "41 GB",
+        "99.3%"
+      ],
+      [
+        "Guanaco 33B (QLoRA)",
+        "4-bit",
+        "21 GB",
+        "97.8%"
+      ],
+      [
+        "Open Assistant 33B (RLHF)",
+        "16-bit",
+        "66 GB",
+        "94.9%"
+      ],
+      [
+        "Vicuna 13B",
+        "16-bit",
+        "26 GB",
+        "94.9%"
+      ],
+      [
+        "Guanaco 13B (QLoRA)",
+        "4-bit",
+        "10 GB",
+        "90.4%"
+      ],
+      [
+        "Alpaca 65B",
+        "4-bit",
+        "41 GB",
+        "70.7%"
+      ]
+    ],
+    "source": "Table 6, Section 5"
+  },
+  "metrics": [
+    {
+      "name": "Vicuna benchmark score",
+      "meaning": "GPT-4 rating of model answers versus ChatGPT, averaged over 80 prompts and both orderings.",
+      "better": "higher",
+      "context": "Guanaco 65B reaches 99.3%; confidence intervals are 4-5 points wide."
+    },
+    {
+      "name": "5-shot MMLU accuracy",
+      "meaning": "Multiple-choice accuracy over 57 tasks after instruction finetuning.",
+      "better": "higher",
+      "context": "NF4 plus DQ matches BFloat16 exactly; FP4 trails by about one point (Table 4)."
+    },
+    {
+      "name": "Finetuning memory",
+      "meaning": "Peak GPU memory to finetune the whole model.",
+      "better": "lower",
+      "context": "65B model: more than 780GB for 16-bit finetuning versus under 48GB with QLoRA."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "4-bit finetuning with NF4 plus double quantization matches 16-bit performance.",
+      "evidence": "GLUE, T5 instruction tasks, and MMLU up to 65B show NF4-DQ equal to BFloat16; FP4 lags by about one point.",
+      "source": "Tables 2-4, Section 4"
+    },
+    {
+      "claim": "A 65B chatbot near ChatGPT-level quality trains on one GPU in a day.",
+      "evidence": "Guanaco 65B scores 99.3% of ChatGPT on Vicuna using 41 GB and 24 hours; 33B scores 97.8% on a consumer GPU.",
+      "source": "Table 6, Section 5.3"
+    },
+    {
+      "claim": "Dataset quality dominates dataset size for chatbot ability.",
+      "evidence": "9k-sample OASST1 outperforms the 450k-sample subsampled FLAN v2, and MMLU strength does not predict Vicuna strength.",
+      "source": "Section 5, Table 5"
+    }
+  ],
+  "remember": [
+    "Store in 4-bit, compute in 16-bit; quality survives the trip.",
+    "NF4 spaces its 16 values by normal quantiles, not uniformly.",
+    "Double quantization saves 0.373 bits per parameter on constants."
+  ],
+  "self_check": [
+    {
+      "q": "Why is NF4 better than uniform 4-bit floats or integers for weight storage?",
+      "a": "Pretrained weights are approximately zero-mean normal; NF4 places its representable values at quantile midpoints of that distribution, so every bin holds an equal expected share of weights, which is information-theoretically optimal for 4 bits."
+    },
+    {
+      "q": "What does double quantization quantize, and what does it save?",
+      "a": "It quantizes the per-block 32-bit quantization constants to 8-bit floats with blocksize 256, cutting constant overhead from 0.5 to 0.127 bits per parameter, about 3 GB for a 65B model."
+    },
+    {
+      "q": "During finetuning, which parameters receive gradient updates, and how do gradients reach them?",
+      "a": "Only the LoRA adapters. Gradients flow backward through the on-the-fly dequantization of the frozen 4-bit weights; the weight codes themselves are never updated."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "LoRA",
+      "one_line": "The adapter mechanism QLoRA builds on and keeps unchanged.",
+      "learn": null
+    },
+    {
+      "concept": "Language modeling",
+      "one_line": "The training objective behind the pretrained weights being finetuned.",
+      "learn": "language-modeling"
+    },
+    {
+      "concept": "Quantization",
+      "one_line": "Mapping weights to few bits via scaling constants; NF4 and DQ refine it.",
+      "learn": null
+    },
+    {
+      "concept": "Instruction finetuning",
+      "one_line": "The downstream application: training chatbots from instruction datasets.",
+      "learn": null
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/qlora-neurips2023.js",
+    "caption": "NormalFloat 4-bit base + double quantization + paged optimizers — finetune a 65B model on one 48 GB GPU at bf16 quality (Guanaco-65B: 99.3% of ChatGPT)"
+  }
+}

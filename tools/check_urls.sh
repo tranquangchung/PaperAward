@@ -1,0 +1,42 @@
+#!/bin/bash
+# Final verification of every URL cited in data/foundations/*.json
+urls=(
+  "http://yann.lecun.com/exdb/publis/pdf/lecun-98.pdf"
+  "https://arxiv.org/abs/1512.03385"
+  "https://arxiv.org/abs/1502.03167"
+  "https://arxiv.org/abs/1301.3781"
+  "https://arxiv.org/abs/1807.03748"
+  "https://arxiv.org/abs/1810.04805"
+  "https://arxiv.org/abs/1711.00937"
+  "https://arxiv.org/abs/1801.06146"
+  "https://arxiv.org/abs/1706.03741"
+  "https://arxiv.org/abs/1312.6114"
+  "https://arxiv.org/abs/1406.2661"
+  "https://arxiv.org/abs/1503.03585"
+  "https://arxiv.org/abs/2010.16061"
+  "https://link.springer.com/article/10.1007/s11263-009-0275-4"
+  "https://cs231n.github.io/convolutional-networks/"
+  "https://ujjwalkarn.me/2016/08/11/intuitive-explanation-convnets/"
+  "https://viso.ai/deep-learning/resnet-residual-neural-network/"
+  "https://viso.ai/deep-learning/batch-normalization/"
+  "https://lilianweng.github.io/posts/2019-11-10-self-supervised/"
+  "https://viso.ai/deep-learning/self-supervised-learning/"
+  "https://lilianweng.github.io/posts/2021-05-31-contrastive/"
+  "https://jalammar.github.io/illustrated-bert/"
+  "https://www.assemblyai.com/blog/what-is-residual-vector-quantization"
+  "https://cs231n.github.io/transfer-learning/"
+  "https://openai.com/index/instruction-following/"
+  "https://lilianweng.github.io/posts/2018-08-12-vae/"
+  "https://jaan.io/what-is-variational-autoencoder-vae-tutorial/"
+  "https://lilianweng.github.io/posts/2017-08-20-gan/"
+  "https://lilianweng.github.io/posts/2021-07-11-diffusion-models/"
+  "https://viso.ai/computer-vision/intersection-over-union-iou/"
+  "https://pyimagesearch.com/2016/11/07/intersection-over-union-iou-for-object-detection/"
+  "https://pyimagesearch.com/2022/05/02/mean-average-precision-map-using-the-coco-evaluator/"
+  "https://viso.ai/computer-vision/precision-recall/"
+  "https://scikit-learn.org/stable/modules/model_evaluation.html"
+)
+for u in "${urls[@]}"; do
+  code=$(curl -sIL -o /dev/null -w "%{http_code}" --max-time 25 "$u" 2>/dev/null)
+  echo "$code  $u"
+done

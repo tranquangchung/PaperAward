@@ -1,0 +1,345 @@
+{
+  "id": "beats-icml2023",
+  "title": "BEATs: Audio Pre-Training with Acoustic Tokenizers",
+  "authors": [
+    "Sanyuan Chen",
+    "Yu Wu",
+    "Chengyi Wang",
+    "Shujie Liu",
+    "Daniel Tompkins",
+    "Zhuo Chen",
+    "Furu Wei"
+  ],
+  "year": 2023,
+  "conference": "ICML",
+  "venue": "ICML 2023",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "audio understanding",
+    "self-supervised learning",
+    "acoustic tokenizer",
+    "masked label prediction",
+    "AudioSet",
+    "knowledge distillation"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2212.09058",
+  "pdf_url": "https://arxiv.org/pdf/2212.09058",
+  "code_url": "https://github.com/microsoft/unilm/tree/master/beats",
+  "tldr": "BEATs teaches audio models with discrete labels instead of reconstruction: a tokenizer and a ViT take turns improving each other, and a 90M-parameter model tops six benchmarks (48.6 mAP AudioSet-2M, 98.1% ESC-50) with no external data.",
+  "why_it_matters": "Before BEATs, audio SSL models were stuck reconstructing spectrograms because no one knew how to get semantic-rich discrete targets for general audio (unlike speech, which has phonemes and HuBERT units). BEATs showed that a tokenizer trained by distilling from the SSL model itself produces labels robust to noise and reverberation and aligned with semantics, unlocking the HuBERT/BEiT-style masked-label-prediction recipe for audio. The 90M-parameter model set AudioSet-2M state of the art (48.6 single, 50.6 ensemble mAP) with no ImageNet or text-audio supervision, and the iterative tokenizer distillation idea was reused across later audio and speech tokenizer work.",
+  "prerequisites": "## Background needed\n\n- **Self-supervised speech models**: wav2vec 2.0 and HuBERT's masked-prediction-of-discrete-targets objective (the HuBERT page on this site covers the label-generation loop that BEATs generalizes to audio).\n- **Vision/audio Transformers**: ViT patch embedding, masked autoencoders (MAE, Audio-MAE) and reconstruction-based SSL (SS-AST, MaskSpec).\n- **Vector quantization**: nearest-neighbor codebook lookup, straight-through gradients, EMA codebook updates (as used in VQ-VAE).\n- **Knowledge distillation** and mAP/accuracy evaluation conventions on AudioSet and ESC-50.\n\nIf you have read the wav2vec 2.0, HuBERT, and data2vec entries on this site, the design choices here will feel familiar.",
+  "problem": "General-audio self-supervised learning lags far behind speech and vision in pre-training-objective design. Language models predict discrete tokens, vision models (BEiT, VQ-VAE tokenizers) predict discrete visual tokens, and speech models (HuBERT) predict clustered hidden units — but every state-of-the-art audio SSL model (SS-AST, Audio-MAE, MaskSpec) still reconstructs acoustic features. Reconstruction is widely believed to waste model capacity on low-level time-frequency details that carry no semantic value: humans recognize any dog bark regardless of tone or setting by abstracting semantics, not by matching spectrograms. The obstacle is that general audio has no phoneme sequences and no ready semantic tokenizer — the signal is continuous, and the same event varies wildly in duration and acoustic realization. Speech tokenizers like HuBERT units do not transfer because audio includes speech, music, and environmental sounds far beyond speech variation. BEATs addresses this chicken-and-egg problem: you need semantic labels to train a good audio model, but you need a good audio model to define semantic labels. The paper's answer is an iterative framework in which an acoustic tokenizer and an audio SSL model take turns improving each other, starting from a cold-start random-projection tokenizer.",
+  "method": "## Iterative pre-training framework\n\nBEATs alternates between two components over repeated iterations. Given an unlabeled audio clip, the current acoustic tokenizer converts the patch sequence into discrete labels; the audio SSL model is then trained with a mask-and-predict-label objective on those labels. Once the SSL model converges, it becomes the teacher for training the next tokenizer via knowledge distillation — its output sequence defines what the tokenizer's quantized representations must be able to reconstruct. The improved tokenizer then generates better labels for the next SSL iteration. The cycle repeats until convergence; in practice three iterations suffice. The framework is backbone-agnostic — any masked audio prediction model can use it.\n\n## Cold start: random-projection tokenizer\n\nThe first iteration has no teacher, so labels come from a frozen random-projection tokenizer (following Chiu et al., 2022): a randomly initialized linear projection W followed by a set of K random codebook vectors V. Each patch x_t is projected and assigned the index of its nearest codebook entry, $\\hat{z}_t = \\arg\\min_i \\|v_i - Wx_t\\|_2^2$. No learning is involved; the projection and codebook stay frozen. Even this crude quantizer already yields competitive results after masked label pre-training.\n\n## Self-distilled tokenizer\n\nFrom iteration two, a learnable tokenizer replaces the random projection. A 12-layer Transformer encoder maps input patches to vectors e_t; each is quantized by nearest-neighbor lookup against learnable codebook embeddings under l2 normalization (which improves codebook utilization), $\\hat{z}_t = \\arg\\min_i \\|\\ell_2(v_i) - \\ell_2(e_t)\\|_2^2$. Straight-through gradients copy gradients from quantized to encoder vectors, and codebook embeddings are updated with EMA. A separate 3-layer Transformer estimator consumes the quantized vectors and is trained to predict the teacher model's last-layer outputs. The training objective maximizes cosine similarity between estimator and teacher outputs while minimizing two symmetric commit losses pulling encoded and quantized vectors together. Because the only supervision reaching the codebook is the teacher's semantic representation, the learned tokens necessarily compress away low-level detail and keep what the SSL model found semantically meaningful. At inference the estimator is discarded; encoder plus codebook produce the labels. A variant uses a *supervised fine-tuned* SSL model as teacher (predicting classification logits), injecting downstream task knowledge into pre-training — the BEATs_iter3+ configuration.\n\n## Relation to HuBERT and design choices\n\nThe framework is best understood as HuBERT's bootstrapping generalized from speech to arbitrary audio, with two important differences. First, HuBERT's labels come from k-means clustering on hidden states of a model trained on speech only; BEATs' labels come from a tokenizer trained to *reconstruct another model's representations*, which the paper argues transfers semantic structure more faithfully than clustering — the t-SNE analysis in Section 4.5 shows the resulting labels are robust to reverberation and noise, unlike clustering or raw features. Second, where speech SSL work (Chiu et al., 2022) showed random projection suffices as targets, BEATs treats the tokenizer as a learnable component whose quality directly bounds the SSL model's ceiling, justifying the extra training cost. Concretely, all codebooks hold 1024 embeddings of 256 dimensions; tokenizers train for 400k steps at 1.4K-second batches (5e-5 learning rate for self-supervised teachers, 5e-4 for supervised ones), and SSL models for 400k steps at 5.6K-second batches with 5e-4 peak learning rate.\n\n## Audio SSL model: masked audio modeling\n\nThe SSL backbone is a vanilla ViT (12 layers, 768-dim, 8 heads, 90M params) with convolution-based relative position embeddings, gated relative position bias, and DeepNorm for stability. Input is 128-dim mel-filterbank features (25 ms Povey window, 10 ms hop, normalized to mean 0 / std 0.5) split into 16×16 patches. The Masked Audio Modeling task masks 75% of patches, feeds only the unmasked ones to the encoder (MAE-style speedup), then a Transformer label predictor consumes masked-position placeholders plus unmasked representations and predicts the tokenizer's labels at masked positions with cross-entropy. Fine-tuning discards the predictor, applies SpecAugment, feeds the full sequence, and attaches a linear classifier over mean-pooled representations (cross-entropy for single-label, binary cross-entropy for multi-label tasks).",
+  "key_equations": [
+    {
+      "latex": "\\hat{z}_{t}=\\arg\\min_{i}\\|\\ell_{2}(\\mathbf{v}_{i})-\\ell_{2}(\\mathbf{e}_{t})\\|_{2}^{2}",
+      "explanation": "Self-distilled tokenizer quantization: a 12-layer Transformer encoder's output e_t is matched to the nearest l2-normalized codebook embedding. Normalization improves codebook utilization; straight-through gradients make this discrete step trainable.",
+      "intuition": "Each sound patch becomes the closest word in a list of 1024 learned words.",
+      "symbols": [
+        {
+          "symbol": "\\hat{z}_{t}",
+          "meaning": "The label chosen for patch t: one of 1024 codebook entries"
+        },
+        {
+          "symbol": "\\mathbf{e}_{t}",
+          "meaning": "Tokenizer's vector for patch t, before quantization"
+        },
+        {
+          "symbol": "\\mathbf{v}_{i}",
+          "meaning": "Codebook entry i; 1024 entries of 256 dimensions"
+        },
+        {
+          "symbol": "\\ell_{2}(\\cdot)",
+          "meaning": "l2 normalization: rescale a vector to length 1 before comparing"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\text{MAM}}=-\\sum_{t\\in\\mathcal{M}}\\log p(\\hat{z}_{t}|\\mathbf{X}^{U})",
+      "explanation": "Masked Audio Modeling: cross-entropy predicting the tokenizer's discrete labels at the 75% masked positions from the unmasked patch sequence X^U — the audio analogue of HuBERT/BEiT label prediction.",
+      "intuition": "Score all 1024 labels for each hidden patch; reward ranking the true one first.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{M}",
+          "meaning": "The masked positions: 75% of all patches"
+        },
+        {
+          "symbol": "\\hat{z}_{t}",
+          "meaning": "True label of hidden patch t, from the tokenizer"
+        },
+        {
+          "symbol": "\\mathbf{X}^{U}",
+          "meaning": "The visible (unmasked) patches the ViT actually reads"
+        },
+        {
+          "symbol": "p(\\cdot)",
+          "meaning": "Softmax probability over the 1024 codebook labels"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Headline results\n\nAll models (90M params) are pre-trained on the full AudioSet training set (~1.9M unlabeled clips) with no external data, then fine-tuned per task. Six benchmarks: AudioSet-2M and AudioSet-20K (mAP), ESC-50, Speech Commands KS1/KS2, and IEMOCAP emotion recognition (accuracy).\n\n**Single-model SOTA:** BEATs_iter3+ reaches 48.6 mAP on AudioSet-2M vs 47.4 for the previous best single model (Audio-MAE Large, which has 304M params — BEATs uses less than a third) and 38.9 vs 37.6 on AudioSet-20K. On ESC-50 it hits 98.1% accuracy, cutting the error rate from 2.6% to 1.9% relative to prior SOTA (with AS-2M supervised data) and from 5.9% to 4.4% without external supervised data. Speech tasks: 98.1 (KS1), 98.1 (KS2), 65.0 (IEMOCAP) — the best or tied-best everywhere.\n\n**Ensemble:** 5 BEATs models reach 50.4 mAP on AudioSet-2M, beating the best published ensemble (PaSST, 49.6) without any ImageNet or text-audio data; 10 models reach 50.6.\n\n**Ablations across iterations:** even the cold-start BEATs_iter1 (random-projection tokenizer) already beats prior work on five of six tasks — evidence that discrete-label prediction itself dominates reconstruction. Each distillation iteration improves further (iter2: 48.1 AS-2M), iter3 ≈ iter2 (fast convergence, tokenizer robust to SSL teacher choice), and the supervised-teacher variant iter3+ adds the largest audio-task gains. Tokenizer comparison (Table 2) shows self-distilled tokenizers dominate random projection especially in low-data regimes, and that a supervised teacher beats a self-supervised one.\n\n**Why it works (Figure 4):** t-SNE of pre-training targets on disturbed ESC-50 clips shows reconstruction targets (mel features) scatter with reverberation and noise and mix classes, while BEATs tokenizer targets cluster by semantic class and ignore the disturbances — the labels genuinely encode semantics, not acoustics.",
+  "limitations": "The iterative scheme triples pre-training cost: each iteration trains a tokenizer (400k steps) plus an SSL model (400k steps), though the paper shows three iterations suffice and gains flatten quickly. Evaluation is confined to classification benchmarks; the representation quality for generation, retrieval, or speech recognition (beyond keyword spotting and emotion) is not measured, and the fine-tuned-teacher variant (iter3+) leaks supervised AudioSet labels back into pre-training, blurring the purely self-supervised framing for its best numbers. The ViT backbone processes 16×16-patch spectrograms of 10-second clips, so long-form audio and streaming scenarios are out of scope. Finally, label quality is bounded by the teacher: the tokenizer can only distill semantics the SSL model already has, and no analysis probes what happens when the teacher is wrong or biased.",
+  "impact": "BEATs established discrete-label prediction as the default pre-training objective for general audio, closing the gap with speech and vision recipes, and its AudioSet/ESC-50 numbers became the standard bar for audio SSL papers from 2023 onward. The self-distilled tokenizer is widely reused — as pre-training targets for audio LLMs and as the semantic-label source in speech-token work (the SpeechTokenizer entry on this site uses the same distill-from-SSL philosophy for speech). The released models (aka.ms/beats) are a common feature extractor in audio tagging, sound event detection, and multi-modal pipelines, and the iterative tokenizer-model co-training pattern anticipated later bootstrapping designs in both audio and vision.",
+  "reading_guide": "Read Section 1 for the three motivations for discrete labels (bionics, modeling efficiency, cross-modal unification) — they frame the whole paper. Figure 1 (the iteration loop) is the paper in one image; keep it in mind through Section 3. In Section 3.2, focus on the self-distilled tokenizer (3.2.2): Equations 2–3 are the core contribution, and the estimator-predicts-teacher-outputs trick is what makes the labels semantic. Section 3.3 is standard ViT + MAE-style masking; skim it if you know Audio-MAE. Tables 1–3 carry the evidence; Table 2 (tokenizer comparison) and Figure 4 (t-SNE of targets under disturbances) are the two results that actually prove the semantic-labels claim — read them carefully. The iter/iter+ naming in Section 4.2 is worth mapping before diving into tables.",
+  "discussion_questions": [
+    "Why does distilling from the SSL model's last-layer outputs produce semantic-rich tokens, whereas k-means clustering on hidden states (HuBERT) or random projection does not?",
+    "BEATs_iter1 with a frozen random tokenizer already beats reconstruction-based SSL on five of six tasks. What does that imply about how much of HuBERT-style gains come from the labels versus the masking objective?",
+    "The self-distilled tokenizer is insensitive to which SSL teacher it distills from but very sensitive to a supervised teacher. Why might supervised fine-tuned representations transfer better into discrete labels?",
+    "The commit losses and straight-through estimator make quantization trainable but introduce bias. What failure modes would you probe in the learned codebook (utilization collapse, label drift across iterations)?",
+    "If the teacher SSL model itself improves over iterations, does the framework guarantee monotonic improvement, or could a bad tokenizer collapse the next SSL model into a degenerate solution?",
+    "How would you extend this iterative scheme to audio-language pre-training, where the 'tokenizer' must align with text as well as acoustics?"
+  ],
+  "glossary": [
+    {
+      "term": "Acoustic tokenizer",
+      "explanation": "A module mapping continuous audio patches to discrete label indices. In BEATs: random-projection (frozen, iteration 1) or self-distilled (learned, iterations 2+)."
+    },
+    {
+      "term": "Masked Audio Modeling (MAM)",
+      "explanation": "BEATs' pre-training task: mask 75% of spectrogram patches, encode the rest, and predict the tokenizer's discrete labels at masked positions via cross-entropy."
+    },
+    {
+      "term": "Self-distilled tokenizer",
+      "explanation": "A learnable Transformer encoder + codebook trained so a small estimator can reconstruct the teacher SSL model's last-layer outputs from the quantized vectors — forcing labels to carry the teacher's semantics."
+    },
+    {
+      "term": "Straight-through estimator",
+      "explanation": "Gradient trick copying gradients from quantized vectors back to encoder vectors, making nearest-neighbor quantization (nondifferentiable) trainable end-to-end."
+    },
+    {
+      "term": "BEATs_iter3+",
+      "explanation": "The best BEATs variant: the iteration-3 tokenizer distilled from a supervised fine-tuned BEATs_iter2 model (predicting classification logits), injecting downstream task knowledge into pre-training."
+    },
+    {
+      "term": "AudioSet-2M (AS-2M)",
+      "explanation": "Large-scale multi-label audio event classification benchmark: ~2M 10-second YouTube clips, 527 classes, evaluated with mAP on ~19-20k eval clips."
+    },
+    {
+      "term": "Reconstruction-based SSL",
+      "explanation": "Pre-training objective where the model regenerates masked acoustic features (Audio-MAE, SS-AST, MaskSpec) — BEATs' foil, argued to encode low-level detail rather than semantics."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2212.09058",
+    "https://github.com/microsoft/unilm/tree/master/beats",
+    "https://openreview.net/forum?id=Fj0PRtd4e6"
+  ],
+  "verified": true,
+  "one_liner": "Turn audio into invented words, hide most of the sound, and make the model guess the words: a 90M ViT tops six audio/speech benchmarks.",
+  "keywords": [
+    {
+      "term": "acoustic tokenizer",
+      "meaning": "gives every patch of sound a discrete label from a codebook",
+      "foundation": "vector-quantization"
+    },
+    {
+      "term": "discrete labels",
+      "meaning": "targets the model predicts instead of raw spectrogram values",
+      "foundation": "self-supervised-learning"
+    },
+    {
+      "term": "masking",
+      "meaning": "hiding 75% of patches so the model must guess them",
+      "foundation": "masked-prediction"
+    },
+    {
+      "term": "spectrogram",
+      "meaning": "picture of sound: energy across frequencies over time",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "knowledge distillation",
+      "meaning": "training a small model to copy a bigger teacher's outputs"
+    },
+    {
+      "term": "iterative bootstrapping",
+      "meaning": "tokenizer and model take turns improving each other's quality"
+    },
+    {
+      "term": "ViT",
+      "meaning": "Transformer that reads spectrogram patches like words",
+      "foundation": "transformer"
+    },
+    {
+      "term": "mAP",
+      "meaning": "average precision over all 527 audio classes; higher is better"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "wav2vec2-neurips2020",
+    "hubert-taslp2021"
+  ],
+  "read_next": [
+    "data2vec-icml2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"10-second audio clip\"] --> B[\"Spectrogram cut into 16x16 patches\"]\n  B --> C[\"Mask 75% of the patches\"]\n  B --> D[\"Acoustic tokenizer labels each patch\"]\n  D --> E[\"Label: one of 1024 codebook words\"]\n  C --> F[\"90M ViT reads the visible patches\"]\n  F --> G[\"Guess the hidden labels\"]\n  E -.->|\"answer key\"| G\n  G --> H[\"Model becomes teacher of the next tokenizer\"]\n  H -.->|\"repeat\"| D",
+    "caption": "Read top to bottom: audio becomes patches, most are hidden, and the model guesses the tokenizer's labels. Then the model teaches the tokenizer better labels, and the loop repeats."
+  },
+  "idea_in_5": "Most audio models learned by rebuilding spectrograms, which forces them to memorize noise instead of meaning. BEATs changes the target: invented discrete labels from a tokenizer. A ViT hides 75% of the sound and practices guessing those labels. Then the model teaches the tokenizer better labels, and they take turns improving. A 90M model beats bigger ones on six audio/speech benchmarks.",
+  "analogy": "Like a child learning words by playing guess-the-word: first someone hands her a made-up word list, she guesses, and later she helps improve the list itself. The break: the model's word list is invented, and it polishes both sides on its own.",
+  "toy_example": "## Guessing hidden sounds\n\n1. Cut a 10-second clip into **patches** of the spectrogram — say **625** of them (toy numbers).\n2. The tokenizer gives each patch a label: one of **1024** codebook words (real paper number).\n3. Hide **75%** of the patches (real paper number); the ViT sees only the other 25%.\n4. For each hidden patch, score all 1024 labels. **Score (toy numbers):** the true label gets 5, every other gets 0. Its probability is $e^{5}/(e^{5}+1023) \\approx 0.13$, so the loss is $-\\log 0.13 \\approx 2.07$.\n5. Guessing well means the model learned *what kind of sound* a patch is, not its exact values.\n\n(625 patches, the scores 5/0 and the loss 2.07 are toy; 1024 labels and 75% masking are real.)\n",
+  "walkthrough": [
+    {
+      "title": "Label the sound",
+      "what": "A tokenizer maps each spectrogram patch to one of 1024 codebook words.",
+      "why": "Discrete targets force meaning, unlike rebuilding spectrograms."
+    },
+    {
+      "title": "Hide and guess",
+      "what": "75% of patches are hidden; a 90M ViT guesses each hidden label from the rest.",
+      "why": "Guessing from context teaches semantics, not noise."
+    },
+    {
+      "title": "Distill better labels",
+      "what": "The trained model becomes the teacher that improves the tokenizer.",
+      "why": "Better labels raise the next round's ceiling."
+    },
+    {
+      "title": "Repeat, then fine-tune",
+      "what": "Three iterations suffice; then fine-tune on each task's own labels.",
+      "why": "Gains flatten fast; fine-tuning adapts to tasks."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def beats_iteration(wav, teacher):        # one pass of the loop; 3 iterations suffice\n    # Step 1 - tokenizer labels every patch: nearest of 1024 entries (256-dim)\n    patches = spectrogram(wav, mel=128).split(16, 16)\n    labels = tokenizer(patches) if teacher else random_projection(patches)\n    # Step 2 - hide 75% of patches; 90M ViT (12 layers, 768 dim, 8 heads) reads the rest\n    visible = random_mask(patches, ratio=0.75)\n    h = vit(visible)\n    # Step 3 - predict each hidden patch's label; cross-entropy over 1024 choices\n    pred = label_predictor(h, positions=hidden(visible))\n    loss = cross_entropy(pred, labels[hidden(visible)])\n    # Step 4 - the trained model becomes the teacher for the next tokenizer\n    teacher = fine_tune(vit, task_labels)   # iter3+ uses supervised logits\n    return loss",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_table": {
+    "caption": "Fine-tuned audio/speech classification. AS-2M/AS-20K use mAP; ESC-50/KS/ER use accuracy (higher is better).",
+    "columns": [
+      "Model",
+      "AS-2M (mAP)",
+      "ESC-50 (%)",
+      "KS2 (%)",
+      "ER (%)"
+    ],
+    "rows": [
+      [
+        "Audio-MAE Large (304M)",
+        "47.4",
+        "—",
+        "—",
+        "—"
+      ],
+      [
+        "BEATs iter1 (90M)",
+        "47.9",
+        "94.0",
+        "98.3",
+        "65.9"
+      ],
+      [
+        "BEATs iter2 (90M)",
+        "48.1",
+        "95.1",
+        "98.3",
+        "66.1"
+      ],
+      [
+        "BEATs iter3 (90M)",
+        "48.0",
+        "95.6",
+        "98.3",
+        "64.5"
+      ],
+      [
+        "BEATs iter3+ (90M)",
+        "48.6",
+        "98.1",
+        "98.1",
+        "65.0"
+      ]
+    ],
+    "source": "Table 1"
+  },
+  "metrics": [
+    {
+      "name": "mAP",
+      "meaning": "average precision over 527 audio classes (AudioSet-2M/20K)",
+      "better": "higher",
+      "context": "The headline audio-tagging score; BEATs reaches 48.6 single-model, 50.6 ensembled."
+    },
+    {
+      "name": "accuracy",
+      "meaning": "share of clips classified correctly",
+      "better": "higher",
+      "context": "Used on ESC-50 environmental sounds, KS1/KS2 keyword spotting, and IEMOCAP emotion."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Discrete labels beat reconstruction: the first iteration already tops prior work.",
+      "evidence": "BEATs_iter1, with a frozen random tokenizer and no distillation, outperforms previous models on five of six tasks.",
+      "source": "Table 1, Section 4.2"
+    },
+    {
+      "claim": "Each distillation round lifts both labels and scores.",
+      "evidence": "AS-2M mAP rises 47.9 to 48.6 across iterations, and ESC-50 accuracy from 94.0% to 98.1%.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Smaller than its rivals, and better everywhere.",
+      "evidence": "90M parameters beat Audio-MAE Large's 304M on AS-2M (48.6 vs 47.4) and AS-20K (38.9 vs 37.6), with no external data.",
+      "source": "Table 1"
+    }
+  ],
+  "remember": [
+    "Hide 75% of patches, then guess each hidden patch's discrete label.",
+    "Labels come from a tokenizer the model itself keeps improving.",
+    "Semantic discrete labels beat reconstructing spectrograms for audio understanding."
+  ],
+  "self_check": [
+    {
+      "q": "Why is predicting discrete labels better than reconstructing the spectrogram?",
+      "a": "Reconstruction makes the model copy low-level details — exact frequencies, noise, reverberation — that carry no meaning. Discrete labels force abstraction: two dog barks in different rooms can get the same label, so the model learns 'dog', not the waveform. The t-SNE analysis (Figure 4) shows reconstructed targets scatter with noise while BEATs labels cluster by semantic class."
+    },
+    {
+      "q": "Iteration 1 has no teacher. Where do its labels come from?",
+      "a": "A frozen random tokenizer: a random linear projection plus random codebook vectors, and each patch takes the index of the nearest vector. Nothing is learned — yet this crude labeler already beats reconstruction-based models on five of six tasks, showing the label-prediction objective itself carries most of the gain."
+    },
+    {
+      "q": "What makes the self-distilled tokenizer's labels 'semantic'?",
+      "a": "The tokenizer is trained so a small estimator can rebuild the teacher model's last-layer outputs from the quantized labels alone. Only information the teacher cares about survives that compression, so labels keep semantics and drop acoustics. That is why a supervised fine-tuned teacher (BEATs_iter3+) helps most."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Self-supervised pre-training",
+      "one_line": "Learn from unlabeled audio with a pretext task, then fine-tune on labels.",
+      "learn": "self-supervised-learning"
+    },
+    {
+      "concept": "Vector quantization",
+      "one_line": "Snap each patch to the nearest entry of a learned codebook.",
+      "learn": "vector-quantization"
+    },
+    {
+      "concept": "Masked prediction",
+      "one_line": "Hide part of the input and train the model to guess the hidden part.",
+      "learn": "masked-prediction"
+    },
+    {
+      "concept": "Transformers",
+      "one_line": "A network that lets every patch attend to all other patches.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Spectrograms",
+      "one_line": "Turn audio into a frequency-vs-time picture the model reads as patches.",
+      "learn": "spectrogram"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/beats-icml2023.js",
+    "caption": "A tokenizer turns each 16×16 spectrogram patch into its nearest of 1024 codebook words (256-dim entries); a 90M ViT (12 layers, 768 dim, 8 heads) masks 75% of patches and predicts the hidden words via 1024-way cross-entropy. The trained model becomes the teacher that re-trains the tokenizer for better labels — 3 iterations suffice, then fine-tune per task. Table 1: the 90M beats the 304M Audio-MAE Large on AudioSet — 48.6 mAP best (iter3+), ESC-50 98.1%"
+  }
+}

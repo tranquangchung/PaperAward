@@ -1,0 +1,406 @@
+{
+  "id": "nsa-acl2025",
+  "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+  "authors": [
+    "Jingyang Yuan",
+    "Huazuo Gao",
+    "Damai Dai",
+    "Junyu Luo",
+    "Liang Zhao",
+    "Zhengyan Zhang",
+    "Zhenda Xie",
+    "Y. X. Wei",
+    "Lean Wang",
+    "Zhiping Xiao",
+    "Yuqing Wang",
+    "Chong Ruan",
+    "Ming Zhang",
+    "Wenfeng Liang",
+    "Wangding Zeng"
+  ],
+  "year": 2025,
+  "conference": "ACL",
+  "venue": "ACL 2025",
+  "award": "ACL 2025 Best Paper Award",
+  "tags": [
+    "efficient-inference",
+    "long-context",
+    "sparse-attention",
+    "transformer-architecture",
+    "training-efficiency",
+    "hardware-alignment",
+    "mixture-of-experts"
+  ],
+  "difficulty": 3,
+  "domain": "nlp",
+  "arxiv_id": "2502.11089",
+  "pdf_url": "https://arxiv.org/pdf/2502.11089",
+  "code_url": null,
+  "tldr": "NSA trains sparsity from scratch: each query reads a compressed summary, a learned selection of key blocks, and a local window, fused by a learned gate. A 27B MoE matches full attention at 9x faster forward and 11.6x faster decoding.",
+  "why_it_matters": "Long contexts are now a headline capability: reasoning models, repository-level code generation, and multi-turn agents all need tens of thousands of tokens, and the paper cites estimates that softmax attention accounts for 70-80% of total latency when decoding 64k-length contexts. Most published sparse attention methods, however, deliver little real-world speedup (their theoretical FLOP savings evaporate against memory access and kernel scheduling) and cannot be used during training at all. NSA is among the first designs to close both gaps simultaneously: hardware-aligned kernels that convert sparsity into wall-clock speedups across decoding, forward, and backward passes, plus a fully differentiable algorithm that lets the model learn its own sparse patterns during pretraining. The result is evidence that efficiency and capability need not trade off - the sparse model actually scored higher than its full-attention baseline on most benchmarks - which makes long-context training and serving substantially cheaper, and gives the community a concrete template for co-designing algorithms with GPU memory hierarchies.",
+  "prerequisites": "You should understand standard softmax attention (queries, keys, values, and the quadratic cost in sequence length) and the basics of autoregressive LLM inference. Some familiarity with the KV cache and with why decoding is memory-bandwidth-bound rather than compute-bound will make Sections 2 and 5 click quickly. No prior knowledge of GPU programming is required - the kernel design section explains SRAM, Tensor Cores, and arithmetic intensity as it goes - but readers with that background will get the most out of Figures 3 and 6. Mixture-of-Experts and Grouped-Query Attention are used in the experiments; the glossary entries and the paper's background subsection are enough if you have not met them before.",
+  "problem": "The paper attacks two failures of the sparse-attention literature, framed as 'the illusion of efficient inference' and 'the myth of trainable sparsity'. First, many methods reduce theoretical computation but not actual latency. Some specialize to a single inference phase - H2O evicts KV cache during decoding but pays full cost during prefilling, while MInference accelerates only prefilling - so at least one phase remains as expensive as full attention, hurting workloads dominated by that phase. Others ignore modern attention architectures: Quest picks a KV subset independently per query head, but under Grouped-Query Attention the memory that must be loaded is the union of all heads' selections within a group, so computation shrinks while memory traffic barely does. Second, sparsity is almost always applied post-hoc to models pretrained with full attention, which the authors argue is doubly wrong. It forces the model off its pretrained optimization trajectory - citing evidence that the top 20% of attention scores covers only 70% of total attention mass, retrieval-head-like structures get pruned - and it leaves training costs untouched exactly when long-context pretraining, fine-tuning, and RL demand efficiency. Attempts to retrofit training fail for concrete reasons: clustering-based methods (ClusterKV) and hashing-based methods (MagicPIG) contain discrete, non-differentiable operations that block gradients, and token-granular selection (HashAttention) forces scattered memory loads that break FlashAttention-style blockwise kernels.",
+  "method": "NSA replaces the full set of preceding keys and values seen by each query with a compact, dynamically constructed subset, processed through three parallel attention branches whose outputs are combined by a learned gate. Formally, for query q_t the model builds compressed key/value sets via mapping functions f_K and f_V, and the output is o_t* = sum over strategies c of g_t^c * Attn(q_t, K_t^c, V_t^c), where the gate score g_t^c in [0,1] comes from an MLP with sigmoid activation applied to input features, and C = {cmp, slc, win} stands for compression, selection, and sliding window. The design goal is N_t << t: the total number of remapped keys/values stays far below the sequence length, giving a high sparsity ratio.\n\nToken compression is the coarse branch. Keys and values are grouped into blocks of length l with sliding stride d between adjacent blocks (the paper typically uses d < l to limit information fragmentation), and a learnable MLP phi with intra-block position encoding maps each block to a single compressed key. Compressed representations capture coarse-grained, higher-level semantics at a fraction of the attention cost.\n\nToken selection is the fine branch, and its design is the most distinctive part of the paper. Selection operates on whole contiguous blocks rather than individual tokens, for two reasons: GPUs have far higher throughput for continuous block accesses than for random index reads, and the authors' visualization of attention maps from a pretrained 27B full-attention model shows attention scores cluster spatially - neighboring keys tend to share similar importance. The key economy trick is where importance scores come from: instead of a separate scoring network or a heuristic, NSA reuses the attention weights the compression branch already computes, p^cmp = Softmax(q_t^T K_t^cmp). When compression and selection blocks share the same blocking scheme these scores transfer directly; when they differ, the paper derives selection-block scores from the compression-block scores via a deterministic spatial aggregation over the overlapping indices. This makes selection essentially free in parameters and FLOPs, and - crucially - differentiable, so gradients flow through the selection pathway during pretraining. For GQA models, the importance scores are summed across all query heads within a group before ranking, so every head in a group agrees on which blocks to load; this keeps the KV memory traffic equal to one shared union instead of per-head scatter.\n\nThe top-n blocks ranked by these shared scores are retained, with the first block and two local blocks always activated as part of the budget n. The third branch is a plain sliding window over the most recent w tokens, given its own dedicated keys and values. Isolating local context in a separate branch prevents local patterns from shortcutting the learning of the compression and selection branches - a gradient-interference problem the authors observed when branches shared parameters - at minimal overhead.\n\nThe second half of the contribution is kernel design. Compression and window attention drop into existing FlashAttention-2 kernels, so NSA's engineering targets the selection branch. Following FlashAttention's strategy of loading continuous query blocks would be inefficient here, because queries within a block may need disjoint KV blocks. NSA inverts the grouping: for each position t on the query sequence, the kernel loads all query heads of the GQA group (they share the selected blocks) plus the block indices into fast SRAM, then sequentially fetches the continuous KV blocks in the inner loop, with kernel block size B_k chosen to divide the selection block size l'. Query and output loops run in Triton's grid scheduler since the inner-loop length is nearly constant. The result is near-optimal arithmetic intensity: group-wise sharing eliminates redundant KV transfers, and balanced workloads keep the GPU's streaming multiprocessors busy.\n\nThe overarching claim is that sparsity must be native - present during both training and inference, and shaped by the hardware - rather than an inference-time approximation. The ablations in Section 6 support this: on a 3B-parameter model, both an auxiliary-loss-based learnable selection scheme (extra queries and representative keys supervised by KL divergence against block-averaged attention scores, conceptually similar to SeerAttention) and a heuristic parameter-free scheme (Quest-style query times coordinate-wise min-max of key chunks, including a cold-start variant that runs full attention for the first 1000 steps) produced worse training loss curves than NSA.",
+  "key_equations": [
+    {
+      "latex": "o_t^{*} = \\sum_{c \\in \\mathcal{C}} g_t^{c} \\cdot \\operatorname{Attn}(q_t, \\tilde{K}_t^{c}, \\tilde{V}_t^{c})",
+      "explanation": "The output is a gated sum over the three branch views C (compressed, selected, sliding), each producing its own attention output on transformed keys and values.",
+      "intuition": "One learned gate decides how much each cheap view of the context contributes, per head.",
+      "symbols": [
+        {
+          "symbol": "o_t^{*}",
+          "meaning": "Final attention output at position t"
+        },
+        {
+          "symbol": "c \\in \\mathcal{C}",
+          "meaning": "One of the three branches (cmp, slc, win)"
+        },
+        {
+          "symbol": "g_t^{c}",
+          "meaning": "Learned gate weight for branch c"
+        },
+        {
+          "symbol": "\\tilde{K}_t^{c}, \\tilde{V}_t^{c}",
+          "meaning": "Branch-specific keys and values"
+        },
+        {
+          "symbol": "\\operatorname{Attn}",
+          "meaning": "Standard attention over that branch's tokens"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{I}_t = \\{\\, i \\mid \\operatorname{rank}(p_t^{\\mathrm{slc}\\prime}[i]) \\le n \\,\\}",
+      "explanation": "The selection branch keeps only the n highest-ranked key-value blocks, where blocks are ranked by attention mass aggregated over all heads from the compression branch's scores.",
+      "intuition": "Rank blocks by summed attention, keep the top 16 — selection costs almost nothing extra.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{I}_t",
+          "meaning": "Set of selected block indices at position t"
+        },
+        {
+          "symbol": "p_t^{\\mathrm{slc}\\prime}",
+          "meaning": "Block attention scores aggregated across heads"
+        },
+        {
+          "symbol": "n",
+          "meaning": "Number of selected blocks (16)"
+        },
+        {
+          "symbol": "l'",
+          "meaning": "Tokens per selected block (64)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Setup: a 27B-total-parameter, 3B-active DeepSeekMoE backbone (30 layers, hidden 2560, GQA with 4 groups and 64 heads, d_q = d_k = 192, d_v = 128, 72 routed + 2 shared experts with top-6 routing, first layer a SwiGLU MLP for stability). NSA hyperparameters: compression block l = 32, stride d = 16, selection block l' = 64, selected blocks n = 16, window w = 512. Both NSA and a full-attention baseline were pretrained on 270B tokens of 8k-length text, then continued-trained and fine-tuned on 32k-length text with YaRN to full convergence. General benchmarks (Table 1): NSA averages 0.456 vs 0.443 for full attention, beating the baseline on 7 of 9 tasks - MMLU-PRO 0.286 vs 0.279, CMMLU 0.587 vs 0.576, BBH 0.521 vs 0.497, GSM8K 0.520 vs 0.486, DROP 0.545 vs 0.503, HumanEval 0.348 vs 0.335 (it trails slightly on MMLU 0.565 vs 0.567 and MBPP 0.466 vs 0.482) - with the largest reasoning gains (DROP +0.042, GSM8K +0.034). The training loss curve stays smooth and ends below the full-attention curve. Long context: needle-in-a-haystack retrieval is perfect at all depths in a 64k context. On LongBench with a matched 2560-token budget per query (including 128 leading + 512 local tokens, following StreamingLLM), NSA averages 0.469 vs 0.437 full attention, 0.423 Exact-Top, 0.392 Quest, 0.383 InfLLM, 0.303 H2O - with big margins on multi-hop QA (HPQ +0.087, 2Wiki +0.051), code (LCC +0.069), and passage retrieval (PassR-en +0.075) over full attention. Reasoning post-training: distilling DeepSeek-R1 with 10B tokens of 32k math traces (temperature 0.7, top-p 0.95, 16 samples per question) yields NSA-R at 0.121 (8k generation limit) and 0.146 (16k) on AIME 24, versus 0.046 and 0.092 for Full Attention-R. Efficiency (8x A100, Triton backend): at 64k context, forward is up to 9.0x faster and backward 6.0x faster than Triton FlashAttention-2, with speedups growing monotonically from 8k (2.1x forward, 1.1x backward); decoding loads 2048/2560/3584/5632 equivalent tokens at 8k/16k/32k/64k versus the full 8192-65536, an expected 11.6x reduction in memory access at 64k. Ablations on a 3B model (Figure 7) show auxiliary-loss-based learnable selection and Quest-style heuristic selection (with or without a 1000-step full-attention cold start) both converge to worse loss than NSA.",
+  "limitations": "The paper is candid about several boundaries, and others are visible from the setup. (1) Scale and scope: the headline results come from a single 27B/3B-active MoE backbone trained on one internal corpus; whether the same gains hold at larger dense scale, other data mixes, or with RL rather than distillation-based post-training is not shown. (2) Short-context overhead: at 8k the forward speedup is only 2.1x and backward just 1.1x - the compression, selection, and window machinery plus the Triton kernels are not free, and the decoding advantage (4x expected) applies only to long cached sequences. (3) The LongBench comparison equalizes activated tokens but some subsets were excluded for low scores across all models, which the authors justify but which softens the benchmark. (4) The AIME evaluation is a single small-sample benchmark (16 responses per question at one temperature) with distillation traces from a much larger model, so 'NSA-R beats Full Attention-R' does not isolate sparse pretraining from other training dynamics. (5) Algorithmic choices - block sizes, stride, n, w, and the always-on initial and local blocks - are hand-tuned; the paper does not study their sensitivity much, and the blockwise-clustering observation motivating selection rests on visualizations from one pretrained model. (6) No code or model release is documented in the paper itself, which limits independent verification (the community has since re-implemented the idea, but the paper does not point to artifacts).",
+  "impact": "NSA is one of the clearest demonstrations that algorithm-hardware co-design pays off for attention: it turned a sparsity pattern that most prior methods could only simulate into a trainable architecture with measured end-to-end speedups across the whole model lifecycle. By winning on most general, long-context, and reasoning benchmarks while being several times faster, it directly challenges the assumption that efficiency must trade against capability, and its 'native sparsity' framing - sparsity present during pretraining, not retrofitted - has become a reference point for subsequent long-context architecture work. The specific ideas travel well beyond this paper: deriving block importance from already-computed compression scores, sharing selection across GQA heads, and isolating local patterns in a gated sliding-window branch are design patterns other efficiency researchers can reuse. Because the technique targets the stage (decoding and 64k+ contexts) where serving cost dominates, practical impact flows into cheaper long-context inference and training for the open-model ecosystem. The ACL 2025 Best Paper Award reflects both the rigor of the systems-NLP bridge and the timeliness of making long-context modeling affordable.",
+  "reading_guide": "Read in this order for the shortest path to the core claim: (1) Figure 1 and the abstract - the two-panel summary (performance preserved, speedups growing with length); (2) Section 2, which is really the motivation essay: 'the illusion of efficient inference' (phase-restricted sparsity, GQA incompatibility) and 'the myth of trainable sparsity' (non-differentiable components, inefficient backprop) tell you exactly what NSA refuses to compromise; (3) Section 3.2-3.3 with Figures 2 and Equations 5-12 - the three branches and the free importance scores are the whole algorithm; pay special attention to Equation 8 (reusing compression scores) and Equation 10 (GQA-shared selection), the two economy tricks; (4) Section 3.4 and Figure 3 only if you care about kernels - the group-centric loading story is self-contained; (5) Sections 4-5 for evidence: Table 1 (general), Table 2 + Figure 5 (long context), Table 3 (reasoning), Figure 6 + Table 4 (speed); (6) Section 6 for the honest part - failed alternatives and the attention-map visualization that motivated blockwise selection. Skip Section 7 (related work) unless you are positioning your own sparse-attention idea. Appendix A contains example predictions from NSA-R vs Full Attention-R.",
+  "discussion_questions": [
+    "Why does applying sparsity post-hoc to a full-attention-pretrained model degrade performance, and what exactly does 'native' training change about the model's optimization trajectory?",
+    "NSA derives block importance scores from the compression branch's attention weights rather than from a separate learnable module or a heuristic like Quest's min-max bound. What are the trade-offs of each alternative, and what does the paper's own 3B-model ablation (Figure 7) tell us about them?",
+    "Why does Grouped-Query Attention change the memory-access arithmetic of sparse attention, and why must heads within a GQA group agree on which KV blocks to load?",
+    "The paper visualizes blockwise clustering of attention scores in a pretrained full-attention model. What evidence would you want before treating this pattern as universal across tasks and languages, and could a fixed sparse pattern (e.g., Longformer-style) capture most of the same benefit?",
+    "NSA-R beats Full Attention-R on AIME 24 after distillation SFT. Is this evidence that sparse pretraining improves reasoning, or that the two backbones were matched to different reasoning depths? Design an experiment that separates the explanations.",
+    "Decoding speedup grows with context length (4x at 8k to 11.6x at 64k), but NSA adds compression, selection, and windowing machinery. For what workload regimes would plain FlashAttention still be the better choice?"
+  ],
+  "glossary": [
+    {
+      "term": "Full attention",
+      "explanation": "Standard softmax attention where every query attends to all preceding keys; computation and memory grow quadratically with sequence length."
+    },
+    {
+      "term": "Sparse attention",
+      "explanation": "Any attention mechanism that computes only a subset of query-key pairs, aiming to reduce computation while preserving model quality."
+    },
+    {
+      "term": "KV cache",
+      "explanation": "The stored key and value tensors of all previous tokens that must be read from GPU memory at every decoding step; memory access, not compute, often dominates decoding cost."
+    },
+    {
+      "term": "Grouped-Query Attention (GQA)",
+      "explanation": "An architecture where multiple query heads share one key/value head, reducing KV-cache size; NSA's kernel exploits the fact that heads in a group share the same KV blocks."
+    },
+    {
+      "term": "Multi-Query Attention (MQA)",
+      "explanation": "The extreme case of GQA with a single shared key/value head for all query heads."
+    },
+    {
+      "term": "Mixture-of-Experts (MoE)",
+      "explanation": "An architecture where each token is routed to a subset of feed-forward 'expert' sub-networks; the NSA backbone uses DeepSeekMoE with 72 routed and 2 shared experts."
+    },
+    {
+      "term": "Arithmetic intensity",
+      "explanation": "The ratio of compute operations to memory accesses for a kernel. Above the GPU's critical threshold the kernel is compute-bound; below it, memory-bound. NSA balances this ratio deliberately."
+    },
+    {
+      "term": "Token compression",
+      "explanation": "NSA's coarse branch: a learnable MLP maps each block of keys/values to a single compressed token that summarizes the block."
+    },
+    {
+      "term": "Blockwise token selection",
+      "explanation": "NSA's fine branch: whole contiguous blocks of keys/values are kept or dropped based on importance scores, instead of individual tokens, so memory access stays coalesced."
+    },
+    {
+      "term": "Sliding window attention",
+      "explanation": "Attention restricted to a fixed window of recent tokens; NSA keeps this as a dedicated branch so local patterns do not shortcut the other branches."
+    },
+    {
+      "term": "Gating",
+      "explanation": "A learned convex combination (MLP + sigmoid) that weights the three branch outputs before producing the final attention output."
+    },
+    {
+      "term": "Attention sink / initial block",
+      "explanation": "The observation that models put large attention mass on the first tokens of a sequence; NSA always activates the initial block within its selected-block budget."
+    },
+    {
+      "term": "YaRN",
+      "explanation": "A rope-extension technique used to adapt the models from 8k to 32k context during continued training."
+    },
+    {
+      "term": "FlashAttention",
+      "explanation": "An IO-aware exact attention algorithm that tiles computation to exploit fast on-chip memory; NSA's kernels are designed to remain compatible with its blockwise access principles."
+    },
+    {
+      "term": "SRAM and HBM",
+      "explanation": "On-chip fast memory and off-chip high-bandwidth memory of a GPU; attention kernels are largely about minimizing traffic between them."
+    },
+    {
+      "term": "Needle-in-a-haystack test",
+      "explanation": "A retrieval probe that hides a fact in a long context and asks the model to find it; NSA achieves perfect accuracy at all positions up to 64k."
+    },
+    {
+      "term": "LongBench",
+      "explanation": "A bilingual multitask benchmark for long-context understanding used for NSA's long-context evaluation."
+    },
+    {
+      "term": "Chain-of-thought distillation",
+      "explanation": "Supervised fine-tuning on another model's reasoning traces; NSA's reasoning evaluation uses 10B tokens of DeepSeek-R1 traces."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2502.11089",
+    "https://arxiv.org/pdf/2502.11089",
+    "https://2025.aclweb.org/program/awards/"
+  ],
+  "verified": true,
+  "one_liner": "NSA makes sparse attention hardware-aligned and trainable from scratch, matching full attention at 27B MoE scale while speeding up long-context training and decoding.",
+  "keywords": [
+    {
+      "term": "native sparse attention",
+      "meaning": "Sparsity designed into training from the start, not bolted on later.",
+      "foundation": null
+    },
+    {
+      "term": "token selection",
+      "meaning": "Learnably picking the key-value blocks a query should attend to.",
+      "foundation": null
+    },
+    {
+      "term": "sliding window",
+      "meaning": "Always-kept local tokens near the query position.",
+      "foundation": null
+    },
+    {
+      "term": "KV cache",
+      "meaning": "Stored keys/values from earlier tokens that decoding must load.",
+      "foundation": null
+    },
+    {
+      "term": "mixture of experts",
+      "meaning": "Model with many expert layers; only top-k activate per token.",
+      "foundation": null
+    },
+    {
+      "term": "grouped-query attention",
+      "meaning": "Query heads share key/value heads to shrink the KV cache.",
+      "foundation": "attention"
+    },
+    {
+      "term": "hardware alignment",
+      "meaning": "Blocky memory access that keeps GPU tensor cores busy.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "attention-neurips2017"
+  ],
+  "read_next": [
+    "lora-iclr2022",
+    "gpt3-neurips2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    Q[\"Query token at position t\"] --> A[\"Compression branch: coarse summary blocks\"]\n    Q --> B[\"Selection branch: top-n important blocks\"]\n    Q --> C[\"Sliding branch: local window w=512\"]\n    A --> G[\"Learned gate combines branches\"]\n    B --> G\n    C --> G\n    G --> O[\"Output: full-attention quality, sparse cost\"]",
+    "caption": "Three parallel sparse branches, fused by a learned gate — trainable end-to-end."
+  },
+  "idea_in_5": "Full attention reads every past token, which crushes long-context speed. Existing sparse methods skip tokens at inference only, so training still pays full cost. NSA instead builds three cheap branches: a compressed summary, a learned top-n selection of token blocks, and a local window. A learned gate mixes them, and the design is blocky enough to run fast on GPUs. Trained from scratch, it matches full attention at 64k.",
+  "analogy": "Reading a novel: full attention re-reads every page for each question. NSA keeps a one-page synopsis, a highlighted stack of the important pages, and the current chapter nearby. A learned editor blends the three — and it was trained that way from day one.",
+  "toy_example": "A 64,000-token context, real NSA sizes. Compression: blocks of 32 tokens with stride 16 give about 4,096 summary tokens. Selection keeps 16 blocks of 64 tokens: 1,024 tokens. Sliding window adds 512 local tokens. Total loaded per query: about 5,632 instead of 65,536 - under 9% of the work (Table 4). The gate learns per head when to trust summaries (far facts), when highlighted blocks (key evidence), and when the window (recent words). Trained this way from the start, the model never sees full attention and still answers long-context questions accurately.",
+  "walkthrough": [
+    {
+      "title": "Split context into three cheap views",
+      "what": "Compress blocks, select top-n important blocks, keep local window",
+      "why": "Each branch sees the context cheaply"
+    },
+    {
+      "title": "Score selection by attention",
+      "what": "Use compression-branch attention sums to rank key blocks, pick top n",
+      "why": "Selection needs no expensive extra scoring pass"
+    },
+    {
+      "title": "Gate the three branches",
+      "what": "Learn a gate per head mixing compression, selection, sliding outputs",
+      "why": "Let the model learn when each view matters"
+    },
+    {
+      "title": "Train end-to-end, aligned to GPUs",
+      "what": "Pretrain from scratch with blockwise coalesced memory access",
+      "why": "Sparsity must be learned, and kernels must be fast"
+    },
+    {
+      "title": "Measure speed and quality",
+      "what": "Compare accuracy and kernel latency against full attention at 64k",
+      "why": "Verify no accuracy loss and large speedups"
+    }
+  ],
+  "pseudocode": [
+    "# Step 1 - Split context into three cheap views",
+    "cmp = mlp_compress(kv, block_l=32, stride_d=16)  # coarse summaries",
+    "win = kv[t-w+1:t]  # sliding window, w=512",
+    "# Step 2 - Score selection by attention",
+    "p_cmp = softmax(q @ cmp.T)  # attention over summaries",
+    "rank_blocks = aggregate(p_cmp) across heads",
+    "sel = kv[top_n_blocks(rank_blocks, n=16, size_l=64)]",
+    "# Step 3 - Gate the three branches",
+    "o_cmp, o_sel, o_win = attn(q, cmp), attn(q, sel), attn(q, win)",
+    "g = sigmoid(gate(q))  # learned per-head weights",
+    "o = g[0]*o_cmp + g[1]*o_sel + g[2]*o_win",
+    "# Step 4 - Train end-to-end, aligned to GPUs",
+    "pretrain from scratch, 270B tokens, blockwise kernels",
+    "# Step 5 - Measure speed and quality",
+    "bench against full attention at 64k context"
+  ],
+  "results_table": {
+    "caption": "NSA vs full attention after pretraining 27B MoE on 270B tokens; efficiency at 64k context (Tables 1-4).",
+    "columns": [
+      "Setting",
+      "Full Attn",
+      "NSA"
+    ],
+    "rows": [
+      [
+        "General benchmarks avg (Table 1)",
+        "0.443",
+        "0.456"
+      ],
+      [
+        "DROP (Table 1)",
+        "0.503",
+        "0.545"
+      ],
+      [
+        "LongBench avg (Table 2)",
+        "0.437",
+        "0.469"
+      ],
+      [
+        "AIME24, 8k gen (Table 3)",
+        "0.046",
+        "0.121"
+      ],
+      [
+        "AIME24, 16k gen (Table 3)",
+        "0.092",
+        "0.146"
+      ],
+      [
+        "KV tokens loaded, 64k decode (Table 4)",
+        "65536",
+        "5632"
+      ]
+    ],
+    "source": "Tables 1, 2, 3, 4"
+  },
+  "metrics": [
+    {
+      "name": "Benchmark average",
+      "meaning": "Average score over general (knowledge, reasoning, coding) tasks.",
+      "better": "higher",
+      "context": "NSA 0.456 vs Full Attn 0.443 (Table 1)."
+    },
+    {
+      "name": "LongBench average",
+      "meaning": "Average over long-context QA, synthetic, and code subsets.",
+      "better": "higher",
+      "context": "NSA 0.469 vs Full Attn 0.437 (Table 2)."
+    },
+    {
+      "name": "Kernel speedup",
+      "meaning": "Latency of NSA vs FlashAttention-2 Triton kernels at 64k.",
+      "better": "higher",
+      "context": "9.0x forward, 6.0x backward, 11.6x decoding."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Native sparsity matches full attention on general and long-context benchmarks.",
+      "evidence": "Avg 0.456 vs 0.443 on general tasks; LongBench 0.469 vs 0.437; perfect needle-in-a-haystack at 64k.",
+      "source": "Tables 1, 2"
+    },
+    {
+      "claim": "NSA helps chain-of-thought math reasoning after fine-tuning.",
+      "evidence": "AIME24: NSA-R 0.121 vs Full Attn-R 0.046 at 8k (+0.075), 0.146 vs 0.092 at 16k.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Speedups grow with context length, up to 11.6x decoding.",
+      "evidence": "9.0x forward and 6.0x backward at 64k; decoding loads 5,632 vs 65,536 tokens (Table 4).",
+      "source": "Figure 6, Table 4"
+    }
+  ],
+  "remember": [
+    "Three branches: compress, select top blocks, keep local window.",
+    "Selection reuses compression scores — no extra cost.",
+    "Sparsity must be trained from scratch and built for GPUs."
+  ],
+  "self_check": [
+    {
+      "q": "What are NSA's three attention branches and what does each see?",
+      "a": "Compression (coarse summaries of every 32-token block), selection (top-16 blocks ranked by attention), and a sliding window of the 512 most recent tokens."
+    },
+    {
+      "q": "Why does inference-time sparsity (like H2O) fail to speed up training?",
+      "a": "Those methods only skip tokens at inference; the model was trained with full attention, so backward passes still pay the full cost and dropping tokens hurts quality."
+    },
+    {
+      "q": "Why does decoding speedup grow as context gets longer?",
+      "a": "Decoding is memory-bound on KV-cache loads; NSA loads at most ~5,632 tokens vs 65,536 at 64k, and the gap widens with context length."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Attention",
+      "one_line": "Query-key-value lookup NSA sparsifies into three branches.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Softmax",
+      "one_line": "Normalizes attention scores over compressed or selected blocks.",
+      "learn": "softmax"
+    },
+    {
+      "concept": "Decoding",
+      "one_line": "Token generation where KV-cache loading dominates cost.",
+      "learn": "decoding"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/nsa-acl2025.js",
+    "caption": "Six animated steps: the full-attention bottleneck at 64k, the compression branch (blocks of 32, stride 16), selection scored by that same attention, the sliding window plus learned gate, the KV bill of 5,632 of 65,536 tokens (8.6%), then benchmarks matching full attention with 9.0x/11.6x kernel speedups."
+  }
+}

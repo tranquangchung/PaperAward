@@ -1,0 +1,326 @@
+{
+  "id": "audiolm-arxiv2022",
+  "title": "AudioLM: a Language Modeling Approach to Audio Generation",
+  "authors": [
+    "Zalán Borsos",
+    "Raphaël Marinier",
+    "Damien Vincent",
+    "Eugene Kharitonov",
+    "Olivier Pietquin",
+    "Matt Sharifi",
+    "Dominik Roblek",
+    "Olivier Teboul",
+    "David Grangier",
+    "Marco Tagliasacchi",
+    "Neil Zeghidour"
+  ],
+  "year": 2022,
+  "conference": "arXiv",
+  "venue": "arXiv 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "audio-generation",
+    "language-modeling",
+    "semantic-tokens",
+    "soundstream",
+    "continuation"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2209.03143",
+  "pdf_url": "https://arxiv.org/pdf/2209.03143",
+  "code_url": "https://google-research.github.io/seanet/audiolm/examples",
+  "tldr": "AudioLM generates coherent speech and piano continuations by treating audio as language: a w2v-BERT k-means layer models semantic tokens for long-term structure, while SoundStream RVQ codes model acoustic detail for high fidelity — three cascaded decoder-only Transformers, no text anywhere.",
+  "why_it_matters": "AudioLM proved that audio generation does not need text, MIDI, or any annotation: given 3 seconds of any waveform, three Transformer stages produce continuations that keep the same speaker, recording conditions, and linguistic content — and human raters label them at barely above chance (51.2%). It established the semantic-plus-acoustic token recipe that MusicGen, VALL-E, and nearly every audio language model since has copied.",
+  "prerequisites": "## Background needed\n\n- **Autoregressive Transformer language modeling**: next-token prediction over discrete sequences.\n- **Self-supervised speech representations**: wav2v-BERT / w2v-BERT style semantic features (see wav2vec2-neurips2020).\n- **Neural audio codecs and RVQ**: SoundStream tokens at multiple bitrates (see soundstream-taslp2022) and EnCodec (see encodec-arxiv2022).",
+  "problem": "Raw-waveform models like WaveNet produce veridical audio but babble — they have no long-term structure. Token-only models like GSLM capture syntax and semantics but sound muffled and speak with a single voice. The tension is structural: acoustic codec tokens (SoundStream) reconstruct well (ViSQOL 3.9 at 6000 bps) but carry almost no phonetic information (ABX error 17.8-26.6%), while self-supervised semantic tokens (w2v-BERT + k-means) discriminate phonemes sharply (ABX 5.6-7.6%) yet reconstruct poorly (ViSQOL 1.1-1.4). No single tokenizer offers both, so a single-stream language model must choose quality or coherence. AudioLM's question: can a hierarchy of token types let one framework achieve both?",
+  "method": "## Hybrid tokenization: two views of the same audio\n\nAudioLM starts from 16 kHz waveforms and extracts two token streams with complementary strengths. The **acoustic tokens** come from SoundStream, configured here for 16 kHz input: a convolutional encoder with strides (2, 4, 5, 8) maps the waveform to embeddings at 50 Hz (one frame per 20 ms, a 320x rate reduction), and a residual vector quantizer with Q = 12 layers of N = 1024 entries discretizes each frame into 12 code indices — 600 tokens per second, 6000 bps. Because of RVQ's residual cascade, the first (coarse) quantizers already capture speaker identity and recording conditions, while the later (fine) ones add acoustic detail. The **semantic tokens** come from w2v-BERT XL (0.6B parameters, Conformer, trained with masked language modeling plus contrastive losses). AudioLM takes the activations of the 7th layer of the MLM module — chosen by probing ABX, sWUGGY and sBLIMP scores across layers — normalizes them per dimension (zero mean, unit variance) to sharpen phonetic discriminability, and runs k-means with K = 1024 clusters; the centroid indices are the semantic tokens. w2v-BERT downsamples time, so these arrive at only 25 Hz (250 bps at 16 kHz), 2x slower than the SoundStream frames.\n\n## The trade-off, measured\n\nBefore building anything, the authors measure both token types on two axes. Reconstruction: training a SoundStream decoder from tokens gives ViSQOL 3.3 (acoustic, 2000 bps) and 3.9 (6000 bps), but only 1.1-1.4 for semantic tokens even when matched to 6000 bps. Phonetics: ABX error rates (trigrams like bit/bet that differ only in the central phoneme) are 22.4-28.7% for acoustic tokens versus 5.6-7.6% for semantic tokens. The conclusion is a division of labor: semantic tokens carry language, melody, rhythm; acoustic tokens carry the voice and the room. A language model over acoustic tokens alone preserves the prompt's speaker and recording conditions but babbles linguistically; semantic tokens alone cannot be decoded to good audio at all.\n\n## Three cascaded decoder-only Transformers\n\nAudioLM therefore models the hierarchy in three stages, each a separate decoder-only Transformer of 12 layers, 16 heads, 1024 embedding dimensions, 4096 feed-forward width, dropout 0.1, T5-style relative positions, 0.3B parameters. **Stage 1** generates semantic tokens autoregressively for the whole sequence — this is where syntax, semantics, and musical structure live; consecutive repetitions of semantic tokens are removed as in prior textless-NLP work. **Stage 2** takes the full semantic sequence plus the prompt's coarse acoustic tokens (the first Q' = 4 quantizer layers, flattened row-major, 2 acoustic tokens per semantic token because of the 2x rate difference) and predicts the coarse acoustic tokens conditioned on them. **Stage 3** predicts the 8 fine quantizer layers from the coarse ones on non-overlapping 3-second chunks, ignoring semantic tokens entirely — fine details are locally determined. Splitting stages 2 and 3 keeps sequence lengths manageable and lets the fine model use its full receptive field on short chunks. Training uses random crops of 30, 10, and 3 seconds per stage; all components train on the 60k-hour unlab-60k split of Libri-Light (no transcripts needed) on 16 TPUv4s, batch 256, 1M steps. Inference is temperature sampling at 0.6, 0.8, 0.6 for the three stages.\n\n## Continuation from a prompt\n\nFor generation, a short prompt (3 seconds for speech, 4 seconds for piano) is tokenized with both tokenizers. Stage 1 continues the semantic tokens; stage 2 conditions on all semantic tokens plus the prompt's coarse acoustic tokens; stage 3 adds fine detail; the SoundStream decoder renders prompt and sampled tokens into one waveform. Conditioning on the prompt's coarse acoustic tokens is what carries speaker identity and recording conditions (reverberation, noise level) into the continuation — the semantic stream never sees them. The same recipe with everything retrained on 40k hours of internal piano music gives coherent piano continuations; there the codec uses 3 quantizer layers with 2^14 entries each and stage 3 is dropped entirely, since 3 layers already reconstruct piano well.\n\n## Why not one interleaved sequence?\n\nAn alternative design flattens semantic and acoustic tokens into one sequence, but the hierarchical version exploits a conditional-independence assumption — semantic tokens at time t are approximately independent of past acoustic tokens given past semantic tokens, p(z_t|z_<t, y_<t) ≈ p(z_t|z_<t) — which shortens every stage's sequence, makes training cheaper, and concentrates each Transformer on one kind of regularity: long-range structure first, voice second, texture third.",
+  "key_equations": [
+    {
+      "latex": "$$p(\\hat{x}) \\approx \\prod_{t=1}^{T_{S}} p(z_{t}\\mid z_{<t}) \\prod_{t,q} p(y_{t}^{q}\\mid z, y_{<t}^{\\leq Q'}, y_{t}^{<q}) \\prod_{t,q>Q'} p(y_{t}^{q}\\mid y_{<t}^{\\leq Q'})$$",
+      "explanation": "The full AudioLM generation probability factorizes into three cascaded conditionals: semantic tokens depend only on past semantic tokens; coarse acoustic tokens depend on all semantic tokens plus past coarse acoustic tokens; fine acoustic tokens depend only on past coarse tokens.",
+      "intuition": "Write the story first (semantic), then cast the actors and set the scene (voice, room), then add the fine brushstrokes (texture). Each stage reads only what it needs.",
+      "symbols": [
+        {
+          "symbol": "z_t",
+          "meaning": "t-th semantic token (w2v-BERT k-means centroid, 25 Hz)"
+        },
+        {
+          "symbol": "y_t^q",
+          "meaning": "token from the q-th RVQ layer at frame t (50 Hz, Q=12)"
+        },
+        {
+          "symbol": "Q'",
+          "meaning": "number of coarse RVQ layers modeled in stage 2 (4)"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\text{bitrate} = f_{s}\\cdot Q\\cdot \\log_{2} N = 50 \\cdot 12 \\cdot \\log_{2} 1024 = 6000\\ \\text{bps}$$",
+      "explanation": "SoundStream token rate for the speech setup: 50 embedding frames per second times 12 RVQ layers times 10 bits each. The semantic stream costs only 25 x 10 = 250 bps on top.",
+      "intuition": "The acoustic stream is 24x bigger than the semantic one, which is exactly why the expensive fine detail is confined to a short-window third stage.",
+      "symbols": [
+        {
+          "symbol": "f_s",
+          "meaning": "embedding rate in Hz (50 for 16 kHz audio)"
+        },
+        {
+          "symbol": "Q, N",
+          "meaning": "number of RVQ layers (12) and codebook size (1024)"
+        }
+      ]
+    }
+  ],
+  "experiments": "### Setup\n\nAll components (SoundStream, w2v-BERT XL, the k-means quantizer, and the three Transformers) train on the 60k-hour unlab-60k split of Libri-Light — noisy web audio, no transcripts. The three stages are identical 0.3B decoder-only Transformers (12 layers, 16 heads, 1024 dims, 4096 FFN) trained on 16 TPUv4s, batch 256, 1M steps, crops of 30/10/3 s. Inference uses temperature sampling 0.6/0.8/0.6 with 3-second speech prompts. Evaluation probes what each token stream carries (ABX, ASR error, a speaker classifier), what the language model knows (sWUGGY/sBLIMP), and how good continuations are (human listening tests, a synthesis detector).\n\n### The token trade-off is real\n\nTable I: semantic tokens at 250 bps give ABX 6.7 (within-speaker) / 7.6 (across) but ViSQOL 1.1; at 6000 bps, 5.6/6.2 but still 1.4. Acoustic tokens at 6000 bps reconstruct at ViSQOL 3.9 but ABX degrades to 17.8/26.6. Neither tokenizer can do both jobs, which is the entire motivation for the hierarchy.\n\n### Language lives in the semantic tokens\n\nRunning ASR on audio generated from ground-truth semantic tokens yields WER 6.0 / CER 3.4 — close to GSLM's 6.6/2.9 and far below what an acoustic-only model could preserve; the SoundStream reconstruction itself scores WER 2.6/CER 0.9, so most error comes from the semantic-to-acoustic mapping, not the codec. On the ZeroResource probes, AudioLM scores sWUGGY 71.5 (83.7 in-vocab) and sBLIMP 64.7 — best among text-free models on both metrics, beating the previous state of the art (CPC-BERT, 59.9 sBLIMP) by 8% relative and even the forced-alignment topline (63.7). The model learned lexical and syntactic knowledge from audio alone.\n\n### The voice lives in the acoustic tokens\n\nA speaker classifier (291 speakers) gets 100.0% on SoundStream reconstructions, 3.2% when resampling acoustic tokens from ground-truth semantic tokens — semantic tokens carry essentially no speaker information — but 92.6% on full AudioLM continuations, because the prompt's coarse acoustic tokens are conditioned on. Human raters agree: asked to label 10-second clips (3 s prompt + 7 s generated) as real or synthesized, 10 raters over 1000 ratings succeed only 51.2% of the time, statistically indistinguishable from chance (p = 0.23). A simple conv classifier trained on the same material reaches 98.6%, so the authors ship it as a misuse mitigation.\n\n### Beyond speech: piano\n\nRetrained on 40k hours of internal piano recordings with a 3-layer, 2^14-entry codec (no third stage), AudioLM continues 4-second Maestro prompts. Acoustic-only and full AudioLM sound equally good, but in paired preferences over 15 pairs of 20-second continuations, raters prefer AudioLM 83.3% of the time — the semantic stream supplies melody and rhythm coherence that codec tokens alone cannot plan.",
+  "limitations": "Generation is unconditional continuation, not controllable synthesis — there is no text input, so AudioLM cannot do TTS on its own (VALL-E later adds exactly that). Long-form generation drifts: errors accumulate through the cascade, and the paper evaluates at most a few tens of seconds. The pipeline depends on frozen off-the-shelf components (w2v-BERT XL, SoundStream), so token quality caps everything downstream; the semantic-to-acoustic mapping already contributes WER 3.4 versus 0.9 for codec reconstruction. Training data for speech is English-only Libri-Light, and the piano setup relies on an internal 40k-hour dataset, limiting reproducibility. Finally, 3.2% speaker accuracy for acoustic-only resampling shows the coarse acoustic tokens are doing a lot of heavy lifting — a stronger semantic tokenizer could shift the balance.",
+  "impact": "AudioLM is the proof-of-concept that audio is a language. By showing that a hierarchical semantic+acoustic tokenization lets plain decoder-only Transformers generate speech that humans rate at 51.2% detection accuracy, it directly enabled MusicGen, VALL-E, AudioBox-style text-to-audio models, and the general 'audio as tokens' recipe used across the field. Its two-stream tokenizer design (SSL features for structure, RVQ codes for fidelity) became the default split in audio language modeling, and its detector-first release set a template for responsible audio generation.",
+  "reading_guide": "Read Section III-B (Table I) first — the token trade-off is the whole argument in one table. Then Section III-C for the three-stage cascade, and Section III-D for how prompting works. In experiments, Table II and Table III answer 'what does each stream carry'; Section IV-G's 51.2% is the headline. Skip the sWUGGY/sBLIMP details unless you care about zero-resource language probes. Come back after reading SoundStream and EnCodec — every component here is borrowed from them.",
+  "discussion_questions": [
+    "Stage 2 conditions on both semantic and coarse acoustic tokens, while stage 3 drops the semantic stream. What conditional-independence assumption justifies this, and what breaks if it fails?",
+    "Semantic tokens are computed at 25 Hz and acoustic at 50 Hz, hence the factor-of-2 token interleaving. What happens if the two tokenizers disagree in rate — say the SSL model downsamples by 320 instead of 640?",
+    "Human raters detect AudioLM continuations at 51.2% (chance) while a conv classifier reaches 98.6%. What does this gap say about current speech-quality metrics, and which do you trust for deployment decisions?",
+    "The piano experiment removes stage 3 entirely. What property of piano audio (versus speech) makes 3 RVQ layers enough, and would the same shortcut work for polyphonic music?"
+  ],
+  "glossary": [
+    {
+      "term": "Semantic tokens",
+      "explanation": "Discrete centroids from k-means clustering of w2v-BERT layer-7 activations; 25 per second, they encode phonetic, lexical, and syntactic content but reconstruct audio poorly."
+    },
+    {
+      "term": "Acoustic tokens",
+      "explanation": "The 12-layer RVQ codes from SoundStream at 50 Hz; they reconstruct high-fidelity audio and carry speaker identity and recording conditions, but little linguistic content."
+    },
+    {
+      "term": "Hybrid tokenization",
+      "explanation": "AudioLM's core design: model both token streams in a cascade so the semantic stream supplies structure and the acoustic stream supplies fidelity."
+    },
+    {
+      "term": "ABX error rate",
+      "explanation": "Phonetic discriminability test on trigrams (bit/bet/pit): how often instance X of one pronunciation is closer to instance B of another than to another instance A of its own; lower is more phonetic."
+    },
+    {
+      "term": "sWUGGY / sBLIMP",
+      "explanation": "Zero-resource probes: does the model rate a real word (brick) above a pseudo-word (blick), and a grammatical sentence above an ungrammatical one?"
+    },
+    {
+      "term": "Row-major flattening",
+      "explanation": "Turning the Q codebook layers per frame into a single token sequence by listing all Q codes of frame 1, then frame 2, and so on — with offsets so each layer has its own vocabulary range."
+    },
+    {
+      "term": "Temperature sampling",
+      "explanation": "Softening the next-token distribution before sampling; AudioLM uses 0.6/0.8/0.6 across stages to trade diversity against coherence."
+    },
+    {
+      "term": "Conditional independence",
+      "explanation": "The assumption p(z_t | z_<t, y_<t) ≈ p(z_t | z_<t) that lets the semantic stage ignore past acoustic tokens and shortens every sequence."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2209.03143"
+  ],
+  "verified": true,
+  "one_liner": "Give AudioLM 3 seconds of any speaker and it continues the utterance — same voice, same room, same meaning — by generating semantic tokens from a frozen SSL model and acoustic tokens from a codec, in three cascaded language-model stages.",
+  "keywords": [
+    {
+      "term": "hybrid tokenization",
+      "meaning": "Semantic tokens (w2v-BERT k-means, 25 Hz) carry structure; acoustic tokens (SoundStream RVQ, 50 Hz) carry fidelity — model both, cascaded.",
+      "foundation": "tokenization"
+    },
+    {
+      "term": "three-stage cascade",
+      "meaning": "Semantic → coarse acoustic (conditioned on semantic) → fine acoustic (3-second chunks); each stage is a 0.3B decoder-only Transformer.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "ABX phonetic probe",
+      "meaning": "Trigram distance test that exposes what tokens encode: 6.7% error for semantic vs 17.8-28.7% for acoustic tokens."
+    },
+    {
+      "term": "unconditional continuation",
+      "meaning": "Textless generation from a waveform prompt alone — no transcripts, no MIDI, no annotations anywhere in the pipeline.",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "RVQ coarse/fine split",
+      "meaning": "First 4 of 12 SoundStream layers hold speaker and room; last 8 hold texture — so they can be modeled separately.",
+      "foundation": "vector-quantization"
+    }
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 35
+  },
+  "read_first": [
+    "soundstream-taslp2022"
+  ],
+  "read_next": [
+    "vall-e-arxiv2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"3 s prompt\\n16 kHz\"] --> B[\"w2v-BERT L7\\n+ k-means 1024\"]\n  A --> C[\"SoundStream RVQ\\n12 x 1024 @ 50 Hz\"]\n  B --> D[\"Stage 1: semantic\\nstructure & content\"]\n  C --> E[\"Stage 2: coarse acoustic\\nQ'=4, + voice & room\"]\n  D --> E\n  E --> F[\"Stage 3: fine acoustic\\n8 layers, 3 s chunks\"]\n  F --> G[\"SoundStream decoder\\n→ continuation waveform\"]",
+    "caption": "Two tokenizers, three language-model stages. The semantic stream plans; the coarse acoustic stream voices it; the fine stream polishes texture; the codec decoder renders the waveform."
+  },
+  "animation": {
+    "src": "assets/anim/audiolm-arxiv2022.js",
+    "caption": "Six scenes: one 3-second clip tokenized twice (w2v-BERT k-means semantics 25 Hz, SoundStream RVQ 12 layers 50 Hz); Stage 1 plans semantic continuations with deduplication; Stage 2 casts the voice from coarse 4 RVQ layers conditioned on semantics + prompt codes; Stage 3 adds fine 8 layers in 3-second chunks without semantics; SoundStream decodes everything into one waveform; speaker match 92.6% vs 3.2%, human fake detection at chance 51.2%."
+  },
+  "idea_in_5": "Audio has two scales of structure and no single tokenizer captures both: SSL-derived semantic tokens know language but sound terrible, codec tokens sound great but babble. AudioLM's answer is a hierarchy — one Transformer per scale, chained: plan the semantic tokens for the whole utterance, then generate the coarse RVQ codes conditioned on them (this is where speaker and room come from), then the fine codes in 3-second chunks. Trained on 60k hours of unlabeled audio, it continues 3-second prompts so coherently that human raters detect fakes at 51.2% — chance level.",
+  "analogy": "Think of film production. The semantic stage is the screenwriter: it plans the whole story at the level of meaning and structure. The coarse acoustic stage is the casting director and set designer: given the script, they pick the actor (speaker identity) and the location (recording conditions) and shoot those scenes. The fine acoustic stage is the cinematographer adding texture shot by shot. Each specialist reads only what they need — the cinematographer never re-reads the script.",
+  "toy_example": "Take a 3-second clip of a female speaker saying \"she sells seashells by\" in a slightly echoey room. Extracting w2v-BERT layer-7 embeddings gives 75 semantic tokens (25/s); SoundStream gives 150 frames x 12 RVQ codes. Stage 1 continues the semantic stream with something like \"the seashore\" tokens. Stage 2, seeing the prompt's coarse codes, generates coarse codes whose speaker classifier reads 'same woman, same echo' (92.6% accuracy in the paper's test). Stage 3 fills in the fine codes for breath and reverb texture. Decoding yields 7 more seconds that most listeners would call the same recording.",
+  "walkthrough": [
+    {
+      "title": "Tokenize both ways",
+      "what": "The prompt goes through w2v-BERT XL layer 7 + k-means (1024 clusters, normalized embeddings) for semantic tokens at 25 Hz, and through SoundStream (12 RVQ layers, 1024 entries, 50 Hz) for acoustic tokens.",
+      "why": "The two streams are complementary by measurement: ABX 6.7 vs 22.4% and ViSQOL 1.1 vs 3.3 — neither alone gives both phonetics and fidelity."
+    },
+    {
+      "title": "Plan the semantics",
+      "what": "Stage 1 autoregressively continues the semantic token sequence for the target length, with consecutive duplicates removed.",
+      "why": "Linguistic content, syntax, and (for piano) melody and rhythm all live here; conditioning only on past semantic tokens keeps sequences short."
+    },
+    {
+      "title": "Cast the voice",
+      "what": "Stage 2 generates the coarse 4 RVQ layers (8 tokens per semantic frame: 2 rate steps x 4 layers) conditioned on the entire semantic sequence and the prompt's coarse acoustic tokens.",
+      "why": "Coarse RVQ codes carry speaker identity and recording conditions — this is the stage that makes continuations sound like the same person in the same room."
+    },
+    {
+      "title": "Add texture",
+      "what": "Stage 3 generates the remaining 8 fine RVQ layers from the coarse ones, on non-overlapping 3-second chunks, ignoring semantics.",
+      "why": "Fine detail is locally determined, so a short receptive field suffices; chunking scales the stage to any length and reserves capacity for quality."
+    },
+    {
+      "title": "Decode",
+      "what": "The SoundStream decoder renders prompt and sampled acoustic tokens into one waveform.",
+      "why": "Generation is fully token-based — the codec is used as tokenizer/detokenizer, never as a lossy compressor in the loop."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def generate_continuation(prompt_wav, duration_s, T=(0.6, 0.8, 0.6)):\n    z_prompt = kmeans(w2v_bert(prompt_wav))     # semantic tokens, 25 Hz\n    y_prompt = soundstream_rvq(prompt_wav)      # 12 RVQ codes @ 50 Hz\n    # Step 1: plan the semantics\n    z_hat = stage1.sample(z_prompt, length=duration_s * 25, temp=T[0])\n    # Step 2: voice it — coarse 4 RVQ layers, conditioned on semantics\n    cond = concat(z_prompt, z_hat, y_prompt[:, :4])\n    y_coarse = stage2.sample(cond, temp=T[1])\n    # Step 3: texture — fine 8 layers, 3-second chunks\n    y_fine = stage3.sample(y_coarse, chunk_s=3, temp=T[2])\n    # Step 4: decode everything (prompt included) to one waveform\n    return soundstream_decode(concat(y_prompt, y_coarse, y_fine))",
+    "caption": "The three-stage cascade at inference. Note the information flow: stage 2 sees semantics, stage 3 never does; only the coarse acoustic codes tie the generation to the prompt's voice."
+  },
+  "results_table": {
+    "caption": "What each token stream carries, from the paper's probing experiments (Table I, III, IV). ABX lower is better, ViSQOL higher is better.",
+    "columns": [
+      "Representation / setting",
+      "ABX within/across (%)",
+      "ViSQOL / accuracy"
+    ],
+    "rows": [
+      [
+        "Semantic (w2v-BERT), 250 bps",
+        "6.7 / 7.6",
+        "ViSQOL 1.1"
+      ],
+      [
+        "Semantic (w2v-BERT), 6000 bps",
+        "5.6 / 6.2",
+        "ViSQOL 1.4"
+      ],
+      [
+        "Acoustic (SoundStream), 6000 bps",
+        "17.8 / 26.6",
+        "ViSQOL 3.9"
+      ],
+      [
+        "Speaker ID: resample acoustic from semantics",
+        "-",
+        "3.2% accuracy"
+      ],
+      [
+        "Speaker ID: full AudioLM continuation",
+        "-",
+        "92.6% accuracy"
+      ],
+      [
+        "Human detection of continuations",
+        "-",
+        "51.2% success"
+      ]
+    ]
+  },
+  "metrics": [
+    {
+      "name": "ABX error",
+      "meaning": "How often a phoneme trigram instance is closer to another trigram than to itself; phonetic discriminability of tokens",
+      "better": "lower",
+      "context": "semantic tokens 5.6-7.6%, acoustic 17.8-28.7% on LibriSpeech dev-clean"
+    },
+    {
+      "name": "ViSQOL",
+      "meaning": "Objective reconstruction-similarity score for token-to-waveform round trips",
+      "better": "higher",
+      "context": "speech mode at 16 kHz; acoustic 3.3-3.9, semantic 1.1-1.4"
+    },
+    {
+      "name": "sWUGGY / sBLIMP",
+      "meaning": "Zero-resource probes of lexical and syntactic knowledge learned without any text",
+      "better": "higher",
+      "context": "AudioLM 71.5/83.7 and 64.7 — best among text-free models"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "No single tokenizer gives both quality and coherence",
+      "evidence": "Semantic tokens: ABX 5.6-7.6% but ViSQOL 1.1-1.4; acoustic tokens: ViSQOL 3.3-3.9 but ABX 17.8-28.7% (Table I).",
+      "source": "Section III-B, Table I"
+    },
+    {
+      "claim": "Continuations preserve speaker and room; listeners cannot tell them from real speech",
+      "evidence": "Speaker classifier reads 92.6% on continuations vs 3.2% for semantic-only resampling; human labelers succeed at 51.2% (p=0.23 vs chance).",
+      "source": "Tables III, IV-G"
+    },
+    {
+      "claim": "The hierarchy generalizes beyond speech",
+      "evidence": "On 40k hours of piano, raters prefer AudioLM continuations over acoustic-only in 83.3% of 15 paired comparisons.",
+      "source": "Section IV-I"
+    }
+  ],
+  "remember": [
+    "Two token streams, one cascade: semantics plan, coarse acoustic casts the voice, fine acoustic adds texture.",
+    "Semantic tokens carry language (ABX 6.7%); acoustic tokens carry the speaker and room (92.6% vs 3.2%).",
+    "51.2% human detection rate — at publication, AudioLM continuations were chance-level for listeners."
+  ],
+  "self_check": [
+    {
+      "q": "Why does stage 3 not see the semantic tokens?",
+      "a": "Fine RVQ layers encode locally-determined acoustic detail; given the coarse tokens, semantics add no information, so dropping them shortens the sequence — the paper's conditional-independence assumption."
+    },
+    {
+      "q": "Where does speaker identity enter a continuation?",
+      "a": "Through the prompt's coarse acoustic tokens, which condition stage 2. The semantic stream provably carries almost none: resampling acoustic tokens from ground-truth semantic tokens keeps the words but changes the speaker (3.2% classifier accuracy)."
+    },
+    {
+      "q": "What would you measure to check a new tokenizer belongs in this framework?",
+      "a": "The Table I pair: ABX error rate for phonetic content and ViSQOL for reconstruction — a good structure token must beat ~7% ABX at low bitrate, a good voice token must beat ~3 ViSQOL."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "RVQ neural codecs",
+      "one_line": "Stacked codebooks that turn waveforms into quantized tokens the decoder can rebuild.",
+      "learn": "soundstream-taslp2022"
+    },
+    {
+      "concept": "Self-supervised speech models",
+      "one_line": "w2v-BERT learns phonetic-rich features from audio alone, which become semantic tokens.",
+      "learn": "wav2vec2-neurips2020"
+    },
+    {
+      "concept": "Decoder-only language modeling",
+      "one_line": "Next-token prediction over discrete sequences — the engine of all three stages.",
+      "learn": "wav2vec2-neurips2020"
+    },
+    {
+      "concept": "Hierarchical sequence models",
+      "one_line": "Modeling at multiple temporal resolutions and conditioning each level on the coarser one.",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "Showed long coherent audio can be generated by predicting discrete tokens with language models.",
+    "citations": 1137,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2209.03143?fields=citationCount",
+    "checked": "2026-12-24"
+  }
+}

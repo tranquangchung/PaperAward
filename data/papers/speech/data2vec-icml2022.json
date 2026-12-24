@@ -1,0 +1,394 @@
+{
+  "id": "data2vec-icml2022",
+  "title": "data2vec: A General Framework for Self-supervised Learning in Speech, Vision and Language",
+  "authors": [
+    "Alexei Baevski",
+    "Wei-Ning Hsu",
+    "Qiantong Xu",
+    "Arun Babu",
+    "Jiatao Gu",
+    "Michael Auli"
+  ],
+  "year": 2022,
+  "conference": "ICML",
+  "venue": "ICML 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "self-supervised learning",
+    "pre-training",
+    "speech recognition",
+    "ASR",
+    "multimodal",
+    "transformer",
+    "representation learning",
+    "knowledge distillation"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2202.03555",
+  "pdf_url": "https://arxiv.org/pdf/2202.03555",
+  "code_url": "https://github.com/pytorch/fairseq/tree/master/examples/data2vec",
+  "tldr": "data2vec is one recipe for speech, vision and text: a Transformer predicts, from a masked input, its EMA teacher's contextualized representations. With 10 minutes of labels it gets 12.3 WER, 20% relative better than wav2vec 2.0.",
+  "why_it_matters": "Before data2vec, every modality had its own self-supervised recipe with its own targets and learning biases, and it was unclear what actually generalized. data2vec showed that a *single* learning objective — masked prediction of multi-layer-averaged, contextualized EMA targets via a Smooth L1 regression — reaches state of the art on ImageNet-1K (ViT-B 84.2, ViT-L 86.6 top-1), beats wav2vec 2.0 and HuBERT on low-resource Libri-light ASR (e.g. 12.3 vs 15.6/15.3 WER on test-other with 10 min of labels), and beats a RoBERTa baseline on GLUE. For speech specifically it removed the need for discrete-unit discovery (k-means or learned quantization) entirely: rich contextualized latent targets are enough. It also seeded the 'predict everything' trend later reused by audio-language models, and its teacher-student design is a direct ancestor of modern speech foundation models.",
+  "prerequisites": "## Background needed\n\n- **Transformers and self-attention** (Vaswani et al., 2017): the paper uses an off-the-shelf Transformer encoder in every modality.\n- **BERT-style masked language modeling**: tokens are replaced with a learned [MASK] embedding and the model predicts them in context (Devlin et al., 2019).\n- **wav2vec 2.0 and HuBERT**: data2vec's speech competitors. wav2vec 2.0 predicts discrete latent units via contrastive learning; HuBERT predicts k-means cluster labels ('hidden units') from intermediate layers. Understanding what each uses as *targets* makes data2vec's contribution clear.\n- **Mean teacher / EMA weight averaging** (Tarvainen & Valpola, 2018; BYOL, Grill et al., 2020): the teacher network is an exponential moving average of the student weights, not a separately trained model.\n- **BYOL and DINO** (vision self-distillation): data2vec is closest to these — both regress EMA-target representations — but with a masked prediction task and multi-layer targets instead of two augmented views of one image.\n- **ViT** (Dosovitskiy et al., 2020): images as sequences of 16x16 patch tokens.\n- **Smooth L1 (Huber-style) loss**: quadratic for small errors, linear for large ones; used to regress continuous targets robustly.\n- **Representation collapse**: the failure mode where a self-distillation model outputs a constant representation for every input; normalization of targets prevents it.",
+  "problem": "## The problem\n\nSelf-supervised learning (SSL) builds representations without human labels, and the *idea* is the same across modalities — predict something about the data from other parts of the data. But the *algorithms* drifted far apart, because each community designed targets around its own data:\n\n- **NLP** predicts discrete linguistic units (words, sub-words, bytes) at masked positions, as in BERT/RoBERTa. This requires a predefined vocabulary, and one embedding must serve every occurrence of a unit regardless of context.\n- **Speech** has no vocabulary of speech units, so wav2vec 2.0 learns discrete units by contrastive learning with learned quantization, and HuBERT discovers units by alternating k-means clustering with pre-training in an iterative pipeline. Both inject a quantization step and a fixed target inventory.\n- **Vision** splits between predicting discrete visual tokens (BEiT, learned by a separately trained VQ tokenizer), reconstructing pixels (MAE, SimMIM), predicting engineered features like HOG (MaskFeat), or learning augmentation-invariant representations by contrasting two views (SimCLR, MoCo v3) or self-distilling with BYOL/DINO.\n\nThese modality-specific designs carry hidden learning biases: it is unclear whether, say, discrete-unit prediction or augmentation invariance generalizes beyond the modality it was invented for. Meanwhile biology suggests humans use similar learning processes for vision and language, and general architectures (Perceiver) already work across modalities. The question data2vec asks: **can one self-supervised learning objective — same architecture, same loss, same teacher-student mechanism — work well for speech, vision and text, without modality-specific targets like discrete units?** The answer also matters practically: a unified algorithm makes future multimodal pre-training simpler, since every modality is embedded in the same latent-target space.",
+  "method": "## Core idea\n\ndata2vec trains a single Transformer by **predicting the model's own representations of the full input from a masked view of that input**, in a self-distillation setup. There are two modes of the *same* network:\n\n- **Student mode**: the model encodes a *masked* version of the training sample and must predict targets at the masked time-steps.\n- **Teacher mode**: the same architecture, parameterized as an **exponential moving average (EMA)** of the student weights, encodes the *unmasked* sample. Its representations become the regression targets.\n\nThe teacher weights are updated as $\\Delta \\leftarrow \\tau \\Delta + (1-\\tau)\\,\\theta$, where $\\theta$ are the student parameters. The paper linearly ramps $\\tau$ from $\\tau_0$ to $\\tau_e$ over the first $\\tau_n$ updates, so the teacher tracks the student closely early (when parameters are random) and lags behind later (once good parameters exist). EMA updates run in fp32 for stability, and the feature encoder and positional encoder parameters are *shared* between teacher and student — found more efficient and slightly more accurate.\n\n## Modality-specific input encoding (the only part that differs)\n\nThe learning objective is identical, but each modality needs its own front-end and masking, borrowed from prior work:\n\n- **Vision**: 224x224 images are split into 16x16 patches, linearly transformed into 196 tokens (ViT strategy). Masking follows BEiT's block-wise scheme — blocks of adjacent patches, at least 16 patches each with random aspect ratio — but the paper found masking **60%** of patches works better than BEiT's 40%. Augmentations (random resized crops, horizontal flips, color jitter) are applied identically to teacher and student inputs.\n- **Speech**: 16 kHz waveform goes through a 7-layer 1-D CNN feature encoder (512 channels, strides (5,2,2,2,2,2,2), kernel widths (10,3,3,3,3,2,2)), giving 50 Hz representations (~20 ms stride, 25 ms receptive field), exactly as in wav2vec 2.0. Masking follows wav2vec 2.0 too: sample $p=0.065$ of time-steps as span starts and mask the following 10 time-steps, which masks roughly **49%** of all time-steps for a typical sequence.\n- **Text**: BERT/RoBERTa setup with 50K-type BPE tokens and learned embeddings. Standard BERT masking of 15% of tokens (80% [MASK], 10% unchanged, 10% random), no next-sentence prediction; they also test wav2vec 2.0-style masking of 4-token spans.\n\n## Contextualized, multi-layer targets\n\nThis is where data2vec most departs from BERT, wav2vec 2.0, BEiT and MAE. All of those predict targets that are *local*: one word, one visual token, one pixel block — information isolated to the current position. data2vec's teacher runs self-attention **over the entire unmasked input**, so each target representation $a_t^l$ at time-step $t$ and layer $l$ already encodes information from the whole sample. The final target is the **normalized average of the top $K$ teacher blocks**:\n\n$$y_t = \\frac{1}{K}\\sum_{l=L-K+1}^{L} \\hat{a}_t^l$$\n\nwhere $\\hat{a}_t^l$ is block $l$'s output (they generally use the FFN output *before* the last residual connection) normalized before averaging. Two design choices deserve emphasis:\n\n1. **Multi-layer averaging (K > 1)**. Inspired by the observation that middle layers of wav2vec 2.0 suit downstream tasks better than top layers, they average several teacher layers instead of predicting only the top layer (as BYOL/DINO effectively do). Averaging performed as well as predicting each block separately with dedicated projections, but is far cheaper. Ablations (Fig. 2) show multi-layer targets beat $K=1$ in *all three* modalities, with the effect most pronounced for speech and NLP.\n2. **Normalization prevents collapse**. Normalizing each block stops the model from collapsing to a constant representation and stops high-norm layers from dominating. For **speech** they use parameter-free **instance normalization** over the current sample (neighboring frames are highly correlated because of the small stride); for **NLP and vision**, parameter-free **layer normalization** suffices. This replaced the need for VICReg-style variance regularization.\n\nAblation on teacher context (Fig. 3): when the teacher's self-attention is restricted to a fraction of the input around each time-step, downstream performance degrades; the **full-context teacher wins**, confirming that contextualized targets are a real ingredient, not decoration.\n\n## Objective\n\nThe student regresses the targets with a **Smooth L1 loss** — quadratic when $|y_t - f_t(x)| \\le \\beta$, linear otherwise — which is less sensitive to outliers than pure L2 but needs $\\beta$ tuned. (For speech they instead found simple L2 worked well; the loss ablation in Table 7 shows L2/L1/Smooth-L1 differences are small.) Predictions are made **only at masked time-steps**.\n\n## Training configurations (verified numbers)\n\n- **Sizes**: Base ($L=12$, $H=768$) and Large ($L=24$, $H=1024$), 4xH FFN inner dimension.\n- **Speech**: $\\tau_0=0.999 \\to \\tau_e=0.9999$ over $\\tau_n=30{,}000$ updates; $K=8$; 400K updates, batch of 63 minutes of audio (61M frames); peak LR $5\\times10^{-4}$ with a tri-stage schedule (3% warmup, 90% hold, 7% decay); fine-tuning follows the wav2vec 2.0 regime.\n- **Vision**: $\\beta=2$, $K=6$, $\\tau=0.9998$ constant; ViT-B for 800 epochs (batch 2,048), ViT-L for 1,600 epochs (batch 8,192) where the first 800 use $\\tau=0.9998$, then LR schedule and teacher weights are reset to the student and training continues 800 more epochs at $\\tau=0.9999$; stochastic depth 0.2.\n- **NLP**: $\\tau_0=0.999 \\to \\tau_e=0.9999$ over $\\tau_n=100{,}000$; $K=10$; $\\beta=4$; 1M updates, batch 256 sequences of up to 512 tokens on 16 GPUs; peak LR $2\\times10^{-4}$.\n\n## What collapses and how to avoid it\n\nThe discussion section catalogs collapse scenarios: learning rate too large / warmup too short; $\\tau$ too low (student collapse propagates to the teacher — tune $\\tau_0, \\tau_e, \\tau_n$); and modalities with highly correlated adjacent targets needing long masked spans (speech) — handled by normalizing targets over the sequence/batch. For less-correlated modalities (vision, NLP), momentum tracking alone suffices.",
+  "key_equations": [
+    {
+      "latex": "\\Delta \\leftarrow \\tau \\Delta + (1-\\tau)\\,\\theta",
+      "explanation": "The teacher parameterization: the EMA weights $\\Delta$ that produce targets are updated toward the student weights $\\theta$ with decay $\\tau$. $\\tau$ is ramped linearly from $\\tau_0$ to $\\tau_e$ over the first $\\tau_n$ updates (speech: 0.999 → 0.9999 over 30k updates), so the teacher adapts quickly early and stabilizes later. EMA updates run in fp32.",
+      "intuition": "The teacher is the student, delayed — an average of its past selves.",
+      "symbols": [
+        {
+          "symbol": "\\Delta",
+          "meaning": "Teacher weights: produce the regression targets"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "Decay, ramped 0.999 → 0.9999 over 30k updates for speech"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "Student weights: the network being trained"
+        }
+      ]
+    },
+    {
+      "latex": "y_t = \\frac{1}{K}\\sum_{l=L-K+1}^{L} \\hat{a}_t^l",
+      "explanation": "The regression target for masked time-step $t$: the average of the normalized outputs $\\hat{a}_t^l$ of the teacher's top $K$ blocks (usually the FFN output before the final residual connection) of an $L$-block network. Multi-layer averaging is a key ingredient — it beats top-layer-only targets (K=1, BYOL-style) in all three modalities, most strongly for speech and NLP. K=8 for speech, K=6 for vision, K=10 for NLP.",
+      "intuition": "Average the teacher's top K layers so one target mixes coarse and fine detail.",
+      "symbols": [
+        {
+          "symbol": "y_t",
+          "meaning": "Regression target at frame t, after normalization"
+        },
+        {
+          "symbol": "K",
+          "meaning": "How many top teacher blocks to average (8 for speech)"
+        },
+        {
+          "symbol": "L",
+          "meaning": "Total blocks in the Transformer (12 or 24)"
+        },
+        {
+          "symbol": "\\hat{a}_t^l",
+          "meaning": "Teacher block l's output at frame t, normalized first"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Headline results\n\n**Speech (Libri-light low-resource ASR, Librispeech test-other WER, 4-gram LM).** Pre-trained on 960 h Librispeech (LS-960), Base models: data2vec gets **12.3 / 9.1 / 8.1 / 6.8 / 5.5** WER with 10 min / 1 h / 10 h / 100 h / 960 h of labels, vs wav2vec 2.0's 15.6 / 11.3 / 9.5 / 8.0 / 6.1 and HuBERT's 15.3 / 11.3 / 9.4 / 8.1 — a **20% relative improvement at 10 minutes**. Large models pre-trained on 60K h Libri-light (LL-60K): **8.4 / 6.3 / 5.3 / 4.6 / 3.7**, vs wav2vec 2.0 Large 10.3 / 7.1 / 5.8 / 4.6 / 3.6 and HuBERT Large 10.1 / 6.8 / 5.5 / 4.5 / 3.7 — strongest at low resource, comparable where performance saturates. The authors' takeaway: **learning discrete units is not required when rich contextualized targets are used.**\n\n**Vision (ImageNet-1K top-1, single models).** data2vec ViT-B: **84.2** (vs MaskFeat 84.0, iBOT/SimMIM 83.8, MAE 83.6, MoCo v3 & BEiT 83.2, DINO 82.8); ViT-L: **86.6** (vs PeCo 86.5 multi-model, MAE 85.9, MaskFeat 85.7, BEiT 85.2, MoCo v3 84.1). New single-model SOTA for both sizes.\n\n**Audio event classification (AudioSet-20K mAP).** Pre-training on AudioSet only: data2vec **34.5** vs MaskSpec 32.3, SSAST 31.0, MAE-AST 30.6 (K=12, 200K updates, DeepNorm + target layer norm for stability, linear softmax pooling + mixup 0.7 at fine-tuning).\n\n**NLP (GLUE dev average, Books+Wiki corpus, 1M updates).** data2vec **82.7** vs its own RoBERTa-baseline retrained in the same setup **82.5** and published BERT 80.7; with wav2vec 2.0-style 4-token span masking, **82.9**. Largest single-task gain: CoLA 62.2 vs baseline 56.8. The authors note this is, to their knowledge, the first successful pre-trained NLP model that uses **no discrete units** (words/sub-words/characters/bytes) as training targets.\n\n## Ablations\n\n- **Layer-averaged targets (K=1..12)**: multi-layer targets beat top-layer-only in all modalities; using all layers is near-optimal; effect strongest for speech/NLP (Fig. 2).\n- **Teacher context**: restricting the teacher's attention to a fraction of the input hurts; full-context targets are best (Fig. 3).\n- **Target feature type** (speech, reduced setup): FFN output **13.1** WER < end-of-block 14.5 < FFN+residual 14.8 ≪ self-attention output 100.0 (unusable — pre-residual features are biased toward other time-steps).\n- **Loss choice**: L2 17.1, L1 17.2, Smooth L1 16.8–17.3 (dev-other WER) — small effect.\n- **Speech masking parameters**: baseline (p=0.65, len=10) 17.1 WER; shortening masks to len=5 badly hurts (22.1), len=15 hurts (18.9) — span masking is essential for correlated audio frames.\n\n## Caveats on the numbers\n\nAll comparisons use the original BERT/RoBERTa training setups and the paper's own reimplementations; GLUE results are dev-set averages over five fine-tuning runs.",
+  "limitations": "## Limitations\n\n- **Not truly modality-agnostic end-to-end.** The *learning objective* is unified, but each modality still needs its own feature encoder (CNN for speech, patch embedding for vision, BPE table for text) and its own masking strategy and hyperparameters (mask ratio, K, $\\beta$, $\\tau$ schedule). The authors explicitly leave unifying these to future work.\n- **Per-modality tuning remains.** speech uses L2 + instance-norm targets + K=8; vision uses Smooth L1 + layer norm + K=6 + 60% masking; NLP uses K=10 + $\\beta=4$. The framework reduces but does not eliminate design choices.\n- **Collapse is fragile.** Training collapses if the learning rate is too large, warmup too short, or $\\tau$ too low; speech (highly correlated adjacent frames, long masks) needs explicit target normalization. This makes the recipe sensitive to hyperparameters compared with, e.g., contrastive methods.\n- **Regression-only targets.** Because targets are the model's own representations, the method inherits self-distillation failure modes (collapse to constants) that contrastive negatives are designed to avoid; normalization is a patch, not a proof.\n- **Evaluation scope.** Speech results are Libri-light/Librispeech (read English audiobooks) and AudioSet; the paper does not test noisy, far-field, multilingual or spoken-term-spotting settings, and Large-model gains saturate at 100h/960h labels.\n- **Single modality at a time.** data2vec does *not* do multimodal joint training; it unifies the algorithm but still learns separate representations per modality — cross-modal transfer is positioned as future work (this gap was later filled by models like ImageBind and speech-LLM hybrids).",
+  "impact": "## Impact\n\n- **The unified SSL recipe for speech.** data2vec showed discrete-unit discovery (wav2vec 2.0's quantization, HuBERT's k-means iterations) is unnecessary: directly regressing contextualized latent EMA targets matches or beats both, with the biggest wins in low-resource regimes (12.3 WER at 10 min labels vs 15.6/15.3). This simplified the speech-SSL pipeline and influenced later models that predict continuous targets.\n- **A template for 'predict latent representations' pre-training.** The masked-view → EMA-teacher → multi-layer-averaged-targets design was reused across modalities and is a conceptual ancestor of modern audio/audio-language foundation models and of latent-prediction objectives in speech LLMs.\n- **Vision and NLP results validated generality.** ViT-B/ViT-L single-model SOTA on ImageNet-1K (84.2/86.6) and a GLUE win over a like-for-like RoBERTa baseline made the 'same algorithm everywhere' claim credible beyond speech.\n- **Practical uptake.** Official fairseq implementation (examples/data2vec) plus Meta AI checkpoints made it reproducible; the paper is a standard citation in any survey comparing speech SSL objectives (alongside wav2vec 2.0, HuBERT, WavLM, BEATs).\n- **Framing for multimodal learning.** By showing one objective works for speech, vision and language, data2vec provided the argument (and the shared latent-target space) that later multimodal pre-training work builds on.",
+  "reading_guide": "## Reading guide\n\nThis is a methods paper with an unusually clean structure — read it in one pass if you know BERT and BYOL:\n\n1. **Figure 1 first** — the teacher/student diagram is the whole method: same network, masked input for the student, full input for the EMA teacher, multi-layer-averaged targets.\n2. **Section 3 (Method)** is short and self-contained: 3.1 architecture, 3.2 masking (per modality), 3.3 targets (EMA + normalization + K-layer averaging), 3.4 Smooth L1 objective. Everything else supports these four subsections.\n3. **Skip Section 2 (Related Work)** on a first pass unless you want the precise deltas vs BYOL/DINO (masked task + multi-layer targets), BEiT/MAE (contextualized vs local targets), and wav2vec 2.0/HuBERT (no discrete units).\n4. **Section 5 Results**: Table 2 (speech) is the key table for speech readers — compare the 10-min column across wav2vec 2.0 / HuBERT / WavLM / data2vec; Table 1 (vision) and Table 4 (GLUE) establish generality.\n5. **Section 5.4 Ablations** answer the two questions a reviewer will ask: *why multi-layer targets* (Fig. 2, Table 5) and *why contextualized targets* (Fig. 3). Table 5's self-attention row (100.0 WER) is a memorable failure.\n6. **Section 6 Discussion** is unusually honest about collapse modes and what remains modality-specific — worth reading before you try to reproduce or extend.\n7. The appendices contain extended dev/test WERs (Table 6), loss comparisons (Table 7) and masking ablations (Table 8).",
+  "discussion_questions": [
+    "data2vec removes discrete units entirely and still beats wav2vec 2.0/HuBERT at low resource, but HuBERT's k-means targets are *iteratively refined*. Would a data2vec-style objective benefit from a similar iterative bootstrapping of targets, or does the EMA teacher already provide that role?",
+    "The teacher sees the full unmasked input while the student sees a masked one — targets are therefore 'easier' than the student's view. Fig. 3 shows more teacher context helps. What is the optimal amount of teacher masking per modality, and does it interact with the mask ratio (speech masks ~49% of frames)?",
+    "Speech uses instance normalization of targets and L2 loss; vision/NLP use layer normalization and Smooth L1. Are these differences essential to the correlated-frame structure of speech, or artifacts of the 2022 experimental setup? What would a fully unified recipe look like?",
+    "data2vec unifies the *objective* but not the *encoders or masking*. Since Perceiver-style modality-agnostic architectures existed at the time, what breaks when you also unify the front-end — and would that enable genuine cross-modal (e.g. audio-visual) pre-training with this objective?",
+    "K-layer averaging was as good as per-layer projections but cheaper. Given that middle layers suit ASR better than top layers in wav2vec 2.0 (the motivation), does averaging accidentally bake in a 'middle-layer bias' — and would learnable layer weights recover more?",
+    "The GLUE result (82.7 vs RoBERTa baseline 82.5) is modest, while speech and vision gains are larger. Is latent-target regression intrinsically better for continuous/high-correlation modalities than for discrete-language modalities, or is the NLP setup (BERT corpus, 1M updates, Base size) simply not where data2vec shines?",
+    "Representation collapse is handled by target normalization plus EMA tuning. Contrastive methods avoid collapse via negative samples. For streaming/online speech SSL, which anti-collapse mechanism is more robust when batch statistics (instance norm over the sample) are unavailable?"
+  ],
+  "glossary": [
+    {
+      "term": "Self-distillation (teacher-student)",
+      "explanation": "A training setup where a 'teacher' network produces targets for a 'student' network. In data2vec the teacher is the same architecture with EMA-updated weights, so no separate network or memory bank is needed."
+    },
+    {
+      "term": "Exponential moving average (EMA)",
+      "explanation": "Weight averaging rule $\\Delta \\leftarrow \\tau\\Delta + (1-\\tau)\\theta$: the teacher weights are a slowly-updated average of the student weights. Larger $\\tau$ = slower teacher. data2vec ramps $\\tau$ from 0.999 to 0.9999 over the first tens of thousands of updates."
+    },
+    {
+      "term": "Contextualized target",
+      "explanation": "A target representation built with self-attention over the *entire* input, so it encodes information from the whole sample rather than only the local position being predicted. This is data2vec's main departure from BERT/wav2vec 2.0/BEiT/MAE targets, which are local."
+    },
+    {
+      "term": "Hidden unit",
+      "explanation": "HuBERT's term for its discrete pseudo-targets (k-means cluster labels per frame). data2vec replaces hidden units (and wav2vec 2.0's quantized latents) with continuous contextualized representations — no clustering or quantization anywhere."
+    },
+    {
+      "term": "Representation collapse",
+      "explanation": "Failure mode of self-distillation where the model maps all inputs to (nearly) the same representation, making the task trivial. data2vec prevents it with parameter-free target normalization (instance norm for speech), EMA tuning, and reasonable learning-rate warmup."
+    },
+    {
+      "term": "Instance normalization (targets)",
+      "explanation": "Normalizing each teacher representation over the current input sample (no learned parameters). Used for speech because adjacent 20 ms frames are highly correlated; layer normalization suffices for text and vision."
+    },
+    {
+      "term": "Smooth L1 loss",
+      "explanation": "Loss that is $\\frac{1}{2}r^2/\\beta$ for $|r|\\le\\beta$ and $|r|-\\frac{1}{2}\\beta$ otherwise: quadratic near zero (stable gradients), linear far away (outlier-robust). Used to regress continuous targets in vision/NLP; speech used plain L2."
+    },
+    {
+      "term": "Libri-light",
+      "explanation": "A benchmark of 60,000 h of unlabeled Librispeech-style audiobooks with labeled subsets of 10 min / 1 h / 10 h / 100 h, used to test ASR in low-resource regimes. data2vec's largest WER gains are here."
+    },
+    {
+      "term": "Word error rate (WER)",
+      "explanation": "Standard ASR metric: (substitutions + deletions + insertions) / number of reference words, reported per test set (e.g. Librispeech test-other) and often with a 4-gram language model during decoding."
+    },
+    {
+      "term": "ViT (Vision Transformer)",
+      "explanation": "An image encoded as a sequence of 16x16-patch tokens fed to a standard Transformer. data2vec's vision branch uses ViT-B (12 layers) and ViT-L (24 layers) on ImageNet-1K."
+    },
+    {
+      "term": "Feature encoder (speech)",
+      "explanation": "The 7-layer 1-D CNN that maps 16 kHz waveform to 50 Hz latent frames (~20 ms stride, 25 ms receptive field), inherited from wav2vec 2.0. The only modality-specific piece besides masking; the Transformer backbone and objective are shared."
+    },
+    {
+      "term": "Tri-stage learning-rate schedule",
+      "explanation": "Linear warmup over the first few % of updates, a constant hold, then linear decay (speech: 3%/90%/7%; NLP: 5%/80%/15%). Used instead of cosine schedules for most speech/NLP runs."
+    },
+    {
+      "term": "GLUE",
+      "explanation": "General Language Understanding Evaluation: a benchmark of NLP tasks (MNLI, QNLI, RTE, MRPC, QQP, STS-B, CoLA, SST-2). data2vec reports dev-set averages over five fine-tuning runs."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2202.03555",
+    "https://proceedings.mlr.press/v162/baevski22a.html",
+    "https://github.com/pytorch/fairseq/tree/master/examples/data2vec"
+  ],
+  "verified": true,
+  "one_liner": "One objective for speech, vision and text: from a masked view, predict your own EMA teacher's representations of the whole input — no discrete units.",
+  "keywords": [
+    {
+      "term": "EMA teacher",
+      "meaning": "a slower copy of the model that produces the targets",
+      "foundation": "self-supervised-learning"
+    },
+    {
+      "term": "contextualized target",
+      "meaning": "a representation built from the whole clip, not one frame"
+    },
+    {
+      "term": "masked prediction",
+      "meaning": "guess the hidden frames from the visible ones",
+      "foundation": "masked-prediction"
+    },
+    {
+      "term": "multi-layer averaging",
+      "meaning": "average the teacher's top K blocks into one target"
+    },
+    {
+      "term": "instance normalization",
+      "meaning": "rescale targets per clip so training cannot collapse",
+      "foundation": "normalization"
+    },
+    {
+      "term": "smooth L1 loss",
+      "meaning": "regression loss that shrugs off a few wild outliers"
+    },
+    {
+      "term": "Libri-light",
+      "meaning": "60k hours of audiobooks with tiny labeled subsets"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 20
+  },
+  "read_first": [
+    "wav2vec2-neurips2020",
+    "hubert-taslp2021"
+  ],
+  "read_next": [
+    "beats-icml2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Unmasked 16kHz speech\"] --> B[\"Teacher: EMA copy of the model\"]\n  B --> C[\"Average top K=8 layers, normalize\"]\n  C --> D[\"Targets for every frame\"]\n  E[\"Mask ~half the frames (spans of 10)\"] --> F[\"Student Transformer reads masked view\"]\n  F --> G[\"Regress targets at masked frames\"]\n  D -.->|\"answer key\"| G\n  G --> H[\"Teacher weights chase student (EMA)\"]\n  H -.->|\"repeat\"| B",
+    "caption": "Read top to bottom: the EMA teacher sees everything and produces targets; the student sees masked audio and regresses them; the teacher then chases the student."
+  },
+  "idea_in_5": "Every modality had its own self-supervised recipe. data2vec's answer: hide part of the input and predict what a slower copy of the model represents about the whole thing. The targets are continuous and contextualized, so no k-means units or codebooks are needed. One algorithm wins on ImageNet and GLUE. On speech it beats wav2vec 2.0 with only 10 minutes of labels.",
+  "analogy": "Like a student doing practice exams while an older, slower copy of herself writes the answer key from the full textbook. She sees cut-out pages; the key comes from someone who saw everything. The break: the key is her own future self, lagging just enough to stay wiser.",
+  "toy_example": "## Guessing what the teacher saw\n\n1. A 1-second clip becomes **50 frames** (50 Hz features; real paper number).\n2. Hide spans of **10 frames** starting at p=0.065 of positions — roughly **half vanish** (real paper numbers).\n3. The teacher, seeing all 50 frames, outputs a 768-dim vector per frame; average its top **K=8** layers and normalize (real).\n4. The student sees only the visible half and must regress the teacher's vectors at hidden frames.\n5. **Loss (toy numbers):** at one hidden frame the student is off by 0.4 per dimension; L2 over 768 dims gives $768 \\times 0.4^2 \\approx 123$.\n\n(50 frames, K=8 and p=0.065 are real; the 0.4 gap and loss 123 are toy.)\n",
+  "walkthrough": [
+    {
+      "title": "Two views of one clip",
+      "what": "The student gets masked frames; the EMA teacher gets the full unmasked clip.",
+      "why": "Full context makes richer, more stable targets."
+    },
+    {
+      "title": "Average the teacher's layers",
+      "what": "Targets are normalized averages of the teacher's top K blocks (K=8 for speech).",
+      "why": "Multi-layer targets beat top-layer-only everywhere."
+    },
+    {
+      "title": "Regress at masked frames",
+      "what": "The student predicts teacher vectors at masked frames with a regression loss.",
+      "why": "No codebook or clustering is needed anywhere."
+    },
+    {
+      "title": "Teacher chases student",
+      "what": "Teacher weights move toward the student's by exponential moving average each step.",
+      "why": "A lagging target avoids collapse and drift."
+    },
+    {
+      "title": "Fine-tune with labels",
+      "what": "Fine-tune the encoder on a small labeled ASR set; targets are dropped.",
+      "why": "Pre-trained features shine with tiny label budgets."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def data2vec_step(wav, student, teacher):   # speech: LS-960, K=8, L2 loss\n    # Step 1 - two views: the student masks spans; the teacher sees everything\n    x_masked = mask_spans(wav, p=0.065, len=10)   # ~49% of frames hidden\n    # Step 2 - teacher encodes the full clip; average its top K=8 blocks, normalize\n    a = [block_out(teacher, wav, i) for i in range(L-8, L)]\n    y = instance_norm(mean(a))\n    # Step 3 - student predicts the target, only at masked frames\n    f = student(x_masked)\n    loss = l2(f[masked], y[masked])\n    # Step 4 - teacher EMA-tracks the student (fp32, tau ramped to 0.9999)\n    teacher.theta = 0.9999 * teacher.theta + 0.0001 * student.theta\n    return loss",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_table": {
+    "caption": "LibriSpeech test-other WER (lower is better) with 4-gram LM decoding, by amount of labeled fine-tuning data.",
+    "columns": [
+      "Model",
+      "Size",
+      "Pretrain",
+      "10m",
+      "1h",
+      "10h",
+      "100h",
+      "960h"
+    ],
+    "rows": [
+      [
+        "wav2vec 2.0",
+        "Base",
+        "LS-960",
+        "15.6",
+        "11.3",
+        "9.5",
+        "8.0",
+        "6.1"
+      ],
+      [
+        "HuBERT",
+        "Base",
+        "LS-960",
+        "15.3",
+        "11.3",
+        "9.4",
+        "8.1",
+        "—"
+      ],
+      [
+        "data2vec",
+        "Base",
+        "LS-960",
+        "12.3",
+        "9.1",
+        "8.1",
+        "6.8",
+        "5.5"
+      ],
+      [
+        "wav2vec 2.0",
+        "Large",
+        "LL-60K",
+        "10.3",
+        "7.1",
+        "5.8",
+        "4.6",
+        "3.6"
+      ],
+      [
+        "HuBERT",
+        "Large",
+        "LL-60K",
+        "10.1",
+        "6.8",
+        "5.5",
+        "4.5",
+        "3.7"
+      ],
+      [
+        "data2vec",
+        "Large",
+        "LL-60K",
+        "8.4",
+        "6.3",
+        "5.3",
+        "4.6",
+        "3.7"
+      ]
+    ],
+    "source": "Table 2"
+  },
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "word error rate: substitutions + deletions + insertions over reference words",
+      "better": "lower",
+      "context": "Headline: 12.3 on test-other with 10 minutes of labels, 20% relative better than wav2vec 2.0."
+    },
+    {
+      "name": "top-1 accuracy",
+      "meaning": "share of ImageNet validation images classified correctly",
+      "better": "higher",
+      "context": "ViT-B 84.2 and ViT-L 86.6 — single-model state of the art on ImageNet-1K."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "No discrete units needed: continuous teacher targets win at low resource.",
+      "evidence": "data2vec Base gets 12.3 WER at 10 minutes vs wav2vec 2.0's 15.6 and HuBERT's 15.3.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The same recipe also tops vision and language.",
+      "evidence": "ViT-B 84.2 / ViT-L 86.6 top-1 on ImageNet-1K, and GLUE 82.7 vs the RoBERTa baseline's 82.5.",
+      "source": "Tables 1 and 4"
+    },
+    {
+      "claim": "Gains shrink as labels grow — this is a low-resource win.",
+      "evidence": "At 960h of labels, data2vec Large's 3.7 ties wav2vec 2.0's 3.6 and HuBERT's 3.7.",
+      "source": "Table 2"
+    }
+  ],
+  "remember": [
+    "The teacher sees the whole clip; the student only a masked view.",
+    "Targets are averaged, normalized representations of the teacher's top K layers.",
+    "Continuous contextualized targets replace k-means units and codebooks entirely."
+  ],
+  "self_check": [
+    {
+      "q": "Why average the teacher's top K layers instead of using only the last one?",
+      "a": "Middle and lower layers carry information downstream ASR prefers, and averaging mixes coarse and fine detail into one robust target. The paper's ablation (Fig. 2) shows multi-layer targets beat K=1 in all three modalities — most strongly for speech and NLP — while matching the cost of predicting one layer."
+    },
+    {
+      "q": "What goes wrong if teacher targets are not normalized?",
+      "a": "Self-distillation can collapse: the model maps every input to the same constant representation, and the loss is trivially zero. data2vec's fix is parameter-free normalization before averaging — instance normalization over the current clip for speech (adjacent 20 ms frames are highly correlated), layer normalization for text and vision. High-norm layers can no longer dominate the target."
+    },
+    {
+      "q": "Why must speech masking use long spans (~49% of frames) rather than random 15% of frames?",
+      "a": "Consecutive 20 ms audio frames are highly redundant, so hiding random frames individually leaves too much context to make the task hard. wav2vec 2.0-style span masking (spans of 10 frames, ~49% masked) forces real interpolation. Shortening spans to 5 frames wrecks dev-other WER (22.1 vs 17.1), per the masking ablation."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Self-supervised pre-training",
+      "one_line": "Learn from unlabeled audio with a pretext task, then fine-tune on labels.",
+      "learn": "self-supervised-learning"
+    },
+    {
+      "concept": "Masked prediction",
+      "one_line": "Hide part of the input and train the model to guess the hidden part.",
+      "learn": "masked-prediction"
+    },
+    {
+      "concept": "Transformers",
+      "one_line": "A network where every frame attends to all other frames.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Normalization",
+      "one_line": "Rescale features so no layer dominates — data2vec's anti-collapse trick.",
+      "learn": "normalization"
+    },
+    {
+      "concept": "Word error rate",
+      "one_line": "The standard accuracy score for speech recognition.",
+      "learn": "wer"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/data2vec-icml2022.js",
+    "caption": "Student masks spans of 50 frames, EMA teacher sees all and averages its top K=8 blocks into 768-dim targets, toy L2 768 x 0.4^2 = 123, teacher chases student at tau 0.9999, WER 12.3 vs 15.6 with 10 min labels"
+  }
+}

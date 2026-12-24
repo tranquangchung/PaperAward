@@ -1,0 +1,371 @@
+{
+  "id": "dit-iccv2023",
+  "title": "Scalable Diffusion Models with Transformers",
+  "authors": [
+    "William Peebles",
+    "Saining Xie"
+  ],
+  "year": 2023,
+  "conference": "ICCV",
+  "venue": "ICCV 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "diffusion models",
+    "transformers",
+    "latent diffusion",
+    "adaLN-Zero",
+    "classifier-free guidance",
+    "scalability",
+    "image generation",
+    "ImageNet"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2212.09748",
+  "pdf_url": "https://arxiv.org/pdf/2212.09748",
+  "code_url": "https://github.com/facebookresearch/DiT",
+  "tldr": "DiT replaces the U-Net inside latent diffusion with a plain ViT over latent patches and shows image quality tracks compute (Gflops), not parameters. AdaLN-Zero conditioning plus classifier-free guidance hits 2.27 FID on ImageNet 256x256.",
+  "why_it_matters": "Until 2022, diffusion-model quality came from U-Net engineering: more attention resolutions, bigger conv stacks, more sampling steps. DiT showed the backbone itself was the bottleneck by swapping the U-Net for a standard ViT and letting transformer-style scaling do the work. The paper turned image generation into a compute-scaled problem and answered the question every practitioner cares about - how do you get better FID? - with one clean variable: more Gflops per sample, not more parameters. Its adaLN-Zero conditioning recipe and its scaling plots are cited by essentially every transformer-based image and video generation stack that followed, which makes DiT the reference point for the modern text-to-image lineage.",
+  "prerequisites": "## Background needed\n\n- **Diffusion models (DDPM)**: the forward noising process, training a network to predict noise, and sampling by iterative denoising; the site's DDPM paper covers the machinery.\n- **Latent diffusion**: compressing images into VAE latents, running diffusion in latent space, and decoding to pixels at the end; the site's Latent Diffusion paper covers this.\n- **Vision Transformers**: patchify, self-attention, layernorm, and residual blocks; the site's ViT paper covers these.\n- **Classifier-free guidance**: trading a little diversity for fidelity by extrapolating between conditional and unconditional predictions.\n- **Gflops as a compute proxy**: per-sample model FLOPs; no background needed, just the definition.\n\nDiT is deliberately minimal - a ViT plus a diffusion objective - so familiarity with the DDPM and LDM papers makes every section readable.",
+  "problem": "By 2022 diffusion models were the leading image-generation technology, but their backbone was still the U-Net: a convolutional stack with skip connections and multi-resolution attention that had grown through years of incremental engineering in ADM and LDM. The U-Net was never designed as a scaling substrate. Its compute grows awkwardly with resolution, its inductive biases were tuned for perceptual tasks, and nobody knew how generation quality would respond to simply making the model larger. Transformers, meanwhile, had demonstrated predictable scaling in language and vision. Two questions were open. First, can a plain transformer match a heavily engineered U-Net as a diffusion backbone? Second, does image generation follow scaling laws - and if so, which quantity (parameter count, training compute, or per-sample Gflops) actually predicts FID? DiT answers both, and the answers shaped every transformer-based image and video generator that came after.",
+  "method": "## Working in latent space\n\nDiT borrows the latent diffusion framework wholesale. An off-the-shelf pre-trained VAE from Stable Diffusion (84M parameters) compresses each 256x256x3 image into a 32x32x4 latent, and all diffusion happens in that latent space; a sampled latent is decoded back to pixels at the end. The diffusion setup is inherited from ADM: t_max = 1000 timesteps, a linear variance schedule from 1e-4 to 2e-2, ADM's covariance parameterization, and ADM's method for embedding timesteps and class labels. The paper's contribution is entirely in what replaces the U-Net.\n\n## Patchify: tokens as the scaling knob\n\nThe input latent is split into non-overlapping patches of size p x p and linearly embedded into tokens of hidden dimension d, with standard sine-cosine positional embeddings. A sequence of T = (I/p)^2 tokens, with I = 32, enters a plain transformer: the DiT-S/B/L/XL stack of layernorm, multi-head self-attention, and MLP blocks. After the transformer, the final layer norm is followed by a linear layer that predicts, per token, the mean and covariance of a p x p x 2C output block, which is rearranged back into a noisy latent. The patch size is the compute dial: halving p quadruples the token count and roughly quadruples Gflops while parameters barely change (they actually decrease slightly). The final linear layer is zero-initialized, everything else uses standard ViT initialization.\n\n## Conditioning: four designs, one winner\n\nTimesteps and class labels must steer the network, and the paper compares four mechanisms. In-context conditioning appends the timestep and class as two extra tokens; cross-attention adds conditioning keys and values to every block at about 15 percent Gflop overhead; adaLN replaces the standard layer norms with adaptive layer norm, regressing scale and shift (gamma, beta) from the sum of the timestep and class embeddings - the cheapest option in Gflops and the only one that applies the same function to every token; adaLN-Zero adds dimension-wise scaling (alpha) immediately before each residual connection, with the MLP zero-initialized so the whole block starts as the identity function. AdaLN-Zero wins at every model size and training stage: at 400K steps its FID is nearly half that of in-context conditioning, and its Gflop cost is negligible.\n\n## Four model sizes\n\nTable 1 defines DiT-S (12 layers, d=384, 6 heads), DiT-B (12, 768, 12), DiT-L (24, 1024, 16), and DiT-XL (28, 1152, 16), spanning 1.4 to 29.1 Gflops per sample at I=32, p=4. Combined with patch sizes 8, 4, and 2, the twelve configurations span 0.3 to 118.6 Gflops, which is the range the scaling study covers.\n\n## The training recipe\n\nEverything is AdamW with a constant learning rate of 1e-4, no weight decay, batch size 256, and horizontal flips as the only augmentation. Notably, no warmup and no regularization were needed, and training showed none of the loss spikes common in transformer training. Weights are averaged with an exponential moving average at decay 0.9999, and all results use the EMA model. Training runs in JAX on TPU-v3 pods; DiT-XL/2 trains at about 5.7 iterations per second on a 256-chip pod.\n\n## Classifier-free guidance\n\nClass labels are randomly dropped during training and replaced with a learned null embedding, so one model covers both conditional and unconditional prediction. At sampling time the paper extrapolates the two predictions with guidance scale s: the guided noise estimate is the unconditional estimate plus s times the difference between conditional and unconditional. Higher s sharpens fidelity at the cost of diversity; the headline ImageNet results use s = 1.25 and 1.5, with 1.5 giving the best FID.\n\n## Why the recipe generalizes\n\nNothing in the design is image-specific: patchify any latent, embed any condition into the timestep-and-class sum, and let depth grow. That is why the same block later anchors video, audio, and multi-modal generators: the paper's ablations pin down the few choices that matter (adaLN-Zero over cross-attention, per-sample compute over parameter count, patch size over depth), leaving the rest of the transformer recipe untouched.",
+  "key_equations": [
+    {
+      "latex": "\\hat{\\epsilon}_\\theta(x_t, c) = \\epsilon_\\theta(x_t, \\varnothing) + s\\,\\big(\\epsilon_\\theta(x_t, c) - \\epsilon_\\theta(x_t, \\varnothing)\\big)",
+      "explanation": "Classifier-free guidance at sampling time. During training, class labels are randomly replaced with a learned null embedding so the same network predicts both conditional and unconditional noise. At inference, the two predictions are extrapolated with guidance scale s; s = 1.5 gives DiT's best ImageNet FID, trading a little diversity for much better fidelity.",
+      "intuition": "A magnifying glass on the class signal: the further the conditional prediction moves from the unconditional one, the harder it is amplified by s.",
+      "symbols": [
+        {
+          "symbol": "ε_θ(x_t, c)",
+          "meaning": "predicted noise for class-conditional generation"
+        },
+        {
+          "symbol": "ε_θ(x_t, ∅)",
+          "meaning": "predicted noise under the learned null class embedding"
+        },
+        {
+          "symbol": "s",
+          "meaning": "guidance scale; 1.25 and 1.5 used in the paper"
+        }
+      ]
+    },
+    {
+      "latex": "y = h \\odot (1 + \\gamma_1) + \\beta_1, \\qquad h' = h + \\alpha_1 \\odot \\mathrm{Attn}(y), \\qquad (\\alpha_1, \\gamma_1, \\beta_1) = \\mathrm{MLP}(e_t + e_c)",
+      "explanation": "The adaLN-Zero block. Scale and shift parameters for layer norm, plus a per-residual scaling alpha, are regressed from the sum of timestep and class embeddings instead of being learned statically. Zero-initializing the MLP that outputs alpha makes every residual branch vanish at start, so the whole block begins as the identity function.",
+      "intuition": "Conditioning by configuration rather than concatenation: the same network re-parameterizes itself per timestep and class, and starts as a no-op.",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "token activations entering the block"
+        },
+        {
+          "symbol": "γ, β",
+          "meaning": "regressed layernorm scale and shift"
+        },
+        {
+          "symbol": "α",
+          "meaning": "regressed residual scaling, zero-initialized so the block starts as identity"
+        },
+        {
+          "symbol": "e_t, e_c",
+          "meaning": "timestep and class embeddings, taken as their sum"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nAll experiments are class-conditional generation on ImageNet at 256x256 and 512x512. Evaluation uses FID-50K with the ADM TensorFlow evaluation suite and 250 DDPM sampling steps; sFID, Inception Score, and Precision/Recall are reported as secondary metrics. Baselines are the strongest prior generators: pixel-space U-Net diffusion (ADM), latent diffusion (LDM-4 and LDM-8, with and without guidance), VQGAN-style autoregressive models, and StyleGAN-XL. Twelve DiT configurations (four sizes x three patch sizes) are trained on the same recipe and plotted against per-sample Gflops.\n\n## The scaling study\n\nAt 400K training steps, FID correlates strongly and negatively with model Gflops across all twelve configs: different configurations land at similar FID when their Gflops are similar (DiT-S/2 matches DiT-B/4), even though parameter counts differ wildly. Parameter count alone therefore does not determine quality; halving the patch size buys compute at roughly fixed parameters. Larger models are also more compute-efficient per unit of training: DiT-XL/2 is beaten by DiT-XL/2-quality trends only after enough training compute, and a small model trained longer never catches up. Sampling cannot substitute for model compute either: DiT-L/2 with 1000 sampling steps (80.7 Tflops per image) scores FID 25.9, while DiT-XL/2 with just 128 steps (15.2 Tflops per image, 5x less) scores 23.7.\n\n## ImageNet 256x256 (Table 2)\n\nUnguided DiT-XL/2 scores FID 9.62; with classifier-free guidance at scale 1.25 it drops to 3.22, and at scale 1.5 to 2.27 - a new state of the art, ahead of LDM-4-G (3.60), StyleGAN-XL (2.30), and ADM-G,U (3.94), with ADM unguided at 10.94. Inception Score reaches 278.24 and sFID 4.60. At 2.35M training steps the guided model scores 2.55, and the final model was trained 7M steps without FID saturating. DiT keeps higher recall than LDM at every guidance scale, and its compute is modest: 118.6 Gflops per sample versus LDM-4's 103.6 and ADM's 1120.\n\n## ImageNet 512x512 (Table 3)\n\nA new DiT-XL/2 trains at 512x512 for 3M steps, processing 1024 tokens from the 64x64x4 latent (524.6 Gflops). Unguided FID is 12.03; guidance at 1.25 gives 4.64 and at 1.5 gives 3.04, beating the previous best 3.85 (ADM with upsampling) and ADM's 23.24 unguided. Compute efficiency persists at higher resolution: ADM uses 1983 Gflops and ADM-U 2813 per sample, versus 524.6 for DiT-XL/2.",
+  "limitations": "## What the paper itself admits\n\n- **Sampling is slow.** All results use 250-step DDPM sampling; the paper studies model compute versus sampling compute but leaves fast sampling to future work.\n- **Class-conditional only.** Conditioning is ImageNet classes via the learned null embedding; no text conditioning, which is what production image generators needed next.\n- **FID never saturates.** Both XL/2 models were trained as long as resources allowed and were still improving, so reported numbers are lower bounds in training-budget terms.\n- **The VAE sets a ceiling.** Diffusion runs in Stable-Diffusion latents, so reconstruction quality is bounded by the fixed 84M-parameter VAE; the paper evaluates with the ft-MSE decoder variant.\n\n## What later work addressed\n\nFaster samplers and distillation removed the 250-step cost; text-to-text-conditioned DiT backbones (the PixArt, Stable Diffusion 3, and video-generator lineages) replaced class labels with language; flow matching and consistency-style parameterizations changed the diffusion objective DiT inherits from ADM; and autoregressive transformers (VAR) offered a competing scaling story on the same latent grids.",
+  "impact": "## The transformer backbone became the default\n\nAfter DiT, new image and video generators stopped designing U-Nets and started adapting transformer stacks to latent patches. The architecture in Table 1 is a template that later systems copy and extend: patchify, self-attention blocks, regressed conditioning, latent VAE on both ends.\n\n## Scaling vocabulary for generation\n\nThe Gflops-versus-FID plots and the finding that per-sample compute, not parameter count, drives quality became standard vocabulary in generative-model papers. Anyone claiming a better generator after 2023 now reports compute alongside FID, a norm DiT established for this subfield.\n\n## Recipes that travel\n\nAdaLN-Zero is the default conditioning mechanism in many follow-up systems, classifier-free guidance is assumed rather than explained, and the ADM-derived training recipe (constant learning rate, no warmup, EMA) is reused because DiT showed it trains stably at scale without transformer tricks.",
+  "reading_guide": "**First pass (10 minutes).** Read the abstract, Figure 2 (the DiT block and the four conditioning designs), and Table 1 (the four model sizes). Identify the single substitution that defines the paper: a plain ViT replaces the U-Net inside latent diffusion.\n\n**Second pass (30 minutes).** Work through patchify and the token-sequence construction, the four conditioning mechanisms with adaLN-Zero's zero initialization, the training recipe (constant 1e-4 learning rate, no warmup, EMA 0.9999, ADM hyperparameters), and the classifier-free guidance formula.\n\n**Third pass (ablations and tables).** Figure 6 (model size versus patch size), Figure 8 (FID against Gflops at 400K steps - the paper's central claim), the sampling-compute comparison (L/2 at 1000 steps versus XL/2 at 128), and Tables 2 and 3 for the 256x256 and 512x512 leaderboards. Appendix Table 4 lists every configuration's parameters, Gflops, and FID.",
+  "discussion_questions": [
+    "Halving the patch size quadruples Gflops while parameters barely change. Why does that distinction decide the paper's conclusion about what drives image quality?",
+    "AdaLN-Zero costs almost no Gflops yet beats cross-attention and in-context conditioning at every scale. Which property of regressed conditioning explains the gap?",
+    "What does zero-initializing alpha do to the gradient flow in the first thousand steps? Compare it to initialization tricks for deep ResNets.",
+    "DiT-L/2 with 1000 sampling steps loses to DiT-XL/2 with 128 steps. What does that imply about where generation quality lives - in the model or in the sampler?",
+    "Classifier-free guidance needs no extra parameters, only label dropout. What role does the learned null embedding play, and what would break if it were a fixed zero vector?",
+    "The VAE caps reconstruction quality at 8x downsampling. What would pixel-space DiT require in token count and Gflops, and why might that have made the paper's scaling story impossible to run?"
+  ],
+  "glossary": [
+    {
+      "term": "DiT",
+      "explanation": "Diffusion Transformer: a plain ViT operating on VAE latent patches, replacing the U-Net as the diffusion backbone."
+    },
+    {
+      "term": "Patchify",
+      "explanation": "Splitting the latent into non-overlapping p x p patches and embedding them as tokens. The patch size is the compute dial: halving it quadruples Gflops at nearly fixed parameters."
+    },
+    {
+      "term": "adaLN",
+      "explanation": "Adaptive layer norm: instead of static learned scale and shift, the timestep and class embeddings are summed and an MLP regresses gamma and beta per forward pass."
+    },
+    {
+      "term": "adaLN-Zero",
+      "explanation": "AdaLN plus zero-initialized residual scaling alpha, so every block starts as the identity function. The winning conditioning design at all model sizes."
+    },
+    {
+      "term": "Latent diffusion",
+      "explanation": "Running the diffusion process in VAE latent space instead of pixels; DiT uses Stable Diffusion's off-the-shelf VAE with downsample factor 8."
+    },
+    {
+      "term": "Classifier-free guidance",
+      "explanation": "Sampling-time extrapolation between conditional and unconditional noise predictions with scale s, enabled by training with random class dropout."
+    },
+    {
+      "term": "Null embedding",
+      "explanation": "A learned class embedding that replaces dropped labels during training, letting one network serve both conditional and unconditional prediction."
+    },
+    {
+      "term": "Gflops (per sample)",
+      "explanation": "Model FLOPs to process one input. DiT's central finding: FID correlates with this, not with parameter count."
+    },
+    {
+      "term": "EMA weights",
+      "explanation": "Exponential moving average of trained weights (decay 0.9999); all reported DiT results use the EMA model."
+    },
+    {
+      "term": "FID-50K",
+      "explanation": "Frechet Inception Distance against 50K reference images; lower is better. DiT's 2.27 on 256x256 was state of the art."
+    },
+    {
+      "term": "ADM",
+      "explanation": "Admired Diffusion Models in ImageNet: the pixel-space U-Net diffusion model whose hyperparameters and evaluation suite DiT inherits."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2212.09748"
+  ],
+  "verified": true,
+  "one_liner": "A plain ViT replaces the U-Net inside latent diffusion: image quality tracks per-sample Gflops, and adaLN-Zero conditioning wins.",
+  "keywords": [
+    {
+      "term": "DiT",
+      "meaning": "Diffusion Transformer: ViT backbone replacing the U-Net in latent diffusion."
+    },
+    {
+      "term": "AdaLN-Zero",
+      "meaning": "Regressed layernorm plus zero-initialized residual scaling; block starts as identity."
+    },
+    {
+      "term": "Patchify",
+      "meaning": "Latent split into p x p tokens; the Gflops scaling dial."
+    },
+    {
+      "term": "Classifier-free guidance",
+      "meaning": "Extrapolating conditional and unconditional predictions with scale s at sampling."
+    },
+    {
+      "term": "Gflops scaling",
+      "meaning": "Per-sample compute, not parameter count, predicts FID across configs."
+    },
+    {
+      "term": "Latent diffusion",
+      "meaning": "Diffusion in VAE space; Stable Diffusion VAE, downsample factor 8."
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 30
+  },
+  "read_first": [
+    "ddpm-neurips2020",
+    "latent-diffusion-cvpr2022"
+  ],
+  "read_next": [
+    "var-neurips2024",
+    "flow-matching-iclr2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    img[\"Image 256x256x3\"] --> enc[\"VAE encoder\\n(Stable Diffusion, 8x down)\"]\n    enc --> z[\"Latent 32x32x4\"]\n    z --> tok[\"Patchify p x p\\nT = (32/p)^2 tokens\\n+ sine-cosine pos. enc.\"]\n    tok --> dit[\"DiT blocks (ViT stack)\\nadaLN-Zero conditioning\"]\n    cond[\"t + class embeddings\\n(sum, via MLP)\"] --> dit\n    dit --> out[\"Final linear layer\\nmean + covariance per patch\"]\n    out --> dec[\"VAE decoder\"]\n    dec --> gen[\"Generated image\"]",
+    "caption": "One generation path: the VAE compresses the image, patches become tokens, the transformer denoises them under adaLN-Zero conditioning, and the VAE decodes the sampled latent back to pixels."
+  },
+  "idea_in_5": "Diffusion models generated images through U-Nets, an architecture nobody had scaled. The authors replaced it with a plain vision transformer operating on VAE latent patches. Timestep and class information conditions each block through regressed layer-norm parameters (adaLN-Zero), initialized so training starts from the identity function. They trained twelve sizes and patch combinations, and FID tracked per-sample Gflops, not parameter count. With classifier-free guidance, DiT-XL/2 reached 2.27 FID on ImageNet 256x256.",
+  "analogy": "It is like discovering a kitchen scales better with a plain prep line than a custom-built station. DiT swaps the elaborate U-Net kitchen for a standard transformer assembly line over latent patches, then shows output quality rises with line throughput (Gflops), not with the number of chefs.",
+  "toy_example": "Toy guidance: the network predicts noise [0.2, -0.1, 0.0] without class information and [0.6, 0.1, -0.4] with it. At scale s = 1.5 the guided estimate is ε∅ + 1.5(εc − ε∅) = [0.2 + 1.5·0.4, −0.1 + 1.5·0.2, 0.0 − 1.5·0.4] = [0.8, 0.2, −0.6]: the conditional deviation is amplified one and a half times. At s = 1.25 the same arithmetic gives [0.7, 0.15, −0.5], between the two predictions; at s = 1 it is just εc. Meanwhile adaLN-Zero starts with MLP outputs α = 0, so every residual branch vanishes and blocks pass h through unchanged at initialization. (s = 1.25 and 1.5, zero-initialized α, and the null embedding are real paper settings; the 3-dim noise vectors are toy.)",
+  "walkthrough": [
+    {
+      "title": "Compress and patchify",
+      "what": "The Stable Diffusion VAE maps a 256x256x3 image to a 32x32x4 latent; patch size p splits it into (32/p)² tokens of dim d.",
+      "why": "Diffusion runs on compact latents, and the token count set by p is the compute scaling dial."
+    },
+    {
+      "title": "Condition by regression",
+      "what": "An MLP maps the summed timestep and class embeddings to layernorm scale and shift plus residual scaling alpha, initialized to zero.",
+      "why": "Every block re-parameterizes itself per timestep and class, and starting as identity stabilizes deep training."
+    },
+    {
+      "title": "Denoise with plain blocks",
+      "what": "The DiT stack alternates self-attention and MLPs under adaLN-Zero modulation; the final linear layer emits mean and covariance per patch.",
+      "why": "No U-Net skips or multi-resolution machinery is needed: one fixed-resolution token sequence suffices."
+    },
+    {
+      "title": "Sample with guidance",
+      "what": "Each step computes conditional and null-class noise, then extrapolates: ε∅ + s(εc − ε∅) with s = 1.5 for the best FID.",
+      "why": "Amplifying the class signal buys large fidelity gains; label dropout during training makes it free."
+    },
+    {
+      "title": "Scale and compare in Gflops",
+      "what": "Train S/B/L/XL across patch sizes 8, 4, and 2, then plot FID at 400K steps against per-sample Gflops to read the trend.",
+      "why": "This is the paper's central claim: per-sample compute, not parameter count, sets generation quality."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: compress the image to a latent and patchify into tokens\nz = vae.encoder(x)                            # 256x256x3 -> 32x32x4 latent (8x down)\nh = patch_embed(z, p=2) + pos_embed           # (32/2)^2 = 256 tokens, hidden dim d\n# Step 2: condition the blocks by regression (adaLN-Zero)\ne = timestep_embed(t) + class_embed(c)        # sum of the two embeddings\nshift, scale, alpha = mlp(e).chunk(6)         # zero-init MLP -> alpha = 0 at start\n# Step 3: denoise through transformer blocks modulated by adaLN-Zero\nfor blk in dit_blocks:                        # DiT-XL: 28 layers, d=1152, 16 heads\n    h = blk(h, shift=shift, scale=scale, alpha=alpha)\nout = final_linear(ln(h))                     # noise + diagonal covariance per patch, rearranged\n# Step 4: one classifier-free-guidance sampling step (null class via label dropout)\neps_c, eps_null = model(h, c), model(h, null_embed)\neps_hat = eps_null + 1.5 * (eps_c - eps_null) # guidance scale s = 1.5\n# Step 5: train S/B/L/XL x patch {8,4,2}; AdamW lr 1e-4, batch 256, EMA 0.9999\nloss = mse(eps_hat, eps_target); loss.backward(); ema_update(decay=0.9999)",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_table": {
+    "caption": "ImageNet 256x256 class-conditional generation (Table 2); FID and sFID lower is better, IS/Precision/Recall higher is better. Guided DiT-XL/2 sets a new best FID.",
+    "columns": [
+      "Model",
+      "FID",
+      "sFID",
+      "IS",
+      "Precision",
+      "Recall"
+    ],
+    "rows": [
+      [
+        "ADM (U-Net, pixel space)",
+        "10.94",
+        "6.02",
+        "100.98",
+        "0.69",
+        "0.63"
+      ],
+      [
+        "ADM-G, ADM-U",
+        "3.94",
+        "6.14",
+        "215.84",
+        "0.83",
+        "0.53"
+      ],
+      [
+        "LDM-4-G (cfg=1.50)",
+        "3.60",
+        "-",
+        "247.67",
+        "0.87",
+        "0.48"
+      ],
+      [
+        "StyleGAN-XL",
+        "2.30",
+        "4.02",
+        "265.12",
+        "0.78",
+        "0.53"
+      ],
+      [
+        "DiT-XL/2 (no guidance)",
+        "9.62",
+        "6.85",
+        "121.50",
+        "0.67",
+        "0.67"
+      ],
+      [
+        "DiT-XL/2-G (cfg=1.50)",
+        "2.27",
+        "4.60",
+        "278.24",
+        "0.83",
+        "0.57"
+      ]
+    ],
+    "source": "Table 2 of the paper (250 DDPM sampling steps, FID-50K)"
+  },
+  "metrics": [
+    {
+      "name": "FID-50K",
+      "meaning": "Frechet distance between Inception features of 50K generated and reference images",
+      "better": "lower",
+      "context": "Primary metric; DiT-XL/2-G reaches 2.27 at 256x256 and 3.04 at 512x512"
+    },
+    {
+      "name": "Inception Score",
+      "meaning": "Image quality and class diversity measured through an Inception network",
+      "better": "higher",
+      "context": "Guided DiT scores 278.24 at 256x256; higher guidance scales push it up"
+    },
+    {
+      "name": "Precision / Recall",
+      "meaning": "Fidelity of generated samples versus coverage of the data distribution",
+      "better": "balanced trade-off",
+      "context": "DiT keeps higher recall than LDM at every guidance scale"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "FID tracks per-sample Gflops, not parameter count.",
+      "evidence": "Across 12 configs at 400K steps, models with similar Gflops score similar FID (DiT-S/2 matches DiT-B/4); halving patch size quadruples Gflops at nearly fixed parameters.",
+      "source": "Figure 8"
+    },
+    {
+      "claim": "Sampling compute cannot substitute for model compute.",
+      "evidence": "DiT-L/2 at 1000 sampling steps (80.7 Tflops per image) scores FID 25.9; DiT-XL/2 at 128 steps (15.2 Tflops) scores 23.7.",
+      "source": "Figure 10"
+    },
+    {
+      "claim": "Guided DiT-XL/2 is state of the art on ImageNet 256x256.",
+      "evidence": "FID 2.27 at cfg=1.5, versus 3.60 for LDM-4-G, 2.30 for StyleGAN-XL, and 10.94 for unguided ADM.",
+      "source": "Table 2"
+    }
+  ],
+  "remember": [
+    "Patch size is DiT's compute dial: halving it quadruples Gflops at nearly fixed parameters.",
+    "adaLN-Zero regresses layernorm parameters from t and c embeddings; zero-init makes blocks identity.",
+    "FID follows per-sample Gflops; parameter count alone does not predict generation quality."
+  ],
+  "self_check": [
+    {
+      "q": "Why is adaLN-Zero both cheaper and better than cross-attention conditioning in DiT?",
+      "a": "It adds negligible Gflops (an MLP regressing from the summed timestep and class embedding) while letting every block re-parameterize itself per timestep and class; at 400K steps its FID is nearly half that of in-context conditioning."
+    },
+    {
+      "q": "Two models have identical parameter counts; one uses patch size 4, the other patch size 2. Which should have better FID, and why?",
+      "a": "The patch-2 model: tokens quadruple, so per-sample Gflops quadruple while parameters barely change. The paper's central result is that FID tracks Gflops, not parameters."
+    },
+    {
+      "q": "What does classifier-free guidance do at sampling time, and what makes it possible during training?",
+      "a": "It extrapolates conditional and unconditional noise predictions with scale s (1.5 gives the best FID). Randomly dropping class labels trains a learned null embedding, so one network serves both predictions."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Diffusion models (DDPM)",
+      "one_line": "Gradual noising plus learned denoising for generation.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Latent diffusion / VAE",
+      "one_line": "Running diffusion inside a VAE's compressed latent space.",
+      "learn": "autoencoder-vae"
+    },
+    {
+      "concept": "Vision transformers",
+      "one_line": "Patch tokens, self-attention, layernorm, and residual blocks.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Classifier-free guidance",
+      "one_line": "Amplifying the conditional signal at sampling via label dropout.",
+      "learn": null
+    },
+    {
+      "concept": "Gflops as compute cost",
+      "one_line": "Per-sample model FLOPs used as the scaling metric.",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "Replaced U-Nets with transformers in latent diffusion and showed scaling tracks Gflops; the backbone recipe modern image generators copy.",
+    "citations": 9148,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2212.09748?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "animation": {
+    "src": "assets/anim/dit-iccv2023.js",
+    "caption": "Patchify VAE latents into a plain ViT, condition via zero-init adaLN-Zero, and sample with classifier-free guidance s=1.5 — 2.27 FID beats every U-Net diffusion model on ImageNet 256²"
+  }
+}

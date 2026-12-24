@@ -1,0 +1,662 @@
+{
+  "id": "transformer-transducer-icassp2020",
+  "title": "Transformer Transducer: A Streamable Speech Recognition Model with Transformer Encoders and RNN-T Loss",
+  "authors": [
+    "Qian Zhang",
+    "Han Lu",
+    "Hasim Sak",
+    "Anshuman Tripathi",
+    "Erik McDermott",
+    "Stephen Koo",
+    "Shankar Kumar"
+  ],
+  "year": 2020,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2020",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "end-to-end ASR",
+    "RNN-T",
+    "Transformer",
+    "streaming",
+    "masked attention",
+    "LibriSpeech",
+    "latency"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2002.02562",
+  "pdf_url": "https://arxiv.org/pdf/2002.02562",
+  "code_url": null,
+  "tldr": "Replaces the LSTM encoders of an RNN-T with Transformers, keeps the encoders' attention separate (no cross-attention), and shows that windowed masks turn the model into a constant-cost streaming recognizer with a tunable accuracy-latency dial.",
+  "why_it_matters": "This is the architecture that put Transformers into production streaming ASR at Google: Conformer and most modern on-device speech systems are RNN-Transducers with Transformer-style encoders. The recipe — separate encoders, relative positions, window masks, RNN-T loss — is the standard blueprint for streaming speech recognition.",
+  "prerequisites": "## Background needed\n\n- **RNN-T (RNN Transducer)**: an encoder-decoder model trained with a loss that sums over all monotonic alignments of audio frames to labels; decoding emits one label per audio frame so it streams naturally. If you know `read_first`, everything else here is masking.\n- **Transformer encoder block**: multi-head self-attention + position-wise feed-forward with add & layer-norm. You need to know what a self-attention mask is (scores to some positions set to -inf).\n- **Left/right context**: at frame t, \"left context\" is past frames the model may look at, \"right context\" is future frames. Right context = latency in a streaming system.\n- **LibriSpeech**: 960 h English read speech; test-clean / test-other splits; WER reported with and without a language model.",
+  "problem": "Attention-based encoder-decoder ASR (LAS) achieves great accuracy but decodes label-synchronously and attends over the whole utterance, so it cannot stream. RNN-T streams and trains alignment-free, but its LSTM encoders are slow to train and weaker. The question: can a Transformer replace the RNN encoders inside an RNN-T and still stream with constant per-frame cost? Two obstacles: (1) self-attention cost grows quadratically with sequence length, and (2) a Transformer whose decoder attends to the encoder is implicitly learning the alignment, so you cannot simply cap its context without breaking it.",
+  "method": "The Transformer Transducer (T-T) keeps the three parts of the RNN-T — an audio encoder, a label encoder and a joint network — and swaps both encoders from LSTMs to Transformer blocks. The audio encoder consumes the acoustic feature sequence; the label encoder consumes the history of non-blank labels emitted so far; the joint network adds a linear projection of the audio state at frame t to a linear projection of the label state, and a softmax over tanh of that sum gives the distribution over the next label (including blank). Training uses the RNN-T loss, which marginalizes over all monotonic alignments, and decoding is frame-synchronous, so one model works both offline and streaming.\n\nThe crucial design choice is what the attention is allowed to see. Unlike a standard speech Transformer where the decoder attends to the encoder, here the label encoder never attends to audio-encoder states: self-attention operates only within the audio encoder or only within the label encoder. Alignment is delegated to the RNN-T's separate forward-backward process instead of being learned by cross-attention. Because the two encoders are independent, each can be cached, windowed and masked without disturbing the other. The paper notes this separation is exactly what makes limited-context training possible: in a decoder-to-encoder attention model the cross-attention *is* the alignment, so capping context would corrupt it.\n\nPosition information uses relative positional encoding, which perturbs only the attention scores and not the values that are summed. That property makes one-step streaming inference cost O(t) — attend over the t states in the window, run one feed-forward step — instead of O(t^2) with absolute encoding, where the input embedding must be shifted whenever the sequence grows past the training length and all states must be recomputed. Even O(t) grows with time, so the authors cap it: every layer attends to a moving window W of past states (and optionally a few future ones), making per-frame cost constant. The same mask is reused for all layers, which the paper flags as a simplification worth exploring.\n\nEncoder stack and features: 18 Transformer layers for audio, 2 for labels; each layer is masked multi-head self-attention with relative positional encoding, add & layernorm, and a position-wise feed-forward. Table 1 sets input/embedding size 512, dense 2048 then 1024, 8 heads of dimension 64, dropout 0.1. The front-end extracts 128-channel log-mel energy from a 32 ms window, stacks 4 frames and sub-samples every 3, producing a 512-dim vector with stride 30 ms; training adds frequency masking (F=50, mF=2) and time masking (T=30, mT=10). Modeling units are graphemes. Training runs on an 8x8 TPU pod with 16 utterances per core (effective batch 2048); the learning rate ramps 0 to 2.5e-4 over the first 4K steps, holds to 30K, then decays exponentially to 2.5e-6 by 200K, with weight noise sigma=0.01 from 10K steps. The whole model trains in about a day versus about 3.5 days for the bidirectional-LSTM RNN-T baseline — parallel self-attention is the reason.\n\nFor offline comparisons the authors also shallow-fuse a separately trained Transformer LM (6 layers, 57M parameters, perplexity 2.49 on dev-clean, trained on the full 810M-word text), with scaling factors tuned on dev sets.\n\nStreaming turns the mask into a latency dial. Because one mask applies to every layer, right-context latency aggregates over layers: in Figure 3, a 3-layer encoder with one frame of right context must wait for x10 to emit y7 — 90 ms of latency at the 30 ms stride. Table 3 sweeps left context with no right context (streamable): left 10/0 gives 4.2/11.3 (clean/other WER), left 2/0 degrades to 4.5/14.5. Table 4 fixes left at 512 and adds right context: right 512 (full attention) is 2.4/5.6, right 6 (~3.2 s latency) is 2.8/6.9 — about 16% worse than full attention — and right 2 (~1 s latency) is 3.0/7.7, about 30% better than the streamable 10/0 model. Table 5 shows label-side left context of 3 or more barely matters (4.2/11.4 vs 4.2/11.3), and Table 6 confirms the two knobs combine as expected. The result is a single model family where you pick the accuracy-latency point by choosing W.",
+  "key_equations": [
+    {
+      "latex": "P(\\mathbf{y}|\\mathbf{x}) = \\sum_{\\mathbf{z}\\in\\mathcal{Z}(\\mathbf{y},T)} P(\\mathbf{z}|\\mathbf{x})\\quad\\text{(Eq. 1)}",
+      "explanation": "The probability of the target label sequence y is the sum of P(z|x) over every valid monotonic alignment z of length T that reads off y — the alignment is a latent variable, never supplied in training data.",
+      "intuition": "Every frame-to-blank pattern that reads off y is a valid path; the model's job is to add up their probabilities, so no alignment labels are needed.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{y}",
+          "meaning": "target label sequence of length U (graphemes, blanks removed)"
+        },
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "input audio feature sequence of length T (512-d frames, 30 ms stride)"
+        },
+        {
+          "symbol": "\\mathbf{z}",
+          "meaning": "one alignment: a sequence of (label, frame) pairs, blanks included"
+        },
+        {
+          "symbol": "\\mathcal{Z}(\\mathbf{y},T)",
+          "meaning": "set of valid alignments of length T for label sequence y"
+        },
+        {
+          "symbol": "P(\\mathbf{z}|\\mathbf{x})",
+          "meaning": "probability of one particular alignment under the model"
+        }
+      ]
+    },
+    {
+      "latex": "P(\\mathbf{z}|\\mathbf{x}) = \\prod_{i} P(z_{i}|\\mathbf{x}, t_{i}, \\mathrm{Labels}(z_{1:(i-1)}))\\quad\\text{(Eq. 2)}",
+      "explanation": "The alignment probability factorizes into per-step emissions: each emitted label depends on the full audio, the current frame t_i, and the history of non-blank labels so far. This Markov structure is what the two encoders and the joint network implement.",
+      "intuition": "Each emission is a Markov step: it looks at the current audio frame and the labels spoken so far — never at future frames.",
+      "symbols": [
+        {
+          "symbol": "z_{i}",
+          "meaning": "i-th emitted symbol of the alignment (grapheme or blank)"
+        },
+        {
+          "symbol": "t_{i}",
+          "meaning": "audio frame index at which z_i is emitted"
+        },
+        {
+          "symbol": "\\mathrm{Labels}(z_{1:(i-1)})",
+          "meaning": "sequence of non-blank labels emitted before step i"
+        },
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "full audio sequence the emission is conditioned on"
+        },
+        {
+          "symbol": "P(z_{i}|\\cdot)",
+          "meaning": "local probability estimated by the joint network (Eq. 4)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Joint} = \\mathrm{Linear}(\\mathrm{AudioEncoder}_{t_{i}}(\\mathbf{x})) + \\mathrm{Linear}(\\mathrm{LabelEncoder}(\\mathrm{Labels}(z_{1:(i-1)})))\\quad\\text{(Eq. 3)}",
+      "explanation": "The joint network adds a linear projection of the audio-encoder state at frame t_i to a linear projection of the label-encoder state for the emitted history. Each Linear is a different single-layer feed-forward net. In T-T both encoders are Transformers instead of LSTMs.",
+      "intuition": "A learned two-input gate: the next label is plausible when either the sound at this frame or the label history suggests it.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{Joint}",
+          "meaning": "summed pre-activation fed to the softmax"
+        },
+        {
+          "symbol": "\\mathrm{Linear}(\\cdot)",
+          "meaning": "a separate single-layer feed-forward projection"
+        },
+        {
+          "symbol": "\\mathrm{AudioEncoder}_{t_{i}}(\\mathbf{x})",
+          "meaning": "18-layer Transformer state over audio at frame t_i"
+        },
+        {
+          "symbol": "\\mathrm{LabelEncoder}(\\cdot)",
+          "meaning": "2-layer Transformer state over the label history"
+        },
+        {
+          "symbol": "t_{i}",
+          "meaning": "frame position the audio state is taken at"
+        },
+        {
+          "symbol": "\\mathrm{Labels}(z_{1:(i-1)})",
+          "meaning": "non-blank label history the label state encodes"
+        }
+      ]
+    },
+    {
+      "latex": "P(z_{i}|\\mathbf{x}, t_{i}, \\mathrm{Labels}(z_{1:(i-1)})) = \\mathrm{Softmax}(\\mathrm{Linear}(\\tanh(\\mathrm{Joint})))\\quad\\text{(Eq. 4)}",
+      "explanation": "tanh bounds the summed audio+label evidence, a final Linear maps it into label space, and softmax turns it into the distribution over graphemes plus blank used by the transducer loss and decoder.",
+      "intuition": "tanh keeps the summed evidence bounded; softmax turns it into probabilities over the next symbol, blank included.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{Joint}",
+          "meaning": "output of Eq. 3 (sum of the two projected states)"
+        },
+        {
+          "symbol": "\\tanh(\\cdot)",
+          "meaning": "squashing nonlinearity between the two linears"
+        },
+        {
+          "symbol": "\\mathrm{Softmax}",
+          "meaning": "normalizes the final linear layer into a label distribution"
+        },
+        {
+          "symbol": "z_{i}",
+          "meaning": "the symbol whose probability this computes"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{loss} = -\\sum_{i} \\log P(\\mathbf{y}_{i}|\\mathbf{x}_{i}) = -\\sum_{i} \\alpha(T_{i}, U_{i})\\quad\\text{(Eq. 5)}",
+      "explanation": "Training minimizes negative log-likelihood of the label sequences. Eq. 1 is computed by the forward algorithm: α(t,u) sums the probabilities of all paths ending at frame t and label position u, so α(T,U) is exactly P(y|x) in one DP pass — exponential alignment sums collapse to a linear-time recursion.",
+      "intuition": "One dynamic-programming pass sums exponentially many alignments; training is just the negative log of these DP totals.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{loss}",
+          "meaning": "the RNN-T training objective summed over examples"
+        },
+        {
+          "symbol": "\\alpha(t,u)",
+          "meaning": "forward variable: summed probability of all paths ending at (t,u)"
+        },
+        {
+          "symbol": "T_{i}",
+          "meaning": "input length of training example i"
+        },
+        {
+          "symbol": "U_{i}",
+          "meaning": "target label-sequence length of example i"
+        },
+        {
+          "symbol": "\\mathbf{y}_{i}, \\mathbf{x}_{i}",
+          "meaning": "label sequence and audio of example i"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{cost}_{\\mathrm{one\\ step}} = O(t)\\ \\ (\\mathrm{relative\\ pos.\\ encoding})\\quad\\mathrm{vs}\\quad O(t^{2})\\ \\ (\\mathrm{absolute})\\quad\\text{(Sec. 2.3)}",
+      "explanation": "Relative positional encoding perturbs only attention scores, so cached states stay valid and one-step inference attends over the t states in the window: O(t). Absolute encoding must shift the input embedding once t passes the training length, precluding reuse: O(t^2). A moving window W then caps t, making per-frame cost constant — the streaming requirement.",
+      "intuition": "Relative positions let the model cache past states and reuse them; absolute positions force a full recompute every step — streaming vs not.",
+      "symbols": [
+        {
+          "symbol": "t",
+          "meaning": "number of states attended at one step; the window W caps it"
+        },
+        {
+          "symbol": "W",
+          "meaning": "moving attention window (frames of left context per layer)"
+        },
+        {
+          "symbol": "O(t)",
+          "meaning": "linear per-step cost with relative encoding + window"
+        },
+        {
+          "symbol": "O(t^2)",
+          "meaning": "quadratic cost when absolute encoding forbids state reuse"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{output} = \\mathrm{LayerNorm}(x) + \\mathrm{AttentionLayer}(\\mathrm{LayerNorm}(x))\\quad\\text{and}\\quad \\mathrm{LayerNorm}(x) + \\mathrm{FeedForwardLayer}(\\mathrm{LayerNorm}(x))\\quad\\text{(Sec. 2.2)}",
+      "explanation": "Each Transformer layer is a pre-norm residual block: normalized input plus sublayer output, for both the (masked, multi-head, relative-position) attention sublayer and the two-dense-layer feed-forward sublayer with ReLU. Dropout on the dense outputs; residuals let the 18-layer audio stack train stably.",
+      "intuition": "Pre-norm residual blocks: each sublayer sees a normalized input and adds its output back, so 18 layers train without vanishing gradients.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input to the sublayer"
+        },
+        {
+          "symbol": "\\mathrm{LayerNorm}",
+          "meaning": "normalizes before each sublayer (pre-norm)"
+        },
+        {
+          "symbol": "\\mathrm{AttentionLayer}",
+          "meaning": "masked multi-head self-attention with relative positional encoding"
+        },
+        {
+          "symbol": "\\mathrm{FeedForwardLayer}",
+          "meaning": "dense 2048 (ReLU) then dense 1024, dropout on both"
+        },
+        {
+          "symbol": "+",
+          "meaning": "residual connection back to the normalized input"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "WER (%)",
+      "meaning": "word error rate on LibriSpeech test-clean / test-other, reported without and with a shallow-fused Transformer LM",
+      "better": "lower",
+      "context": "Table 2 headline: FullAttn T-T 2.4/5.6 no LM, 2.0/4.6 with LM; streamable T-T (10/0) 4.2/11.3."
+    },
+    {
+      "name": "right-context latency",
+      "meaning": "extra future frames the model waits for, per layer; aggregates over layers because the same mask applies everywhere",
+      "better": "lower",
+      "context": "3 layers x 1 frame = 90 ms; right 6/layer ~3.2 s; right 2/layer ~1 s."
+    },
+    {
+      "name": "training wall-clock",
+      "meaning": "time to train the full ASR model on the same 970 h LibriSpeech paired data",
+      "better": "lower",
+      "context": "T-T ~1 day on 8x8 TPU vs ~3.5 days for the LSTM RNN-T baseline."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "LibriSpeech WER (%), Table 2: end-to-end and streamable systems; 'With LM' = shallow fusion with a 6-layer 57M Transformer LM (ppl 2.49 dev-clean).",
+      "columns": [
+        "Model",
+        "Params",
+        "No LM clean",
+        "No LM other",
+        "With LM clean",
+        "With LM other"
+      ],
+      "rows": [
+        [
+          "Hybrid [22]",
+          "-",
+          "-",
+          "-",
+          "2.26",
+          "4.85"
+        ],
+        [
+          "LAS [23]",
+          "361M",
+          "2.8",
+          "6.8",
+          "2.5",
+          "5.8"
+        ],
+        [
+          "BiLSTM RNN-T",
+          "130M",
+          "3.2",
+          "7.8",
+          "-",
+          "-"
+        ],
+        [
+          "FullAttn T-T (Ours)",
+          "139M",
+          "2.4",
+          "5.6",
+          "2.0",
+          "4.6"
+        ]
+      ],
+      "source": "Table 2 of the paper (.cache/texts/2002.02562.txt)"
+    },
+    {
+      "caption": "Table 3: limited left context per layer for the audio encoder (label mask left 20).",
+      "columns": [
+        "Audio left",
+        "Audio right",
+        "Label left",
+        "Test-clean (%)",
+        "Test-other (%)"
+      ],
+      "rows": [
+        [
+          "10",
+          "0",
+          "20",
+          "4.2",
+          "11.3"
+        ],
+        [
+          "6",
+          "0",
+          "20",
+          "4.3",
+          "11.8"
+        ],
+        [
+          "2",
+          "0",
+          "20",
+          "4.5",
+          "14.5"
+        ]
+      ],
+      "source": "Table 3 of the paper (.cache/texts/2002.02562.txt)"
+    },
+    {
+      "caption": "Table 4: limited right context per layer for the audio encoder — the latency dial (1 frame = 30 ms).",
+      "columns": [
+        "Audio left",
+        "Audio right",
+        "Label left",
+        "Test-clean (%)",
+        "Test-other (%)"
+      ],
+      "rows": [
+        [
+          "512",
+          "512",
+          "20",
+          "2.4",
+          "5.6"
+        ],
+        [
+          "512",
+          "10",
+          "20",
+          "2.7",
+          "6.6"
+        ],
+        [
+          "512",
+          "6",
+          "20",
+          "2.8",
+          "6.9"
+        ],
+        [
+          "512",
+          "2",
+          "20",
+          "3.0",
+          "7.7"
+        ],
+        [
+          "10",
+          "0",
+          "20",
+          "4.2",
+          "11.3"
+        ]
+      ],
+      "source": "Table 4 of the paper (.cache/texts/2002.02562.txt)"
+    },
+    {
+      "caption": "Table 5: limited left context per layer for the label encoder (audio mask 10/0).",
+      "columns": [
+        "Audio left",
+        "Audio right",
+        "Label left",
+        "Test-clean (%)",
+        "Test-other (%)"
+      ],
+      "rows": [
+        [
+          "10",
+          "0",
+          "20",
+          "4.2",
+          "11.3"
+        ],
+        [
+          "10",
+          "0",
+          "4",
+          "4.2",
+          "11.4"
+        ],
+        [
+          "10",
+          "0",
+          "3",
+          "4.2",
+          "11.4"
+        ],
+        [
+          "10",
+          "0",
+          "2",
+          "4.3",
+          "11.5"
+        ],
+        [
+          "10",
+          "0",
+          "1",
+          "4.4",
+          "12"
+        ]
+      ],
+      "source": "Table 5 of the paper (.cache/texts/2002.02562.txt)"
+    },
+    {
+      "caption": "Table 6: results for limiting audio and label context together for streaming.",
+      "columns": [
+        "Audio left",
+        "Audio right",
+        "Label left",
+        "Test-clean (%)",
+        "Test-other (%)"
+      ],
+      "rows": [
+        [
+          "512",
+          "512",
+          "20",
+          "2.4",
+          "5.6"
+        ],
+        [
+          "10",
+          "2",
+          "2",
+          "3.6",
+          "10"
+        ],
+        [
+          "10",
+          "0",
+          "20",
+          "4.2",
+          "11.3"
+        ]
+      ],
+      "source": "Table 6 of the paper (.cache/texts/2002.02562.txt)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Full-attention T-T beats the LSTM RNN-T and matches LAS at similar size.",
+      "evidence": "139M-parameter T-T reaches 2.4/5.6 WER no LM and 2.0/4.6 with LM, vs 3.2/7.8 for BiLSTM RNN-T and 2.5/5.8 for 361M LAS.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "A little right context is a cheap accuracy dial.",
+      "evidence": "With left 512, right 2 per layer (~1 s latency) gives 3.0/7.7 vs 4.2/11.3 for streamable 10/0 — ~30% better; right 6 (~3.2 s) is only ~16% worse than full attention.",
+      "source": "Tables 3-4"
+    },
+    {
+      "claim": "Streaming masks cost little accuracy.",
+      "evidence": "Audio left 10 / right 0 holds 4.2/11.3 WER with constant per-frame cost; label history of 3 tokens barely matters (4.2/11.4).",
+      "source": "Tables 3, 5"
+    }
+  ],
+  "remember": [
+    "T-T = RNN-T whose two encoders are Transformers that never attend to each other.",
+    "Relative positions + a moving window make per-frame cost constant, enabling streaming.",
+    "Right-context latency stacks across layers: 3 layers x 1 frame = 90 ms."
+  ],
+  "self_check": [
+    {
+      "q": "Why can T-T train with a limited attention window while a Transformer seq2seq (LAS) cannot?",
+      "a": "In LAS the decoder-to-encoder attention is itself the alignment, so capping context corrupts it. In RNN-T the alignment is handled by a separate forward-backward process, so the encoders can be trained with an explicitly specified limited context."
+    },
+    {
+      "q": "Why does right context of 1 frame per layer cost 90 ms latency in Figure 3?",
+      "a": "The same mask applies to every layer, so each of the 3 layers must wait one future frame (30 ms stride); to emit y7 the model waits for x10: 3 layers x 1 frame x 30 ms = 90 ms."
+    },
+    {
+      "q": "What breaks if you use absolute positional encoding in a streaming T-T?",
+      "a": "The input embedding must be shifted whenever the sequence grows past the training length, so cached states cannot be reused and one-step inference becomes O(t^2) instead of O(t) — intractable for streaming."
+    }
+  ],
+  "one_liner": "RNN-T with Transformer encoders that never cross-attend: windowed masks plus relative positions make streaming ASR constant-cost with an accuracy-latency dial.",
+  "keywords": [
+    {
+      "term": "RNN-T",
+      "meaning": "transducer trained by summing over all monotonic alignments; frame-synchronous decoding",
+      "foundation": "rnn-t-arxiv2012"
+    },
+    {
+      "term": "masked self-attention",
+      "meaning": "attention restricted to a window of past (and few future) positions for constant per-frame cost",
+      "foundation": null
+    },
+    {
+      "term": "relative positional encoding",
+      "meaning": "position info added to attention scores only, so cached states can be reused for streaming",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "right context",
+      "meaning": "future frames a streaming model waits for; the latency knob",
+      "foundation": null
+    },
+    {
+      "term": "shallow fusion",
+      "meaning": "combining an acoustic model with a separately trained LM at decoding time",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 20
+  },
+  "read_first": [
+    "rnn-t-arxiv2012"
+  ],
+  "read_next": [
+    "conformer-interspeech2020",
+    "wav2vec2-neurips2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[audio x\\n512-d frames, 30 ms] --> AE[Audio Encoder\\n18 Transformer layers\\nwindowed self-attn]\n  L[label history\\nnon-blank labels] --> LE[Label Encoder\\n2 Transformer layers\\nself-attn only]\n  AE -->|ah_t| J[Joint network\\nLinear + Linear, tanh]\n  LE -->|lh_u| J\n  J --> S[Softmax]\\nS --> P[next label incl. blank]\n  AE -. never attends to LE .- LE",
+    "caption": "Two independent Transformer encoders feed the RNN-T joint network; attention stays inside each encoder."
+  },
+  "animation": {
+    "src": "assets/anim/transformer-transducer-icassp2020.js",
+    "caption": "From log-mel frames to two isolated Transformers, window masks, the latency dial, and the LibriSpeech headline."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/transformer-transducer-icassp2020/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The whole model: label encoder and audio encoder sit side by side with no arrow between them; their outputs enter the joint network, then softmax over labels.",
+      "caption": "Fig. 1. RNN/Transformer Transducer architecture."
+    },
+    {
+      "file": "assets/figs/transformer-transducer-icassp2020/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Each encoder layer: masked multi-head self-attention with relative positional encoding, add, feed-forward, dropout; right panel is one dense block (2048 then 1024).",
+      "caption": "Fig. 2. Transformer encoder architecture."
+    },
+    {
+      "file": "assets/figs/transformer-transducer-icassp2020/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "For output y7 with left=2, right=1 over 3 layers, the visible cones widen as you go up: layer 3 must see x10, i.e. 90 ms of future audio.",
+      "caption": "Fig. 3. Transformer context masking for the y7 position (left=2, right=1)"
+    }
+  ],
+  "idea_in_5": "RNN-T streams because it emits one label per audio frame, but its LSTM encoders train slowly and cap accuracy. Swap both encoders to Transformers. Keep them isolated — label encoder never looks at audio — so alignment stays in the transducer's forward-backward algorithm. Use relative positions plus a moving attention window so each frame costs constant time. The window size becomes a tunable accuracy-latency dial.",
+  "analogy": "Two interpreters work separate channels: one listens to the speaker, one follows the conversation so far. They each keep a private notebook (windowed attention) and shout their current best guess to a mixer (joint network), who picks the next word. Neither reads the other's notebook.",
+  "toy_example": "Take the utterance 'cat sat'. Audio encoder produces frames x1..x10 (30 ms each); label encoder sees the blank prefix. With a 3-layer mask, left=2, right=1 (Figure 3): to emit y7 the model waits for x10 — 90 ms. At frame x7 the joint network sees audio state a7 and label state for history (blank), and might emit blank; at x8 it sees history (blank) plus a8 and emits 'c'... The paper's Table 5 says the label side only needs about 3 tokens of history: cutting it to 1 costs 4.4/12 vs 4.2/11.3 WER, so history is cheap but not free.",
+  "walkthrough": [
+    {
+      "title": "Featurize",
+      "what": "128-channel log-mel from 32 ms windows, stack 4, sub-sample 3 → 512-dim frames every 30 ms; spec-aug during training.",
+      "why": "Compact, robust acoustic input; the stride sets what 1 frame of right context means (30 ms).",
+      "input": "waveform",
+      "output": "x frames of 512 dims"
+    },
+    {
+      "title": "Audio encoder",
+      "what": "18 Transformer layers, each windowed masked self-attention with relative positions over the audio frames.",
+      "why": "Window + relative positions make per-frame cost constant, so states can be cached for streaming.",
+      "input": "x frames",
+      "output": "audio states ah_t"
+    },
+    {
+      "title": "Label encoder",
+      "what": "2 Transformer layers, self-attention only over the non-blank label history; never sees audio.",
+      "why": "Isolation keeps alignment in the transducer and lets the label side cache too.",
+      "input": "label history",
+      "output": "label states lh_u"
+    },
+    {
+      "title": "Joint network",
+      "what": "Joint = Linear(ah) + Linear(lh); softmax(tanh(Joint)) gives the distribution over the next label.",
+      "why": "One small matrix product per (frame, history) pair is what frame-synchronous decoding needs.",
+      "input": "state pair",
+      "output": "label distribution"
+    },
+    {
+      "title": "Transducer decode",
+      "what": "Emit one label per audio frame along a monotonic path; blank skips frames; beam search over the lattice.",
+      "why": "Frame-synchronous emission = constant-cost streaming decoding, no alignment model needed.",
+      "input": "label distributions",
+      "output": "hypothesis"
+    },
+    {
+      "title": "RNN-T loss",
+      "what": "Log the probability summed over every monotonic alignment (Eq. 1), not one chosen alignment.",
+      "why": "Marginalizing over alignments trains encoders that can be masked without breaking alignment.",
+      "input": "P(u,v) grid",
+      "output": "scalar loss"
+    },
+    {
+      "title": "Set the dial",
+      "what": "Choose left/right context per layer: 10/0 streamable (4.2/11.3), 512/2 ~1 s (3.0/7.7), 512/512 offline (2.4/5.6).",
+      "why": "One model family, many latency points; right context stacks over layers.",
+      "input": "mask config",
+      "output": "WER-latency tradeoff"
+    }
+  ],
+  "pseudocode": {
+    "lang": "text",
+    "code": "# Step 1: features\nframes = logmel_128(window=32ms).stack(4).subsample(3)  # 512-d, stride 30ms\n# Step 2: audio encoder, windowed relative-position self-attn\nfor layer in audio_layers(18):\n    frames = masked_self_attn(frames, left, right) + ff(frames)\n# Step 3: label encoder, self-attn over label history only\nfor layer in label_layers(2):\n    h = masked_self_attn(h, left_l, right_l) + ff(h)\n# Step 4: joint network per (frame, history) pair\njoint = Linear(frames[t]) + Linear(h[u])\nP = softmax(tanh(joint))\n# Step 5: transducer decode: one label per frame, blank skips\ny = beam_search(P)  # monotonic, frame-synchronous\n# Step 6: RNN-T loss = -log sum over monotonic alignments\nloss = -log sum_alignments(P)\n# Step 7: streaming latency = right context per layer x stride\nlatency_ms = right * audio_layers * 30",
+    "caption": "Two isolated windowed Transformers, a joint network, and the alignment-summing loss."
+  },
+  "must_read": {
+    "reason": "The blueprint of modern streaming ASR: Conformer, on-device transducers and Google production systems all descend from this recipe.",
+    "citations": 559,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2002.02562?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "experiments": "Data: LibriSpeech 970 h paired audio/text for training, 810M-word text for the LM; test-clean/test-other. Headline (Table 2): full-attention T-T (139M) reaches 2.4/5.6 WER no LM and 2.0/4.6 with the 6-layer 57M Transformer LM (ppl 2.49 dev-clean), beating BiLSTM RNN-T (3.2/7.8) and competitive with 361M LAS (2.5/5.8). Streaming sweeps: Table 3 (audio left/right, label left 20): 10/0 → 4.2/11.3, 6/0 → 4.3/11.8, 2/0 → 4.5/14.5. Table 4 (left 512): right 512 → 2.4/5.6, 10 → 2.7/6.6, 6 → 2.8/6.9, 2 → 3.0/7.7. Table 5 (audio 10/0): label left 20/4/3 → 4.2/11.3-11.4, 2 → 4.3/11.5, 1 → 4.4/12. Table 6 combines knobs: 512/512/20 → 2.4/5.6 vs 10/2/2 → 3.6/10.0 vs 10/0/20 → 4.2/11.3. Latency reading: right 6/layer ≈ 3.2 s is ~16% worse than full attention; right 2/layer ≈ 1 s is ~30% better than streamable. Training: ~1 day vs ~3.5 days for the LSTM RNN-T.",
+  "limitations": "Same mask for all layers (authors call per-layer masks worth exploring). Grapheme units and LibriSpeech only — no phonemes, no multilingual, no noisy/far-field sets. No on-device or real-system latency measurements; 'latency' is the nominal right-context wait. No streaming WER reported (only offline WER of windowed models). 2020-scale models; later work (Conformer, Zipformer) improves the recipe.",
+  "impact": "Established the Transformer-encoder + RNN-T streaming template used by virtually every production speech system since (Conformer, Zipformer, U2/U2++ on-device transducers). The right-context-as-latency dial and the O(t) relative-position caching trick are standard knowledge in streaming ASR.",
+  "reading_guide": "Read the architecture section once with Figure 1 open; the joint equation (Eq. 3 area) is the only math you need. Then jump to the streaming section (Tables 3-6 + Figure 3) — that is the paper's real contribution. Skip LM-fusion details unless you need shallow fusion. 20 minutes total.",
+  "discussion_questions": [
+    "The paper applies one mask to all layers to save compute. If per-layer masks were allowed, where should extra right context go — early layers that model phonetics, or late layers that model language?",
+    "Right context of 2 frames/layer (~1 s) recovers most of the accuracy gap at 30% better WER than streamable. In a live captioning product, is 1 s of lookahead acceptable — and who decides?",
+    "The encoders never cross-attend. What would the model lose if the label encoder could peek at audio states, and why did the authors expect that to break streaming?"
+  ],
+  "glossary": [
+    {
+      "term": "RNN-T",
+      "explanation": "Recurrent Neural Network Transducer: encoder-decoder ASR trained with a loss summed over all monotonic audio-label alignments; emits one label per frame, enabling streaming."
+    },
+    {
+      "term": "left/right context",
+      "explanation": "How many past (left) or future (right) frames a self-attention layer may see around the current frame; right context is streaming latency."
+    },
+    {
+      "term": "relative positional encoding",
+      "explanation": "Position information injected into attention scores only, so cached states remain valid as the sequence grows — makes O(t) one-step inference possible."
+    },
+    {
+      "term": "shallow fusion",
+      "explanation": "Decoding-time combination of the acoustic transducer with a separately trained language model via score interpolation."
+    },
+    {
+      "term": "spec-aug",
+      "explanation": "Frequency and time masking augmentation of spectrograms used during training to prevent overfitting."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2002.02562",
+    "https://doi.org/10.1109/ICASSP40776.2020.9053896"
+  ],
+  "verified": true
+}

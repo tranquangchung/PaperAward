@@ -1,0 +1,344 @@
+{
+  "id": "tacotron2-icassp2018",
+  "title": "Natural TTS Synthesis by Conditioning WaveNet on Mel Spectrogram Predictions",
+  "authors": [
+    "Jonathan Shen",
+    "Ruoming Pang",
+    "Ron J. Weiss",
+    "Mike Schuster",
+    "Navdeep Jaitly",
+    "Zongheng Yang",
+    "Zhifeng Chen",
+    "Yu Zhang",
+    "Yuxuan Wang",
+    "RJ Skerry-Ryan",
+    "Rif A. Saurous",
+    "Yannis Agiomyrgiannakis",
+    "Yonghui Wu"
+  ],
+  "year": 2018,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2018",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "text-to-speech",
+    "WaveNet",
+    "mel spectrogram",
+    "seq2seq",
+    "attention",
+    "vocoder",
+    "neural TTS"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "1712.05884",
+  "pdf_url": "https://arxiv.org/pdf/1712.05884",
+  "code_url": null,
+  "tldr": "Tacotron 2 maps characters to an 80-channel mel spectrogram with an attention-based seq2seq network, and a simplified WaveNet turns it into waveforms. MOS 4.526, close to human-recorded speech at 4.582.",
+  "why_it_matters": "Tacotron 2 made neural TTS sound convincingly human for the first time at scale, and its two-stage design (acoustic model → neural vocoder) became the dominant template for TTS for years. It showed that a compact, easily computed intermediate representation (the mel spectrogram) lets both stages be trained separately from data alone, removing the elaborate linguistic feature engineering that WaveNet-based TTS required. Nearly all follow-up TTS work (FastSpeech, Glow-TTS, VITS, and modern voice clones) builds on, reacts to, or benchmarks against this architecture.",
+  "prerequisites": "## Background needed\n\n- **Text-to-speech (TTS)**: generating an audio waveform from text. Classic pipelines split this into linguistic analysis (text → phonemes, durations, pitch F0) and a synthesizer/vocoder.\n- **Spectrograms and STFT**: the short-time Fourier transform decomposes audio into frequency content per time frame. A **mel spectrogram** warps the frequency axis to the mel scale (inspired by human hearing), giving a compact, smoother representation; it discards phase.\n- **Griffin-Lim**: an algorithm that estimates the missing phase from a magnitude spectrogram so it can be inverted back to a waveform; it produces audible artifacts.\n- **WaveNet**: DeepMind's autoregressive generative model of raw audio waveforms using dilated causal convolutions; high quality but very slow, and it needed hand-engineered linguistic features as conditioning.\n- **Sequence-to-sequence models with attention**: encoder-decoder RNNs where the decoder emits one output frame per step and uses attention to align outputs with input positions (Tacotron, the predecessor of this paper, did this for linear spectrograms).\n- **Mean Opinion Score (MOS)**: human-rated audio quality, typically 1 (bad) to 5 (excellent), averaged over listeners.\n- **Teacher forcing**: training a sequence model by feeding ground-truth previous outputs instead of its own predictions.",
+  "problem": "## The problem\n\nProducing natural-sounding speech from text had three unsatisfactory options before this paper:\n\n1. **Concatenative synthesis** stitches recorded units together; **statistical parametric TTS** generates smooth feature trajectories. Both avoid boundary artifacts but sound muffled and unnatural compared to real speech (in the paper's evaluation, parametric systems score MOS 3.492 and concatenative 4.166, vs 4.582 for real recorded speech).\n2. **WaveNet-based TTS** produces audio quality rivaling human speech, but its inputs — linguistic features, predicted log-F0, phoneme durations — require significant domain expertise: elaborate text-analysis systems and a robust pronunciation lexicon. This makes the pipeline hard to build and port to new languages/domains.\n3. **Tacotron** (the predecessor) simplified the pipeline: a single seq2seq network maps characters to a spectrogram. But it used the **Griffin-Lim algorithm** for phase estimation, a placeholder that produces characteristic artifacts and lower quality (MOS 4.001) than neural vocoders.\n\nSo the open problem was: can a fully neural system — no hand-crafted linguistic features, no Griffin-Lim — reach audio quality comparable to professionally recorded human speech, while remaining trainable directly from data?",
+  "method": "## System overview\n\nTacotron 2 is a fully neural, two-component system trained directly from (normalized character sequence, waveform) pairs:\n\n1. **Spectrogram prediction network**: a recurrent sequence-to-sequence model with attention that maps an input character sequence to a sequence of mel spectrogram frames.\n2. **WaveNet vocoder**: a modified WaveNet that generates time-domain waveform samples conditioned on those mel frames.\n\nThe two components are trained **separately**, which the mel spectrogram makes possible: it is easily computed from the waveform (no linguistic analysis needed), it is smoother than raw samples, and it is phase-invariant within each frame, so a squared-error loss is well behaved.\n\n## Intermediate representation: the mel spectrogram\n\nSpectrograms are computed with a 50 ms frame size, 12.5 ms hop and Hann window. The STFT magnitude is mapped through an **80-channel mel filterbank spanning 125 Hz to 7.6 kHz**, then log-compressed; magnitudes are clipped to a minimum of 0.01 before the log to limit dynamic range. The mel scale emphasizes lower frequencies (critical for intelligibility) and de-emphasizes high frequencies (fricatives, noise bursts) that need less fidelity. The authors also tried a 5 ms hop to match the original WaveNet's rate, but the extra temporal resolution caused significantly more pronunciation issues. Compared with the linguistic features (phonemes, durations, F0) used by WaveNet TTS, the mel spectrogram is a much simpler, lower-level input — so the WaveNet can act essentially as a neural vocoder.\n\n## Encoder\n\nCharacters are mapped to a learned **512-dimensional embedding**. The embedding passes through **3 convolutional layers** (512 filters of shape 5×1, i.e., each filter spans 5 characters) with batch normalization and ReLU, which model local character context (n-grams). The result goes into a single **bidirectional LSTM layer with 512 units** (256 per direction). Notably, Tacotron 2 uses simpler building blocks than the original Tacotron: vanilla LSTM/conv layers instead of CBHG stacks and GRUs.\n\n## Location-sensitive attention\n\nThe encoder output is consumed by an attention network producing one fixed-length context vector per decoder step. The paper uses **location-sensitive attention** (Chorowski et al., 2015): additive attention extended with **cumulative attention weights from previous decoder steps** as an extra input feature. This encourages the attention to move forward monotonically through the input and prevents failure modes where the decoder repeats or ignores subsequences. Inputs and location features are projected to 128-dimensional hidden representations; the location features come from 32 1-D convolutional filters of length 31 applied to the previous attention weights.\n\n## Decoder\n\nThe decoder is autoregressive and emits **one mel frame per step** (no reduction factor). Its parts:\n\n- **Pre-net**: the previously predicted frame passes through 2 fully connected layers of 256 ReLU units. This small bottleneck was **essential for learning attention** — it forces the model to rely on the attention context rather than copying the previous frame.\n- **RNN**: the pre-net output concatenated with the attention context vector feeds 2 unidirectional LSTM layers of 1024 units.\n- **Linear projection**: the concatenation of the LSTM output and the attention context is projected to predict the target spectrogram frame.\n- **Post-net**: a 5-layer convolutional network (512 filters of shape 5×1, batch norm, tanh on all but the last layer) predicts a **residual** added to the projection to improve reconstruction. Because WaveNet already has convolutions, the post-net might seem redundant — but the ablation shows it matters (MOS 4.429 without vs 4.526 with).\n- **Stop token**: in parallel, the LSTM-output + attention-context concatenation is projected to a scalar and passed through a sigmoid to predict whether the output sequence is complete. At inference, generation ends at the first frame where this probability exceeds 0.5, so the model determines its own duration.\n\n**Loss**: the summed mean squared error of the prediction before and after the post-net, which aids convergence. The authors tried a Mixture Density Network (log-likelihood) loss to avoid assuming constant variance, but found it harder to train and not better sounding.\n\n**Regularization**: dropout 0.5 on convolutional layers; zoneout 0.1 on LSTM layers. At inference, dropout (0.5) is applied only inside the pre-net, which introduces output variation without destabilizing the whole decoder.\n\n## WaveNet vocoder\n\nA modified WaveNet inverts the mel spectrogram into 16-bit waveform samples at 24 kHz:\n\n- **30 dilated convolution layers** in 3 dilation cycles; the dilation rate of layer k is $2^{k \\bmod 10}$, so the receptive field grows exponentially.\n- Only **2 upsampling layers** in the conditioning stack (instead of 3) to match the 12.5 ms spectrogram hop.\n- Instead of softmax over discretized buckets, the output uses a **10-component mixture of logistics (MoL)** (following PixelCNN++ and Parallel WaveNet): the stack output passes through a ReLU and a linear projection predicting mean, log scale and mixture weight per component; the loss is the negative log-likelihood of the ground-truth sample.\n\n## Training procedure\n\n**Stage 1 — feature prediction network**: standard maximum-likelihood teacher forcing, batch size 64 on a single GPU; Adam ($\\beta_1=0.9$, $\\beta_2=0.999$, $\\epsilon=10^{-6}$), learning rate $10^{-3}$ exponentially decaying to $10^{-5}$ after 50,000 iterations; $L_2$ regularization weight $10^{-6}$.\n\n**Stage 2 — WaveNet**: trained on the **ground-truth-aligned predictions** of stage 1: the prediction network runs in teacher-forcing mode, so every predicted frame aligns exactly with the target waveform samples. Batch size 128 across 32 GPUs with synchronous updates; Adam with $\\epsilon=10^{-8}$, fixed learning rate $10^{-4}$; waveform targets scaled by 127.5 so the initial mixture-of-logistics outputs are closer to the final distributions; an exponential moving average of parameters (decay 0.9999) is used at inference, which helps quality.\n\n**Data**: an internal US English dataset with **24.6 hours** of speech from a single professional female speaker; all text is normalized (spelled out, e.g., '16' → 'sixteen'). Because the mel spectrogram is computable from the waveform, no linguistic annotation is needed at all.",
+  "key_equations": [
+    {
+      "latex": "e_{t,i} = v_a^{\\top} \\tanh\\bigl(W_1 q_t + W_2 h_i + W_3\\, \\tilde{w}_{t-1,i}\\bigr)",
+      "explanation": "Location-sensitive additive attention: the alignment energy between decoder step t and character position i depends on the decoder query, the encoder state, and the cumulative attention weights from all previous steps. The cumulative term pushes attention to move forward monotonically, preventing repeated or skipped subsequences. Weights come from a softmax over positions; inputs and location features are projected to 128 dimensions.",
+      "intuition": "Attention that remembers where it has looked walks steadily through the sentence instead of getting stuck.",
+      "symbols": [
+        {
+          "symbol": "e_{t,i}",
+          "meaning": "alignment energy between step t and position i"
+        },
+        {
+          "symbol": "q_t",
+          "meaning": "decoder query at step t"
+        },
+        {
+          "symbol": "h_i",
+          "meaning": "encoder state at character position i"
+        },
+        {
+          "symbol": "\\tilde{w}_{t-1,i}",
+          "meaning": "cumulative attention weights from previous steps"
+        }
+      ]
+    },
+    {
+      "latex": "p_{\\text{stop},t} = \\sigma\\bigl(W_{\\text{stop}}\\,[h_t \\,\\Vert\\, c_t]\\bigr), \\qquad \\text{stop if } p_{\\text{stop},t} > 0.5",
+      "explanation": "The stop token: the decoder LSTM output h_t concatenated with the attention context c_t is projected to a scalar and passed through a sigmoid. Generation ends at the first frame whose probability exceeds 0.5, so the model predicts utterance length implicitly — no external duration model. Miscalibrated stop probabilities cause repeated or skipped words and endpoint errors.",
+      "intuition": "A yes/no question asked at every step: 'are we done yet?' — the model decides its own length.",
+      "symbols": [
+        {
+          "symbol": "p_{\\text{stop},t}",
+          "meaning": "probability that the utterance is complete at step t"
+        },
+        {
+          "symbol": "h_t",
+          "meaning": "decoder LSTM output at step t"
+        },
+        {
+          "symbol": "c_t",
+          "meaning": "attention context vector at step t"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid squashing the projection into (0, 1)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\n**Data**: an internal US English dataset — **24.6 hours** of speech from a single professional female speaker; all text normalized (numbers etc. spelled out). The mel spectrogram is computed directly from the waveform, so no linguistic annotation (phonemes, durations, F0) is used anywhere.\n\n**Evaluation protocol**: 100 fixed utterances from the held-out test set; each system rated by **at least 8 raters** on a 1–5 quality scale in 0.5 increments, evaluated independently (raters hear one system at a time); 95% confidence intervals from the t-distribution. A separate side-by-side protocol compares Tacotron 2 against recorded ground truth on a −3 to +3 scale.\n\n## Main results (Table 1)\n\n| System | MOS |\n|---|---|\n| Ground truth (recorded human) | 4.582 ± 0.053 |\n| **Tacotron 2** | **4.526 ± 0.066** |\n| WaveNet (linguistic features) | 4.341 ± 0.051 |\n| Concatenative | 4.166 ± 0.091 |\n| Tacotron (Griffin-Lim) | 4.001 ± 0.087 |\n| Parametric | 3.492 ± 0.096 |\n\nTacotron 2 lands within 0.056 MOS of professionally recorded human speech and far above WaveNet conditioned on hand-engineered linguistic features. In the side-by-side against ground truth (800 ratings on 100 items), the overall mean score is **−0.270 ± 0.155**: a small but statistically significant preference for the real recordings, with **occasional mispronunciations** cited by raters as the primary reason.\n\n## Error analysis (Deep Voice 3 100-sentence test set)\n\nOn the custom 100-sentence test set from Appendix E of the Deep Voice 3 paper, Tacotron 2 obtains MOS **4.354**. Manual error counting (categories independent): **0** sentences with repeated words, **6** with mispronunciations, **1** with skipped words, **23** with unnatural prosody (wrong stress, unnatural pitch), and **1** endpoint-prediction failure — on the input sentence containing the most characters. So alignment/attention is reliable; prosody modeling is the remaining weakness.\n\n## Out-of-domain generalization\n\nOn **37 news headlines** (unseen domain), Tacotron 2 scores MOS **4.148 ± 0.124** vs **4.137 ± 0.128** for WaveNet conditioned on linguistic features; the side-by-side shows a **virtual tie** (preference of 0.142 ± 0.338, statistically insignificant). Rater comments: Tacotron 2 sounds more natural and human-like but sometimes mishandles pronunciation, e.g., of names — end-to-end systems need training data that covers their intended usage.\n\n## Ablations\n\n**1. Predicted vs ground-truth spectrograms (Table 2)** — rows: what WaveNet synthesizes from; columns: what it was trained on:\n\n| | trained on predicted | trained on ground truth |\n|---|---|---|\n| synthesize from predicted | **4.526 ± 0.066** | 4.362 ± 0.066 |\n| synthesize from ground truth | 4.449 ± 0.060 | **4.522 ± 0.055** |\n\nAs expected, matching training and inference features is best. Crucially, training the vocoder on *ground-truth* mel and feeding it *predicted* mel (4.362) is worse than the reverse (4.449): MSE training makes predicted spectrograms **oversmoothed**, so a vocoder never trained on such features cannot render them well. This is why stage 2 trains WaveNet on teacher-forced predictions.\n\n**2. Representation and vocoder (Table 3)**: 1,025-dim linear spectrogram + Griffin-Lim → 3.944 ± 0.091; linear + WaveNet → 4.510 ± 0.054; **80-dim mel + WaveNet → 4.526 ± 0.066**. WaveNet beats Griffin-Lim massively; linear and mel are roughly equal in quality, so the compact mel representation is 'strictly better'.\n\n**3. Post-net**: removing it drops MOS from 4.526 ± 0.066 to **4.429 ± 0.071** — even though WaveNet itself is full of convolutions, the acoustic post-net still contributes.\n\n**4. Simplifying WaveNet (Table 4)**: baseline 30 layers / receptive field 6,139 samples (255.8 ms) → 4.526 ± 0.066; 24 layers / 505 samples (21.0 ms) → **4.547 ± 0.056** (the best score in the table); 12 layers / 253 samples (10.5 ms) → 4.481 ± 0.059; 30 layers with dilation removed / 61 samples (2.5 ms) → 3.930 ± 0.076. Large receptive fields are not essential — the authors hypothesize it is precisely the **mel conditioning** (already a compact, longer-range representation of the waveform) that permits this drastic simplification. But some dilated, waveform-scale context is required: removing dilation degrades quality severely even at full depth.\n\n**Audio samples**: https://google.github.io/tacotron/publications/tacotron2",
+  "limitations": "## Limitations\n\n- **Prosody is the weak point**: in the 100-sentence error analysis, 23 sentences had unnatural prosody (wrong stress or pitch) vs 6 mispronunciations and 1 skipped word. The authors state plainly that prosody modeling still has room for improvement.\n- **Implicit duration via the stop token**: attention-based, autoregressive decoding means the model must learn alignment on its own. It fails occasionally — endpoint prediction broke on the longest test sentence, and skipped/repeated words appear (rarely, but they appear). Because decoding is sequential (one mel frame per step, no reduction factor), inference is slow and non-parallelizable — a motivation for later non-autoregressive designs.\n- **MSE oversmoothing**: squared-error training produces oversmoothed spectrograms; the paper mitigates this with the post-net and by training WaveNet on predicted features, but the underlying averaging behavior remains.\n- **Single speaker, modest data**: 24.6 hours from one professional speaker; no multi-speaker conditioning, no voice cloning, no expressive/emotional control. Out-of-domain text (news headlines, names) degrades MOS to ~4.15 and produces pronunciation errors — end-to-end models only cover their training distribution.\n- **Two-stage training pipeline**: the acoustic model and vocoder are trained separately, and the vocoder needs ground-truth-aligned predictions from stage 1 (trained on 32 GPUs) — a more complex recipe than a single end-to-end model, and errors in the acoustic model propagate to the vocoder.\n- **No explicit prosody/rate controls**: pitch and energy are entangled inside the spectrogram; there is no clean interface for controlling style, which later work (e.g., FastSpeech 2, VITS with pitch/energy predictors) addressed explicitly.",
+  "impact": "## Impact\n\nTacotron 2 is arguably the paper that made neural TTS practically usable, and its influence is structural:\n\n- **The two-stage template**: 'text → mel spectrogram (acoustic model) → waveform (neural vocoder)' became the standard architecture for TTS for years. The mel spectrogram emerged as a shared, reusable interface: vocoders like HiFi-GAN can be dropped into any mel-predicting acoustic model, and acoustic models are vocoder-agnostic.\n- **Removal of linguistic engineering**: by showing that characters → mel works as well as or better than phoneme/duration/F0 pipelines (and beats linguistic-feature WaveNet out-of-domain), it shifted the field toward end-to-end, data-driven speech generation.\n- **Direct lineage**: Tacotron (the predecessor) and Tacotron 2 seeded a large research line — FastSpeech (non-autoregressive, robust to the attention failure modes), Glow-TTS, VITS (which merges both stages into one), and modern multi-speaker/cloning systems (which add speaker conditioning to this same skeleton). The WaveNet-side choices here (mixture of logistics, EMA of weights, training on predicted features) were adopted by Parallel WaveNet and subsequent vocoders.\n- **Practical artifacts**: the paper popularized open implementations and re-recordings (the authors released no official code, but the community reproduction ecosystem — e.g., NVIDIA's implementation and many PyTorch ports — made the architecture reproducible), and its audio demo page became the reference example in TTS courses and talks.\n- **Benchmark practice**: MOS-with-confidence-intervals plus side-by-side against ground truth, and careful train/inference-matched vocoder training, became standard evaluation hygiene in speech generation papers.",
+  "reading_guide": "## Reading guide\n\n**Prerequisites to refresh first**: seq2seq with attention (Bahdanau-style), the mel spectrogram/STFT, and the original WaveNet (dilated causal convolutions). The paper itself is short and self-contained — a PhD student in speech or ML can read it in one sitting.\n\n**Suggested path**:\n1. **Section 2 (architecture)** with **Figure 1** open: trace one utterance through encoder → attention → decoder → post-net → WaveNet. Pay attention to which tensors flow where (the pre-net bottleneck and the two projection points that feed the loss).\n2. **Section 3 (training)**: note the two-stage recipe and, in particular, why stage 2 trains on *teacher-forced predictions* rather than ground-truth mel — Section 3.3.1 (Table 2) gives the empirical justification.\n3. **Section 4/3.x ablations**: Table 1 (main MOS), then the four ablations — each one isolates a design decision (feature matching, representation choice, post-net, WaveNet depth/receptive field).\n4. **The out-of-domain paragraph** (37 news headlines): a compact, honest case study of the end-to-end coverage problem.\n\n**What to skip on first pass**: the related-work comparison with Deep Voice 3 and Char2Wav (context only), and Appendix E details unless you are replicating the error analysis.\n\n**Companion papers**: the original Tacotron (1703.07043) for the CBHG/reduction-factor design this paper simplifies, and Parallel WaveNet (1711.10433) for the MoL output head.",
+  "discussion_questions": [
+    "The paper uses MSE for the acoustic model but negative log-likelihood (MoL) for the vocoder. Why is squared error acceptable for mel spectrograms but would be harmful for raw waveforms — and what does the Table 2 ablation (oversmoothed predicted features) tell you about the residual cost of the MSE choice even in mel space?",
+    "Table 2 shows training WaveNet on predicted spectrograms beats training on ground-truth mel when inference uses predicted mel (4.526 vs 4.362). What general principle about train/test distribution matching in cascaded generative systems does this illustrate, and how does it relate to scheduled sampling or exposure bias in sequence models?",
+    "The pre-net (2 fully connected layers of 256 ReLU units on the previous output frame) was found essential for learning attention. Why does a small information bottleneck on the feedback path help — what failure mode does it prevent?",
+    "A 12-layer WaveNet with a 10.5 ms receptive field scores MOS 4.481, close to the 30-layer baseline's 4.526, yet removing dilation entirely collapses to 3.930. What does this suggest about where WaveNet's 'long-range modeling' actually comes from when conditioned on mel spectrograms?",
+    "Tacotron 2's stop token makes duration prediction implicit; the error analysis found endpoint failure on the longest sentence and prosody issues on 23/100 sentences. What are the concrete failure modes of implicit-duration attention decoding, and how would you diagnose whether a given error comes from attention misalignment, the stop token, or genuine prosody-model limitations?",
+    "The authors released no official code. From a reproducibility standpoint, what would you check first when comparing a community reimplementation's MOS (typically higher or lower?) against the paper's 4.526, given differences in data, rater pools, and evaluation protocols?"
+  ],
+  "glossary": [
+    {
+      "term": "Mel spectrogram",
+      "explanation": "Time-frequency representation of audio where the frequency axis is warped to the mel scale (roughly perceptually uniform for human hearing). Compact (80 channels here vs 1,025 linear bins), smooth, and phase-free — the standard intermediate representation between acoustic models and neural vocoders."
+    },
+    {
+      "term": "Vocoder",
+      "explanation": "A model that converts a spectrogram (or other acoustic features) back into a raw waveform. Griffin-Lim is a classical phase-reconstruction algorithm; WaveNet and its successors are neural vocoders that generate samples autoregressively."
+    },
+    {
+      "term": "Attention mechanism",
+      "explanation": "A soft alignment allowing the decoder to weight encoder states per output step, producing a context vector. Location-sensitive attention adds cumulative previous attention weights as an input feature to encourage monotonic forward motion."
+    },
+    {
+      "term": "Post-net",
+      "explanation": "A convolutional network applied after the decoder that predicts a residual correction to the spectrogram frame, using both past and future (already decoded) frames. Improves MOS from 4.429 to 4.526 in the ablation."
+    },
+    {
+      "term": "Stop token",
+      "explanation": "A learned scalar sigmoid output that predicts whether the utterance is finished, letting the model determine its own length at inference (generation halts when probability exceeds 0.5)."
+    },
+    {
+      "term": "Dilated convolution",
+      "explanation": "A convolution whose kernel skips (d - 1) positions between taps, controlled by a dilation rate d. Doubling d per layer grows the receptive field exponentially; here layer k uses $2^{k \\bmod 10}$."
+    },
+    {
+      "term": "Mixture of logistics (MoL)",
+      "explanation": "A continuous output distribution — a weighted sum of 10 logistic densities — used in place of softmax over discretized buckets, following Parallel WaveNet/PixelCNN++. Trained by negative log-likelihood; avoids quantization artifacts."
+    },
+    {
+      "term": "Zoneout",
+      "explanation": "A recurrent regularization technique (analogous to dropout but applied between hidden states across time steps); used here with probability 0.1 on LSTM layers."
+    },
+    {
+      "term": "Teacher forcing",
+      "explanation": "Training a sequence model with ground-truth previous outputs as input. Stage 2 exploits this: running the acoustic model in teacher-forcing mode yields predictions exactly aligned with ground-truth audio, which the vocoder can then train on."
+    },
+    {
+      "term": "MOS (Mean Opinion Score)",
+      "explanation": "Human-rated audio quality on a 1–5 scale averaged over listeners; here reported with 95% confidence intervals, plus side-by-side comparisons on a −3 to +3 preference scale."
+    },
+    {
+      "term": "Exposure bias",
+      "explanation": "The mismatch between training (model fed its own predictions at inference but ground truth during training) and inference conditions. Tacotron 2's Table 2 result — train the vocoder on predicted features — is one remedy in a cascaded system."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/1712.05884",
+    "https://google.github.io/tacotron/publications/tacotron2"
+  ],
+  "verified": true,
+  "one_liner": "Two neural nets replace the whole TTS pipeline: characters to mel spectrogram to waveform, reaching near-human MOS without linguistic features.",
+  "keywords": [
+    {
+      "term": "mel spectrogram",
+      "meaning": "log-warped time-frequency image; the acoustic model's output",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "location-sensitive attention",
+      "meaning": "attention that sees its own past weights to walk forward",
+      "foundation": "attention"
+    },
+    {
+      "term": "encoder-decoder TTS",
+      "meaning": "seq2seq maps a character sequence to mel frames",
+      "foundation": "encoder-decoder"
+    },
+    {
+      "term": "WaveNet vocoder",
+      "meaning": "dilated convolutions render mel frames as 24 kHz samples",
+      "foundation": "convolution"
+    },
+    {
+      "term": "stop token",
+      "meaning": "sigmoid head that ends generation; the model picks its length"
+    },
+    {
+      "term": "mixture of logistics",
+      "meaning": "10-component continuous output distribution replacing bucketed softmax"
+    },
+    {
+      "term": "MOS",
+      "meaning": "human-rated audio quality, 1 to 5, averaged over listeners"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "las-icassp2016"
+  ],
+  "read_next": [
+    "vits-icml2021",
+    "hifigan-neurips2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Characters: embed + 3 conv layers (512 filters, 5x1) + BiLSTM 512\"] --> B[\"Location-sensitive attention (128-dim)\"]\n  A --> C[\"Decoder: 2 LSTM layers of 1024 units\"]\n  B --> C\n  C --> D[\"Pre-net: previous frame through 2 FC layers of 256\"]\n  D --> C\n  C --> E[\"Post-net adds residual to projected frame\"]\n  C --> F[\"Stop token: halt when probability exceeds 0.5\"]\n  E --> G[\"80-channel mel spectrogram\"]\n  G --> H[\"WaveNet vocoder: 24 kHz waveform\"]",
+    "caption": "One utterance flows left to right: the decoder feeds its own output back through the pre-net, attention walks over the characters, the stop token ends it, and WaveNet renders the frames."
+  },
+  "animation": {
+    "src": "assets/anim/tacotron2-icassp2018.js",
+    "caption": "6 scenes: char→mel→WaveNet pipeline with stop token; location-sensitive attention walk; stop-sigmoid gauge for toy 'hi there' (p 0.12→0.71); WaveNet vocoder with 30 dilated layers and 10-component logistics mixture (toy: 2 frames→600 samples); stage 2 trains on stage-1 predictions; MOS table — 4.526 vs human 4.582."
+  },
+  "idea_in_5": "The key idea: split TTS at the mel spectrogram. An attention-based seq2seq network predicts mel frames from characters, and its own stop token decides when to end. A modified WaveNet then turns each frame into 24 kHz samples. The spectrogram is computable from any waveform, so both stages train from data alone. Result: MOS 4.526, nearly the 4.582 of real recordings.",
+  "analogy": "Picture a restaurant: the waiter (acoustic model) reads orders (characters) and writes down courses (mel frames); the kitchen (vocoder) plates each course; the waiter knows when the meal ends. The break: the written course list lets both specialize, and the kitchen never reads the original order.",
+  "toy_example": "## Toy run: 'hi there' (real structure, toy numbers)\n\n1. 7 letters (the space aside), each mapped to a 512-dim embedding (real width); pretend the values are mostly random.\n2. Three 5x1 conv layers mix neighbors: the window around 't' sees 'hi t'.\n3. Decoder step 1 attends over 'hi' and emits one 80-channel mel frame; toy: channel 12 dominates with value 0.9.\n4. The stop token's probability is 0.12, so generation continues. Step 2 attends to 'there' and emits frame 2. Step 3: probability 0.71 exceeds 0.5, so generation ends; the model chose its own length (toy probabilities).\n5. WaveNet turns each frame into 300 samples (12.5 ms at 24 kHz, real math): 2 frames become 600 samples of toy-sounding 'hi there'. Real 'hi there' lasts about 0.7 s, roughly 56 frames; this toy shows mechanics only.",
+  "walkthrough": [
+    {
+      "title": "Predict mel frames from characters",
+      "what": "Encoder of 3 conv layers and a BiLSTM feeds an attention decoder emitting one mel frame per step.",
+      "why": "Mel spectrograms compute from audio alone, so no annotation is needed."
+    },
+    {
+      "title": "Let attention walk forward",
+      "what": "Location-sensitive attention adds cumulative previous weights, pushing alignment monotonically through the characters.",
+      "why": "Prevents the decoder repeating or skipping input subsequences."
+    },
+    {
+      "title": "Predict your own length",
+      "what": "A stop-token sigmoid on the decoder state halts generation once probability exceeds 0.5.",
+      "why": "No external duration model or alignment needed."
+    },
+    {
+      "title": "Vocode with simplified WaveNet",
+      "what": "30 dilated conv layers conditioned on mel frames output a 10-component mixture of logistics per sample.",
+      "why": "Neural vocoding replaces Griffin-Lim artifacts."
+    },
+    {
+      "title": "Match train and test features",
+      "what": "Stage 2 trains WaveNet on teacher-forced predictions of stage 1, exactly aligned with target audio.",
+      "why": "Predicted mel is oversmoothed; the vocoder must expect it."
+    }
+  ],
+  "pseudocode": "# Step 1 - characters to mel: 80-channel mel, 50 ms frames, 12.5 ms hop\n# Step 2 - forward-walking attention; Step 3 - stop-token decoder; Steps 4-5 - WaveNet training\ndef synth(text):\n    e = conv_stack(embed(text))                    # Step 1 - 3 conv layers, 512 filters 5x1, then BiLSTM 512\n    frames = []\n    for t in range(max_frames):\n        q = prenet(frames[-1])                     # Step 3 - 2 FC layers of 256 ReLU units on previous frame\n        ctx = loc_attn(q, e, cum_weights)          # Step 2 - 128-dim projections; 31-length convs over past weights\n        h = decoder_lstm(cat(q, ctx))              # Step 3 - 2 LSTM layers of 1024 units\n        y = postnet(proj(h, ctx))                  # Step 1 - residual correction: 5 conv layers, 512 filters 5x1\n        loss = mse(y, tgt[t]) + mse(proj(h, ctx), tgt[t])  # summed MSE before and after post-net aids convergence\n        if sigmoid(stop_head(h, ctx)) > 0.5: break # Step 3 - model picks its own length; no duration model\n        frames.append(y)\n    return frames\ndef train_wavenet(pred_frames, wave):              # Step 4 - 30 dilated conv layers, dilation 2^(k mod 10)\n    for i in range(steps):                         # Step 5 - stage 2 trains on stage-1 predictions, not ground-truth mel\n        nll(wavenet(upsample2(pred_frames)), wave * 127.5).backward()  # Adam lr 1e-4; batch 128 on 32 GPUs; EMA 0.9999\n",
+  "results_table": {
+    "caption": "Mean Opinion Score on 100 held-out utterances (higher is better).",
+    "columns": [
+      "System",
+      "MOS (95% CI)"
+    ],
+    "rows": [
+      [
+        "Ground truth (recorded human)",
+        "4.582 ± 0.053"
+      ],
+      [
+        "Tacotron 2",
+        "4.526 ± 0.066"
+      ],
+      [
+        "WaveNet (linguistic features)",
+        "4.341 ± 0.051"
+      ],
+      [
+        "Concatenative",
+        "4.166 ± 0.091"
+      ],
+      [
+        "Tacotron (Griffin-Lim)",
+        "4.001 ± 0.087"
+      ],
+      [
+        "Parametric",
+        "3.492 ± 0.096"
+      ]
+    ],
+    "source": "Table 1"
+  },
+  "metrics": [
+    {
+      "name": "MOS",
+      "meaning": "human-rated audio quality from 1 to 5 in 0.5 steps",
+      "better": "higher",
+      "context": "100 fixed utterances, at least 8 raters per system, 95% confidence intervals."
+    },
+    {
+      "name": "Side-by-side preference",
+      "meaning": "synthesized versus recorded speech on a -3 to +3 scale",
+      "better": "closer to 0",
+      "context": "negative favors the real recording; Tacotron 2 scored -0.270 ± 0.155 overall."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "This proves fully neural TTS reached near-human quality without any linguistic features.",
+      "evidence": "Tacotron 2 scores MOS 4.526 ± 0.066, within 0.056 of recorded speech (4.582 ± 0.053), and beats linguistic-feature WaveNet (4.341 ± 0.051) and Griffin-Lim Tacotron (4.001 ± 0.087).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "This proves the vocoder must train on the features it will actually see.",
+      "evidence": "WaveNet trained and run on predicted mel scores 4.526, versus 4.362 when trained on ground-truth mel but still fed predicted mel at synthesis; the reverse combination (trained on predicted, fed ground truth) scores 4.449. MSE training oversmooths predicted spectrograms.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "This proves prosody, not alignment, is the remaining weakness of end-to-end TTS.",
+      "evidence": "On a 100-sentence test set: 23 sentences had unnatural prosody versus 6 mispronunciations, 1 skipped word, 0 repeated words, and 1 endpoint failure on the longest sentence.",
+      "source": "Section 4 (error analysis)"
+    }
+  ],
+  "remember": [
+    "Two stages: characters to 80-channel mel spectrogram, then WaveNet to 24 kHz samples.",
+    "The stop token lets the model choose its own length (threshold 0.5).",
+    "Train the vocoder on predicted mel, not ground truth: 4.526 versus 4.362."
+  ],
+  "self_check": [
+    {
+      "q": "Why does the pre-net (2 FC layers of 256 units) matter for learning attention?",
+      "a": "Without the bottleneck the decoder can copy the previous mel frame, which scores well under MSE, and ignore the attention context. Forcing information through 256 ReLU units makes the model rely on attention instead."
+    },
+    {
+      "q": "Why is MSE acceptable on mel spectrograms but harmful on raw waveforms?",
+      "a": "Mel frames are smooth and phase-free, so averaging plausible spectra still sounds like speech; averaging plausible waveforms causes destructive interference and smeared audio. The residual cost is oversmoothing, mitigated by the post-net and by training WaveNet on predicted features."
+    },
+    {
+      "q": "A 12-layer WaveNet (10.5 ms receptive field) nearly matches the 30-layer baseline (4.481 vs 4.526), yet removing dilation collapses quality to 3.930. Where does long-range modeling actually live?",
+      "a": "Mostly in the mel conditioning: the spectrogram already summarizes long-range structure, so the vocoder needs only local waveform-scale context. But some dilation is still required — a 61-sample receptive field is too narrow to render timbre."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Sequence-to-sequence models",
+      "one_line": "An encoder-decoder maps one sequence to another, step by step.",
+      "learn": "encoder-decoder"
+    },
+    {
+      "concept": "Attention alignment",
+      "one_line": "Soft weighting over encoder states lets each output frame look anywhere in the input.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Mel spectrograms",
+      "one_line": "Log-mel time-frequency features: compact, smooth, phase-free speech representation.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "WaveNet vocoders",
+      "one_line": "Dilated causal convolutions generate raw waveforms sample by sample.",
+      "learn": "convolution"
+    }
+  ]
+}

@@ -1,0 +1,336 @@
+{
+  "id": "las-icassp2016",
+  "title": "Listen, Attend and Spell",
+  "authors": [
+    "William Chan",
+    "Navdeep Jaitly",
+    "Quoc V. Le",
+    "Oriol Vinyals"
+  ],
+  "year": 2016,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2016",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "speech recognition",
+    "sequence-to-sequence",
+    "attention",
+    "end-to-end ASR",
+    "character-level"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "1508.01211",
+  "pdf_url": "https://arxiv.org/pdf/1508.01211",
+  "code_url": null,
+  "tldr": "LAS reads raw filterbanks and spells characters with no alignment: listen (pyramidal BLSTM), attend (content-based attention), spell (one character per step). 10.3% WER on Google voice search with LM rescoring — fully end-to-end.",
+  "why_it_matters": "LAS proved that a single attention-based encoder-decoder could learn speech recognition end-to-end, without phonemes, dictionaries or HMMs. It introduced the 'listener/speller' design and the pyramidal BLSTM encoder that made attention over long speech inputs trainable. The 'listen and spell' pattern became the template for later attention-based ASR systems and directly influenced modern speech models such as Whisper; the paper is also one of the most cited early demonstrations of attention-based sequence-to-sequence learning on a major real-world task.",
+  "prerequisites": "## Background needed\n\n- **Speech recognition basics**: converting an audio signal into text. Traditional systems (DNN-HMM) split this into an acoustic model, a pronunciation dictionary (words to phonemes) and a language model, each trained separately.\n- **Recurrent Neural Networks (RNNs) and LSTMs**: networks that process sequences step by step and keep a hidden state. Bidirectional LSTMs (BLSTMs) also read the sequence backwards.\n- **Sequence-to-sequence learning**: an encoder RNN maps a variable-length input to a representation; a decoder RNN emits a variable-length output one token at a time (popularized for machine translation).\n- **Attention mechanism**: at each decoder step, compute a weighted average of encoder states so the decoder can 'look at' the relevant part of the input instead of a single fixed vector.\n- **Connectionist Temporal Classification (CTC)**: the other mainstream end-to-end ASR training method; it aligns outputs to input frames without attention but assumes output labels are conditionally independent given the input.\n- **Filter bank features**: a standard low-level speech representation (here: 40-dimensional log-mel filter banks computed every 10 ms).\n- **Word Error Rate (WER)**: the standard ASR metric — (substitutions + deletions + insertions) / number of reference words.\n- **Beam search**: a decoding algorithm that keeps the $\\beta$ most likely partial hypotheses at each step.",
+  "problem": "## The problem\n\nBefore LAS, speech recognition was a **pipeline** of separately trained components:\n\n1. an **acoustic model** (DNN) that scored phone/word probabilities per audio frame,\n2. a **pronunciation dictionary** mapping words to phoneme sequences,\n3. a **language model** that scored word sequences,\n4. an **HMM-based decoder** that combined all of them.\n\nThis disjoint training meant each component optimized a different objective, and errors in one component could not be fixed by the others. Recent end-to-end approaches tried to remove the pipeline, but had two limitations:\n\n- **CTC models** assume that output labels are **conditionally independent** of each other given the input. This blocks the model from learning rich dependencies between characters/words (for example, that after 'aaa' you might also accept the spelling 'triple a'), and CTC had only been applied with limited success.\n- **Sequence-to-sequence with attention** had only been applied to **phoneme** output, not trained fully end-to-end from speech to text.\n\nA second, practical problem: speech inputs are **very long** (hundreds to thousands of frames), so attention over a raw BLSTM output converged slowly and performed poorly — the authors report that a non-pyramidal BLSTM encoder was still significantly worse even after a month of training.",
+  "method": "## Overview\n\nLAS models speech recognition as a conditional probability over character sequences. Given an input sequence of filter bank spectra $\\mathbf{x} = (x_1, \\dots, x_T)$, the model emits a character sequence $\\mathbf{y} = (\\langle sos\\rangle, y_1, \\dots, y_S, \\langle eos\\rangle)$, where the vocabulary is lowercase letters a–z, digits 0–9, and four punctuation tokens (space, comma, period, apostrophe), plus an unknown token. The character set is deliberately small: no phonemes, no dictionary. The model factorizes the joint probability with the chain rule:\n\n$$P(\\mathbf{y}|\\mathbf{x}) = \\prod_i P(y_i | \\mathbf{x}, y_{<i})$$\n\nThis factorization is the key difference from CTC: each predicted character is conditioned on **all previously emitted characters**, so the model can learn an implicit language model over spellings (e.g., producing both 'triple a' and 'aaa' for the same acoustics).\n\nThe architecture has two parts, matching the name:\n\n1. **Listen** — a pyramidal BLSTM encoder that maps the raw acoustic frames $\\mathbf{x}$ (length $T$) to a shorter sequence of high-level features $\\mathbf{h} = (h_1, \\dots, h_U)$ with $U \\le T$.\n2. **Attend and Spell** — an attention-based LSTM decoder (the 'speller') that consumes $\\mathbf{h}$ and emits characters one at a time.\n\nFormally, $\\mathbf{h} = \\operatorname{Listen}(\\mathbf{x})$ and $P(\\mathbf{y}|\\mathbf{x}) = \\operatorname{AttendAndSpell}(\\mathbf{h}, \\mathbf{y})$.\n\n## The listener: pyramid BLSTM\n\nA plain deep BLSTM converges too slowly here because speech can have hundreds to thousands of frames, and the attention mechanism struggles to extract relevant information from so many time steps. LAS fixes this with a **pyramid BLSTM (pBLSTM)**: in each successive stacked layer, the time resolution is halved. Instead of the usual $h_i^j = \\operatorname{BLSTM}(h_{i-1}^j, h_i^{j-1})$, each layer concatenates consecutive time steps of the layer below before feeding them up:\n\n$$h_i^j = \\operatorname{pBLSTM}(h_{i-1}^j, [h_{2i}^{j-1}, h_{2i+1}^{j-1}])$$\n\nThe paper stacks **3 pBLSTM layers** (each with 512 nodes, i.e. 256 per direction) on top of a bottom BLSTM that reads the input directly. This reduces the time resolution by $2^3 = 8$ times, which (a) makes attention much easier to learn and (b) reduces attention's computational complexity, which is $O(US)$ for $U$ encoder steps and $S$ output steps.\n\n## The speller: attention-based LSTM transducer\n\nThe decoder is a 2-layer LSTM with 512 nodes. At each output step $i$ it keeps a decoder state $s_i$ and computes a context vector $c_i$ from the encoder features:\n\n- $c_i = \\operatorname{AttentionContext}(s_i, \\mathbf{h})$\n- $s_i = \\operatorname{RNN}(s_{i-1}, y_{i-1}, c_{i-1})$\n- $P(y_i|\\mathbf{x}, y_{<i}) = \\operatorname{CharacterDistribution}(s_i, c_i)$, an MLP with a softmax over characters.\n\nThe attention is **content-based**: the decoder state is matched against each encoder feature vector to produce an energy $e_{i,u} = \\langle \\phi(s_i), \\psi(h_u)\\rangle$, where $\\phi$ and $\\psi$ are MLPs. These energies are softmaxed into an attention distribution $\\alpha_{i,u}$, and the context vector is a weighted blend of encoder features, $c_i = \\sum_u \\alpha_{i,u} h_u$. After convergence the distribution is sharp and focused on a few frames, so $c_i$ acts like a continuous bag of acoustically relevant features. Notably, the alignment learned this way is roughly monotonic without any location-based prior, and the model still handles repeated words correctly (it outputs 'seven seven seven' three times for a repeated utterance).\n\n## Training: scheduled sampling\n\nTraining maximizes the log-likelihood of the reference transcript with teacher forcing ($\\tilde{y}_{i-1}$ replaced by ground truth). But at inference the model feeds back its own predictions, and mistakes corrupt later steps. To bridge this gap, LAS uses **scheduled sampling** with a twist: with probability 10% it samples the previous-character input from the model's own distribution instead of using ground truth. Unlike the original proposal, there is **no schedule** — the constant 10% rate is used from the start of training. This improved clean-test WER from 16.2% to 14.1% (without LM rescoring).\n\nNo pretraining was used. The authors tried pretraining the listener with context-independent or context-dependent phonemes from a conventional GMM-HMM system (both as a multi-frame phoneme prediction objective and as a joint objective) and found no improvements.\n\n## Decoding and rescoring\n\nInference uses left-to-right **beam search** with width $\\beta$: start from $\\langle sos\\rangle$, expand each partial hypothesis with every possible character, keep the $\\beta$ best; when $\\langle eos\\rangle$ appears, the hypothesis is complete. A dictionary can optionally constrain the search, but it made no difference — the model learns to spell real words almost all the time. To use external text data, hypotheses are rescored with an n-gram language model, normalizing by hypothesis length to counteract a bias toward short utterances: $s(\\mathbf{y}|\\mathbf{x}) = \\frac{\\log P(\\mathbf{y}|\\mathbf{x})}{|\\mathbf{y}|_c} + \\lambda \\log P_{LM}(\\mathbf{y})$, with $\\lambda = 0.008$ chosen on held-out data.\n\n## Training setup\n\nTraining used asynchronous SGD (DistBelief, 32 replicas, minibatch 32 utterances), learning rate 0.2 with geometric decay 0.98 per 3M utterances, and sequences bucketed by frame length. Weights were initialized from $\\mathcal{U}(-0.1, 0.1)$. Inputs were 40-dimensional log-mel filter banks every 10 ms.",
+  "key_equations": [
+    {
+      "latex": "P(\\mathbf{y}|\\mathbf{x}) = \\prod_{i} P(y_i | \\mathbf{x}, y_{<i})",
+      "explanation": "The chain-rule factorization of the character sequence probability. $\\mathbf{x}$ is the input filter bank feature sequence; $\\mathbf{y}$ is the output character sequence; each character $y_i$ is conditioned on the input and on ALL previously emitted characters $y_{<i}$. This is what distinguishes attention-based decoding from CTC, which assumes conditional independence between output labels.",
+      "intuition": "Every character depends on the audio and on all earlier characters — no independence assumption like CTC's.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "Input filterbank feature sequence"
+        },
+        {
+          "symbol": "\\mathbf{y}",
+          "meaning": "Output character sequence"
+        },
+        {
+          "symbol": "y_{<i}",
+          "meaning": "All characters emitted before step i"
+        },
+        {
+          "symbol": "P(y_i | \\mathbf{x}, y_{<i})",
+          "meaning": "Next-character distribution from audio + history"
+        }
+      ]
+    },
+    {
+      "latex": "\\alpha_{i,u} = \\frac{\\exp(e_{i,u})}{\\sum_{u} \\exp(e_{i,u})}, \\qquad c_i = \\sum_u \\alpha_{i,u} h_u",
+      "explanation": "Softmax turns the energies into an attention distribution $\\alpha_{i,u}$ over encoder time steps (weights sum to 1), and the context vector $c_i$ is the weighted blend of encoder features. $c_i$ is injected into the decoder to produce the next character distribution.",
+      "intuition": "Scores become weights summing to one; the context is a weighted blend of the encoder frames relevant to this character.",
+      "symbols": [
+        {
+          "symbol": "e_{i,u}",
+          "meaning": "Relevance of encoder frame u to step i"
+        },
+        {
+          "symbol": "s_i",
+          "meaning": "Decoder (speller) LSTM state"
+        },
+        {
+          "symbol": "h_u",
+          "meaning": "Encoder feature at time u"
+        },
+        {
+          "symbol": "\\alpha_{i,u}",
+          "meaning": "Attention weights (sum to 1)"
+        },
+        {
+          "symbol": "c_i",
+          "meaning": "Context vector fed to the decoder"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Data\n\n- **Training**: ~3 million Google voice search utterances (about 2000 hours), anonymized and hand-transcribed, representative of Google's speech traffic. About 10 hours were held out for validation.\n- **Augmentation**: a room simulator plus noise and reverberation (noise from YouTube and environmental recordings) increased the audio data 20x.\n- **Features**: 40-dimensional log-mel filter banks computed every 10 ms.\n- **Test**: a separate set of 22K utterances (~16 hours), plus a noisy version created with the same corruption strategy. Text was normalized to lowercase alphanumerics, keeping only space, comma, period and apostrophe as punctuation.\n\n## Setup\n\nListener: a bottom BLSTM plus 3 pBLSTM layers of 512 nodes each (256 per direction), reducing time resolution 8x. Speller: 2-layer LSTM, 512 nodes. Training: asynchronous SGD on DistBelief with 32 replicas, minibatch 32, learning rate 0.2 with geometric decay 0.98 per 3M utterances; about two weeks of training until validation stopped improving. Decoding: beam width $\\beta = 32$; LM rescoring weight $\\lambda = 0.008$.\n\n## Main results (Table 1)\n\nWER (%) on the Google voice search task, beam size 32:\n\n| Model | Clean WER | Noisy WER |\n|---|---|---|\n| CLDNN-HMM (state-of-the-art pipeline) | 8.0 | 8.9 |\n| LAS | 16.2 | 19.0 |\n| LAS + LM rescoring | 12.6 | 14.7 |\n| LAS + sampling | 14.1 | 16.5 |\n| LAS + sampling + LM rescoring | 10.3 | 12.0 |\n\nKey observations from the paper:\n\n- Scheduled sampling (the 10% sampling trick) improved clean WER from 16.2% to 14.1%; LM rescoring improved it further to 10.3%.\n- The best LAS result (10.3% clean) is within about 2.3 percentage points absolute of the CLDNN-HMM pipeline (8.0%), which used unidirectional CLDNNs and separate components.\n- Beam width: WER improves consistently up to beam 16, with no significant benefit beyond. Rescoring the top 32 beams with an **oracle** gives 4.3% (clean) and 5.5% (noisy) — a large headroom, suggesting the bottleneck was the model/LM, not the decoder.\n\n## Analyses\n\n- **Attention visualization**: for 'how much would a woodchuck chuck', content-based attention learns an approximately monotonic alignment without location priors, and correctly finds the utterance start.\n- **Utterance length**: long utterances suffer mainly from deletions; surprisingly, very short utterances (2 words or fewer) also perform poorly, dominated by substitutions and insertions (the model may split words apart).\n- **Word frequency**: rare words have lower recall. The word 'and' occurs 85k times in training yet has only 80% recall (often misheard as 'in', which has 95% recall); the hapax 'walkerville' occurs once in training but is recalled 100% — recall depends on frequency AND acoustic uniqueness.\n- **Qualitative**: LAS produces multiple spelling variants in the top beams (both 'aaa' and 'triple a' for the same utterance) and correctly transcribes repeated words ('seven' three times).",
+  "limitations": "## Limitations (mostly stated by the authors)\n\n- **Gap to the pipeline system**: even with sampling and LM rescoring, LAS (10.3% clean) trails the CLDNN-HMM system (8.0%). The authors attribute part of this to the lack of convolutional filters, which had been reported to give 5% relative WER improvements on clean speech and 7% on noisy speech.\n- **Poor on very short and very long utterances**: short utterances (2 words or fewer) are dominated by substitutions/insertions; long utterances by deletions, because the training distribution contains few long utterances. Location-based priors might help.\n- **Needs an external LM for best results**: the implicit language model inside the speller is not enough; rescoring with a separate n-gram LM trained on text data gives a large gain (14.1% → 10.3% clean).\n- **Proprietary data**: experiments use ~3M internal Google voice-search utterances, so results are not directly reproducible or comparable to public benchmarks like Librispeech.\n- **RNN-based**: the model is sequential (BLSTM encoder, LSTM decoder), which is slow to train and decode compared to later parallel architectures (the field moved to Transformers, where LAS's role became conceptual).\n\n## Open debates at the time\n\nWhether end-to-end attention models could ever beat well-engineered hybrid pipelines — LAS's result (within ~2.3 points absolute of SOTA, with far fewer components) was an argument that they could, and later scaling confirmed it.",
+  "impact": "## Follow-up work and influence\n\n- **The template for end-to-end ASR**: LAS established the attention-based encoder-decoder ('listener/speller') pattern for speech. Google's later production systems and the wave of attention-based encoder-decoder ASR research that followed build directly on this design; the concurrent RNN-T transducer (Graves, 2012 — predating LAS) became Google's other main production line.\n- **Pyramidal encoders**: the idea of subsampling the acoustic sequence before attention became standard — wav2vec 2.0 uses a CNN feature encoder that strides the input, and Conformer/Whisper similarly reduce frame rates before the attention stack.\n- **Character-level modeling**: LAS showed that emitting characters directly handles OOV words and spelling variants without a dictionary, an idea reused in multilingual and expressive TTS/ASR systems.\n- **Scheduled sampling**: the constant-rate sampling trick for closing the train/inference gap is widely used in seq2seq models beyond speech.\n- **Whisper (Radford et al., ICML 2023)** is conceptually a scaled-up descendant: a weakly supervised, multilingual seq2seq speech model — the 'listen and spell' paradigm at internet scale.\n- Beyond speech, the paper is a frequently cited early example of attention-based sequence-to-sequence learning applied to a major real-world task, alongside contemporaneous machine-translation work.",
+  "reading_guide": "## Suggested reading order (first pass)\n\n1. **Abstract + Section 1 (Introduction)** — the two limitations of prior approaches (CTC's independence assumption; seq2seq only applied to phonemes) and the headline result (14.1% / 10.3% vs 8.0% CLDNN-HMM).\n2. **Section 3 (Model)** — the core. Read 3.1 (pyramid BLSTM, especially Eq. 5) and 3.2 (attention, Eqs. 9–11) closely; 3.3 (scheduled sampling) is short but important for reproducing results.\n3. **Table 1 in Section 4** — the main WER comparison; the surrounding text explains the ablations (sampling, LM rescoring).\n4. **Figure 2 (attention visualization)** — a quick way to build intuition for what the attention learns.\n\n## Skippable on first pass\n\n- Section 2 (Related Work) — standard seq2seq/attention background you likely know.\n- Sections 4.2–4.5 (beam width, utterance length, word frequency, decoding examples) — interesting analyses, but secondary to the method.\n- Section 3.4 details on rescoring can wait until you care about inference.\n\nThe whole paper is short (ICASSP format), so reading it cover-to-cover is realistic in one sitting.",
+  "discussion_questions": [
+    "CTC assumes output labels are conditionally independent given the input. Using the 'triple a' / 'aaa' example from Section 4.5, why can an attention-based char-level decoder produce diverse valid transcripts while CTC struggles — and what does that cost at inference time?",
+    "The pyramid BLSTM halves time resolution per layer. What would break if you removed it (the paper reports the model converged too slowly even after a month of training), and how do modern systems (wav2vec 2.0's CNN encoder, Conformer's subsampling) solve the same long-input problem differently?",
+    "Scheduled sampling here uses a constant 10% rate instead of the original schedule. Why might a constant rate work for a 3M-utterance dataset, and when would you expect the schedule to matter more?",
+    "Oracle rescoring of the top 32 beams gives 4.3% WER vs the model's 14.1%. What does that headroom tell you about whether the bottleneck is the decoder, the acoustic model, or the language model?",
+    "LAS emits characters and needs no dictionary. What are the trade-offs of character-level vs phoneme-level or word-level outputs for OOV words, spelling variants, and decoding speed?"
+  ],
+  "glossary": [
+    {
+      "term": "End-to-end speech recognition",
+      "explanation": "A single neural network trained to map audio directly to text, replacing the traditional pipeline of separately trained acoustic model, pronunciation dictionary, HMM decoder and language model."
+    },
+    {
+      "term": "Sequence-to-sequence (seq2seq)",
+      "explanation": "A framework where an encoder RNN compresses a variable-length input sequence and a decoder RNN emits a variable-length output sequence one token at a time."
+    },
+    {
+      "term": "Attention mechanism",
+      "explanation": "At each decoding step, a weighted average over encoder states, letting the decoder focus on the input frames relevant to the token being produced, instead of relying on one fixed context vector."
+    },
+    {
+      "term": "Pyramidal BLSTM (pBLSTM)",
+      "explanation": "A stacked bidirectional LSTM where each layer concatenates consecutive time steps from the layer below, halving the sequence length per layer (3 layers → 8x shorter)."
+    },
+    {
+      "term": "CTC (Connectionist Temporal Classification)",
+      "explanation": "An alternative end-to-end training method that aligns outputs to input frames without attention, but assumes output labels are conditionally independent given the input."
+    },
+    {
+      "term": "Scheduled sampling",
+      "explanation": "A training trick that feeds the model its own previous predictions with some probability (here 10%), reducing the mismatch between teacher-forced training and inference."
+    },
+    {
+      "term": "Teacher forcing",
+      "explanation": "Training a seq2seq model by always feeding the ground-truth previous token as decoder input, rather than the model's own prediction."
+    },
+    {
+      "term": "Filter bank features",
+      "explanation": "A standard speech input representation: log-mel filter bank energies computed on short windows (here 40 dimensions every 10 ms)."
+    },
+    {
+      "term": "WER (Word Error Rate)",
+      "explanation": "The standard ASR metric: (substitutions + deletions + insertions) divided by the number of reference words."
+    },
+    {
+      "term": "Beam search",
+      "explanation": "A decoding algorithm that keeps the beta most likely partial hypotheses at each step instead of only the single best one."
+    },
+    {
+      "term": "LM rescoring",
+      "explanation": "Re-ranking already-decoded hypotheses with an external language model trained on text data, to inject knowledge the acoustic model lacks."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/1508.01211"
+  ],
+  "verified": true,
+  "one_liner": "End-to-end ASR with no alignment: an RNN listens, attention picks relevant frames, another RNN spells the transcript character by character.",
+  "keywords": [
+    {
+      "term": "encoder-decoder",
+      "meaning": "one network reads audio, another writes text",
+      "foundation": "encoder-decoder"
+    },
+    {
+      "term": "attention",
+      "meaning": "soft lookup linking each output character to audio frames",
+      "foundation": "attention"
+    },
+    {
+      "term": "pyramid BLSTM",
+      "meaning": "stacked bidirectional LSTMs halving time resolution each layer"
+    },
+    {
+      "term": "character-based output",
+      "meaning": "spell transcripts as characters, no lexicon needed",
+      "foundation": "tokenization"
+    },
+    {
+      "term": "scheduled sampling",
+      "meaning": "feed sampled (not ground-truth) past characters during training",
+      "foundation": "rnn-lstm"
+    },
+    {
+      "term": "LM rescoring",
+      "meaning": "rerank beam hypotheses with an external n-gram model"
+    },
+    {
+      "term": "beam search",
+      "meaning": "keep the top-32 hypothesis spellings while decoding",
+      "foundation": "decoding"
+    }
+  ],
+  "time_to_read": {
+    "quick": 4,
+    "full": 12
+  },
+  "read_first": [],
+  "read_next": [
+    "conformer-interspeech2020",
+    "whisper-icml2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[\"Filterbank spectra (10 ms)\"] --> B[\"Pyramid BLSTM encoder: 3x512, time /8\"]\n    B --> C[\"Encoder features h\"]\n    C --> E[\"Attention scores over h\"]\n    E --> F[\"Context vector c_i\"]\n    F --> D[\"Speller: 2-layer LSTM\"]\n    D --> E\n    D --> G[\"Next character\"]\n    G --> H[\"Beam search + LM rescoring -> transcript\"]",
+    "caption": "Read top to bottom: audio is compressed once, then the speller loops — attend, emit a character, attend again."
+  },
+  "animation": {
+    "src": "assets/anim/las-icassp2016.js",
+    "caption": "5 scenes: pyramidal BLSTM compresses 400 toy frames 8x to 50 vectors; attention scores every frame and blends one context vector (toy alpha peaked on the 'h' phones); Speller emits sos/h/i/eos one char per step with sliding attention; beam 32 + n-gram rescoring (lambda 0.008) reranks hypotheses; WER table — best LAS 10.3 clean vs 8.0 CLDNN-HMM."
+  },
+  "idea_in_5": "Old recognizers align audio to labels with HMMs and a pronunciation lexicon. LAS deletes all of that machinery: one network listens, another spells. The Listener compresses filterbanks with pyramidal BLSTMs; the Speller emits characters one at a time. At each step, attention blends the encoder frames relevant to that character — an alignment the model learns itself. No independence assumptions, no monotonicity constraints, no lexicon.",
+  "analogy": "Like a translator who can't see the page: they listen to the speaker, glancing at the most relevant sentence before writing each word. The break: that glance is content-based attention — learned from examples alone, no alignment table.",
+  "toy_example": "## Spelling 'hi' from audio\n\n1. The audio becomes filterbank frames every 10 ms — say 400 frames for 4 seconds (toy value).\n2. The pyramid BLSTM compresses time 8×: 400 frames → 50 features (real factor: 8 = 2³ layers).\n3. The Speller starts with ⟨sos⟩. Attention scores all 50 encoder frames and blends the relevant ones into a context vector.\n4. From that context it emits ⟨h⟩; attention moves to later frames; it emits ⟨i⟩, then ⟨eos⟩.\n5. Beam search keeps the top 32 spellings and an n-gram LM reranks them (λ = 0.008, real).\n\n(400 frames and 50 features are toy values; the 8× compression, beam 32 and λ are real.)",
+  "walkthrough": [
+    {
+      "title": "Listen",
+      "what": "Three pyramid BLSTM layers (512 nodes each) compress filterbanks 8×.",
+      "why": "Fewer, richer time steps for the decoder."
+    },
+    {
+      "title": "Attend",
+      "what": "For each character, attention scores all encoder frames and blends the relevant ones.",
+      "why": "Produces a soft alignment with no HMM or lexicon."
+    },
+    {
+      "title": "Spell",
+      "what": "A 2-layer LSTM emits one character per step, conditioned on all previous ones.",
+      "why": "No independence assumption between characters."
+    },
+    {
+      "title": "Decode and rescore",
+      "what": "Beam search (width 32) keeps top hypotheses; an n-gram LM reranks (λ=0.008).",
+      "why": "Rescoring alone: 14.1 → 10.3 clean WER."
+    }
+  ],
+  "pseudocode": "def las_step(filterbanks, encoder, speller, lam=0.008):            # 10ms frames; beam=32 at decode\n    # Step 1 - Listen: 3 pyramid BLSTM layers (512 nodes) compress time 8x\n    h = encoder(filterbanks)                     # U = T/8 encoder vectors\n    # Step 2 - Attend: energy of decoder state vs each frame, softmax to weights\n    e = [dot(phi(s_i), psi(h_u)) for h_u in h]   # content-based attention\n    alpha = softmax(e); c_i = blend(alpha, h)\n    # Step 3 - Spell: 2-layer LSTM emits next character given (c_i, s_i)\n    y_next = speller(c_i, s_i)\n    # Step 4 - Decode: beam search (32), rescore with n-gram LM weighted lambda\n    beams = beam_search(speller, encoder, width=32)\n    return max(beams, key=lambda y: logp(y) / len(y) + lam * logp_lm(y))",
+  "results_table": {
+    "caption": "Google voice-search task: WER (%) on clean and noisy test sets, beam width 32.",
+    "columns": [
+      "Model",
+      "Clean WER",
+      "Noisy WER"
+    ],
+    "rows": [
+      [
+        "CLDNN-HMM (state of the art)",
+        "8.0",
+        "8.9"
+      ],
+      [
+        "LAS",
+        "16.2",
+        "19.0"
+      ],
+      [
+        "LAS + LM rescoring",
+        "12.6",
+        "14.7"
+      ],
+      [
+        "LAS + sampling",
+        "14.1",
+        "16.5"
+      ],
+      [
+        "LAS + sampling + LM rescoring",
+        "10.3",
+        "12.0"
+      ]
+    ],
+    "source": "Table 1"
+  },
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "word errors per 100 words on the clean/noisy test sets",
+      "better": "lower",
+      "context": "LAS+LM: 10.3 clean / 12.0 noisy vs CLDNN-HMM 8.0 / 8.9 (Table 1)"
+    },
+    {
+      "name": "Oracle WER",
+      "meaning": "WER if rescoring always picked the beam's best hypothesis",
+      "better": "lower",
+      "context": "4.3 clean / 5.5 noisy — headroom left in beam search (Sec. 4.2)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "One network replaces the whole HMM-plus-lexicon pipeline.",
+      "evidence": "LAS reaches 10.3% clean WER with no alignment, no lexicon, no CTC independence.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Scheduled sampling closes most of the train-test mismatch.",
+      "evidence": "Sampling past characters 10% of the time improves clean WER 16.2 → 14.1.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Attention alignments come out monotonic on their own.",
+      "evidence": "Visualizations show correct character-to-audio alignment with no location priors.",
+      "source": "Figure 2"
+    }
+  ],
+  "remember": [
+    "LAS = Listen (pyramid BLSTM) + Attend (content attention) + Spell (LSTM).",
+    "No lexicon, no HMM, no CTC independence — characters depend on all prior ones.",
+    "Attention alignments emerge monotonic without any location prior."
+  ],
+  "self_check": [
+    {
+      "q": "Why is character-level output hard for the decoder?",
+      "a": "Output length differs from input length, so attention must learn where to look at every step."
+    },
+    {
+      "q": "What mismatch does scheduled sampling fix?",
+      "a": "Training uses ground-truth past characters, inference uses its own — feeding sampled characters bridges the gap."
+    },
+    {
+      "q": "How close does LAS get to the production system?",
+      "a": "Within 2.5 absolute WER on clean (10.3 vs 8.0) and about 3 on noisy."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Encoder-decoder",
+      "one_line": "one network reads, another writes",
+      "learn": "encoder-decoder"
+    },
+    {
+      "concept": "Attention",
+      "one_line": "soft, learned lookup over input positions",
+      "learn": "attention"
+    },
+    {
+      "concept": "RNN/LSTM",
+      "one_line": "recurrent networks for sequences",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "Tokenization",
+      "one_line": "splitting text into model-visible units",
+      "learn": "tokenization"
+    },
+    {
+      "concept": "Decoding",
+      "one_line": "searching over outputs at inference time",
+      "learn": "decoding"
+    }
+  ]
+}
