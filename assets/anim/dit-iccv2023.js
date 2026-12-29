@@ -140,7 +140,7 @@
     });
 
   /* ============ scene 2 — adaLN-Zero conditioning ============ */
-  step("Step 2: adaLN-Zero. An MLP regresses shift / scale for every layernorm plus residual scalars α from t + class embeddings.",
+  step("Step 2: adaLN-Zero. An MLP regresses shift / scale for every layernorm plus residual scaling vectors α from t + class embeddings.",
     "the MLP is zero-initialized, so at step 0 every α = 0 and each block is exactly the identity function",
     function (g) {
       S("rect", { x: 70, y: 122, width: 130, height: 46, rx: 10, fill: "#1b2530", stroke: C.line }, g);
@@ -153,7 +153,7 @@
       TX(g, 499, 151, "e = emb(t) + emb(c)", { "font-size": 15, fill: C.ink, "text-anchor": "middle", "font-family": "monospace" });
       arrow(g, 600, 145, 642, 145, C.ink);
       S("rect", { x: 648, y: 118, width: 240, height: 54, rx: 10, fill: "#173a30", stroke: C.teal, "stroke-width": 2 }, g);
-      TX(g, 768, 141, "MLP → 6 numbers", { "font-size": 15, fill: C.teal, "text-anchor": "middle", "font-weight": 700 });
+      TX(g, 768, 141, "MLP → 6 vectors", { "font-size": 15, fill: C.teal, "text-anchor": "middle", "font-weight": 700 });
       TX(g, 768, 161, "zero-init  →  α = 0 at start", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
       var y = 250, i;
       arrow(g, 60, y + 25, 96, y + 25, C.ink);
@@ -183,7 +183,7 @@
       TX(g, 60, 386, "α = 0 ⇒ h + α·f(h) = h: the stack starts as identity, so 28 deep blocks train stably", { "font-size": 15, fill: C.sub });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "α at initialization" },
-        { x: 480, c: C.ink, label: "regressed per block" },
+        { x: 480, c: C.ink, label: "vectors per block" },
         { x: 780, c: C.blue, label: "blocks in DiT-XL" }
       ]);
       return {
@@ -329,7 +329,7 @@
     });
 
   /* ============ scene 6 — Table 2 results ============ */
-  step("Step 6: ImageNet 256×256 (Table 2, lower FID is better). Guided DiT-XL/2 reaches 2.27 — below StyleGAN-XL's 2.30 and every U-Net diffusion model.",
+  step("Step 6: ImageNet 256×256 (Table 2, lower FID is better). Guided DiT-XL/2 reaches 2.27 — below StyleGAN-XL's 2.30 and every U-Net diffusion model in Table 2.",
     "across 12 DiT sizes FID tracked per-sample Gflops, not parameter count — compute is the scaling law",
     function (g) {
       var rows = [

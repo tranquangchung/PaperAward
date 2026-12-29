@@ -109,7 +109,7 @@ step("freeze 175 billion weights", "full fine-tuning: 1.2 TB VRAM and a 350 GB c
     }
   };
 });
-step("add a rank-4 side-path", "toy: A 768x4 + B 4x768 = 6,144 params vs 589,824 in W - 96x fewer", function (g) {
+step("add a rank-4 side-path", "toy: A 4x768 + B 768x4 = 6,144 params vs 589,824 in W - 96x fewer", function (g) {
   var i;
   TX(g, 96, 246, "x", { "font-size": 16, fill: C.sub });
   var ain = arrow(g, 106, 240, 28, C.dim);
@@ -121,10 +121,10 @@ step("add a rank-4 side-path", "toy: A 768x4 + B 4x768 = 6,144 params vs 589,824
   var aw = arrow(g, 266, 240, 114, C.dim);
   var sideG = S("g", { opacity: 0 }, g);
   for (i = 0; i < 16; i++) S("rect", { x: 190, y: 282 + i * 5, width: 20, height: 4, fill: C.blue, opacity: 0.35 + (i % 4) * 0.15 }, sideG);
-  TX(sideG, 200, 384, "A: 768x4", { "font-size": 14, fill: C.blue, "text-anchor": "middle" });
+  TX(sideG, 200, 384, "A: 4x768", { "font-size": 14, fill: C.blue, "text-anchor": "middle" });
   var a1 = arrow(sideG, 216, 322, 26, C.dim);
   for (i = 0; i < 4; i++) for (var c = 0; c < 24; c++) S("rect", { x: 248 + c * 5, y: 312 + i * 5, width: 4, height: 4, fill: "#131a22", stroke: C.orange, "stroke-width": 0.75 }, sideG);
-  TX(sideG, 330, 384, "B: 4x768, starts at 0", { "font-size": 14, fill: C.orange, "text-anchor": "middle" });
+  TX(sideG, 330, 384, "B: 768x4, starts at 0", { "font-size": 14, fill: C.orange, "text-anchor": "middle" });
   S("line", { x1: 368, y1: 322, x2: 400, y2: 322, stroke: C.line, "stroke-width": 2 }, sideG);
   var a2 = arrow(g, 400, 322, 60, C.dim);
   a2.g.setAttribute("transform", "rotate(-90 400 322)");
@@ -152,7 +152,7 @@ step("add a rank-4 side-path", "toy: A 768x4 + B 4x768 = 6,144 params vs 589,824
     }
   };
 });
-step("train only the factors", "h = Wx + (alpha/r) B A x with alpha=8, r=4; B starts at 0 so step 0 changes nothing", function (g) {
+step("train only the factors", "h = Wx + (alpha/r) B A x with an example alpha=8, r=4 (alpha is a tuned constant in the paper); B starts at 0 so step 0 changes nothing", function (g) {
   var i, k;
   var wG = S("g", { opacity: 0 }, g);
   S("rect", { x: 120, y: 150, width: 220, height: 64, rx: 8, fill: "#131a22", stroke: C.line, "stroke-width": 1.5 }, wG);
@@ -161,11 +161,11 @@ step("train only the factors", "h = Wx + (alpha/r) B A x with alpha=8, r=4; B st
   var aw = arrow(g, 346, 182, 100, C.dim);
   var vl = S("line", { x1: 450, y1: 190, x2: 450, y2: 288, stroke: C.line, "stroke-width": 2, opacity: 0 }, g);
   S("rect", { x: 120, y: 280, width: 120, height: 52, rx: 8, fill: "#131a22", stroke: C.blue, "stroke-width": 1.5 }, g);
-  TX(g, 180, 312, "A: 768x4", { "font-size": 15, "font-weight": 700, fill: C.blue, "text-anchor": "middle" });
+  TX(g, 180, 312, "A: 4x768", { "font-size": 15, "font-weight": 700, fill: C.blue, "text-anchor": "middle" });
   var a1 = arrow(g, 246, 306, 26, C.dim);
   S("rect", { x: 278, y: 280, width: 120, height: 52, rx: 8, fill: "#131a22", stroke: C.orange, "stroke-width": 1.5 }, g);
   var bol = S("rect", { x: 278, y: 280, width: 120, height: 52, rx: 8, fill: C.orange, opacity: 0 }, g);
-  TX(g, 338, 312, "B: 4x768", { "font-size": 15, "font-weight": 700, fill: C.orange, "text-anchor": "middle" });
+  TX(g, 338, 312, "B: 768x4", { "font-size": 15, "font-weight": 700, fill: C.orange, "text-anchor": "middle" });
   var a2 = arrow(g, 404, 306, 26, C.dim);
   S("circle", { cx: 450, cy: 306, r: 16, fill: "#131a22", stroke: C.teal, "stroke-width": 2 }, g);
   TX(g, 450, 313, "+", { "font-size": 18, "font-weight": 700, fill: C.teal, "text-anchor": "middle" });

@@ -229,7 +229,7 @@
     });
 
   step("Match every one of the 12 layers — plus each layer's input↔output change. Different widths, same matrices.",
-    "Loss = MSE over 12 layer TGMs + 11 cross-Gram (intra-layer) terms · conv front-end included",
+    "Loss = MSE over 13 layer-wise TGMs (layer 0 = conv front-end output) + 12 intra-layer cross-Grams",
     function (g) {
       TX(g, 480, 124, "teacher TGM (from 768-dim) and student TGM (from 432-dim) are both 250 × 250 — MSE compares them directly", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
       var rows = [], i;
@@ -245,13 +245,13 @@
       var ins = S("g", { opacity: 0 }, g);
       S("rect", { x: 60, y: 160, width: 150, height: 190, rx: 10, fill: "#131a22", stroke: C.line, "stroke-width": 1.5 }, ins);
       TX(ins, 135, 190, "intra-layer", { "text-anchor": "middle", "font-size": 15, "font-weight": 700, fill: C.ink });
-      TX(ins, 135, 222, "G(input)", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
+      TX(ins, 135, 222, "layer input", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
       S("line", { x1: 135, y1: 234, x2: 135, y2: 254, stroke: C.dim, "stroke-width": 2 }, ins);
       S("path", { d: "M129 248 L135 258 L141 248", fill: "none", stroke: C.dim, "stroke-width": 2 }, ins);
-      TX(ins, 135, 286, "G(output)", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
-      TX(ins, 135, 316, "match the change,", { "text-anchor": "middle", "font-size": 13, fill: C.dim });
-      TX(ins, 135, 334, "not the features", { "text-anchor": "middle", "font-size": 13, fill: C.dim });
-      TX(g, 60, 402, "+ 11 intra-layer cross-Gram terms", { "font-size": 15, fill: C.orange });
+      TX(ins, 135, 286, "layer output", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
+      TX(ins, 135, 316, "their cross-Gram", { "text-anchor": "middle", "font-size": 13, fill: C.dim });
+      TX(ins, 135, 334, "is the target", { "text-anchor": "middle", "font-size": 13, fill: C.dim });
+      TX(g, 60, 402, "+ 12 intra-layer cross-Gram terms", { "font-size": 15, fill: C.orange });
       var ctr = makeCounters(g, [
         { x: 180, c: C.orange, label: "layer-wise MSE terms" },
         { x: 480, c: C.orange, label: "intra-layer terms" },
@@ -267,8 +267,8 @@
           mse.setAttribute("opacity", ease(clamp((t - 0.35) / 0.2, 0, 1)));
           ins.setAttribute("opacity", ease(clamp((t - 0.6) / 0.2, 0, 1)));
           ctr.set([
-            "" + Math.round(12 * ease(clamp(t / 0.5, 0, 1))),
-            "" + Math.round(11 * ease(clamp((t - 0.55) / 0.2, 0, 1))),
+            "" + Math.round(13 * ease(clamp(t / 0.5, 0, 1))),
+            "" + Math.round(12 * ease(clamp((t - 0.55) / 0.2, 0, 1))),
             "0"
           ]);
         }
@@ -320,7 +320,7 @@
       };
     });
 
-  step("The result: STaRHuBERT is the best student under 27M params — 79.5 SUPERB, close to the 95M teacher.",
+  step("The result: STaRHuBERT-L is the best student under 27M params (79.8); the 22M version scores 79.5.",
     "SUPERB overall score (higher = better) · LibriSpeech 960h distillation · real numbers",
     function (g) {
       TX(g, 480, 124, "SUPERB overall — the smaller the student, the further STaR closes the gap", { "font-size": 17, fill: C.sub, "text-anchor": "middle" });

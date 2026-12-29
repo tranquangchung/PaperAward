@@ -155,29 +155,28 @@
       TX(g, 150, 420, "4 modules, 1 frame rate", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
       /* right: Zipformer block */
       TX(g, 640, 128, "Zipformer block", { "font-size": 17, "font-weight": 700, fill: C.teal, "text-anchor": "middle" });
-      box(g, 430, 250, 70, 44, "#1a2430", C.slate);
-      TX(g, 465, 277, "x", { "font-size": 15, fill: C.ink, "text-anchor": "middle" });
+      box(g, 380, 250, 70, 44, "#1a2430", C.slate);
+      TX(g, 415, 277, "x", { "font-size": 15, fill: C.ink, "text-anchor": "middle" });
       box(g, 540, 150, 200, 46, "#2e2a14", C.gold);
       TX(g, 640, 172, "MHAW", { "font-size": 15, "font-weight": 700, fill: C.gold, "text-anchor": "middle" });
       TX(g, 640, 190, "attention weights once", { "font-size": 12, fill: C.dim, "text-anchor": "middle" });
-      var aX = arrowLine(g, 465, 250, 540, 186, C.slate);
+      var aX = arrowLine(g, 450, 268, 540, 190, C.slate);
       var three = [
-        { x: 470, name: "NLA", col: C.teal, note: "gated, shared weights" },
-        { x: 610, name: "SA₁", col: C.blue, note: "self-attention" },
-        { x: 730, name: "SA₂", col: C.blue, note: "self-attention" }
+        { x: 470, name: "NLA" },
+        { x: 610, name: "SA₁" },
+        { x: 730, name: "SA₂" }
       ];
       var share = [], tiles = [];
       for (i = 0; i < 3; i++) {
         var t3 = three[i];
         tiles.push(box(g, t3.x, 268, 120, 46, "#16222c", t3.col));
         TX(g, t3.x + 60, 296, t3.name, { "font-size": 15, "font-weight": 700, fill: t3.col, "text-anchor": "middle" });
-        TX(g, t3.x + 60, 336, t3.note, { "font-size": 11, fill: C.dim, "text-anchor": "middle" });
         share.push(arrowLine(g, 640, 196, t3.x + 60, 268, C.gold));
       }
       /* rest of block */
       box(g, 540, 360, 320, 40, "#1a2430", C.slate);
       TX(g, 700, 385, "module groups: SA + conv + feed-forward (×2)", { "font-size": 12.5, fill: C.sub, "text-anchor": "middle" });
-      var aG = arrowLine(g, 700, 314, 700, 360, C.slate);
+      var aG = arrowLine(g, 790, 314, 790, 360, C.slate);
       /* bypass hint, top-left empty area */
       TX(g, 330, 140, "Bypass mixes input & output:", { "font-size": 12.5, fill: C.purple });
       TX(g, 330, 158, "(1−c)⊙x + c⊙y per channel", { "font-size": 12.5, fill: C.purple });
@@ -370,11 +369,7 @@
       TX(g, 720, 356, "Δ/r equal → every tensor learns at the same relative speed", { "font-size": 12.5, fill: C.dim, "text-anchor": "middle" });
       /* bottom: scale learning + WER */
       S("line", { x1: 40, y1: 380, x2: 920, y2: 380, stroke: C.line, "stroke-width": 1 }, g);
-      TX(g, 40, 408, "Scale is learned too:  Adam on h = g ⊙ θ  →  tensors can shrink  (η = 0.1)", { "font-size": 14.5, fill: C.sub });
-      TX(g, 40, 434, "LibriSpeech WER:", { "font-size": 14, fill: C.dim });
-      TX(g, 200, 434, "Adam 2.38 / 5.51", { "font-size": 15, "font-weight": 700, fill: C.red });
-      TX(g, 420, 434, "vs", { "font-size": 14, fill: C.dim });
-      TX(g, 460, 434, "ScaledAdam 2.21 / 4.79", { "font-size": 15, "font-weight": 700, fill: C.teal });
+      TX(g, 40, 406, "Scale is learned too:  Adam on h = g ⊙ θ  →  tensors can shrink  (η = 0.1)", { "font-size": 14.5, fill: C.sub });
       var cnt = makeCounters(g, [
         { x: 240, c: C.teal, label: "update scaling factor r" },
         { x: 520, c: C.gold, label: "scale-learning rate η" },

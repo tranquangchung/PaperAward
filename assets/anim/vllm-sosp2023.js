@@ -72,7 +72,7 @@
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
   /* ============ scene 1 — contiguous reservation waste ============ */
-  step("Step 1 — contiguous serving reserves each request's max length; most of it never holds tokens.",
+  step("Step 1 — contiguous serving reserves each request's max length; much of it never holds tokens.",
     "Profiled: only 20.4%–38.2% of KV-cache memory holds real tokens; the rest starves the batch",
     function (g) {
       var i, a = [];

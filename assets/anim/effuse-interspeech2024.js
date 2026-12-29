@@ -110,7 +110,7 @@
       TX(fuse, 605, 232, "fusion", { "text-anchor": "middle", "font-size": 16, "font-weight": 700, fill: C.ink });
       S("rect", { x: 730, y: 175, width: 130, height: 80, rx: 10, fill: "#131a22", stroke: C.line, "stroke-width": 1.5 }, fuse);
       TX(fuse, 795, 220, "ASR", { "text-anchor": "middle", "font-size": 17, "font-weight": 800, fill: C.ink });
-      var bad = TX(g, 120, 330, "Totonac CER 23.2 → 14.5 with fusion — but that is +617M extra parameters", { "font-size": 16, fill: C.sub });
+      var bad = TX(g, 120, 330, "Totonac CER 23.2 → 14.5 with fusion — but that is about +600M extra parameters (two more 300M models)", { "font-size": 16, fill: C.sub });
       var bad2 = TX(g, 120, 362, "impossible on an edge device", { "font-size": 17, "font-weight": 800, fill: C.red });
       var ctr = makeCounters(g, [
         { x: 180, c: C.blue, label: "one SSL model" },
@@ -341,7 +341,7 @@
       };
     });
 
-  step("The result: EFFUSE lands within 0.7 CER of full fusion on Totonac — for +2M parameters instead of +317M.",
+  step("The result: EFFUSE lands within 0.2 CER of full fusion on Totonac (14.7 vs 14.5) — for +2M parameters instead of +317M.",
     "Totonac CER (%), lower is better · real numbers from the paper's low-resource table",
     function (g) {
       TX(g, 480, 124, "Totonac character error rate — EFFUSE nearly matches models it never keeps", { "font-size": 17, fill: C.sub, "text-anchor": "middle" });
@@ -359,7 +359,7 @@
         els.push(TX(g, 760, y + 20, r.v.toFixed(1) + "%", { "font-size": 17, "font-weight": 800, fill: r.c, opacity: 0 }));
       }
       S("rect", { x: 600, y: 150, width: 0, height: 0 }, g); /* spacer no-op */
-      TX(g, 290, 400, "fusion +317M params  vs  EFFUSE +2M — same accuracy, 1/150th the extra weight", { "font-size": 15, fill: C.dim, opacity: 0 });
+      TX(g, 290, 400, "fusion +317M params  vs  EFFUSE +2M — near-identical accuracy, under 1% of the extra weight", { "font-size": 15, fill: C.dim, opacity: 0 });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "EFFUSE CER (Totonac)" },
         { x: 480, c: C.blue, label: "best fusion CER" },

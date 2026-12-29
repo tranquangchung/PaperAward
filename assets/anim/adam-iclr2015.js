@@ -341,7 +341,7 @@
       var items = [
         [C.teal, "MNIST MLP: faster than every baseline"],
         [C.blue, "IMDB sparse: matches Adagrad, far beats SGD"],
-        [C.orange, "CIFAR-10 CNN: beats Adagrad, ties SGD"],
+        [C.orange, "CIFAR-10 CNN: beats Adagrad, marginal gain over SGD"],
         [C.red, "Ablation: without bias correction, β2≈1 diverges"],
         [C.dim, "MNIST logistic: matches SGD-Nesterov"]
       ];

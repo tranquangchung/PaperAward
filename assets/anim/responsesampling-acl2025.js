@@ -131,7 +131,7 @@
       S("path", { d: "M" + X(46.72) + " 210 l-4 8 l8 0 z", fill: C.red }, g);
       TX(g, X(46.72) + 90, 196, "pulled toward the ideal", { "font-size": 15, fill: C.red });
       TX(g, 80, 350, "control (no grades): the answer matches the mean — p = 0.52", { "font-size": 15, fill: C.teal });
-      TX(g, 80, 380, "positive ideal: 46.72, p = .003 — the pull is real", { "font-size": 15, fill: C.red });
+      TX(g, 80, 380, "positive ideal: 46.72, p = 0.03 — the pull is real", { "font-size": 15, fill: C.red });
       var ctr = makeCounters(g, [
         { x: 180, c: C.red, label: "sample w/ ideal" },
         { x: 480, c: C.teal, label: "sample, control" },
@@ -162,7 +162,7 @@
       TX(g, 780, 252, "× sign(A − I)", { "font-size": 20, fill: C.ink, "text-anchor": "middle", "font-family": "monospace" });
       TX(g, 780, 284, "α > 0 = toward ideal", { "font-size": 15, fill: C.teal, "text-anchor": "middle" });
       TX(g, 80, 350, "A ≈ 45 (the model knows the average); S drifts; I is the framed ideal", { "font-size": 15, fill: C.dim });
-      TX(g, 80, 380, "negative-ideal case: p < .001 — significant in both directions", { "font-size": 15, fill: C.dim });
+      TX(g, 80, 380, "negative-ideal case: p < 0.01 — significant in both directions", { "font-size": 15, fill: C.dim });
       var ctr = makeCounters(g, [
         { x: 180, c: C.red, label: "sample w/ neg. ideal" },
         { x: 480, c: C.orange, label: "true mean" },
@@ -178,7 +178,7 @@
 
   /* ============ scene 4 — 500 real concepts: 304 of 444 ============ */
   step("Beyond toys: on 500 real concepts GPT-4 lands on the ideal side 304 of 444 testable ones.",
-    "binomial test against chance (p = 0.5): p = 5.5e-15 — far too one-sided to be noise",
+    "binomial test against chance (p = 0.5): p = 5.06e-15 — far too one-sided to be noise",
     function (g) {
       var cols = 37, sz = 20, i, dots = [], n = 444;
       var x0 = 60, y0 = 150;
@@ -241,12 +241,12 @@
 
   /* ============ scene 6 — headline: means + p-values ============ */
   step("Headline (Tables 1–2): only the ideal-framed conditions separate from the average.",
-    "control 44.95 (p = 0.52) · positive ideal 46.72 (p = .003) · negative ideal 36.50 (p < .001) · GPT-4 304/444",
+    "control 44.95 (p = 0.52) · positive ideal 46.72 (p = 0.03) · negative ideal 36.50 (p < 0.01) · GPT-4 304/444",
     function (g) {
       var rows = [
         { m: "control (no ideal)", v: 44.95, p: "p = 0.52", c: C.teal },
-        { m: "positive ideal", v: 46.72, p: "p = .003", c: C.red },
-        { m: "negative ideal", v: 36.50, p: "p < .001", c: C.orange }
+        { m: "positive ideal", v: 46.72, p: "p = 0.03", c: C.red },
+        { m: "negative ideal", v: 36.50, p: "p < 0.01", c: C.orange }
       ];
       var X0 = 330, W = 520, v0 = 30, v1 = 50, i, bars = [], y = 150;
       S("path", { d: "M" + X0 + " 132 l0 208", stroke: C.line, "stroke-width": 2 }, g);

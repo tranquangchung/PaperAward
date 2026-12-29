@@ -185,7 +185,7 @@
     });
 
   /* ============ scene 5 — results ============ */
-  step("CIFAR10, unconditional: L_simple hits FID 3.17 — better than the true bound it replaced, SOTA for diffusion.",
+  step("CIFAR10, unconditional: L_simple hits FID 3.17 — better than the true bound it replaced, and the paper's state-of-the-art FID on unconditional CIFAR10 (Table 1).",
     "FID lower is better \u00b7 Inception Score 9.46 \u00b7 NLL 3.72 bits/dim",
     function (g) {
       var rows = [

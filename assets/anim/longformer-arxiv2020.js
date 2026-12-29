@@ -137,7 +137,7 @@
   step("Step 2: the whole idea in one picture (Figure 2): full → sliding window → dilated → + global attention.",
     "window w/2 each side · dilation skips d positions → field ℓ·d·w · globals ([CLS], question) see everything",
     function (g) {
-      var n = 14, cell = 12, x0s = [50, 285, 520, 755], i;
+      var n = 14, cell = 12, x0s = [46, 278, 510, 742], i;
       var titles = ["(a) full  n²", "(b) sliding window", "(c) dilated (d=2)", "(d) global + window"];
       var cols = [C.red, C.teal, C.blue, C.orange];
       var lits = [
@@ -151,10 +151,10 @@
         TX(g, x0s[i], 134, titles[i], { "font-size": 15, fill: cols[i], "font-weight": 700 });
         gs.push(grid(g, x0s[i], 146, n, cell, lits[i], cols[i]));
       }
-      TX(g, 50, 350, "every token attends to everything", { "font-size": 14, fill: C.dim });
-      TX(g, 285, 350, "…only ±w/2 neighbours", { "font-size": 14, fill: C.dim });
-      TX(g, 520, 350, "…gaps widen reach to ℓ·d·w", { "font-size": 14, fill: C.dim });
-      TX(g, 755, 350, "row 0 = [CLS]: sees all, all see it", { "font-size": 14, fill: C.dim });
+      TX(g, 46, 350, "every token attends to everything", { "font-size": 13, fill: C.dim });
+      TX(g, 278, 350, "…only ±w/2 neighbours", { "font-size": 13, fill: C.dim });
+      TX(g, 510, 350, "…gaps widen reach to ℓ·d·w", { "font-size": 13, fill: C.dim });
+      TX(g, 742, 350, "row 0 = [CLS]: sees everything", { "font-size": 13, fill: C.dim });
       TX(g, 50, 386, "Stacking layers: receptive field grows ℓ×w (no dilation) or ℓ×d×w (dilated) — still linear cost per layer.", { "font-size": 15, fill: C.sub });
       var ctr = makeCounters(g, [
         { x: 180, c: C.red, label: "pairs per layer (full)" },
@@ -203,7 +203,7 @@
       TX(g, 800, 300, "sum of the two", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
       arrow(g, 655, 208, 690, 240, C.teal);
       arrow(g, 655, 320, 690, 288, C.orange);
-      TX(g, 70, 416, "one shared weight set per pair-type — the split is what makes finetuned globals work (Table 10).", { "font-size": 15, fill: C.sub });
+      TX(g, 70, 402, "separate global projections = the Table 10 win", { "font-size": 13, fill: C.sub });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "projection sets" },
         { x: 480, c: C.orange, label: "accuracy without them" },
@@ -219,12 +219,12 @@
 
   /* ============ scene 4 — linear memory (Figure 1) ============ */
   step("Step 4: the payoff (Figure 1): memory grows linearly with sequence length; full attention runs out of GPU memory.",
-    "Longformer-loop (PyTorch, slow) · Longformer-chunk (vectorized, fastest) · Longformer-cuda (TVM kernel, LM experiments)",
+    "loop: PyTorch, slow · chunks: vectorized, fastest · cuda: custom TVM kernel (used for LM experiments)",
     function (g) {
       var ox = 120, oy = 390, xw = 300, yh = 200;
       S("path", { d: "M" + ox + " 150 L" + ox + " " + oy + " L" + (ox + xw + 20) + " " + oy, fill: "none", stroke: C.line, "stroke-width": 1.5 }, g);
       TX(g, ox - 10, 158, "memory", { "font-size": 15, fill: C.dim, "text-anchor": "end" });
-      TX(g, ox + xw, 414, "sequence length n", { "font-size": 15, fill: C.dim, "text-anchor": "middle" });
+      TX(g, ox + xw - 4, oy - 10, "sequence length →", { "font-size": 12, fill: C.dim, "text-anchor": "end" });
       var ptsFull = [], ptsLin = [], i, x;
       for (i = 0; i <= 24; i++) {
         x = i / 24;
@@ -239,7 +239,7 @@
       TX(g, ox + xw * 0.42, oy - xw / 300 * yh * 0.42 - 14, "Longformer: O(n)", { "font-size": 15, fill: C.teal });
       S("path", { d: "M" + (ox + xw) + " " + oy + " l0 6", stroke: C.line, "stroke-width": 1 }, g);
       TX(g, ox + xw, oy + 24, "n (GPU limit)", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
-      var oom = TX(g, ox + xw - 8, 168, "OOM", { "font-size": 15, fill: C.red, "text-anchor": "end", "font-weight": 700 });
+      var oom = TX(g, 432, 208, "OOM", { "font-size": 15, fill: C.red, "font-weight": 700 });
       /* implementation panel */
       S("rect", { x: 500, y: 160, width: 410, height: 230, rx: 10, fill: "#1b2530", stroke: C.line }, g);
       TX(g, 705, 192, "three implementations (Fig 1)", { "font-size": 16, fill: C.ink, "text-anchor": "middle", "font-weight": 700 });
@@ -268,7 +268,7 @@
           oom.setAttribute("opacity", e > 0.85 ? 1 : 0);
           for (var q = 0; q < implTx.length; q++)
             implTx[q].setAttribute("opacity", e > 0.25 + q * 0.1 ? 1 : 0.25);
-          ctr.set([e > 0.4 ? "O(n)" : "—", e > 0.7 ? "OOM" : "—", e > 0.9 ? "4,096" : "—"]);
+          ctr.set([e > 0.4 ? "O(n)" : "—", e > 0.7 ? "O(n²)" : "—", e > 0.9 ? "4,096" : "—"]);
         }
       };
     });
@@ -351,8 +351,8 @@
             bL[i].setAttribute("width", wL);
             vR[i].setAttribute("x", X0 + wR + 8);
             vL[i].setAttribute("x", X0 + wL + 8);
-            vR[i].textContent = f > 0.9 ? String(rows[i][1]) : "";
-            vL[i].textContent = f > 0.9 ? String(rows[i][2]) : "";
+            vR[i].textContent = f > 0.9 ? rows[i][1].toFixed(1) : "";
+            vL[i].textContent = f > 0.9 ? rows[i][2].toFixed(1) : "";
           }
           ctr.set([e > 0.55 ? "94.8" : "—", e > 0.75 ? "6 / 6" : "—", e > 0.9 ? "81.9" : "—"]);
         }

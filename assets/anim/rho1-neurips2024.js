@@ -1,7 +1,7 @@
 /* rho1-neurips2024 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/rho1-neurips2024.js.js"></script>
+ * Usage: <script src="assets/anim/rho1-neurips2024.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -270,7 +270,7 @@
         bars.push(S("rect", { x: 420, y: 158 + i * 62, width: 0, height: 24, rx: 5, fill: C.teal }, g));
         vls.push(TX(g, 420 + rows[i].v / 20 * 440 + 10, 176 + i * 62, "+" + rows[i].v + "%", { "font-size": 15, fill: C.ink, opacity: 0 }));
       }
-      var note = TX(g, 420, 356, "same facts learned with ~half the gradient work; also uses only 3% of", { "font-size": 14, fill: C.dim, opacity: 0 });
+      var note = TX(g, 420, 356, "loss on only 60-70% of tokens; RHO-1-7B also uses only 3% of", { "font-size": 14, fill: C.dim, opacity: 0 });
       var note2 = TX(g, 420, 378, "DeepSeekMath-7B's pretraining tokens.", { "font-size": 14, fill: C.dim, opacity: 0 });
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "1B math (avg %)" },
@@ -306,7 +306,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "Rho-1: train on the tokens that pay", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "Score tokens by excess loss vs a reference model, keep top 60-70% — same objective, less work", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "Score tokens by excess loss vs a reference model, keep top 60-70% — loss on fewer tokens", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

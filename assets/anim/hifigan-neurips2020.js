@@ -1,7 +1,7 @@
 /* hifigan-neurips2020 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUThifigan-neurips2020.js"></script>
+ * Usage: <script src="assets/anim/hifigan-neurips2020.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -103,7 +103,7 @@
     });
 
   /* ============ scene 2 — speech repeats ============ */
-  step("Speech is a wave that repeats every p samples. Old critics blur that period away \u2014 HiFi-GAN reshapes to see it.",
+  step("Speech is a wave that repeats every p samples. Average pooling blurs fine periodic detail \u2014 HiFi-GAN reshapes instead.",
     "toy: period p = 10 samples \u00b7 real voiced pitch repeats every ~50\u2013300 samples at 22 kHz",
     function (g) {
       var pat = [3, 4, 5, 5, 4, 3, 2, 1, 1, 2], j, k;
@@ -124,7 +124,7 @@
       S("polyline", { points: sharp.join(" "), fill: "none", stroke: C.teal, "stroke-width": 2, opacity: 0.8 }, g);
       S("polyline", { points: smooth.join(" "), fill: "none", stroke: C.orange, "stroke-width": 2 }, g);
       TX(g, 520, 180, "signal with period p", { "font-size": 14, fill: C.dim });
-      TX(g, 520, 300, "pooling smooths the period into a hum \u2014", { "font-size": 14, fill: C.sub });
+      TX(g, 520, 300, "pooling low-pass filters fine detail \u2014", { "font-size": 14, fill: C.sub });
       TX(g, 520, 320, "the pitch evidence is destroyed", { "font-size": 14, fill: C.sub });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "period p, samples (toy)" },

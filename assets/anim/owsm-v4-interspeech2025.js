@@ -1,7 +1,7 @@
 /* owsm-v4-interspeech2025 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTowsm-v4-interspeech2025.js"></script>
+ * Usage: <script src="assets/anim/owsm-v4-interspeech2025.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -73,11 +73,11 @@
 
     /* ============ scene 1 — the funnel ============ */
   step("Every cleaning stage only removes data: 370k hours in, 166k hours out.",
-    "370k h raw → 345k h after CTC re-segmentation → 284k h after language-ID vote → 166k h kept",
+    "370k h raw → 345k h after resegmentation → 284k h after language-ID filter → 166k h after CTC-score filter",
     function (g) {
       var rows = [
         ["raw web crawl", 370, C.grey],
-        ["CTC re-segment", 345, C.blue],
+        ["resegment", 345, C.blue],
         ["LID vote", 284, C.orange],
         ["confidence trim", 166, C.teal]
       ];
@@ -108,7 +108,7 @@
     });
 
   /* ============ scene 2 — LID triple vote ============ */
-  step("Three independent language detectors must agree on every utterance's language.",
+  step("The metadata label and two language detectors must agree on every utterance.",
     "metadata label, fastText and ECAPA-TDNN votes; any disagreement throws the clip away",
     function (g) {
       var voters = ["dataset metadata", "fastText", "ECAPA-TDNN"];
@@ -151,8 +151,8 @@
     });
 
   /* ============ scene 3 — confidence trim ============ */
-  step("A CTC-confidence histogram: the weakest 10% of utterances are cut at θ = 0.10.",
-    "score every utterance with the CTC model; drop the bottom decile — 284k → 166k h, 75 languages",
+  step("CTC confidence: any recording with an utterance in the weakest 10% is dropped.",
+    "score utterances; drop recordings touching the bottom decile — 284k → 166k h, 75 languages",
     function (g) {
       var r = mulberry32(11), bars = [], i;
       for (i = 0; i < 48; i++) {
@@ -184,7 +184,7 @@
 
   /* ============ scene 4 — train on what's left ============ */
   step("One clean set trains two model families: an AED and a CTC E-Branchformer.",
-    "E-Branchformer AED 0.10–1.02B params + CTC 1.01B, trained on 290k h; all weights released",
+    "E-Branchformer AED 0.10–1.02B params + CTC 1.01B, trained on 290k h; release planned",
     function (g) {
       S("rect", { x: 60, y: 140, width: 380, height: 120, rx: 10, fill: "#1a222c", stroke: C.teal }, g);
       TX(g, 80, 172, "AED · E-Branchformer", { "font-size": 18, "font-weight": 700, fill: C.teal });
@@ -197,7 +197,7 @@
       S("path", { d: "M250 260 L250 300 M710 260 L710 300 M250 300 L710 300", stroke: C.line, "stroke-width": 1.5, fill: "none" }, g);
       S("path", { d: "M480 300 L480 320", stroke: C.line, "stroke-width": 1.5 }, g);
       S("rect", { x: 330, y: 320, width: 300, height: 44, rx: 8, fill: "#1a222c", stroke: C.orange }, g);
-      TX(g, 480, 347, "train on 290k h → release all", { "font-size": 16, "text-anchor": "middle", fill: C.orange });
+      TX(g, 480, 347, "train on 290k h → open release", { "font-size": 16, "text-anchor": "middle", fill: C.orange });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "training hours" },
         { x: 480, c: C.blue, label: "CTC params" },

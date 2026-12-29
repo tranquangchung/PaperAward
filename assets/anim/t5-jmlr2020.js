@@ -135,7 +135,7 @@
       a.push(S("rect", { x: 482, y: 226, width: 130, height: 38, rx: 7, fill: "none", stroke: C.blue, "stroke-width": 1.5, opacity: 0 }, g));
       a.push(TX(g, 547, 251, "span ≈ 3", { "font-size": 14, fill: C.blue, "text-anchor": "middle", opacity: 0 }));
       a.push(S("rect", { x: 624, y: 226, width: 176, height: 38, rx: 7, fill: "none", stroke: C.teal, "stroke-width": 1.5, opacity: 0 }, g));
-      a.push(TX(g, 712, 251, "+10 GLUE vs LM", { "font-size": 14, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
+      a.push(TX(g, 712, 251, "+9.5 GLUE vs LM (83.28 vs 73.78)", { "font-size": 14, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
       var note = TX(g, 60, 366, "denoising forces whole-phrase understanding; the ablation beats plain language modeling", { "font-size": 14, fill: C.dim, opacity: 0 });
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "C4 size" },
@@ -183,7 +183,7 @@
     });
 
   /* ============ scene 4 — fine-tune + beam search ============ */
-  step("Step 4 — fine-tune per task at batch 8 with frequent checkpoints; decode with beam 4.",
+  step("Step 4 — fine-tune per task with frequent checkpoints; beam width 4 for long outputs (translation, summarization).",
     "small batches avoid overfitting tiny tasks; beams pay off on long outputs",
     function (g) {
       var i, a = [];
@@ -198,7 +198,7 @@
       for (i = 0; i < 6; i++) a.push(S("circle", { cx: 80 + i * 70, cy: 336 - i * 22, r: 5, fill: C.orange, opacity: 0 }, g));
       a.push(TX(g, 60, 372, "loss ↓ with frequent checkpoints", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("path", { d: "M500 110 L500 380", stroke: C.line, "stroke-width": 1.2 }, g));
-      TX(g, 540, 128, "beam search · width 4 (toy scores)", { "font-size": 15, fill: C.sub });
+      TX(g, 540, 128, "beam search · width 4 (toy scores; paper: translation and summarization)", { "font-size": 15, fill: C.sub });
       var beams = [["Der Hund läuft.", "−0.9", C.teal], ["Der Hund rennt.", "−1.2", C.sub], ["Die Hunde laufen.", "−1.5", C.sub], ["Hund läuft Der.", "−1.8", C.sub]];
       for (i = 0; i < 4; i++) {
         a.push(S("rect", { x: 540, y: 148 + i * 48, width: 300, height: 38, rx: 7, fill: i === 0 ? "rgba(45,212,167,0.10)" : "rgba(238,243,248,0.04)", stroke: i === 0 ? C.teal : C.line, "stroke-width": 1.5, opacity: 0 }, g));

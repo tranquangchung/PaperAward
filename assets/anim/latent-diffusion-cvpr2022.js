@@ -72,7 +72,7 @@
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
   /* ============ scene 1 — pixels are expensive, latents are not ============ */
-  step("Step 1 — raw diffusion pays for every pixel: 196,608 values per step. LDM compresses first, then denoises 16x fewer values.",
+  step("Step 1 — raw diffusion pays for every pixel: 196,608 values per step. LDM compresses first, then denoises 16x fewer spatial positions (channels not counted).",
     "most of the bits in an image are imperceptible noise to the eye — pay for them only once",
     function (g) {
       var i, r, a = [], pix = [], lat = [], dots = mulberry32(11);
@@ -90,7 +90,7 @@
           lat.push(S("rect", { x: 340 + i * 16, y: 130 + r * 16, width: 14, height: 14, rx: 2, fill: C.teal, "fill-opacity": 0.2 + dots() * 0.7, opacity: 0 }, g));
         }
       }
-      a.push(TX(g, 340, 278, "toy: 16x fewer values", { "font-size": 14, fill: C.teal, opacity: 0 }));
+      a.push(TX(g, 340, 278, "toy: 16x fewer positions", { "font-size": 14, fill: C.teal, opacity: 0 }));
       a.push(TX(g, 340, 300, "per diffusion step", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 520, 130, "compute per step (toy)", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("rect", { x: 520, y: 146, width: 380, height: 26, rx: 4, fill: "rgba(244,88,122,0.5)", opacity: 0 }, g));
@@ -246,7 +246,7 @@
     });
 
   /* ============ scene 5 — sample with DDIM, decode once ============ */
-  step("Step 5 — sampling starts from pure noise in the latent and runs ~250 DDIM steps, then the frozen decoder renders it.",
+  step("Step 5 — sampling starts from pure noise in the latent and runs a fixed number of DDIM steps (200 in the Fig. 6 setting), then the frozen decoder renders it.",
     "the expensive reverse process only ever touches the small latent; decoding happens exactly once",
     function (g) {
       var i, r, a = [], grids = [], dots = mulberry32(23);

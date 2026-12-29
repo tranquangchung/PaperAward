@@ -246,7 +246,7 @@
   step("Training re-weights the loss: coordinates ×5, empty cells ×0.5 — or SSE training destabilises.",
     "λ_coord = 5 · λ_noobj = 0.5 · sqrt on w,h · only the best-IoU box pays (toy numbers)",
     function (g) {
-      TX(g, 480, 124, "One toy cell vs its ground-truth box (0.5, 0.5, 0.25, 0.55), IoU = 0.7", { "font-size": 17, fill: C.sub, "text-anchor": "middle" });
+      TX(g, 480, 124, "One toy cell vs its ground-truth box (0.5, 0.5, 0.25, 0.55), IoU ≈ 0.77", { "font-size": 17, fill: C.sub, "text-anchor": "middle" });
       var rows = [
         { y: 175, lab: "coordinate loss — box A", form: "5 × [(0.4−0.5)² + (0.6−0.5)² + √wh errors] = 5 × 0.0235", badge: "×5", bc: C.red, val: 0.117, col: C.teal, vt: "0.117" },
         { y: 262, lab: "classification loss — cat", form: "(0.7 − 1)² = 0.09  ·  other 19 classes: 0", badge: "×1", bc: C.blue, val: 0.09, col: C.blue, vt: "0.09" },

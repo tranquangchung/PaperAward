@@ -87,7 +87,7 @@
       var lab = S("rect", { x: 690, y: 185, width: 220, height: 76, rx: 12, fill: "#1b2430", stroke: C.line, "stroke-width": 1.5 }, g);
       TX(g, 800, 214, "Pseudo-labels ŷ", { "text-anchor": "middle", "font-size": 17, "font-weight": 700, fill: C.ink });
       TX(g, 800, 238, "beam search + LM (Eq 5)", { "text-anchor": "middle", "font-size": 14 });
-      TX(g, 800, 280, "NO filtering — keep all", { "text-anchor": "middle", "font-size": 14, "font-weight": 700, fill: C.red });
+      TX(g, 770, 280, "NO filtering — keep all", { "text-anchor": "middle", "font-size": 14, "font-weight": 700, fill: C.red });
       /* decode arrow U -> teacher via elbow lines */
       var d1 = S("path", { d: "M250 272 H310 V240 H352", fill: "none", stroke: C.blue, "stroke-width": 3 }, g);
       var d2 = S("path", { d: "M580 223 H682", fill: "none", stroke: C.orange, "stroke-width": 3 }, g);
@@ -99,7 +99,7 @@
       TX(g, 620, 384, "fine-tune on L + ŷ  (SpecAugment, Eq 6)", { "font-size": 15, fill: C.teal });
       TX(g, 313, 232, "decode", { "font-size": 13, fill: C.blue });
       /* error counter */
-      var errTx = TX(g, 800, 330, "", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
+      var errTx = TX(g, 620, 330, "", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
       var errs = [50, 35, 22, 15];
       return {
         update: function (e) {
@@ -122,7 +122,7 @@
   step("Rounds are the engine: on dev-other with LS-100 + LS-860, plain rounds stall near 15 WER, but 80 rounds of IPL reach 10.69. More labeled hours are not the bottleneck.",
     "Table 3 · dev-other WER, greedy decoding · LS-100 labeled + LS-860 unlabeled",
     function (g) {
-      var pts = [[140, 380, "round 0", 27.76], [300, 288, "1 round", 17.10], [460, 276, "2 rounds", 15.80], [620, 271, "3 rounds", 15.09], [820, 226, "full IPL", 10.69]];
+      var pts = [[140, 190, "round 0", 27.76], [300, 318, "1 round", 17.10], [460, 334, "2 rounds", 15.80], [620, 342, "3 rounds", 15.09], [820, 395, "full IPL", 10.69]];
       S("line", { x1: 90, y1: 420, x2: 900, y2: 420, stroke: C.line }, g);
       S("line", { x1: 90, y1: 420, x2: 90, y2: 150, stroke: C.line }, g);
       TX(g, 60, 160, "WER", { "font-size": 14, fill: C.dim, "text-anchor": "end" });
@@ -165,16 +165,16 @@
       }
       var keepAll = TX(g, 60, 348, "", { "font-size": 16, fill: C.ink });
       var filt = TX(g, 60, 376, "", { "font-size": 16, fill: C.dim });
-      /* curve: filtered vs kept, later rounds */
-      var cx0 = 560, cy0 = 400;
+      /* curve: filtered vs kept, later rounds (WER falls => curve descends) */
+      var cx0 = 560, cy0 = 460;
       S("line", { x1: cx0, y1: cy0, x2: cx0 + 340, y2: cy0, stroke: C.line }, g);
-      S("line", { x1: cx0, y1: cy0, x2: cx0, y2: 150, stroke: C.line }, g);
-      TX(g, cx0 - 8, 160, "WER", { "font-size": 13, fill: C.dim, "text-anchor": "end" });
-      var kAll = S("path", { d: "M" + cx0 + " 380 L" + (cx0 + 90) + " 300 L" + (cx0 + 180) + " 262 L" + (cx0 + 270) + " 240 L" + (cx0 + 330) + " 232", fill: "none", stroke: C.teal, "stroke-width": 3, opacity: 0 }, g);
-      var kFil = S("path", { d: "M" + cx0 + " 380 L" + (cx0 + 90) + " 316 L" + (cx0 + 180) + " 292 L" + (cx0 + 270) + " 278 L" + (cx0 + 330) + " 272", fill: "none", stroke: C.dim, "stroke-width": 2.5, "stroke-dasharray": "6 5", opacity: 0 }, g);
-      var l1 = TX(g, cx0 + 336, 228, "keep all → 7.90", { "font-size": 14, fill: C.teal, opacity: 0 });
-      var l2 = TX(g, cx0 + 336, 268, "filter (toy) → worse", { "font-size": 14, fill: C.dim, opacity: 0 });
-      TX(g, cx0 + 170, 424, "rounds →", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
+      S("line", { x1: cx0, y1: cy0, x2: cx0, y2: 345, stroke: C.line }, g);
+      TX(g, cx0 - 8, 352, "WER", { "font-size": 13, fill: C.dim, "text-anchor": "end" });
+      var kAll = S("path", { d: "M" + cx0 + " 358 L" + (cx0 + 85) + " 398 L" + (cx0 + 170) + " 422 L" + (cx0 + 255) + " 436 L" + (cx0 + 330) + " 441", fill: "none", stroke: C.teal, "stroke-width": 3, opacity: 0 }, g);
+      var kFil = S("path", { d: "M" + cx0 + " 358 L" + (cx0 + 85) + " 392 L" + (cx0 + 170) + " 410 L" + (cx0 + 255) + " 421 L" + (cx0 + 330) + " 427", fill: "none", stroke: C.dim, "stroke-width": 2.5, "stroke-dasharray": "6 5", opacity: 0 }, g);
+      var l1 = TX(g, 600, 330, "keep all → 7.90", { "font-size": 14, fill: C.teal, opacity: 0 });
+      var l2 = TX(g, 770, 330, "filter (toy) → worse", { "font-size": 14, fill: C.dim, opacity: 0 });
+      TX(g, cx0 + 170, 484, "rounds →", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
       var nWrong = 0;
       return {
         update: function (e) {
@@ -194,7 +194,7 @@
     });
 
   /* ---- Scene 4: the label recipe ---- */
-  step("The recipe needs all three ingredients at once: SpecAugment on training audio, beam search, and LM fusion. Drop any one and dev-other plateaus near 26-30 WER.",
+  step("The recipe needs all three ingredients at once: SpecAugment on training audio, beam search, and LM fusion. Drop any one and dev-other stays near 22-30 WER (Figure 2).",
     "Figure 2 · dev-other WER vs training data consumed · LS-100 + LS-860",
     function (g) {
       var chips = [], i;
@@ -208,6 +208,7 @@
       /* three plateau curves (schematic of Fig 2 endpoints) */
       var base = 430, i2;
       S("line", { x1: 70, y1: base, x2: 900, y2: base, stroke: C.line }, g);
+      TX(g, 485, 452, "training data consumed →", { "font-size": 13, fill: C.dim, "text-anchor": "middle" });
       var curves = [
         { c: C.dim, dash: "6 5", y: 250, lab: "no SpecAugment: stalls ~30" },
         { c: C.blue, dash: "", y: 300, lab: "SpecAug + BS, no LM: ~23" },
@@ -251,7 +252,7 @@
         vals.push(TX(g, x0 + 10, y + 24, "", { "font-size": 18, "font-weight": 800, fill: rows[i].c }));
       }
       S("line", { x1: x0, y1: 168, x2: x0, y2: 412, stroke: C.line }, g);
-      var note = TX(g, 60, 460, "2.10 test-clean with LM fusion — matching the largest published systems of 2020", { "font-size": 15, fill: C.sub, opacity: 0 });
+      var note = TX(g, 60, 460, "2.10 test-clean with LM fusion — the paper's claimed state of the art", { "font-size": 15, fill: C.sub, opacity: 0 });
       return {
         update: function (e) {
           for (var i = 0; i < rows.length; i++) {

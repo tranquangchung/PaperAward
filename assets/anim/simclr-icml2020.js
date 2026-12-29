@@ -205,7 +205,7 @@
       }
       S("rect", { x: 450, y: 150, width: 450, height: 210, rx: 10, fill: "#1b2530", stroke: C.line }, g);
       TX(g, 675, 186, "every z is ℓ2-normalized", { "font-size": 16, fill: C.sub, "text-anchor": "middle" });
-      TX(g, 675, 218, "sim = cosine, divided by τ = 0.5", { "font-size": 16, fill: C.teal, "text-anchor": "middle" });
+      TX(g, 675, 218, "sim = cosine, divided by τ (0.5 here)", { "font-size": 16, fill: C.teal, "text-anchor": "middle" });
       TX(g, 675, 250, "teal cells = the positive partner", { "font-size": 16, fill: C.sub, "text-anchor": "middle" });
       TX(g, 675, 282, "batch 8192 → 16,382 negatives per view", { "font-size": 16, fill: C.sub, "text-anchor": "middle" });
       TX(g, 675, 320, "no memory bank — negatives are free from the batch", { "font-size": 14, fill: C.dim, "text-anchor": "middle" });
@@ -253,7 +253,7 @@
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "positive share (toy)" },
         { x: 480, c: C.orange, label: "loss at τ = 0.5 (toy)" },
-        { x: 780, c: C.blue, label: "τ (paper setting)" }
+        { x: 780, c: C.blue, label: "τ (a tested value)" }
       ]);
       return {
         update: function (t) {

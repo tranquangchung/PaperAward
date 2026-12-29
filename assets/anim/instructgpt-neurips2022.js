@@ -1,7 +1,7 @@
 /* instructgpt-neurips2022 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/instructgpt-neurips2022.js.js"></script>
+ * Usage: <script src="assets/anim/instructgpt-neurips2022.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -221,12 +221,12 @@
       };
     });
 
-  /* ============ scene 5 — results: humans prefer the aligned 1.3B ============ */
-  step("Step 5 — Headline: the 1.3B aligned model beats the raw 175B GPT-3 85±3% of the time; hallucinations halve, 41% → 21%.",
+  /* ============ scene 5 — results: humans prefer the aligned models ============ */
+  step("Step 5 — Headline: 175B InstructGPT beats 175B GPT-3 85±3% of the time (even 1.3B beats it); hallucinations halve, 41% → 21%.",
     "175B / 1.3B ≈ 135× smaller model, preferred by humans — alignment beats scale alone",
     function (g) {
       var i, a = [], pb = [], hb = [];
-      var pref = [["1.3B vs 175B base", 85, "±3"], ["1.3B vs few-shot 175B", 71, "±4"]];
+      var pref = [["175B vs 175B base", 85, "±3"], ["175B vs few-shot 175B", 71, "±4"]];
       a.push(TX(g, 60, 120, "human preference (Section 4.1)", { "font-size": 15, fill: C.sub, opacity: 0 }));
       for (i = 0; i < 2; i++) {
         var y = 146 + i * 52;
@@ -236,7 +236,7 @@
         a.push(TX(g, 288 + pref[i][1] * 2.4 + 44, y + 14, pref[i][2], { "font-size": 14, fill: C.dim, opacity: 0 }));
       }
       a.push(TX(g, 60, 268, "closed-domain hallucination (Section 4.2)", { "font-size": 15, fill: C.sub, opacity: 0 }));
-      var hal = [["GPT-3 175B", 41, C.grey], ["InstructGPT 1.3B", 21, C.teal]];
+      var hal = [["GPT-3 175B", 41, C.grey], ["InstructGPT", 21, C.teal]];
       for (i = 0; i < 2; i++) {
         var y2 = 292 + i * 46;
         a.push(TX(g, 60, y2 + 14, hal[i][0], { "font-size": 14, fill: i ? C.teal : C.sub, "font-weight": i ? "bold" : "normal", opacity: 0 }));
@@ -245,13 +245,13 @@
       }
       a.push(S("rect", { x: 600, y: 140, width: 310, height: 190, rx: 12, fill: "rgba(45,212,167,0.06)", stroke: C.teal, "stroke-width": 1.4, opacity: 0 }, g));
       a.push(TX(g, 755, 176, "1.3B  >  175B", { "font-size": 24, fill: C.teal, "text-anchor": "middle", "font-weight": "bold", opacity: 0 }));
-      a.push(TX(g, 755, 208, "85% of human comparisons", { "font-size": 15, fill: C.sub, "text-anchor": "middle", opacity: 0 }));
+      a.push(TX(g, 755, 208, "even 1.3B is preferred", { "font-size": 15, fill: C.sub, "text-anchor": "middle", opacity: 0 }));
       a.push(TX(g, 755, 236, "toxic outputs −25%", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 }));
       a.push(TX(g, 755, 258, "TruthfulQA ~2× more often", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 }));
       a.push(TX(g, 755, 286, "bias benchmarks unchanged", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 }));
       a.push(TX(g, 755, 312, "(Sections 4.1–4.2, real numbers)", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 }));
       var cnt = makeCounters(g, [
-        { x: 200, c: C.teal, label: "pref. 1.3B vs 175B" },
+        { x: 200, c: C.teal, label: "pref. 175B vs 175B" },
         { x: 480, c: C.teal, label: "vs few-shot 175B" },
         { x: 760, c: C.red, label: "hallucination 175B" }
       ]);
@@ -279,7 +279,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "InstructGPT: align GPT-3 with RLHF", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "Demos, reward model, PPO with a KL leash: 1.3B aligned beats raw 175B 85% of the time", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "Demos, reward model, PPO with a KL leash: even 1.3B aligned beats raw 175B", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

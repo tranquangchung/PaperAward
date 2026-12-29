@@ -212,7 +212,7 @@
 
   /* ============ scene 5 — results ============ */
   step("Fine-tuning the same weights sets GLUE and SQuAD records.",
-    "GLUE average: 74.0 → 75.1 → 79.6 (BASE) → 82.1 (LARGE); SQuAD 1.1 test F1 93.2",
+    "GLUE test average: pre-OpenAI SOTA 74.0 → OpenAI GPT 75.1 → BERT-BASE 79.6 → BERT-LARGE 82.1 (Table 1); SQuAD 1.1 test F1 93.2",
     function (g) {
       var rows = [
         ["Pre-OpenAI SOTA", 74.0, C.grey], ["OpenAI GPT", 75.1, C.grey],

@@ -1,7 +1,7 @@
 /* tacotron2-icassp2018 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/tacotron2-icassp2018.js.js"></script>
+ * Usage: <script src="assets/anim/tacotron2-icassp2018.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -100,7 +100,7 @@
       }
       a.push(S("path", { d: "M 366 292 L 384 292 L 384 284 L 394 298 L 384 312 L 384 304 L 366 304 Z", fill: C.grey, opacity: 0 }, g));
       a.push(S("rect", { x: 402, y: 276, width: 170, height: 44, rx: 8, fill: "rgba(45,212,167,0.08)", stroke: C.teal, "stroke-width": 1.2, opacity: 0 }, g));
-      a.push(TX(g, 487, 304, "postnet + 5 conv", { "font-size": 14, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
+      a.push(TX(g, 487, 304, "5-conv post-net", { "font-size": 14, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
       a.push(S("path", { d: "M 576 292 L 594 292 L 594 284 L 604 298 L 594 312 L 594 304 L 576 304 Z", fill: C.grey, opacity: 0 }, g));
       a.push(S("rect", { x: 612, y: 276, width: 160, height: 44, rx: 8, fill: "rgba(192,132,252,0.08)", stroke: C.purple, "stroke-width": 1.2, opacity: 0 }, g));
       a.push(TX(g, 692, 304, "WaveNet vocoder", { "font-size": 14, fill: C.purple, "text-anchor": "middle", opacity: 0 }));
@@ -122,7 +122,7 @@
     });
 
   /* ============ scene 2 — attention walks forward ============ */
-  step("Step 2 — location-sensitive attention: cumulative weights plus a 31-tap conv push the alignment through the characters, never backwards.",
+  step("Step 2 — location-sensitive attention: cumulative weights plus a 31-tap conv encourage the alignment to move forward through the characters.",
     "without the cumulative push the decoder repeats or skips input subsequences — alignment would drift",
     function (g) {
       var i, a = [], chars = "hithere", cw = [], cum = [], mel = [], dots = mulberry32(9);
@@ -132,10 +132,10 @@
         a.push(TX(g, 90 + i * 70, 164, chars[i], { "font-size": 16, fill: C.blue, "text-anchor": "middle", opacity: 0 }));
       }
       var cur = S("rect", { x: 60, y: 132, width: 66, height: 52, rx: 8, fill: "none", stroke: C.teal, "stroke-width": 2.2, opacity: 0 }, g);
-      a.push(TX(g, 60, 220, "cumulative location weights — the walk only moves forward", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 220, "cumulative location weights — encouraging a forward walk", { "font-size": 14, fill: C.dim, opacity: 0 }));
       for (i = 0; i < 14; i++) cum.push(S("rect", { x: 60 + i * 32, y: 234, width: 28, height: 22, rx: 3, fill: C.teal, "fill-opacity": 0.6, opacity: 0 }, g));
       for (i = 0; i < 12; i++) mel.push(S("rect", { x: 60 + i * 38, y: 292, width: 34, height: 40, rx: 4, fill: C.teal, "fill-opacity": 0.2 + dots() * 0.6, stroke: "rgba(45,212,167,0.5)", "stroke-width": 1, opacity: 0 }, g));
-      a.push(TX(g, 60, 364, "each step adds the previous attention weights (31-tap convs) — the alignment is monotone", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 364, "each step adds the previous attention weights (31-tap convs) — favouring forward alignment", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "attention walk" },
         { x: 480, c: C.blue, label: "encoder" },
@@ -210,9 +210,9 @@
       }
       a.push(TX(g, 420, 306, "dilation 2^(k mod 10), conditioned on the frame", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("path", { d: "M 600 188 L 640 188 L 640 180 L 652 194 L 640 208 L 640 200 L 600 200 Z", fill: C.grey, opacity: 0 }, g));
-      a.push(TX(g, 672, 124, "300 samples / frame — toy 'hi there'", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 672, 124, "300 samples / frame", { "font-size": 14, fill: C.dim, opacity: 0 }));
       for (i = 0; i < 26; i++) wv.push(S("rect", { x: 672 + i * 9, y: 160 - (6 + dots() * 34), width: 5, height: 12 + dots() * 68, rx: 2, fill: C.orange, "fill-opacity": 0.7, opacity: 0 }, g));
-      a.push(TX(g, 672, 268, "2 frames → 600 samples of toy 'hi there'", { "font-size": 14, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 672, 268, "3 frames → 900 samples of toy 'hi there'", { "font-size": 14, fill: C.sub, opacity: 0 }));
       a.push(TX(g, 672, 292, "10-component logistics mixture / sample", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 356, "real 'hi there' is ~0.7 s ≈ 56 frames; the toy grid only shows the mechanics", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
@@ -291,7 +291,7 @@
         bars.push(S("rect", { x: X, y: y, width: 0, height: 22, rx: 3, fill: rows[i][2], "fill-opacity": rows[i][3] ? 1 : 0.75, opacity: 0 }, g));
         a.push(TX(g, X + rows[i][1] * SC + 10, y + 16, rows[i][1].toFixed(3), { "font-size": 14, fill: rows[i][3] ? C.teal : C.sub, "font-weight": rows[i][3] ? 700 : 400, opacity: 0 }));
       }
-      a.push(TX(g, 60, 372, "the gap to a real recording is 0.056 MOS — inside a rounding error of human speech", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 372, "gap 0.056 MOS; side-by-side, raters still slightly preferred real audio", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "Tacotron 2" },
         { x: 480, c: C.sub, label: "human" },

@@ -245,7 +245,7 @@
     };
   });
 
-  step("MOS: beats a production system, chases the recorded one", "crowd listeners rated naturalness 1-5 on 100 unseen phrases, 8 ratings each (Google TTS, 5-point MOS)", function (g) {
+  step("MOS: beats a production system, chases the recorded one", "crowd listeners rated naturalness 1-5 on 100 unseen phrases, 8 ratings each (production LSTM-parametric baseline, 5-point MOS)", function (g) {
     var rows = [["Parametric (production)", 3.69, C.blue], ["Tacotron (this paper)", 3.82, C.teal], ["Concatenative (production)", 4.09, C.dim]];
     var bars = [];
     for (var i = 0; i < 3; i++) {

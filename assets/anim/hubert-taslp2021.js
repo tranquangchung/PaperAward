@@ -269,7 +269,7 @@ step("Step 6: the headline (Table II). With only 10 minutes of labels, HuBERT be
       r.bar = S("rect", { x: 290, y: y, width: 0, height: 16, rx: 4, fill: r.col }, g);
       r.vt = TX(g, 300, y + 13, "", { "font-size": 14, fill: r.best ? C.teal : C.ink, "font-family": "monospace", "font-weight": 700 });
     });
-    TX(g, 60, 384, "HuBERT wins every pairing — two rounds of bootstrapping do it", { "font-size": 15, fill: C.teal });
+    TX(g, 60, 384, "HuBERT wins each test-other pairing at 10 min — two rounds do it", { "font-size": 15, fill: C.teal });
     makeCounters(g, [
       { x: 180, c: C.teal, label: "test-other WER, X-Large" },
       { x: 480, c: C.blue, label: "minutes of labels" },

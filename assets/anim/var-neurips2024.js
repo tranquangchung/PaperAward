@@ -1,6 +1,5 @@
-/* assets/anim/var-neurips2024.js — animated explainer.
+/* Visual Autoregressive Modeling (VAR, NeurIPS 2024) - animated explainer.
  * Original animation for the PaperAward site. Vanilla JS + inline SVG, no libraries.
- * Engine shared with assets/anim/wav2vec2-neurips2020.js.
  * Usage: <script src="assets/anim/var-neurips2024.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) in the page URL opens the animation paused on that step.
@@ -24,37 +23,15 @@
     return n;
   }
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
-  function lerp(a, b, t) { return a + (b - a) * t; }
   function ease(t) { return t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t); }
-  function fmt(n) { return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
-  /* deterministic PRNG so every visitor sees the same clip */
-  function mulberry32(a) {
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      var t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
 
-  /* ---------- palette (our own, on a dark card) ---------- */
+  /* ---------- palette ---------- */
   var C = {
     bg: "#0e1217", ink: "#eef3f8", sub: "#9aa8b6", dim: "#66737f",
     line: "#27313d", teal: "#2dd4a7", red: "#f4587a", orange: "#f5a623",
-    blue: "#5aa7f0"
+    blue: "#5aa7f0", violet: "#c084fc", slate: "#3a4654"
   };
-  var UNITS = ["#f5a623", "#2dd4a7", "#5aa7f0", "#c084fc", "#f472b6", "#facc15", "#34d399", "#fb923c"];
 
-  /* ---------- shared pieces ---------- */
-  function legend(parent, items, y) {
-    var x = 40, i, it;
-    for (i = 0; i < items.length; i++) {
-      it = items[i];
-      S("rect", { x: x, y: y - 11, width: 13, height: 13, rx: 3, fill: it.c }, parent);
-      var t = TX(parent, x + 19, y, it.label, { "font-size": 15 });
-      x += 19 + it.label.length * 7.6 + 26;
-    }
-  }
   function makeCounters(parent, defs) {
     var bigs = [], i;
     for (i = 0; i < defs.length; i++) {
@@ -70,264 +47,145 @@
   }
 
   var STEPS = [];
-  function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }  /* ============ scene 1 — raster-scan AR: 256 tiny steps ============ */
-  step("Raster-scan AR flattens the image and predicts ONE token per step — 256 steps for 256×256.",
-    "VQGAN-style AR on ImageNet 256: 256 model runs per image (toy: 8×8 grid = 64 steps)",
-    function (g) {
-      var N = 8, sz = 30, x0 = 80, y0 = 130, cells = [], i;
-      for (i = 0; i < N * N; i++)
-        cells.push(S("rect", {
-          x: x0 + (i % N) * sz, y: y0 + Math.floor(i / N) * sz,
-          width: sz - 2, height: sz - 2, rx: 3,
-          fill: UNITS[(i * 5 + Math.floor(i / N)) % UNITS.length], opacity: 0.12
-        }, g));
-      var scan = S("rect", { x: x0, y: y0, width: sz, height: sz, rx: 3, fill: "none", stroke: C.ink, "stroke-width": 2, opacity: 0 }, g);
-      TX(g, x0, y0 - 14, "scanline order, one token per step (toy 8×8)", { "font-size": 15, fill: C.dim });
-      /* 1-D strip */
-      TX(g, 420, 116, "the image becomes a 1-D token stream:", { "font-size": 15, fill: C.sub });
-      var strip = [], k;
-      for (k = 0; k < 24; k++)
-        strip.push(S("rect", { x: 420 + k * 20, y: 140, width: 16, height: 26, rx: 3, fill: C.blue, opacity: 0.15 }, g));
-      TX(g, 420, 200, "…and 2-D neighbours are split across distant steps", { "font-size": 15, fill: C.dim });
-      S("path", { d: "M430 220 q30 40 60 0 q30 -40 60 0 q30 40 60 0 q30 -40 60 0", stroke: C.red, fill: "none", "stroke-width": 1.5, "stroke-dasharray": "4 4" }, g);
-      TX(g, 420, 290, "one wrong token compounds: errors cascade", { "font-size": 15, fill: C.red });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.orange, label: "tokens drawn (toy grid)" },
-        { x: 480, c: C.red, label: "sequential steps · VQGAN (paper)" },
-        { x: 780, c: C.blue, label: "grid side (toy)" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t), n = Math.floor(e * 65), i2;
-          for (i2 = 0; i2 < cells.length; i2++)
-            cells[i2].setAttribute("opacity", i2 < n ? 0.9 : 0.12);
-          var cur = Math.min(n, 63);
-          scan.setAttribute("opacity", e < 1 && n > 0 ? 1 : 0);
-          scan.setAttribute("x", x0 + (cur % N) * sz);
-          scan.setAttribute("y", y0 + Math.floor(cur / N) * sz);
-          for (i2 = 0; i2 < strip.length; i2++)
-            strip[i2].setAttribute("opacity", i2 < n / 64 * 24 ? 0.9 : 0.15);
-          ctr.set([String(Math.min(n, 64)), "256", "8"]);
-        }
-      };
-    });
+  function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
-  /* ============ scene 2 — encode into scales ============ */
-  step("VAR instead predicts whole token maps: 1×1, 2×2, 4×4 … up to full resolution — 10 scales.",
-    "multi-scale residual VQVAE · K = 10 scales · one shared 4096-entry codebook (real hyper-params)",
-    function (g) {
-      var sizes = [1, 2, 4, 6, 8], labels = ["1×1", "2×2", "4×4", "8×8", "16×16 (toy)"];
-      var r = mulberry32(9), i, j, x = 90, all = [];
-      for (i = 0; i < sizes.length; i++) {
-        var n = sizes[i], cell = Math.max(8, Math.floor(150 / n));
-        var grp = [];
-        for (j = 0; j < n * n; j++)
-          grp.push(S("rect", {
-            x: x + (j % n) * cell, y: 150 + Math.floor(j / n) * cell,
-            width: cell - 1, height: cell - 1, rx: 2,
-            fill: i === 0 ? C.orange : UNITS[(j * 3 + i) % UNITS.length], opacity: 0
-          }, g));
-        all.push(grp);
-        TX(g, x - 4, 150 + n * cell + 28, labels[i], { "font-size": 15, fill: C.dim });
-        if (i < sizes.length - 1)
-          S("path", {
-            d: "M" + (x + n * cell + 10) + " " + (150 + n * cell / 2) + " L" + (x + n * cell + 44) + " " + (150 + n * cell / 2) +
-              " M" + (x + n * cell + 36) + " " + (144 + n * cell / 2) + " L" + (x + n * cell + 46) + " " + (150 + n * cell / 2) + " L" + (x + n * cell + 36) + " " + (156 + n * cell / 2),
-            stroke: C.sub, fill: "none", "stroke-width": 1.5
-          }, g);
-        x += n * cell + 66;
-      }
-      TX(g, 90, 402, "coarse scales carry structure, fine ones detail — like sketching before colouring", { "font-size": 15, fill: C.dim });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.orange, label: "scales K (paper)" },
-        { x: 480, c: C.teal, label: "codebook entries (shared)" },
-        { x: 780, c: C.blue, label: "AR unit" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t), i2, j2;
-          for (i2 = 0; i2 < all.length; i2++)
-            for (j2 = 0; j2 < all[i2].length; j2++)
-              all[i2][j2].setAttribute("opacity", clamp(e * (all.length + 1) - i2 - 0.3, 0, 1) * 0.95);
-          ctr.set(["10", fmt(4096), "scale, not token"]);
-        }
-      };
-    });
+  function arrow(g, x1, y1, x2, y2, col, dash) {
+    S("line", { x1: x1, y1: y1, x2: x2, y2: y2, stroke: col, "stroke-width": 2.5, "stroke-dasharray": dash || "none" }, g);
+    var ang = Math.atan2(y2 - y1, x2 - x1);
+    S("polygon", { points: x2 + "," + y2 + " " + (x2 - 11 * Math.cos(ang - 0.4)) + "," + (y2 - 11 * Math.sin(ang - 0.4)) + " " + (x2 - 11 * Math.cos(ang + 0.4)) + "," + (y2 - 11 * Math.sin(ang + 0.4)), fill: col }, g);
+  }
+  /* ---------- shared drawing helpers ---------- */
+  function fade(groups, t) {
+    for (var i = 0; i < groups.length; i++) {
+      var a = clamp((t - i * 0.16) / 0.22, 0, 1);
+      groups[i].setAttribute("opacity", ease(a));
+    }
+  }
+/* helpers */
+function box(g,x,y,w,h,label,col,fs){
+  var bg=S("g",{opacity:0},g);
+  S("rect",{x:x,y:y,width:w,height:h,rx:8,fill:"#161d26",stroke:col,"stroke-width":1.5},bg);
+  TX(bg,x+w/2,y+h/2+5,label,{"font-size":fs||13,fill:C.ink,"text-anchor":"middle"});
+  return bg;
+}
+function fadeN(nodes,t){var n=nodes.length, stag=n>1?0.62/(n-1):0; for(var i=0;i<n;i++){nodes[i].setAttribute("opacity", ease(clamp((t-i*stag)/0.25,0,1)));}}
+function hbar(g,x,y,wmax,frac,col,label){
+  var bg=S("g",{opacity:0},g);
+  S("rect",{x:x,y:y,width:wmax*frac,height:18,rx:4,fill:col},bg);
+  TX(bg,x+wmax*frac+8,y+14,label,{fill:C.ink,"font-size":12});
+  return bg;
+}
+function mbox(g,x,y,w,h,lines,col,fs){
+  var bg=S("g",{opacity:0},g);
+  S("rect",{x:x,y:y,width:w,height:h,rx:8,fill:"#161d26",stroke:col,"stroke-width":1.5},bg);
+  var y0=y+h/2-(lines.length-1)*8+5;
+  for(var i=0;i<lines.length;i++){ TX(bg,x+w/2,y0+i*16,lines[i],{"font-size":fs||12.5,fill:C.ink,"text-anchor":"middle"}); }
+  return bg;
+}
+function arrowG(svg,x1,y1,x2,y2,col){
+  var ag=S("g",{opacity:0},svg);
+  arrow(ag,x1,y1,x2,y2,col);
+  return ag;
+}
+function grid(g,x,y,cell,n,col){
+  var gg=S("g",{opacity:0},g);
+  var sz=cell*n;
+  for(var r=0;r<n;r++)for(var c=0;c<n;c++)
+    S("rect",{x:x+c*cell,y:y+r*cell,width:cell-1,height:cell-1,rx:1,fill:col,opacity:.8},gg);
+  return gg;
+}
 
-  /* ============ scene 3 — residual quantization ============ */
-  step("Each scale quantizes what the previous scales could NOT encode: f ← f − φ(lookup(Z, r)).",
-    "residual VQ: quantize the leftover features; beats per-scale independent VQ in ablations",
-    function (g) {
-      /* feature bars shrinking through quantization */
-      var stages = [
-        { lab: "features in  f", v: 1.0, c: C.blue },
-        { lab: "− quantized  φ(z)", v: 0.62, c: C.orange },
-        { lab: "− quantized again", v: 0.38, c: C.teal },
-        { lab: "residual out", v: 0.22, c: C.red }
-      ];
-      var x = 90, i, bars = [], hs = [], base = 330;
-      for (i = 0; i < stages.length; i++) {
-        var bw = 120, h = stages[i].v * 180;
-        bars.push(S("rect", { x: x, y: base, width: bw, height: 0, rx: 4, fill: stages[i].c, opacity: 0.9 }, g));
-        hs.push(h);
-        TX(g, x, base + 30, stages[i].lab, { "font-size": 15, fill: C.ink });
-        TX(g, x, base + 54, "‖f‖ toy: " + stages[i].v.toFixed(2), { "font-size": 14, fill: C.dim });
-        if (i < stages.length - 1)
-          S("path", {
-            d: "M" + (x + bw + 8) + " " + (base - 90) + " L" + (x + bw + 40) + " " + (base - 90) +
-              " M" + (x + bw + 32) + " " + (base - 96) + " L" + (x + bw + 42) + " " + (base - 90) + " L" + (x + bw + 32) + " " + (base - 84),
-            stroke: C.sub, fill: "none", "stroke-width": 1.5
-          }, g);
-        x += bw + 60;
-      }
-      S("line", { x1: 70, y1: base, x2: 900, y2: base, stroke: C.line }, g);
-      TX(g, 90, 120, "quantize the LEFTOVER — the codebook is shared across all scales", { "font-size": 17, fill: C.sub });
-      TX(g, 90, 150, "rₖ = nearest of the 4096 codes to the residual;  R ← R − φₖ(Q)   (sizes are toy)", { "font-size": 16, fill: C.dim });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.blue, label: "features in (toy)" },
-        { x: 480, c: C.red, label: "residual out (toy)" },
-        { x: 780, c: C.orange, label: "codes per scale (V)" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t), i2;
-          for (i2 = 0; i2 < bars.length; i2++) {
-            var on = clamp(e * (bars.length + 1) - i2 - 0.4, 0, 1);
-            var h = hs[i2] * on;
-            bars[i2].setAttribute("height", h);
-            bars[i2].setAttribute("y", base - h);
-          }
-          ctr.set(["1.00", e > 0.9 ? "0.22" : "—", fmt(4096)]);
-        }
-      };
-    });
+/* Scene 1: the problem */
+step("Raster-scan AR flattens the image - and pays for it four ways", "The problem", function(svg){
+  var bad=mbox(svg,50,115,420,185,["VANILLA AR (VQGAN-style):","flatten 16x16 grid -> 256 tokens,","predict left-to-right, one by one:","(1) VQVAE features are bidirectionally","    correlated - factorization premise","    broken (App. A heatmaps)","(2) flattened order kills spatial","    locality - structure degrades","(3) n^2 sequential steps, O(n^6) cost","(4) no zero-shot infilling: bottom","    rows can never see top rows"],C.orange,11.5);
+  var good=mbox(svg,510,115,420,185,["VAR: NEXT-SCALE PREDICTION","predict whole token maps,","coarse-to-fine (Eq. 6):","","(1) coarse scales stay clean;","(2) 2D position maps keep geometry","(3) O(log n) iterations, O(n^4) cost","    - 10 steps for a 16x16 latent","(4) teacher-forcing enables","    inpainting / outpainting","    with no architecture change"],C.teal,11.5);
+  var a=arrowG(svg,475,205,505,205,C.line);
+  var note=TX(svg,50,335,"Keyu Tian, Yi Jiang, Zehuan Yuan, Bingyue Peng, Liwei Wang - Peking University + ByteDance, NeurIPS 2024",{fill:C.dim,"font-size":12.5});
+  var note2=TX(svg,50,361,"first GPT-style AR model to surpass diffusion transformers on image generation",{fill:C.teal,"font-size":12.5});
+  var nodes=[bad,good,a,note,note2];
+  return {update:function(t){ fadeN(nodes,t); }};
+});
 
-  /* ============ scene 4 — next-scale prediction with a scale-causal mask ============ */
-  step("The transformer sees [s, r₁, …, r₉] and predicts the NEXT whole map — CE loss, exactly like an LLM.",
-    "scale-causal attention: scale k sees scales ≤ k only; tokens inside a scale stay parallel",
-    function (g) {
-      /* attention mask matrix 6×6 */
-      var N = 6, sz = 38, x0 = 120, y0 = 146, cells = [], i, j;
-      var labs = ["s", "r₁", "r₂", "r₃", "r₄", "r₅"];
-      for (i = 0; i < N; i++) {
-        for (j = 0; j < N; j++) {
-          var ok = j <= i;
-          cells.push({
-            el: S("rect", { x: x0 + j * sz, y: y0 + i * sz, width: sz - 3, height: sz - 3, rx: 5, fill: ok ? C.teal : "#22303c", opacity: 0 }, g),
-            ok: ok
-          });
-        }
-        TX(g, x0 - 14, y0 + i * sz + 28, labs[i], { "font-size": 16, fill: C.sub, "text-anchor": "end" });
-        TX(g, x0 + i * sz + 20, y0 - 12, labs[i], { "font-size": 16, fill: C.sub, "text-anchor": "middle" });
-      }
-      TX(g, x0, y0 + N * sz + 26, "row = query, column = key · shaded may attend (toy)", { "font-size": 14, fill: C.dim });
-      TX(g, 480, 160, "predicting rₖ:", { "font-size": 16, fill: C.sub });
-      TX(g, 480, 190, "· reads every earlier scale", { "font-size": 16, fill: C.teal });
-      TX(g, 480, 220, "· emits all its tokens at once", { "font-size": 16, fill: C.teal });
-      TX(g, 480, 250, "· loss = plain cross-entropy", { "font-size": 16, fill: C.sub });
-      TX(g, 480, 280, "same recipe as GPT — only the", { "font-size": 15, fill: C.dim });
-      TX(g, 480, 304, "“next thing” changed: a whole map", { "font-size": 15, fill: C.dim });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.teal, label: "cells allowed (6×6, toy)" },
-        { x: 480, c: C.orange, label: "scales predicted in order" },
-        { x: 780, c: C.blue, label: "parallel within a scale" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t);
-          for (var i2 = 0; i2 < cells.length; i2++) {
-            var row = Math.floor(i2 / N);
-            cells[i2].el.setAttribute("opacity", clamp(e * (N + 1) - row - 0.5, 0, 1));
-          }
-          ctr.set(["21 of 36", "10", "yes"]);
-        }
-      };
-    });
+/* Scene 2: multi-scale VQVAE */
+step("A multi-scale VQVAE: one shared codebook of 4096, residual by residual", "Tokenizer", function(svg){
+  var img=grid(svg,55,150,7,16,"#2a3644");
+  TX(svg,115,295,"image, 16x downsample",{fill:C.dim,"font-size":11,"text-anchor":"middle"});
+  var enc=mbox(svg,195,160,120,90,["encoder","(VQGAN arch,","OpenImages)"],C.blue,11.5);
+  var a1=arrowG(svg,180,200,192,200,C.line), a2=arrowG(svg,318,200,352,200,C.line);
+  var scales=[mbox(svg,356,120,120,42,["r1 : 1x1","layout"],C.teal,11),mbox(svg,356,172,120,42,["r2 : 2x2","..."],C.teal,11),mbox(svg,356,224,120,42,["... : rK-1"],C.teal,11),mbox(svg,356,276,120,42,["rK : 16x16","texture"],C.teal,11)];
+  var cb=mbox(svg,520,160,170,120,["shared codebook","V = 4096 codes","for ALL scales","nearest-neighbor","lookup (Eq. 3)"],C.violet,11.5);
+  var a3=arrowG(svg,480,205,516,205,C.line);
+  var res=mbox(svg,725,150,205,140,["after scale k:","f <- f - phi_k(z_k)","next scale encodes only","the leftover detail","K extra convs =","0.03M params","loss (Eq. 5): pixel +","feature + LPIPS + disc"],C.orange,11);
+  var a4=arrowG(svg,694,215,721,215,C.line);
+  var n=TX(svg,55,345,"K = 10 token maps for 256x256; the tokenizer stays EXACTLY the VQGAN recipe - so every gain later isolates the VAR prediction-order change",{fill:C.dim,"font-size":12});
+  var nodes=[img,enc,a1,a2].concat(scales).concat([cb,a3,res,a4,n]);
+  return {update:function(t){ fadeN(nodes,t); }};
+});
 
-  /* ============ scene 5 — generate in 10 steps ============ */
-  step("Sampling walks the scales once: 10 model runs paint a 256×256 image, coarse to fine.",
-    "top-k sampling + classifier-free guidance 2.0 · 10 forward passes vs 256 for raster AR → ~20× faster",
-    function (g) {
-      /* the picture resolving: coarse block colour → pixel grid */
-      var X = 90, Y = 130, W = 260, H = 260;
-      var r = mulberry32(77);
-      S("rect", { x: X, y: Y, width: W, height: H, rx: 8, fill: "#151b22", stroke: C.line }, g);
-      var coarse = [], i;
-      for (i = 0; i < 16; i++)
-        coarse.push(S("rect", {
-          x: X + (i % 4) * 65, y: Y + Math.floor(i / 4) * 65, width: 65, height: 65,
-          fill: UNITS[Math.floor(r() * UNITS.length)], opacity: 0
-        }, g));
-      var fine = [], N = 20, sz = W / N;
-      for (i = 0; i < N * N; i++)
-        fine.push(S("rect", {
-          x: X + (i % N) * sz, y: Y + Math.floor(i / N) * sz, width: sz - 0.6, height: sz - 0.6,
-          fill: UNITS[Math.floor(r() * 8)], opacity: 0
-        }, g));
-      /* scale ladder on the right */
-      TX(g, 440, 120, "one forward pass per scale:", { "font-size": 16, fill: C.sub });
-      var ladder = [], k;
-      for (k = 0; k < 10; k++) {
-        ladder.push(S("rect", { x: 440, y: 140 + k * 24, width: 0, height: 16, rx: 4, fill: k === 9 ? C.orange : C.teal }, g));
-        TX(g, 440 + 240, 153 + k * 24, "r" + (k + 1) + (k === 0 ? "  · 1×1" : k === 9 ? "  · full 16×16" : ""), { "font-size": 14, fill: C.dim });
-      }
-      TX(g, 440, 402, "each scale decodes FULLY in parallel", { "font-size": 15, fill: C.dim });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.orange, label: "model runs per image (VAR)" },
-        { x: 480, c: C.red, label: "…vs raster AR" },
-        { x: 780, c: C.teal, label: "speed-up" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t), i2;
-          for (i2 = 0; i2 < coarse.length; i2++)
-            coarse[i2].setAttribute("opacity", clamp(e * 4 - i2 * 0.1, 0, 1) * 0.9 * (1 - clamp(e * 2 - 1, 0, 1)));
-          for (i2 = 0; i2 < fine.length; i2++)
-            fine[i2].setAttribute("opacity", clamp(e * 1.6 - 0.4, 0, 1) * 0.9);
-          for (i2 = 0; i2 < ladder.length; i2++)
-            ladder[i2].setAttribute("width", clamp(e * 11 - i2, 0, 1) * 220);
-          ctr.set([String(Math.max(1, Math.ceil(e * 10))), "256", "~20×"]);
-        }
-      };
-    });
+/* Scene 3: next-scale generation */
+step("Generation grows scale by scale: 1x1 -> 2x2 -> ... -> 16x16 in ten steps", "Next-scale decoding", function(svg){
+  var sizes=[[1,26],[2,64],[4,96],[8,120],[16,150]];
+  var labs=["1x1 (1 token)","2x2 (4)","4x4 (16)","8x8 (64)","16x16 (256)"];
+  var nodes=[], xs=[70,235,400,565,730];
+  for(var i=0;i<5;i++){
+    var n=sizes[i][0], cell=sizes[i][1]/n;
+    var g=grid(svg,xs[i]+40,160,Math.max(cell,2.2),n,i==0?C.teal:"#3b6ea5");
+    var lb=TX(svg,xs[i]+40+sizes[i][1]/2,338,labs[i],{fill:C.dim,"font-size":11,"text-anchor":"middle"});
+    var st=TX(svg,xs[i]+40+sizes[i][1]/2,146,"step "+(i==0?1:i*2+1),{fill:C.orange,"font-size":11,"text-anchor":"middle"});
+    nodes.push(g,lb,st);
+    if(i<4) nodes.push(arrowG(svg,xs[i]+40+sizes[i][1]+8,235,xs[i+1]+32,235,C.line));
+  }
+  var par=mbox(svg,140,360,300,48,["within one scale: ALL tokens","predicted in parallel"],C.teal,11.5);
+  var ar=mbox(svg,540,360,300,48,["across scales: autoregressive,","p(r_k | r_1..r_{k-1}) (Eq. 6)"],C.violet,11.5);
+  var note=TX(svg,50,432,"256x256 image -> K = 10 token maps; sampling = 10 forward passes with kv-cache + top-k 600 + CFG 2.0",{fill:C.dim,"font-size":12});
+  nodes.push(par,ar,note);
+  return {update:function(t){ fadeN(nodes,t); }};
+});
 
-  /* ============ scene 6 — results ============ */
-  step("FID 1.73 on ImageNet 256 with 10 steps — best quality AND ~20× faster inference.",
-    "Table 1 (class-conditional ImageNet 256): VAR-d30-re  FID 1.73 · IS 350.2 · 10 steps · relative time 1",
-    function (g) {
-      var rows = [
-        { m: "VQGAN (AR 227M)", fid: 18.65, steps: 256, t: 19, c: "#3d4956" },
-        { m: "MaskGIT (227M)", fid: 6.18, steps: 8, t: 0.5, c: "#3d4956" },
-        { m: "DiT-XL/2 (675M)", fid: 2.27, steps: 250, t: 45, c: C.blue },
-        { m: "VAR-d16 (310M)", fid: 3.30, steps: 10, t: 0.4, c: C.teal },
-        { m: "VAR-d30-re (2.0B)", fid: 1.73, steps: 10, t: 1, c: C.teal }
-      ];
-      var maxF = 18.65, i, bars = [], y = 140;
-      TX(g, 60, 116, "FID ↓ (ImageNet 256×256, lower is better)", { "font-size": 16, fill: C.sub });
-      for (i = 0; i < rows.length; i++) {
-        TX(g, 60, y + 22, rows[i].m, { "font-size": 15, fill: i === 4 ? C.ink : C.sub });
-        bars.push(S("rect", { x: 300, y: y + 6, width: 0, height: 22, rx: 4, fill: rows[i].c }, g));
-        TX(g, 300 + Math.max(26, rows[i].fid / maxF * 400) + 10, y + 23, "FID " + rows[i].fid, { "font-size": 15, fill: i === 4 ? C.teal : C.sub });
-        TX(g, 905, y + 23, rows[i].steps + " steps", { "font-size": 14, fill: C.dim, "text-anchor": "end" });
-        y += 44;
-      }
-      S("line", { x1: 300, y1: 132, x2: 300, y2: y - 10, stroke: C.line }, g);
-      TX(g, 60, 402, "Relative wall-clock time: VQGAN 19 · MaskGIT 0.5 · DiT 45 · VAR 0.4–1", { "font-size": 14, fill: C.dim });
-      var ctr = makeCounters(g, [
-        { x: 180, c: C.teal, label: "VAR-d30 FID ↓" },
-        { x: 480, c: C.blue, label: "IS ↑" },
-        { x: 780, c: C.orange, label: "steps per image" }
-      ]);
-      return {
-        update: function (t) {
-          var e = ease(t), i2;
-          for (i2 = 0; i2 < bars.length; i2++)
-            bars[i2].setAttribute("width", Math.max(6, rows[i2].fid / maxF * 400) * e);
-          ctr.set([e > 0.9 ? "1.73" : "—", e > 0.9 ? "350.2" : "—", e > 0.9 ? "10" : "—"]);
-        }
-      };
-    });  /* ============ mount ============ */
-  var DUR = 2600, HOLD = 500; /* ms per step, pause between steps */
+/* Scene 4: training mask + zero-shot */
+step("One mask trains every scale at once; teacher-forcing unlocks zero-shot tasks", "Training & inference", function(svg){
+  var tr=mbox(svg,50,110,420,150,["TRAINING: block-wise causal mask","scale-k tokens attend to:","  all EARLIER scales (full)","+ their own scale (full)","  later scales: BLOCKED","one forward pass trains all K scales","cross-entropy on token maps"],C.blue,11.5);
+  var inf=mbox(svg,510,110,420,150,["INFERENCE: no mask, kv-cache","feed [s] + class AdaLN -> 1x1 map","append tokens, predict next map","10 passes total, 1s for VAR-d30","top-k 600 (256 res) + CFG 2.0","q,k normalized to unit vectors","(stabilizes training; no RoPE)"],C.teal,11.5);
+  var zs=mbox(svg,50,285,880,72,["ZERO-SHOT (Fig. 8, no architecture change): in-/out-painting = teacher-force ground-truth tokens outside the mask, no class label;","class-conditional editing = force tokens only inside a bounding box (as in MaskGIT)"],C.orange,11.5);
+  var a1=arrowG(svg,260,262,260,281,C.line), a2=arrowG(svg,720,262,720,281,C.line);
+  var nodes=[tr,inf,zs,a1,a2];
+  return {update:function(t){ fadeN(nodes,t); }};
+});
+
+/* Scene 5: scaling laws + ablation */
+step("Clean power laws - and an ablation ladder from 18.65 down to 1.73", "Scaling & ablation", function(svg){
+  var law=mbox(svg,50,115,380,180,["SCALING LAWS (Fig. 5, Eq. 9-12)","12 models, d = 6..30 (18.5M-2.0B)","L_last = (2.0 N)^-0.23","L_avg  = (2.5 N)^-0.20","Err_last = (5e2 N)^-0.02","correlation 0.9993 (L_last), 0.9978 (Err_last)","fits over N = model parameters","ImageNet 1.28M imgs: 870B image","tokens per epoch"],C.violet,11.5);
+  TX(svg,470,110,"ABLATION LADDER (Table 3, FID, cumulative):",{fill:C.ink,"font-size":12.5});
+  var lad=[["AR baseline",18.65],["AR -> VAR",5.22],["+ AdaLN",4.95],["+ Top-k(600)",4.64],["+ CFG(2.0)",3.60],["+ attn norm",3.30],["+ scale-up d30",1.73]];
+  var nodes=[], wmax=260, x0=620;
+  for(var i=0;i<lad.length;i++){
+    var y=125+i*26;
+    var lb=TX(svg,x0-8,y+14,lad[i][0],{fill:C.dim,"font-size":11,"text-anchor":"end"});
+    var b=hbar(svg,x0,y,wmax,lad[i][1]/18.65,i==6?C.teal:"#3b6ea5",lad[i][1].toFixed(2));
+    nodes.push(lb,b);
+  }
+  var note=TX(svg,50,320,"order swap alone: 18.65 -> 5.22 at 0.013x the wall-clock cost; the rest of the ladder stacks conditioning, sampling and scale",{fill:C.dim,"font-size":12});
+  nodes.push(law,note);
+  return {update:function(t){ fadeN(nodes,t); }};
+});
+
+/* Scene 6: headline */
+step("Headline: FID 1.73 on ImageNet 256 - ten steps, ~20x faster than VQGAN", "Result", function(svg){
+  TX(svg,50,105,"ImageNet 256x256 class-conditional FID (lower is better, Table 1):",{fill:C.ink,"font-size":13});
+  var rows=[["VQGAN",18.65,"#8b98a8"],["MaskGIT",6.18,"#8b98a8"],["StyleGAN-XL",2.30,"#3b6ea5"],["DiT-XL/2",2.27,"#3b6ea5"],["VAR-d30",1.92,C.teal],["VAR-d30-re",1.73,C.teal]];
+  var nodes=[], wmax=430, x0=230;
+  for(var i=0;i<rows.length;i++){
+    var y=130+i*38;
+    var lb=TX(svg,x0-10,y+14,rows[i][0],{fill:i>=4?C.ink:C.dim,"font-size":12.5,"text-anchor":"end"});
+    var b=hbar(svg,x0,y,wmax,rows[i][1]/18.65,rows[i][2],rows[i][1].toFixed(2));
+    nodes.push(lb,b);
+  }
+  var side=mbox(svg,740,140,190,130,["10 steps vs 256","~20x faster than","VQGAN / ViT-VQGAN","512 res: 1s vs","DiT-XL/2's 81s"],C.orange,11.5);
+  var bound=TX(svg,230,375,"1.78 = validation-data reference row (lower bound); VAR-d30-re at 1.73 sits right next to it",{fill:C.dim,"font-size":12});
+  var is=TX(svg,230,398,"IS rises 80.4 -> 350.2; first GPT-style AR to beat diffusion transformers on images",{fill:C.teal,"font-size":12});
+  nodes.push(side,bound,is);
+  return {update:function(t){ fadeN(nodes,t); }};
+});  var DUR = 2600, HOLD = 500;
 
   function mount(el) {
     if (el._pwaDestroy) el._pwaDestroy();
@@ -340,8 +198,8 @@
 
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
-    TX(svg, 40, 54, "How VAR draws images scale by scale", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "Next-scale prediction: predict whole token maps coarse-to-fine — 10 steps instead of 256.", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 54, "Visual Autoregressive Modeling: Scalable Image Generation via Next-Scale Prediction", { "font-size": 19, "font-weight": 800, fill: C.ink });
+    TX(svg, 40, 84, "Tian et al. (NeurIPS 2024): next-scale prediction - FID 1.73 on ImageNet 256 in 10 steps, 20x faster", { "font-size": 16, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 
@@ -379,7 +237,7 @@
     capTx.style.cssText = "flex:1 1 240px;font-size:15px;color:#c6d0da;min-width:0;";
     bar.appendChild(capTx);
     var indTx = document.createElement("div");
-    indTx.style.cssText = "font-size:14px;color:" + C.dim + ";font-variant-numeric:tabular-nums;white-space:nowrap;";
+    indTx.style.cssText = "font-size:14px;color:" + C.dim + ";font-variant-numeric:tab-nums;white-space:nowrap;";
     bar.appendChild(indTx);
 
     /* state */

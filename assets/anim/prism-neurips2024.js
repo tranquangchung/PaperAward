@@ -1,7 +1,7 @@
 /* prism-neurips2024 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTprism-neurips2024.js"></script>
+ * Usage: <script src="assets/anim/prism-neurips2024.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -226,9 +226,9 @@
         TX(g, 142 + i * 225, 362, stats[i][1], { "font-size": 14, "text-anchor": "middle", fill: C.dim });
       }
       var ctr = makeCounters(g, [
-        { x: 180, c: C.orange, label: "in-group gain, narrow" },
-        { x: 480, c: C.red, label: "out-group loss, narrow" },
-        { x: 780, c: C.teal, label: "gap closed when balanced" }
+        { x: 180, c: C.orange, label: "in-group gain, narrow (toy)" },
+        { x: 480, c: C.red, label: "out-group loss, narrow (toy)" },
+        { x: 780, c: C.teal, label: "gap closed when balanced (toy)" }
       ]);
       return {
         update: function (t) { ctr.set(["+14", "−13", "4"]); }

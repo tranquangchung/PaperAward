@@ -268,7 +268,7 @@
         }
       };
     });  /* ---- Scene 6: headline — the BLEU ladder → WMT'15 SOTA ---- */
-  step("WMT'14 En→De: 11.3 → 23.0 tokenized BLEU (+5.0 from the attention stack alone). WMT'15: the ensemble hits 25.9 NIST BLEU, beating the reranking SOTA — new state of the art.",
+  step("WMT'14 En→De: base 11.3 vs 23.0 for the 8-model ensemble (tokenized BLEU); local attention adds 5.0 BLEU over the non-attentional systems. WMT'15: the ensemble hits 25.9 NIST BLEU, beating the reranked system (24.9).",
     "Tables 1-2 · tokenized BLEU (newstest2014) / NIST BLEU (newstest2015) · +11.7 total on WMT'14",
     function (g) {
       var ladder = [

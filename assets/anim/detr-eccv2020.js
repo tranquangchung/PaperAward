@@ -1,7 +1,7 @@
 /* detr-eccv2020 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/detr-eccv2020.js.js"></script>
+ * Usage: <script src="assets/anim/detr-eccv2020.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -215,7 +215,7 @@
 
   /* ============ scene 5 — Hungarian one-to-one matching (toy) ============ */
   step("Step 5 — match predictions to objects one-to-one with the Hungarian algorithm (toy).",
-    "cost = class NLL + 2·GIoU + 5·L1; the optimal permutation wins, leftover slots = no-object",
+    "cost = (1 − class prob) + 2·GIoU + 5·L1; the optimal permutation wins, leftover slots = no-object",
     function (g) {
       var i, r, c, a = [], cost = [[0.5, 3.0, 0.8], [4.0, 0.9, 3.5]];
       TX(g, 200, 140, "slot 1", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });

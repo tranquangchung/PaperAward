@@ -1,7 +1,7 @@
 /* llama-arxiv2023 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTllama-arxiv2023.js"></script>
+ * Usage: <script src="assets/anim/llama-arxiv2023.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -209,14 +209,13 @@
         ["HellaSwag", [["GPT-3 175B", 78.9, C.grey], ["PaLM 540B", 83.4, C.blue], ["LLaMA 65B", 84.2, C.teal]]],
         ["OBQA", [["GPT-3 175B", 57.6, C.grey], ["PaLM 540B", 53.4, C.blue], ["LLaMA 65B", 60.2, C.teal]]]
       ];
-      var bars = [], labs = [], i, j, k = 0;
+      var bars = [], labs = [], vals = [], i, j;
       for (i = 0; i < 2; i++) {
         TX(g, 40, 152 + i * 130, groups[i][0], { "font-size": 16, "font-weight": 700, fill: C.sub });
         for (j = 0; j < 3; j++) {
           bars.push(S("rect", { x: 260, y: 136 + i * 130 + j * 32, width: 0, height: 18, rx: 4, fill: groups[i][1][j][2] }, g));
           labs.push(TX(g, 266, 150 + i * 130 + j * 32, "", { "font-size": 14, "font-weight": 700, fill: groups[i][1][j][2], opacity: 0 }));
-          labs[k].setAttribute("data-v", groups[i][1][j][1]);
-          k++;
+          vals.push(groups[i][1][j][1]);
         }
       }
       S("rect", { x: 620, y: 140, width: 280, height: 100, rx: 10, fill: "#1a222c", stroke: C.orange }, g);
@@ -239,7 +238,7 @@
         update: function (t) {
           var e = ease(t);
           for (i = 0; i < bars.length; i++) {
-            var v = parseFloat(labs[i].getAttribute("data-v"));
+            var v = vals[i];
             var w = (v - 45) * 7 * clamp(e * 8 - i, 0, 1);
             bars[i].setAttribute("width", Math.max(w, 0));
             labs[i].textContent = v.toFixed(1);
@@ -266,7 +265,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "How LLaMA changed the budget", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "Train smaller models on far more tokens \u2014 inference cost, not training cost, is what deployment pays forever.", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "Train smaller models on far more tokens \u2014 what deployment pays is inference, not training.", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

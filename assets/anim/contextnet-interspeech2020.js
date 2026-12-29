@@ -60,7 +60,7 @@
 
   /* ============ scene 1 — the problem: local kernels ============ */
   step("Step 1 — A plain CNN conv sees only its kernel: 5 frames of a ~1000-frame utterance. RNNs and attention see everything — that gap was the WER gap.",
-    "the CNN-vs-RNN gap was context: a kernel-5 conv sees 5 of ~1000 frames",
+    "the CNN-vs-RNN gap was context: kernel 5 sees 5 of ~1000 frames",
     function (g) {
       var i, a = [], cnn = [], att = [], dots = mulberry32(53);
       a.push(TX(g, 60, 118, "one 10 s utterance — ~1000 frames (shown: 48)", { "font-size": 15, fill: C.sub, opacity: 0 }));
@@ -95,11 +95,11 @@
 
   /* ============ scene 2 — the SE module on a toy utterance ============ */
   step("Step 2 — Squeeze-and-excitation: average all frames into one vector per channel, squeeze through a C/8 bottleneck + Sigmoid into gates, multiply the gates onto every frame.",
-    "squeeze → C/8 bottleneck → sigmoid gate → reweight: two tiny FC layers per block",
+    "squeeze → C/8 bottleneck → sigmoid gate → reweight, per block",
     function (g) {
       var i, r, a = [], cells = [];
       var vals = [[2.0, 0.0, 1.0], [1.0, 2.0, 0.0], [0.0, 1.0, 2.0], [3.0, 1.0, 1.0]];
-      a.push(TX(g, 60, 122, "x — 4 frames × 3 channels (toy numbers)", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 122, "x — 4 frames × 3 channels", { "font-size": 15, fill: C.sub, opacity: 0 }));
       for (r = 0; r < 4; r++) {
         for (i = 0; i < 3; i++) {
           cells.push(S("rect", { x: 60 + i * 50, y: 140 + r * 50, width: 44, height: 44, rx: 6, fill: C.orange, "fill-opacity": 0.12 + vals[r][i] / 3 * 0.6, stroke: r === 0 ? C.teal : "none", "stroke-width": r === 0 ? 1.6 : 0, opacity: 0 }, g));
@@ -113,15 +113,15 @@
         a.push(S("rect", { x: 290, y: 146 + i * 52, width: 110, height: 40, rx: 7, fill: "rgba(90,167,240,0.10)", stroke: C.blue, "stroke-width": 1.2, opacity: 0 }, g));
         a.push(TX(g, 345, 172 + i * 52, sq[i], { "font-size": 15, fill: C.blue, "text-anchor": "middle", opacity: 0 }));
       }
-      a.push(TX(g, 290, 320, "x̄ = one number per channel for the WHOLE clip", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 290, 320, "one mean per channel", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("path", { d: "M 416 230 L 444 230 L 444 220 L 460 240 L 444 260 L 444 250 L 416 250 Z", fill: C.grey, opacity: 0 }, g));
-      a.push(TX(g, 480, 122, "excite: FC → C/8 → FC → σ", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 480, 122, "excite: FC → C/8 → σ", { "font-size": 15, fill: C.sub, opacity: 0 }));
       var gt = ["ch0  0.9", "ch1  0.1", "ch2  0.62"];
       for (i = 0; i < 3; i++) {
         a.push(S("rect", { x: 480, y: 146 + i * 52, width: 110, height: 40, rx: 7, fill: "rgba(45,212,167,0.10)", stroke: C.teal, "stroke-width": 1.2, opacity: 0 }, g));
         a.push(TX(g, 535, 172 + i * 52, gt[i], { "font-size": 15, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
       }
-      a.push(TX(g, 480, 320, "learned gates θ(x) in (0,1)", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 480, 320, "gates θ(x) ∈ (0,1)", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("path", { d: "M 606 230 L 634 230 L 634 220 L 650 240 L 634 260 L 634 250 L 606 250 Z", fill: C.grey, opacity: 0 }, g));
       a.push(TX(g, 670, 122, "SE(frame 0) = θ ⊙ x", { "font-size": 15, fill: C.sub, opacity: 0 }));
       var se = ["1.8", "0.0", "0.62"];
@@ -129,7 +129,7 @@
         a.push(S("rect", { x: 670, y: 146 + i * 52, width: 110, height: 40, rx: 7, fill: "rgba(45,212,167,0.16)", stroke: C.teal, "stroke-width": 1.4, opacity: 0 }, g));
         a.push(TX(g, 725, 172 + i * 52, se[i], { "font-size": 15, fill: C.teal, "text-anchor": "middle", "font-weight": 700, opacity: 0 }));
       }
-      a.push(TX(g, 670, 320, "2.0×0.9=1.8   0.0×0.1=0.0   1.0×0.62", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 670, 320, "2.0 × 0.9 = 1.8", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 366, "every frame is re-weighted by the same global gates — a local conv with utterance-level knowledge", { "font-size": 15, fill: C.sub, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.blue, label: "FC layers in SE" },
@@ -147,10 +147,10 @@
 
   /* ============ scene 3 — inside one convolution block ============ */
   step("Step 3 — Inside a block: 5 depthwise-separable conv layers (kernel 5, BN + Swish), SE on the last conv's output, then a projected skip connection and a final activation.",
-    "SE rides on the last conv of every 5-layer block; skip path keeps 23 blocks trainable",
+    "SE on the last conv of each block; skips keep 23 trainable",
     function (g) {
       var i, a = [];
-      a.push(TX(g, 60, 122, "convolution block Cᵢ (Figure 3 of the paper)", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 122, "convolution block Cᵢ (Figure 3)", { "font-size": 15, fill: C.sub, opacity: 0 }));
       a.push(S("rect", { x: 60, y: 160, width: 46, height: 56, rx: 8, fill: "rgba(90,167,240,0.10)", stroke: C.blue, "stroke-width": 1.2, opacity: 0 }, g));
       a.push(TX(g, 83, 194, "x", { "font-size": 17, fill: C.blue, "text-anchor": "middle", "font-weight": 700, opacity: 0 }));
       a.push(S("path", { d: "M 106 188 L 128 188 L 128 180 L 142 196 L 128 212 L 128 204 L 106 204 Z", fill: C.grey, opacity: 0 }, g));
@@ -169,9 +169,9 @@
       a.push(TX(g, 725, 194, "Act", { "font-size": 16, fill: C.blue, "text-anchor": "middle", "font-weight": 700, opacity: 0 }));
       a.push(TX(g, 782, 194, "→ Cᵢ₊₁", { "font-size": 16, fill: C.sub, opacity: 0 }));
       a.push(S("path", { d: "M 83 160 L 83 132 L 630 132 L 630 168", stroke: C.purple, "stroke-width": 1.6, fill: "none", "stroke-dasharray": "5 4", opacity: 0 }, g));
-      a.push(TX(g, 300, 124, "skip + projection P(x)", { "font-size": 13, fill: C.purple, opacity: 0 }));
+      a.push(TX(g, 340, 124, "skip + projection P(x)", { "font-size": 13, fill: C.purple, opacity: 0 }));
       a.push(S("path", { d: "M 518 216 L 518 250", stroke: C.teal, "stroke-width": 1.2, "stroke-dasharray": "4 3", opacity: 0 }, g));
-      a.push(TX(g, 518, 272, "SE internals: x̄ → FC → Act → FC → σ", { "font-size": 13, fill: C.dim, "text-anchor": "middle", opacity: 0 }));
+      a.push(TX(g, 440, 272, "SE internals: mean → FC → Act → FC → σ", { "font-size": 13, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 316, "when the block downsamples (C3, C7, C14): the LAST conv layer gets stride 2, the other four stay stride 1", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 344, "SE only touches the output of the last convolution — the cost of global context is two tiny FC layers", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
@@ -187,88 +187,9 @@
       };
     });
 
-  /* ============ scene 4 — width scaling α ============ */
-  step("Step 4 — One architecture, three widths: scaling every layer by α takes ContextNet from 10.8M to 112.7M parameters, and WER from 2.9 / 7.0 to 2.1 / 4.6 without a language model (Tables 2 & 5).",
-    "α scales width only — depth and the SE module stay fixed",
-    function (g) {
-      var i, a = [], bars = [];
-      var sizes = [
-        { n: "CN(S)", p: "10.8M params", pars: 10.8, wer: "with LM: 2.3 / 5.5", cx: 160 },
-        { n: "CN(M)", p: "31.4M params", pars: 31.4, wer: "with LM: 2.0 / 4.5", cx: 480 },
-        { n: "CN(L)", p: "112.7M params", pars: 112.7, wer: "with LM: 1.9 / 4.1", cx: 800 }
-      ];
-      a.push(TX(g, 60, 118, "one architecture, three widths — depth (23 blocks) and SE stay fixed", { "font-size": 15, fill: C.sub, opacity: 0 }));
-      a.push(TX(g, 60, 142, "WER shown: test-clean / test-other with LM (Table 2)", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      for (i = 0; i < 3; i++) {
-        var s = sizes[i], h = s.pars * 1.9;
-        bars.push(S("rect", { x: s.cx - 60, y: 384, width: 120, height: 0, rx: 5, fill: i === 2 ? "rgba(45,212,167,0.26)" : "rgba(45,212,167,0.13)", stroke: C.teal, "stroke-width": 1.3, opacity: 0 }, g));
-        a.push(TX(g, s.cx, 384 - h - 62, s.wer, { "font-size": 13, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
-        a.push(TX(g, s.cx, 384 - h - 40, s.n, { "font-size": 17, "font-weight": 800, fill: C.ink, "text-anchor": "middle", opacity: 0 }));
-        a.push(TX(g, s.cx, 384 - h - 18, s.p, { "font-size": 14, fill: C.sub, "text-anchor": "middle", opacity: 0 }));
-      }
-      a.push(S("line", { x1: 60, y1: 384, x2: 900, y2: 384, stroke: C.line, "stroke-width": 1.4 }, g));
-      a.push(TX(g, 60, 410, "no LM: 2.9 / 7.0 → 2.4 / 5.4 → 2.1 / 4.6 as width grows (Table 2)", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      var cnt = makeCounters(g, [
-        { x: 200, c: C.teal, label: "CN(S) parameters" },
-        { x: 480, c: C.teal, label: "CN(L) parameters" },
-        { x: 760, c: C.orange, label: "width span S → L" }
-      ]);
-      return {
-        update: function (t) {
-          for (i = 0; i < a.length; i++) a[i].setAttribute("opacity", clamp((t - i * 0.03) / 0.12, 0, 1));
-          for (i = 0; i < 3; i++) {
-            var hh = sizes[i].pars * 1.9 * ease(clamp((t - 0.05 - i * 0.1) / 0.5, 0, 1));
-            bars[i].setAttribute("opacity", clamp((t - 0.05 - i * 0.1) / 0.12, 0, 1));
-            bars[i].setAttribute("y", 384 - hh);
-            bars[i].setAttribute("height", hh);
-          }
-          cnt.set(t > 0.9 ? ["10.8M", "112.7M", "10.4×"] : ["", "", ""]);
-        }
-      };
-    });
-
-  /* ============ scene 5 — SE ablation (Table 3) ============ */
-  step("Step 5 — Ablation (Table 3): the SE channel budget is the whole story — test WER with LM falls from 6.9 with no context to 4.9 with global context, a 29% relative drop from context alone.",
-    "SE channels: none → 256 → 512 → 1024 → global; test WER 6.9 → 4.9",
-    function (g) {
-      var i, a = [], bars = [];
-      var rows = [
-        { l: "no SE", v: 6.9, c: C.red },
-        { l: "256 ch", v: 5.5, c: C.teal },
-        { l: "512 ch", v: 5.2, c: C.teal },
-        { l: "1024 ch", v: 5.1, c: C.teal },
-        { l: "global", v: 4.9, c: C.teal }
-      ];
-      a.push(TX(g, 60, 118, "Table 3 (α = 1.25): test WER (%) with LM as the SE channel budget grows", { "font-size": 15, fill: C.sub, opacity: 0 }));
-      for (i = 0; i < 5; i++) {
-        var r = rows[i], cx = 120 + i * 170, h = (r.v - 4.0) * 68;
-        bars.push(S("rect", { x: cx - 48, y: 384, width: 96, height: 0, rx: 5, fill: i === 0 ? "rgba(244,88,122,0.16)" : "rgba(45,212,167,0.16)", stroke: r.c, "stroke-width": 1.3, opacity: 0 }, g));
-        a.push(TX(g, cx, 384 - h - 12, r.v.toFixed(1), { "font-size": 17, "font-weight": 800, fill: r.c, "text-anchor": "middle", opacity: 0 }));
-        a.push(TX(g, cx, 408, r.l, { "font-size": 14, fill: C.sub, "text-anchor": "middle", opacity: 0 }));
-      }
-      a.push(S("line", { x1: 60, y1: 384, x2: 900, y2: 384, stroke: C.line, "stroke-width": 1.4 }, g));
-      var cnt = makeCounters(g, [
-        { x: 200, c: C.red, label: "no context (test)" },
-        { x: 480, c: C.teal, label: "global context (test)" },
-        { x: 760, c: C.orange, label: "relative WER drop" }
-      ]);
-      return {
-        update: function (t) {
-          for (i = 0; i < a.length; i++) a[i].setAttribute("opacity", clamp((t - i * 0.03) / 0.12, 0, 1));
-          for (i = 0; i < 5; i++) {
-            var hh = (rows[i].v - 4.0) * 68 * ease(clamp((t - 0.05 - i * 0.06) / 0.45, 0, 1));
-            bars[i].setAttribute("opacity", clamp((t - 0.05 - i * 0.06) / 0.12, 0, 1));
-            bars[i].setAttribute("y", 384 - hh);
-            bars[i].setAttribute("height", hh);
-          }
-          cnt.set(t > 0.9 ? ["6.9", "4.9", "−29%"] : ["", "", ""]);
-        }
-      };
-    });
-
   /* ============ scene 4 — the 23-block encoder ============ */
   step("Step 4 — 23 convolution blocks C0..C22: widths 256α, 512α, 640α channels; stride-2 at C3, C7, C14 shrink the sequence 8×; α scales all sizes at once.",
-    "one α scales all widths; stride-2 at C3/C7/C14 halves compute AND helps accuracy",
+    "one α scales widths; stride-2 at C3/C7/C14: 8× shorter",
     function (g) {
       var i, a = [], rects = [];
       a.push(TX(g, 60, 122, "encoder: 23 blocks — height = channels, colour = width group", { "font-size": 15, fill: C.sub, opacity: 0 }));
@@ -281,8 +202,8 @@
       var st = [3, 7, 14];
       for (i = 0; i < 3; i++) {
         var x = 75 + st[i] * 36;
-        a.push(S("path", { d: "M " + (x - 6) + " 118 L " + (x + 6) + " 118 L " + x + " 130 Z", fill: C.red, opacity: 0 }, g));
-        a.push(TX(g, x, 110, "÷2", { "font-size": 14, fill: C.red, "text-anchor": "middle", "font-weight": 700, opacity: 0 }));
+        a.push(S("path", { d: "M " + (x - 6) + " 152 L " + (x + 6) + " 152 L " + x + " 166 Z", fill: C.red, opacity: 0 }, g));
+        a.push(TX(g, x, 146, "÷2", { "font-size": 14, fill: C.red, "text-anchor": "middle", "font-weight": 700, opacity: 0 }));
       }
       a.push(TX(g, 60, 290, "stride-2 only at C3, C7, C14 → sequence 8× shorter; kernel 5 then sees far more speech", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 316, "C0: 256α  ·  C1–C10: 256α (blue)  ·  C11–C21: 512α (orange)  ·  C22: 640α (purple)", { "font-size": 14, fill: C.sub, opacity: 0 }));
@@ -294,11 +215,11 @@
       var cnt = makeCounters(g, [
         { x: 200, c: C.blue, label: "blocks" },
         { x: 480, c: C.red, label: "temporal downsampling" },
-        { x: 760, c: C.teal, label: "1.0 GFLOPS/s encoder" }
+        { x: 760, c: C.teal, label: "encoder GFLOPS/s" }
       ]);
       return {
         update: function (t) {
-          for (i = 0; i < a.length; i++) a[i].setAttribute("opacity", clamp((t - i * 0.03) / 0.1, 0, 1));
+          for (i = 0; i < a.length; i++) a[i].setAttribute("opacity", clamp((t - i * 0.018) / 0.1, 0, 1));
           for (i = 0; i < 23; i++) rects[i].setAttribute("opacity", clamp((t - 0.05 - i * 0.012) / 0.08, 0, 1));
           cnt.set(t > 0.9 ? ["23", "8×", "1.04"] : ["", "", ""]);
         }
@@ -306,20 +227,20 @@
     });
 
   /* ============ scene 5 — Table 3: context ablation ============ */
-  step("Step 5 — Table 3 ablation (α=1.25, no LM): removing SE costs 2.0 WER points on test-other; going from 256 to global context keeps improving — context is the missing piece.",
-    "Table 3: more context monotonically helps; the big jump is having any global context",
+  step("Step 5 — Table 3 ablation (α = 1.25): removing SE costs 2.0 WER points on test-other (6.9 → 4.9); every doubling of the context window keeps improving — context is the missing piece.",
+    "Table 3: more context monotonically helps; any context is huge",
     function (g) {
       var i, a = [], bars = [], vals = [];
       var rows = [["no SE (local only)", 6.9, C.red], ["SE context 256", 5.5, C.orange], ["SE context 512", 5.2, C.orange], ["SE context 1024", 5.1, C.blue], ["global (full)", 4.9, C.teal]];
       var SC = 70, X = 300;
       a.push(TX(g, 60, 122, "test-other WER (%) vs SE context width — Table 3", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 146, "global context = 29% relative WER reduction vs no context (6.9 → 4.9)", { "font-size": 14, fill: C.teal, opacity: 0 }));
       for (i = 0; i < 5; i++) {
         a.push(TX(g, 60, 172 + i * 44, rows[i][0], { "font-size": 15, fill: i === 0 ? C.red : C.sub, "text-anchor": "start", opacity: 0 }));
         bars.push(S("rect", { x: X, y: 156 + i * 44, width: 0, height: 22, rx: 5, fill: rows[i][2], "fill-opacity": 0.75, opacity: 0 }, g));
         vals.push(TX(g, X + 10, 172 + i * 44, "", { "font-size": 15, fill: rows[i][2], "font-weight": 700, opacity: 0 }));
       }
-      a.push(TX(g, 60, 396, "dev-other tracks test-other: 6.9 → 5.4 → 5.1 → 5.0 → 4.9 — the ranking holds on unseen data", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      a.push(TX(g, 60, 422, "global context = 29% relative WER reduction vs no context (6.9 → 4.9)", { "font-size": 15, fill: C.teal, opacity: 0 }));
+      a.push(TX(g, 60, 396, "dev-other shows the same trend: 7.0 → 5.4 → 5.1 → 5.0 → 4.9", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.red, label: "without context (WER)" },
         { x: 480, c: C.teal, label: "with global context (WER)" },
@@ -342,8 +263,8 @@
     });
 
   /* ============ scene 6 — headline: Table 2 ============ */
-  step("Step 6 — Table 2 headline: test-other WER. A 10.8M ContextNet(S) beats the 19M QuartzNet (7.0 vs 11.28, no LM); ContextNet(L) reaches 1.9 / 4.1 with LM — best reported on LibriSpeech.",
-    "Table 2: test-other %, thin = no LM, solid = with LM — CNNs are back on top",
+  step("Step 6 — Table 2 headline: test-other WER. A 10.8M ContextNet(S) beats the 19M QuartzNet (7.0 vs 11.28, no LM); ContextNet(L) reaches 1.9 / 4.1 with LM — best in the paper’s Table 2 comparison.",
+    "Table 2: test-other %; thin = no LM, solid = with LM",
     function (g) {
       var i, a = [], thin = [], solid = [], vlab = [];
       var rows = [
@@ -364,7 +285,7 @@
         vlab.push(TX(g, X + 10, 172 + i * 38, "", { "font-size": 14, fill: hot ? C.teal : C.sub, "font-weight": hot ? 800 : 400, opacity: 0 }));
         a.push(TX(g, 900, 172 + i * 38, rows[i][1], { "font-size": 14, fill: C.dim, "text-anchor": "end", opacity: 0 }));
       }
-      a.push(TX(g, 60, 408, "10.8M ContextNet(S) beats 19M QuartzNet (7.0 vs 11.28); M matches 139M TT; L: 1.9 clean / 4.1 other with LM", { "font-size": 15, fill: C.teal, opacity: 0 }));
+      a.push(TX(g, 60, 392, "10.8M ContextNet(S) beats 19M QuartzNet (7.0 vs 11.28); M matches 139M TT; L: 1.9 clean / 4.1 other with LM", { "font-size": 15, fill: C.teal, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "C(L) test-clean, LM (WER)" },
         { x: 480, c: C.teal, label: "C(L) test-other, LM (WER)" },

@@ -1,7 +1,7 @@
 /* deep-speech-2-arxiv2015 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/deep-speech-2-arxiv2015.js.js"></script>
+ * Usage: <script src="assets/anim/deep-speech-2-arxiv2015.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -72,8 +72,8 @@
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
   /* ============ scene 1 — audio becomes frames ============ */
-  step("Step 1 — cut the waveform into 25 ms windows every 10 ms: ~100 spectrogram frames per second of sound.",
-    "raw waveforms are too fine-grained; the spectrogram compresses 16,000 samples/s into a time-frequency picture",
+  step("Step 1 — cut the waveform into short overlapping windows and take each one's spectrum: a spectrogram.",
+    "raw waveforms are too fine-grained; the spectrogram turns the signal into a time-frequency picture",
     function (g) {
       var i, r, c, a = [], dots = mulberry32(11);
       var pts = "";
@@ -81,15 +81,15 @@
         var y = 180 + 34 * Math.sin((x - 60) / 16) * (0.35 + 0.65 * Math.abs(Math.sin((x - 60) / 70)));
         pts += (x === 60 ? "M" : "L") + x + " " + y.toFixed(1) + " ";
       }
-      a.push(TX(g, 60, 128, "raw audio: 16,000 samples per second", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 128, "raw audio waveform", { "font-size": 15, fill: C.sub, opacity: 0 }));
       a.push(S("path", { d: pts, fill: "none", stroke: C.blue, "stroke-width": 1.6, opacity: 0 }, g));
       a.push(S("line", { x1: 60, y1: 240, x2: 440, y2: 240, stroke: C.grey, "stroke-width": 1, opacity: 0 }, g));
-      a.push(TX(g, 60, 300, "window 25 ms, hop 10 ms -> ~100 frames per second", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      a.push(TX(g, 60, 360, "each frame covers a short slice of sound; frames tile time at 10 ms", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 300, "a short window slides along the signal, one frame per position", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 360, "each frame covers a short slice of sound; neighbouring frames overlap", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var win = S("rect", { x: 60, y: 140, width: 56, height: 84, rx: 4, fill: "rgba(45,212,167,0.10)", stroke: C.teal, "stroke-width": 1.6, opacity: 0 }, g);
       var ghost = S("rect", { x: 82, y: 140, width: 56, height: 84, rx: 4, fill: "none", stroke: C.grey, "stroke-width": 1.2, "stroke-dasharray": "4 4", opacity: 0 }, g);
       a.push(win); a.push(ghost);
-      a.push(TX(g, 560, 128, "spectrogram out: ~100 frames/s", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 560, 128, "spectrogram out", { "font-size": 15, fill: C.sub, opacity: 0 }));
       var cols = [];
       for (c = 0; c < 10; c++) {
         cols.push([]);
@@ -103,11 +103,6 @@
         }
       }
       a.push(TX(g, 560, 352, "time runs left to right; brightness = energy in that band", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      var cnt = makeCounters(g, [
-        { x: 200, c: C.blue, label: "samples per second" },
-        { x: 480, c: C.teal, label: "frames per second" },
-        { x: 760, c: C.orange, label: "window (ms)" }
-      ]);
       return {
         update: function (t) {
           for (i = 0; i < a.length; i++) a[i].setAttribute("opacity", clamp((t - i * 0.02) / 0.1, 0, 1));
@@ -119,7 +114,6 @@
             var op = clamp((t - 0.35 - c * 0.035) / 0.08, 0, 1);
             for (r = 0; r < 9; r++) cols[c][r].setAttribute("opacity", op);
           }
-          cnt.set(t > 0.9 ? ["16,000", "100", "25"] : ["", "", ""]);
         }
       };
     });
@@ -165,11 +159,11 @@
     });
 
   /* ============ scene 3 — BN + SortaGrad make 11 layers trainable ============ */
-  step("Step 3 — 7 bidirectional plain-RNN layers, each preceded by batch normalization across time; epoch 1 sorts short utterances first.",
-    "sequence-wise BN stabilizes activations; SortaGrad front-loads gradient signal — 11 layers become trainable",
+  step("Step 3 — 7 bidirectional plain-RNN layers, with batch normalization over batch and time; epoch 1 sorts short utterances first.",
+    "sequence-wise BN stabilizes activations; SortaGrad front-loads gradient signal — the deeper stacks (up to 11 layers) train stably",
     function (g) {
       var i, a = [];
-      a.push(TX(g, 60, 124, "BN across time, then RNN", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 124, "sequence-wise BN, then RNN", { "font-size": 15, fill: C.sub, opacity: 0 }));
       for (i = 0; i < 7; i++) {
         a.push(S("rect", { x: 56, y: 142 + i * 34, width: 52, height: 24, rx: 5, fill: "rgba(45,212,167,0.12)", stroke: C.teal, "stroke-width": 1.2, opacity: 0 }, g));
         a.push(TX(g, 82, 159 + i * 34, "BN", { "font-size": 14, fill: C.teal, "text-anchor": "middle", opacity: 0 }));
@@ -205,7 +199,7 @@
             bars[i].setAttribute("opacity", clamp((t - 0.15 - i * 0.05) / 0.1, 0, 1));
           }
           note.setAttribute("opacity", clamp((t - 0.72) / 0.1, 0, 1));
-          cnt.set(t > 0.9 ? ["7", "11", "time"] : ["", "", ""]);
+          cnt.set(t > 0.9 ? ["7", "11", "B+T"] : ["", "", ""]);
         }
       };
     });

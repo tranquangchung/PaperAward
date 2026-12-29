@@ -1,7 +1,7 @@
 /* attention-neurips2017 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTattention-neurips2017.js"></script>
+ * Usage: <script src="assets/anim/attention-neurips2017.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -199,7 +199,7 @@
   step("WMT 2014 English\u2192German: the big Transformer scores 28.4 BLEU — a new record, trained in 3.5 days on 8 GPUs.",
     "and 41.8 BLEU English\u2192French, beating every prior ensemble — BLEU, higher is better",
     function (g) {
-      var rows = [["GNMT + RL (best prior)", 26.30, C.grey], ["ConvS2S ensemble", 26.36, C.grey], ["Transformer (base)", 27.3, C.blue], ["Transformer (big)", 28.4, C.teal]];
+      var rows = [["GNMT + RL ensemble", 26.30, C.grey], ["ConvS2S ens. (best prior)", 26.36, C.grey], ["Transformer (base)", 27.3, C.blue], ["Transformer (big)", 28.4, C.teal]];
       var i;
       for (i = 0; i < rows.length; i++) {
         var y = 158 + i * 58;

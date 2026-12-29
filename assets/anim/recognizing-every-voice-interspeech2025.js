@@ -83,7 +83,7 @@
 
   /* ============ scene 1 — the gap: 33.8 vs 15 per 100 words ============ */
   step("No benchmark existed, so first proving the failure: rural Bhojpuri women lose 33.8 of every 100 words.",
-    "Hindi speakers under the same model: 15 per 100 wrong — the gap is data, not architecture",
+    "Hindi on the best reported IndicVoices system: 15 per 100 wrong — the paper points to data, not the language",
     function (g) {
       TX(g, 60, 150, "Bhojpuri women, SRUTI test set (paper numbers)", { "font-size": 16, fill: C.sub });
       var w1 = wordStrip(g, 60, 166, 34, C.red);
@@ -266,7 +266,7 @@
     });
 
   /* ============ scene 6 — results: SRUTI WER by recipe ============ */
-  step("SRUTI benchmark, average WER (lower better): adding the synthetic sets wins 4.7 points.",
+  step("SRUTI benchmark, average WER (lower better): adding Hindi and the synthetic sets wins 4.7 points.",
     "Table 2: M1 33.8 → M2 33.3 (+Hindi) → M3 31.5 (+100 h synth Bhojpuri) → M4 29.1 (+100 h synth Hindi)",
     function (g) {
       var rows = [

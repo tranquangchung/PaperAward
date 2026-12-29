@@ -207,7 +207,7 @@
     });
 
   /* ============ scene 5 — results ============ */
-  step("DPO matches or beats PPO — without sampling, sampling loops or tuning.",
+  step("DPO matches or beats PPO — without a sampling loop, and with β barely tuned.",
     "win rates: TL;DR temp-0 61 vs 57; CNN/DailyMail GPT-4 win 0.36 vs 0.26 (temp 0), 0.31 vs 0.23 (temp 0.25)",
     function (g) {
       var rows = [

@@ -164,7 +164,7 @@
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "vectors kept per word" },
         { x: 480, c: C.violet, label: "biLSTM layers" },
-        { x: 780, c: C.orange, label: "dimensions (h¹, h²)" }
+        { x: 780, c: C.orange, label: "LSTM units (h¹, h²)" }
       ]);
       return {
         update: function (t) {
@@ -201,7 +201,7 @@
       var fin = S("rect", { x: 420, y: 408, width: 130, height: 46, rx: 10, fill: "#141b23", stroke: C.blue, "stroke-width": 2 }, g);
       TX(g, 485, 437, "h ELMo", { "font-size": 19, fill: C.blue, "text-anchor": "middle", "font-weight": 800 });
       TX(g, 580, 428, "one 1024-d vector fed to the task model", { "font-size": 16, fill: C.sub });
-      TX(g, 580, 450, "(512-d from each layer + a task-specific scalar γ)", { "font-size": 14, fill: C.dim });
+      TX(g, 580, 450, "(a weighted sum of the layers, times a task-specific scalar γ)", { "font-size": 14, fill: C.dim });
       var wls = g.querySelectorAll(".wl");
       return {
         update: function (t) {

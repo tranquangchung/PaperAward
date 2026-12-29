@@ -1,7 +1,7 @@
 /* rag-neurips2020 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTrag-neurips2020.js"></script>
+ * Usage: <script src="assets/anim/rag-neurips2020.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -77,7 +77,7 @@
     function (g) {
       TX(g, 80, 140, "CLOSED-BOOK \u2014 facts in weights", { "font-size": 15, "font-weight": 700, fill: C.grey });
       S("rect", { x: 80, y: 156, width: 360, height: 96, rx: 10, fill: "#1a222c", stroke: C.line }, g);
-      TX(g, 104, 188, "\u201cWho won the 2022 World Cup?\u201d", { "font-size": 15, fill: C.sub });
+      TX(g, 104, 188, "\u201cWho won the latest World Cup?\u201d", { "font-size": 15, fill: C.sub });
       TX(g, 104, 216, "T5-11B", { "font-size": 17, "font-weight": 700, fill: C.sub });
       TX(g, 104, 240, "\u201cFrance? \u2026 \u2014 a guess from memory\u201d", { "font-size": 14, fill: C.dim });
       TX(g, 80, 296, "new fact \u2192 full fine-tune", { "font-size": 14, fill: C.dim });
@@ -107,7 +107,7 @@
     "both encoders are BERT \u00b7 document vectors are precomputed once \u00b7 scores here are toy numbers",
     function (g) {
       S("rect", { x: 80, y: 150, width: 250, height: 64, rx: 10, fill: "#1a222c", stroke: C.line }, g);
-      TX(g, 104, 178, "\u201cWho won the 2022 World Cup?\u201d", { "font-size": 14, fill: C.sub });
+      TX(g, 104, 178, "\u201cWho won the latest World Cup?\u201d", { "font-size": 14, fill: C.sub });
       TX(g, 104, 202, "q = BERT_q(x)   (toy)", { "font-size": 15, fill: C.blue });
       S("line", { x1: 334, y1: 182, x2: 376, y2: 182, stroke: C.dim, "stroke-width": 2, "marker-end": "url(#arr)" }, g);
       TX(g, 380, 150, "score = q \u00b7 d,  over 21M chunks", { "font-size": 14, fill: C.dim });
@@ -146,7 +146,7 @@
     function (g) {
       S("rect", { x: 80, y: 150, width: 300, height: 130, rx: 10, fill: "#1a222c", stroke: C.line }, g);
       TX(g, 104, 180, "question", { "font-size": 15, "font-weight": 700, fill: C.sub });
-      TX(g, 104, 204, "\u201cWho won the 2022 World Cup?\u201d", { "font-size": 14, fill: C.sub });
+      TX(g, 104, 204, "\u201cWho won the latest World Cup?\u201d", { "font-size": 14, fill: C.sub });
       TX(g, 104, 236, "+ chunk 1  \u00b7 \u201cArgentina beat\u2026\u201d", { "font-size": 14, fill: C.teal });
       TX(g, 104, 258, "+ chunks 2\u20135", { "font-size": 14, fill: C.dim });
       S("line", { x1: 384, y1: 215, x2: 436, y2: 215, stroke: C.dim, "stroke-width": 2, "marker-end": "url(#arr)" }, g);

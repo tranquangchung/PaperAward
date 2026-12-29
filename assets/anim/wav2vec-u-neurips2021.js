@@ -276,9 +276,9 @@ step("Step 6: the headline. From zero labeled audio (wav2vec 2.0 Large on 53.2k 
   function (g) {
     TX(g, 290, 122, "test-other WER (bar length ∝ WER)", { "font-size": 14, fill: C.dim });
     var rows = [
-      { nm: "wav2vec-U Large · GAN only, 4-gram", sub: "dev 13.3 · test-clean 13.8", v: 18.0, uns: true },
-      { nm: "wav2vec-U + ST · 4-gram", sub: "dev 6.0 · test-clean 3.8", v: 6.5, uns: true },
-      { nm: "wav2vec-U + ST · Transformer LM", sub: "dev 5.5 · test-clean 3.4", v: 5.9, uns: true, best: true },
+      { nm: "wav2vec-U Large · GAN only, 4-gram", sub: "dev-clean 13.3 · test-clean 13.8", v: 18.0, uns: true },
+      { nm: "wav2vec-U + ST · 4-gram", sub: "dev-other 6.0 · test-clean 3.8", v: 6.5, uns: true },
+      { nm: "wav2vec-U + ST · Transformer LM", sub: "dev-other 5.5 · test-clean 3.4", v: 5.9, uns: true, best: true },
       { nm: "wav2vec 2.0 (supervised)", sub: "fine-tuned on 960 h transcribed", v: 3.3, uns: false },
       { nm: "wav2vec 2.0 + NST (supervised)", sub: "fine-tuned on 960 h transcribed", v: 2.6, uns: false }
     ];

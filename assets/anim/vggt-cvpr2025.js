@@ -1,7 +1,7 @@
 /* vggt-cvpr2025 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/vggt-cvpr2025.js.js"></script>
+ * Usage: <script src="assets/anim/vggt-cvpr2025.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -157,7 +157,7 @@
     });
 
   /* ============ scene 3 — alternating attention ============ */
-  step("Two attention phases alternate: 24 frame-wise layers, then 24 global layers.",
+  step("24 alternating blocks: a frame-wise attention layer, then a global one, repeated.",
     "frame-wise lets patches of one image cooperate; global lets views cooperate — both are cheap at equal params",
     function (g) {
       function strip(x0, yTop) {
@@ -165,8 +165,8 @@
         for (i = 0; i < 6; i++) toks.push(S("rect", { x: x0, y: yTop + i * 27, width: 17, height: 17, rx: 3, fill: C.blue }, g));
         return toks;
       }
-      TX(g, 60, 130, "PHASE A — frame-wise  x24", { "font-size": 16, "font-weight": 700, fill: C.teal });
-      TX(g, 540, 130, "PHASE B — global  x24", { "font-size": 16, "font-weight": 700, fill: C.blue });
+      TX(g, 60, 130, "IN EACH BLOCK: frame-wise (24 total)", { "font-size": 16, "font-weight": 700, fill: C.teal });
+      TX(g, 540, 130, "…THEN global (24 total)", { "font-size": 16, "font-weight": 700, fill: C.blue });
       var xs = [70, 185, 300], xg = [550, 665, 780], lines = [], i, f;
       for (f = 0; f < 3; f++) {
         var ta = strip(xs[f], 155);

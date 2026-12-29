@@ -1,7 +1,7 @@
 /* segment-anything-iccv2023 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTsegment-anything-iccv2023.js"></script>
+ * Usage: <script src="assets/anim/segment-anything-iccv2023.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */

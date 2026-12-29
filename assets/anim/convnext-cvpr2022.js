@@ -52,7 +52,7 @@
 
   /* ============ scene 1 — the recipe comes first ============ */
   step("Nothing architectural changes: train the stock ResNet-50 with the ViT recipe.",
-    "AdamW lr 4e-3 · 300 epochs (not 90) · Mixup + CutMix + RandAugment · StochDepth + EMA → 76.1 → 78.8 top-1",
+    "AdamW lr 4e-3 · 300 epochs (not 90) · Mixup + CutMix + RandAugment · StochDepth → 76.1 → 78.8 top-1",
     function (g) {
       /* left: stock ResNet-50 bottleneck */
       var parts = ["1×1  C/4", "3×3  C", "1×1  4C"];
@@ -67,7 +67,7 @@
       S("rect", { x: 265, y: 135, width: 330, height: 210, rx: 10, fill: "#141b23", stroke: C.line }, g);
       TX(g, 285, 168, "the modern training recipe", { "font-size": 18, "font-weight": 700, fill: C.ink });
       var items = ["AdamW, lr 4e-3, cosine, warmup 20 ep", "300 epochs (was 90), batch 4096",
-                   "Mixup + CutMix + RandAugment", "StochDepth 0.1 + label smoothing + EMA"];
+                   "Mixup + CutMix + RandAugment", "StochDepth 0.1 + label smoothing"];
       var rows = [];
       for (i = 0; i < 4; i++) {
         rows.push(TX(g, 285, 205 + i * 34, "✓  " + items[i], { "font-size": 15, fill: C.teal, opacity: 0 }));
@@ -101,7 +101,7 @@
     });
 
   /* ============ scene 2 — macro design: copy Swin's layout ============ */
-  step("Match Swin's macro design: 1:3:9:3 stage widths, deeper middle, patchify stem.",
+  step("Match Swin's macro design: 1:1:3:1 stage ratio, deeper middle, patchify stem.",
     "ResNet-50 blocks (3,4,6,3) → ConvNeXt (3,3,9,3); stem 7×7 s2 + maxpool → 4×4 s4 conv · 78.8 → 79.4 → 79.5",
     function (g) {
       var i;
@@ -119,7 +119,7 @@
         TX(g, 330 + i * 52 + w2 / 2, 348, String(cnx[i][0]), { "font-size": 12, "text-anchor": "middle", fill: C.dim });
       }
       TX(g, 130, 372, "blocks (3,4,6,3)", { "font-size": 14, "text-anchor": "middle", fill: C.dim });
-      TX(g, 420, 372, "blocks (3,3,9,3) · ratio 1:3:9:3", { "font-size": 14, "text-anchor": "middle", fill: C.purple });
+      TX(g, 420, 372, "blocks (3,3,9,3) · ratio 1:1:3:1", { "font-size": 14, "text-anchor": "middle", fill: C.purple });
       S("path", { d: "M510 240 L560 240 M552 234 L562 240 L552 246", stroke: C.sub, fill: "none", "stroke-width": 1.5 }, g);
       /* patchify stem */
       S("rect", { x: 580, y: 165, width: 120, height: 120, rx: 6, fill: "#1a222c", stroke: C.line }, g);
@@ -143,7 +143,7 @@
         update: function (t) {
           var e = ease(t);
           for (i = 0; i < 49; i++) cells[i].setAttribute("opacity", clamp(e * 53 - 4 - i, 0, 1) * 0.9);
-          ctr.set(["1:3:9:3", "4×4 / 4", "79.5"]);
+          ctr.set(["1:1:3:1", "4×4 / 4", "79.5"]);
         }
       };
     });
@@ -167,7 +167,7 @@
       TX(g, 330, 235, "invert", { "font-size": 15, "text-anchor": "middle", fill: C.orange });
       TX(g, 330, 292, "+ 7×7 DW", { "font-size": 15, "text-anchor": "middle", fill: C.orange });
       /* right: ConvNeXt block */
-      var R = ["LayerNorm", "DW conv 7×7", "Linear · ×4", "GELU", "Linear · ×1"];
+      var R = ["DW conv 7×7", "LayerNorm", "Linear · ×4", "GELU", "Linear · ×1"];
       var cols = [C.purple, C.blue, C.teal, C.red, C.teal];
       TX(g, 590, 150, "ConvNeXt block", { "font-size": 17, "text-anchor": "middle", fill: C.purple });
       var rects = [];
@@ -258,7 +258,7 @@
       TX(g, 150, 356, "2 ReLU · 4 BN per block", { "font-size": 14, "text-anchor": "middle", fill: C.dim });
       S("path", { d: "M250 250 L300 250 M292 244 L302 250 L292 256", stroke: C.teal, fill: "none", "stroke-width": 2 }, g);
       TX(g, 420, 145, "ConvNeXt block", { "font-size": 16, "text-anchor": "middle", fill: C.teal });
-      var neu = ["LayerNorm", "DW 7×7", "Linear ×4", "GELU", "Linear ×1"];
+      var neu = ["DW 7×7", "LayerNorm", "Linear ×4", "GELU", "Linear ×1"];
       for (i = 0; i < 5; i++) {
         S("rect", { x: 340, y: 160 + i * 44, width: 160, height: 34, rx: 6, fill: "#1a222c", stroke: i === 3 ? C.red : C.teal, "stroke-width": 1.3 }, g);
         TX(g, 420, 182 + i * 44, neu[i], { "font-size": 14, "text-anchor": "middle", fill: i === 3 ? C.red : C.ink });

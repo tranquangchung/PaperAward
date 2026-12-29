@@ -108,7 +108,7 @@
       S("rect", { x: 308, y: 150, width: 190, height: 140, rx: 8, fill: "#173a30", stroke: C.teal, "stroke-width": 2 }, g);
       TX(g, 403, 200, "LVD-142M", { "font-size": 24, fill: C.teal, "text-anchor": "middle", "font-weight": 700 });
       TX(g, 403, 230, "dedup · retrieve", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
-      TX(g, 403, 252, "rebalance themes", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
+      TX(g, 403, 252, "balance themes", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
       arrow(g, 506, 215, 552, 215, C.ink);
       TX(g, 529, 196, "train", { "font-size": 14, fill: C.sub, "text-anchor": "middle" });
       S("rect", { x: 556, y: 150, width: 180, height: 140, rx: 8, fill: "#1b2530", stroke: C.blue }, g);
@@ -135,7 +135,7 @@
     });
 
   /* ============ scene 2 — the curation funnel ============ */
-  step("Step 2: curate the web automatically. Remove near-duplicates (1.3B → 1.1B), retrieve images whose embeddings sit close to curated seed sets, then k-means-cluster the pool and down-sample dominant themes.",
+  step("Step 2: curate the web automatically. Remove near-duplicates (1.3B → 1.1B), retrieve images whose embeddings sit close to curated seed sets, using k-means clusters for small sets and capping large retrievals.",
     "similarity to good data substitutes for manual curation",
     function (g) {
       var rows = [
@@ -157,8 +157,8 @@
       TX(g, 530, 190, "remove near-duplicates", { "font-size": 14, fill: C.sub });
       TX(g, 530, 270, "retrieve toward curated seeds", { "font-size": 14, fill: C.sub });
       TX(g, 530, 290, "(ImageNet-22k · landmarks · fine-grained)", { "font-size": 14, fill: C.dim });
-      TX(g, 530, 344, "k-means clusters the retrievals;", { "font-size": 14, fill: C.sub });
-      TX(g, 530, 364, "dominant themes get down-sampled", { "font-size": 14, fill: C.sub });
+      TX(g, 530, 344, "small sets: sample k-means clusters;", { "font-size": 14, fill: C.sub });
+      TX(g, 530, 364, "large retrievals are capped at 1M", { "font-size": 14, fill: C.sub });
       var ctr = makeCounters(g, [
         { x: 180, c: C.dim, label: "raw pool" },
         { x: 480, c: C.blue, label: "after dedup" },
@@ -203,7 +203,7 @@
         ["embed all images once; index 1.1B", C.sub],
         ["for each seed: keep the 4 nearest", C.ink],
         ["(toy: 1,000 seeds → 4,000 hits)", C.dim],
-        ["k-means → shrink dominant themes", C.sub],
+        ["k-means → cover small datasets", C.sub],
         ["→ balanced LVD-142M", C.teal]
       ];
       var rEls = [];
@@ -230,7 +230,7 @@
     });
 
   /* ============ scene 4 — student-teacher ============ */
-  step("Step 4: student-teacher training (toy numbers). A frozen EMA teacher labels two global crops of a dog photo 'dog' with p = 0.90; the student sees masked and local crops and is pushed to match — DINO loss plus iBOT masked-patch loss, batch 3k.",
+  step("Step 4: student-teacher training (toy numbers). The EMA teacher labels two global crops of a dog photo 'dog' with p = 0.90; the student sees masked and local crops and is pushed to match — DINO loss plus iBOT masked-patch loss, batch 3k.",
     "teacher targets stay stable because the teacher only drifts as an EMA of the student",
     function (g) {
       S("rect", { x: 60, y: 150, width: 150, height: 130, rx: 8, fill: "#16202b", stroke: C.line }, g);
@@ -242,7 +242,7 @@
       TX(g, 252, 300, "masked /", { "font-size": 14, fill: C.dim, "text-anchor": "middle" });
       TX(g, 252, 318, "local crops", { "font-size": 14, fill: C.dim, "text-anchor": "middle" });
       S("rect", { x: 298, y: 120, width: 272, height: 84, rx: 8, fill: "#1b2530", stroke: C.blue }, g);
-      TX(g, 434, 148, "EMA teacher — frozen copy", { "font-size": 15, fill: C.blue, "text-anchor": "middle", "font-weight": 700 });
+      TX(g, 434, 148, "EMA teacher — no gradients", { "font-size": 15, fill: C.blue, "text-anchor": "middle", "font-weight": 700 });
       TX(g, 434, 178, "'dog' · p = 0.90  (toy)", { "font-size": 15, fill: C.ink, "text-anchor": "middle", "font-family": "monospace" });
       S("rect", { x: 298, y: 236, width: 272, height: 84, rx: 8, fill: "#173a30", stroke: C.teal, "stroke-width": 2 }, g);
       TX(g, 434, 264, "student", { "font-size": 15, fill: C.teal, "text-anchor": "middle", "font-weight": 700 });

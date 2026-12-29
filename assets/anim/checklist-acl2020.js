@@ -1,7 +1,7 @@
 /* checklist-acl2020 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/checklist-acl2020.js.js"></script>
+ * Usage: <script src="assets/anim/checklist-acl2020.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -102,7 +102,7 @@
     });
 
   /* ============ scene 2 — fill a cell with templates + MLM ============ */
-  step("Step 2 — fill one cell: template with lexicon slots, plus rare words from a masked LM.",
+  step("Step 2 — fill one cell: template with lexicon slots, plus fill-in words from a masked LM.",
     "template + lexicons + MLM suggestions = thousands of cases per cell (toy counts)",
     function (g) {
       var i, a = [], tpl = [["I", 40, C.sub], ["{NEG}", 80, C.orange], ["{VERB}", 80, C.blue], ["the", 50, C.sub], ["{THING}", 80, C.teal]], fill = [["I", 40, C.sub], ["never", 80, C.orange], ["enjoy", 80, C.blue], ["the", 50, C.sub], ["movie.", 80, C.teal]], x = 60;
@@ -116,7 +116,7 @@
       a.push(S("path", { d: "M480 168 L480 196", stroke: C.teal, "stroke-width": 2.2, opacity: 0 }, g));
       a.push(S("path", { d: "M474 196 L480 206 L486 196 z", fill: C.teal, opacity: 0 }, g));
       a.push(TX(g, 60, 268, "lexicons: not/never/rarely × love/hate/enjoy × food/movie/service", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      a.push(TX(g, 60, 292, "masked LM suggests rare words (+5,000 per cell, toy) — scaling is cheap", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 292, "masked LM suggests fill-in words (+5,000 per cell, toy) — scaling is cheap", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(TX(g, 60, 330, "example case: \"I never enjoy the movie.\"  (toy fills)", { "font-size": 15, fill: C.sub, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "template combos (toy)" },
@@ -132,8 +132,8 @@
     });
 
   /* ============ scene 3 — one real failure ============ */
-  step("Step 3 — run the cases: a 'state of the art' model misreads negated praise.",
-    "'The food is not poor.' is negative; the commercial model calls it positive 54.2% of the time",
+  step("Step 3 — run the cases: a 'state of the art' model fails negated negatives.",
+    "'The food is not poor.' should be positive or neutral; Google fails 54.2% of such cases",
     function (g) {
       var i, toks = [["The", 46], ["food", 52], ["is", 30], ["not", 40], ["poor.", 52]], x = 60, a = [];
       for (i = 0; i < 5; i++) {
@@ -143,9 +143,9 @@
       }
       a.push(S("path", { d: "M180 168 L180 196", stroke: C.sub, "stroke-width": 2, opacity: 0 }, g));
       a.push(S("path", { d: "M174 196 L180 206 L186 196 z", fill: C.sub, opacity: 0 }, g));
-      a.push(TX(g, 60, 228, "expected: negative", { "font-size": 16, fill: C.teal, opacity: 0 }));
+      a.push(TX(g, 60, 228, "expected: pos or neutral", { "font-size": 16, fill: C.teal, opacity: 0 }));
       a.push(S("rect", { x: 300, y: 206, width: 260, height: 40, rx: 8, fill: "rgba(244,88,122,0.12)", stroke: C.red, "stroke-width": 1.8, opacity: 0 }, g));
-      a.push(TX(g, 430, 232, "model says: positive  ✗", { "font-size": 16, fill: C.red, "text-anchor": "middle", opacity: 0 }));
+      a.push(TX(g, 430, 232, "model says: negative  ✗", { "font-size": 16, fill: C.red, "text-anchor": "middle", opacity: 0 }));
       var bars = [[C.red, 54.2, "commercial (Google)"], [C.orange, 29.4, "Amazon"]], bw = [];
       for (i = 0; i < 2; i++) {
         bw.push(S("rect", { x: 60, y: 272 + i * 34, width: 0, height: 22, rx: 4, fill: bars[i][0], opacity: 0 }, g));
@@ -172,10 +172,10 @@
 
   /* ============ scene 4 — failure-rate heat across cells ============ */
   step("Step 4 — report a failure rate per cell: rates localize bugs, averages hide them.",
-    "heat = failure rate in that cell (toy except the real 54.2% and 90-100% figures)",
+    "heat = failure rate in that cell (toy except the real 54.2% negation MFT)",
     function (g) {
       var i, r, caps = ["negation", "NER", "temporal", "coreference", "SRL", "fairness"], cols = ["MFT", "INV", "DIR"];
-      var rates = [[54.2, 18.0, 95.0], [12.1, 9.4, 15.2], [8.4, 6.1, 11.9], [31.7, 22.5, 27.3], [22.9, 14.8, 19.6], [44.0, 30.2, 38.1]];
+      var rates = [[54.2, 18.0, 45.0], [12.1, 9.4, 15.2], [8.4, 6.1, 11.9], [31.7, 22.5, 27.3], [22.9, 14.8, 19.6], [44.0, 30.2, 38.1]];
       function col(v) { return v > 40 ? C.red : v > 15 ? C.orange : C.teal; }
       for (r = 0; r < 6; r++) {
         TX(g, 60, 172 + r * 38, caps[r], { "font-size": 15, fill: C.ink });
@@ -196,7 +196,7 @@
         labs.push(TX(g, 350 + i * 200, 172 + r * 38, rates[r][i].toFixed(1) + "%", { "font-size": 14, fill: C.ink, "text-anchor": "middle", opacity: 0 }));
       }
       for (i = 0; i < 3; i++) TX(g, 260 + i * 200, 140, cols[i], { "font-size": 15, fill: C.sub });
-      legend(g, [{ c: C.teal, label: "< 15% (toy)" }, { c: C.orange, label: "15-40% (toy)" }, { c: C.red, label: "> 40% (real: 54.2, 90-100)" }], 396);
+      legend(g, [{ c: C.teal, label: "< 15% (toy)" }, { c: C.orange, label: "15-40% (toy)" }, { c: C.red, label: "> 40% (real: 54.2)" }], 396);
       var cnt = makeCounters(g, [
         { x: 200, c: C.red, label: "negation MFT (real)" },
         { x: 480, c: C.red, label: "end-negation (real)" },
@@ -213,7 +213,7 @@
 
   /* ============ scene 5 — fix and re-test loop ============ */
   step("Step 5 — testing is a loop: find failing cells, fix, re-run until rates drop.",
-    "the CheckList team's commercial customers fixed real bugs this way; re-runs confirm",
+    "a commercial team found new bugs to fix; re-running tests checks each fix",
     function (g) {
       var i, a = [], boxes = [[80, 140, "run the matrix"], [400, 140, "find failing cells"], [400, 250, "fix model / data"], [80, 250, "re-run"]];
       for (i = 0; i < 4; i++) {

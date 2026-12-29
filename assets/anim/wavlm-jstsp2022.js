@@ -284,8 +284,8 @@
     });
 
   /* ============ scene 6 — headline: one model, full stack ============ */
-  step("Scene 6: one frozen checkpoint tops the whole speech stack.",
-    "SUPERB 74.6 · Vox1-O EER 0.383% · CALLHOME DER 10.35% · 960 h WER 1.8/3.2",
+  step("Scene 6: one pretrained checkpoint, reused across the speech stack.",
+    "SUPERB 74.6 (frozen) · Vox1-O EER 0.617% · CALLHOME DER 10.35% · 960 h WER 1.8/3.2 (fine-tuned)",
     function (g) {
       TX(g, 40, 140, "WavLM LARGE — frozen features unless noted", { "font-size": 20, "font-weight": 800, fill: C.ink });
       var cards = [

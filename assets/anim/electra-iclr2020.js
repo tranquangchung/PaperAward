@@ -93,7 +93,7 @@
 
   /* ============ scene 2 — the generator samples fakes ============ */
   step("A SMALL generator (1/4 the size, shared embeddings) SAMPLES its guess into each hole.",
-    "the generator is a plain MLM trained by maximum likelihood — L_MLM = −Σ log p_G(xᵢ | x̂), no adversarial game",
+    "the generator is a plain MLM trained by maximum likelihood — L_MLM = −Σ log p_G(xᵢ | x_masked), no adversarial game",
     function (g) {
       /* left: the hole */
       TX(g, 60, 130, "one masked position", { "font-size": 17, "font-weight": 700, fill: C.ink });
@@ -104,8 +104,8 @@
       var gb = S("rect", { x: 320, y: 128, width: 240, height: 150, rx: 10, fill: "#16231f", stroke: C.teal, "stroke-width": 2, opacity: 0 }, g);
       var gt = TX(g, 440, 158, "generator G — an MLM", { "font-size": 17, "font-weight": 700, "text-anchor": "middle", fill: C.teal, opacity: 0 });
       var gs = TX(g, 440, 184, "¼ of the discriminator's size", { "font-size": 14, "text-anchor": "middle", fill: C.sub, opacity: 0 });
-      var ge = TX(g, 440, 208, "shares token + position embeddings", { "font-size": 14, "text-anchor": "middle", fill: C.sub, opacity: 0 });
-      var gl = TX(g, 440, 240, "L_MLM = −Σ log p_G(xᵢ | x̂)", { "font-size": 16, "font-weight": 700, "text-anchor": "middle", fill: C.ink, opacity: 0 });
+      var ge = TX(g, 440, 208, "shares embeddings with D", { "font-size": 14, "text-anchor": "middle", fill: C.sub, opacity: 0 });
+      var gl = TX(g, 440, 240, "L_MLM = −Σ log p_G(xᵢ | x_masked)", { "font-size": 16, "font-weight": 700, "text-anchor": "middle", fill: C.ink, opacity: 0 });
       var arrow1 = S("path", { d: "M262 170 L316 170", stroke: C.orange, "stroke-width": 2, fill: "none", opacity: 0 }, g);
 
       /* right: softmax sample */
@@ -116,7 +116,8 @@
         bars.push(S("rect", { x: 620, y: 146 + i * 34, width: 0, height: 22, rx: 5, fill: words[i][2] }, g));
         labs.push(TX(g, 626, 162 + i * 34, words[i][0] + "  " + (words[i][1] * 100).toFixed(0) + "%", { "font-size": 13, fill: C.ink, opacity: 0 }));
       }
-      var samp = TX(g, 620, 306, "SAMPLE one — e.g. \u201cbank\u201d — into the hole (x̂)", { "font-size": 15, "font-weight": 700, fill: C.orange, opacity: 0 });
+      var samp = TX(g, 620, 302, "SAMPLE one — e.g. \u201cbank\u201d —", { "font-size": 14, "font-weight": 700, fill: C.orange, opacity: 0 });
+      var samp2 = TX(g, 620, 324, "into the hole (x̂)", { "font-size": 14, "font-weight": 700, fill: C.orange, opacity: 0 });
       var fake = S("rect", { x: 60, y: 226, width: 200, height: 44, rx: 8, fill: "#1a222c", stroke: C.orange, strokeDasharray: "5 4", opacity: 0 }, g);
       var fakeTx = TX(g, 160, 254, "x̂ = \u201cbank\u201d (a fake!)", { "font-size": 15, "text-anchor": "middle", fill: C.orange, "font-weight": 700, opacity: 0 });
       var arrow2 = S("path", { d: "M160 194 L160 222", stroke: C.orange, "stroke-width": 2, fill: "none", opacity: 0 }, g);
@@ -141,6 +142,7 @@
             labs[i2].setAttribute("opacity", p);
           }
           samp.setAttribute("opacity", clamp(e * 3 - 2, 0, 1));
+          samp2.setAttribute("opacity", clamp(e * 3 - 2, 0, 1));
           fake.setAttribute("opacity", clamp(e * 3 - 2.2, 0, 1));
           fakeTx.setAttribute("opacity", clamp(e * 3 - 2.2, 0, 1));
           arrow2.setAttribute("opacity", clamp(e * 3 - 2.2, 0, 1));
@@ -203,7 +205,7 @@
 
   /* ============ scene 4 — joint loss, not a GAN ============ */
   step("Train both at once: minimize L_MLM + 50·L_Disc. It LOOKS like a GAN — but it isn't one.",
-    "the generator is a plain MLM by maximum likelihood; a true adversarial (GAN-style) RTD variant scored 58% vs 65%",
+    "the generator is a plain MLM; adversarial training did no better: generator MLM accuracy 58% vs 65%",
     function (g) {
       var form = TX(g, 480, 140, "min  L_MLM  +  λ · L_Disc", { "font-size": 34, "font-weight": 800, "text-anchor": "middle", fill: C.ink, opacity: 0 });
       var lam = TX(g, 480, 176, "λ = 50 — the discriminator loss is weighted 50×", { "font-size": 17, "text-anchor": "middle", fill: C.orange, opacity: 0 });
@@ -214,20 +216,20 @@
       S("rect", { x: 120, y: 234, width: 300, height: 56, rx: 9, fill: "#16231f", stroke: C.teal }, g);
       TX(g, 270, 268, "generator G (small MLM)", { "font-size": 16, "text-anchor": "middle", fill: C.teal, "font-weight": 700 });
       S("rect", { x: 520, y: 234, width: 300, height: 56, rx: 9, fill: "#141d2b", stroke: C.blue }, g);
-      TX(g, 670, 268, "discriminator D (the model we keep)", { "font-size": 16, "text-anchor": "middle", fill: C.blue, "font-weight": 700 });
+      TX(g, 670, 268, "discriminator D — the one we keep", { "font-size": 14, "text-anchor": "middle", fill: C.blue, "font-weight": 700 });
       var share = TX(g, 470, 306, "both share token + positional embeddings", { "font-size": 14, "text-anchor": "middle", fill: C.dim, opacity: 0 });
 
       /* GAN-style ablation bars */
-      TX(g, 120, 346, "if training WERE adversarial (true GAN RTD):", { "font-size": 15, "font-weight": 700, fill: C.ink });
-      var gbar = S("rect", { x: 120, y: 360, width: 0, height: 22, rx: 5, fill: C.red }, g);
-      var gtx = TX(g, 128, 376, "58%", { "font-size": 15, "font-weight": 700, fill: C.ink, opacity: 0 });
-      var rbar = S("rect", { x: 120, y: 392, width: 0, height: 22, rx: 5, fill: C.teal }, g);
-      var rtx = TX(g, 128, 408, "65%  — replaced-token detection (what ELECTRA uses)", { "font-size": 15, "font-weight": 700, fill: C.ink, opacity: 0 });
+      TX(g, 120, 344, "generator MLM accuracy: adversarial vs maximum likelihood", { "font-size": 14, "font-weight": 700, fill: C.ink });
+      var gbar = S("rect", { x: 120, y: 354, width: 0, height: 20, rx: 5, fill: C.red }, g);
+      var gtx = TX(g, 304, 370, "58%", { "font-size": 14, "font-weight": 700, fill: C.ink, opacity: 0 });
+      var rbar = S("rect", { x: 120, y: 384, width: 0, height: 20, rx: 5, fill: C.teal }, g);
+      var rtx = TX(g, 326, 400, "65%  — maximum likelihood (what ELECTRA uses)", { "font-size": 14, "font-weight": 700, fill: C.ink, opacity: 0 });
 
       var ctr = makeCounters(g, [
         { x: 180, c: C.orange, label: "λ (discriminator weight)" },
-        { x: 480, c: C.red, label: "GAN-style variant" },
-        { x: 780, c: C.teal, label: "RTD (used)" }
+        { x: 480, c: C.red, label: "adversarial G acc." },
+        { x: 780, c: C.teal, label: "MLE G acc." }
       ]);
       return {
         update: function (t) {
@@ -303,7 +305,7 @@
         ["GLUE test avg", 88.1, 89.4, "RoBERTa", "ELECTRA"],
         ["SQuAD 2.0 test F1", 90.9, 91.4, "ALBERT", "ELECTRA-1.75M"]
       ];
-      var base = 372, bars = [], vals = [], names = [], i;
+      var base = 348, bars = [], vals = [], names = [], i;
       for (i = 0; i < 3; i++) {
         var cx = 200 + i * 280;
         var h1 = (groups[i][1] - 80) * 11, h2 = (groups[i][2] - 80) * 11;
@@ -311,9 +313,9 @@
         bars.push(S("rect", { x: cx + 10, y: base, width: 60, height: 0, rx: 4, fill: C.teal }, g));
         vals.push(TX(g, cx - 40, base - h1 - 8, groups[i][1].toFixed(1), { "font-size": 15, "font-weight": 700, "text-anchor": "middle", fill: C.sub, opacity: 0 }));
         vals.push(TX(g, cx + 40, base - h2 - 8, groups[i][2].toFixed(1), { "font-size": 16, "font-weight": 800, "text-anchor": "middle", fill: C.teal, opacity: 0 }));
-        TX(g, cx - 40, 396, groups[i][3], { "font-size": 13, "text-anchor": "middle", fill: C.dim });
-        TX(g, cx + 40, 396, groups[i][4], { "font-size": 13, "text-anchor": "middle", fill: C.teal, "font-weight": 700 });
-        TX(g, cx, 418, groups[i][0], { "font-size": 15, "text-anchor": "middle", fill: C.ink, "font-weight": 700 });
+        TX(g, cx - 44, 372, groups[i][3], { "font-size": 12, "text-anchor": "middle", fill: C.dim });
+        TX(g, cx + 44, 372, groups[i][4], { "font-size": 12, "text-anchor": "middle", fill: C.teal, "font-weight": 700 });
+        TX(g, cx, 396, groups[i][0], { "font-size": 15, "text-anchor": "middle", fill: C.ink, "font-weight": 700 });
         names.push(h1); names.push(h2);
       }
       bars[0]._h = names[0]; bars[1]._h = names[1];
@@ -323,7 +325,7 @@
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "GLUE test avg" },
         { x: 480, c: C.teal, label: "SQuAD 2.0 test F1" },
-        { x: 780, c: C.orange, label: "less FLOPs than RoBERTa" }
+        { x: 780, c: C.orange, label: "400K FLOPs vs RoBERTa" }
       ]);
       return {
         update: function (t) {
@@ -338,3 +340,104 @@
         }
       };
     });
+
+  /* ============ mount ============ */
+  var DUR = 2600, HOLD = 500; /* ms per step, pause between steps */
+
+  function mount(el) {
+    if (el._pwaDestroy) el._pwaDestroy();
+    el.innerHTML = "";
+
+    var root = document.createElement("div");
+    root.style.cssText = "background:" + C.bg + ";border:1px solid #232c37;border-radius:14px;" +
+      "padding:14px 16px 12px;color:" + C.ink + ";font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;";
+    el.appendChild(root);
+
+    var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
+    S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
+    TX(svg, 40, 54, "How ELECTRA fakes tokens to train a better BERT", { "font-size": 33, "font-weight": 800, fill: C.ink });
+    TX(svg, 40, 84, "A small generator plants fake tokens; the big discriminator learns to spot them — 45× faster pre-training.", { "font-size": 17, fill: C.sub });
+    S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
+    var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
+
+    var scenes = STEPS.map(function (st) {
+      var g = S("g", { display: "none" }, svg);
+      var api = st.build(g);
+      return { g: g, api: api, caption: st.caption, footer: st.footer };
+    });
+
+    /* controls */
+    var st = document.createElement("style");
+    st.textContent =
+      ".pwa-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px}" +
+      ".pwa-ctl button{min-height:44px;padding:10px 20px;font-size:16px;font-weight:700;line-height:1;" +
+      "border:0;border-radius:10px;cursor:pointer;font-family:inherit;transition:filter .15s ease}" +
+      ".pwa-ctl button:hover{filter:brightness(1.15)}" +
+      ".pwa-ctl button:active{transform:translateY(1px)}" +
+      ".pwa-ctl button:focus-visible{outline:3px solid #ffffff;outline-offset:2px}" +
+      ".pwa-ctl .pwa-nav{background:#3b82f6;color:#ffffff}" +
+      ".pwa-ctl .pwa-play{background:#2dd4bf;color:#04231c}";
+    root.appendChild(st);
+    var bar = document.createElement("div");
+    bar.className = "pwa-ctl";
+    root.appendChild(bar);
+    function btn(label, cls, title) {
+      var b = document.createElement("button");
+      b.textContent = label; b.title = title; b.className = cls;
+      bar.appendChild(b);
+      return b;
+    }
+    var bPrev = btn("◀ Prev", "pwa-nav", "Previous step");
+    var bPlay = btn("Pause", "pwa-play", "Play / pause");
+    var bNext = btn("Next ▶", "pwa-nav", "Next step");
+    var capTx = document.createElement("div");
+    capTx.style.cssText = "flex:1 1 240px;font-size:15px;color:#c6d0da;min-width:0;";
+    bar.appendChild(capTx);
+    var indTx = document.createElement("div");
+    indTx.style.cssText = "font-size:14px;color:" + C.dim + ";font-variant-numeric:tabular-nums;white-space:nowrap;";
+    bar.appendChild(indTx);
+
+    /* state */
+    var idx = 0, t = 0, playing = true, last = null, raf = 0;
+    var qs = new URLSearchParams(location.search);
+    var qStep = parseInt(qs.get("step"), 10);
+    var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!isNaN(qStep) && qStep >= 1) { idx = clamp(qStep - 1, 0, scenes.length - 1); t = 1; playing = false; }
+    else if (reduced) { t = 1; playing = false; }
+
+    function render() {
+      for (var i = 0; i < scenes.length; i++) scenes[i].g.setAttribute("display", i === idx ? "inline" : "none");
+      var sc = scenes[idx];
+      sc.api.update(clamp(t, 0, 1));
+      footerTx.textContent = sc.footer;
+      capTx.textContent = sc.caption;
+      indTx.textContent = "step " + (idx + 1) + " / " + scenes.length;
+      bPlay.textContent = playing ? "Pause" : "Play";
+      bPlay.title = playing ? "Pause" : "Play";
+    }
+    function tick(ts) {
+      raf = requestAnimationFrame(tick);
+      if (last == null) last = ts;
+      var dt = ts - last; last = ts;
+      if (!playing) return;
+      t += dt / DUR;
+      if (t >= 1 + HOLD / DUR) { t = 0; idx = (idx + 1) % scenes.length; }
+      render();
+    }
+    bPrev.onclick = function () { idx = (idx + scenes.length - 1) % scenes.length; t = playing ? 0 : 1; render(); };
+    bNext.onclick = function () { idx = (idx + 1) % scenes.length; t = playing ? 0 : 1; render(); };
+    bPlay.onclick = function () { playing = !playing; last = null; if (playing && t >= 1) t = 0; render(); };
+
+    render();
+    raf = requestAnimationFrame(tick);
+
+    el._pwaDestroy = function () {
+      cancelAnimationFrame(raf);
+      el.innerHTML = "";
+      el._pwaDestroy = null;
+    };
+    return { destroy: el._pwaDestroy };
+  }
+
+  window.PaperAnim = { mount: mount };
+})();

@@ -244,7 +244,7 @@
     });
 
   /* ============ scene 4 — data scale flips it ============ */
-  step("Step 4: the bottleneck is data, not architecture. Trained only on ImageNet-1k, ViT overfits and loses to ResNets. Pre-train on ImageNet-21k or JFT-300M and the picture flips: ViT-L/16 beats BiT-L.",
+  step("Step 4: the bottleneck is data, not architecture. Trained only on ImageNet-1k, ViT overfits and loses to ResNets. Pre-train on JFT-300M and the picture flips: ViT-L/16 beats BiT-L.",
     "weak inductive bias is not a flaw — it is room for data",
     function (g) {
       var rows = [
@@ -261,7 +261,7 @@
         var an = TX(g, 270, y + 48, rows[i][4], { "font-size": 14, fill: i === 2 ? C.teal : C.dim });
         bars.push({ b: b, v: v, an: an, w: rows[i][1], a: 0.1 + i * 0.25 });
       }
-      TX(g, 270, 128, "pre-training images (bar length ∝ log₁₀ count)", { "font-size": 14, fill: C.dim });
+      TX(g, 270, 128, "pre-training images (bar length on a log scale)", { "font-size": 14, fill: C.dim });
       TX(g, 480, 386, "batch 4096, MLP head pre-training — 300M images supply the priors CNNs get for free", { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
       var ctr = makeCounters(g, [
         { x: 180, c: C.dim, label: "ImageNet-1k images" },

@@ -177,7 +177,7 @@
         { c: PAL[3], label: "layer 3 adds 4" },
         { c: PAL[4], label: "layer 4 adds 4" }
       ], 130);
-      TX(g, 400, 168, "reading is free — only the 4 new maps cost parameters",
+      TX(g, 400, 168, "each layer adds only its 4 new maps to the stack",
         { "font-size": 15, fill: C.dim, "text-anchor": "middle" });
       var ctr = makeCounters(g, [
         { x: 180, c: C.orange, label: "growth rate k (new maps / layer)" },
@@ -390,11 +390,11 @@
         }));
         if (i < 3) TX(g, x + 205, 250, "→", { "font-size": 18, fill: C.dim, "text-anchor": "middle" });
       }
-      TX(g, 480, 316, "DenseNet-201 (20M params) matches or beats ResNet-101 (40M+) using about half its FLOPs (Figure 3).",
+      TX(g, 480, 316, "DenseNet-201 (20M params) yields similar validation error to a 101-layer ResNet (40M+ params), with less computation (Figure 3).",
         { "font-size": 15.5, fill: C.sub, "text-anchor": "middle" });
       var ctr = makeCounters(g, [
         { x: 180, c: C.blue, label: "best CIFAR-10+ error (k=40, L=190)" },
-        { x: 480, c: C.teal, label: "best ImageNet top-1 (DenseNet-264)" },
+        { x: 480, c: C.teal, label: "best ImageNet top-1 in Table 3 (DenseNet-264)" },
         { x: 790, c: C.gold, label: "smallest BC model (0.8M)" }
       ]);
       return {

@@ -1,7 +1,7 @@
 /* mask-rcnn-iccv2017 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTmask-rcnn-iccv2017.js"></script>
+ * Usage: <script src="assets/anim/mask-rcnn-iccv2017.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -166,7 +166,7 @@
       TX(g, 400, 188, "person · 0.93 (toy)", { "text-anchor": "middle", fill: C.sub, "font-size": 15 });
       S("rect", { x: 290, y: 275, width: 220, height: 60, rx: 8, fill: "#1a222c", stroke: C.teal }, g);
       TX(g, 400, 300, "mask head (FCN)", { "text-anchor": "middle", fill: C.teal });
-      TX(g, 400, 323, "deconv → 14×14 logits", { "text-anchor": "middle", fill: C.sub, "font-size": 15 });
+      TX(g, 400, 323, "14×14 logits (FPN: 28×28)", { "text-anchor": "middle", fill: C.sub, "font-size": 15 });
       /* person mask on a 14x14 grid */
       var mask = [
         ".....####......", "....######....", "....######....", ".....####.....",
@@ -231,7 +231,7 @@
     });
 
   /* ============ scene 5 — results ============ */
-  step("Mask R-CNN won all three COCO 2016 tracks; 35.7 Mask AP with ResNet-101-FPN.",
+  step("Mask R-CNN beats the COCO 2016 challenge winners; 35.7 Mask AP with ResNet-101-FPN.",
     "COCO test-dev Mask AP: 33.1 (C4) / 35.7 (FPN) / 37.1 (ResNeXt-FPN) vs 24.6 MNC, 33.6 FCIS",
     function (g) {
       var rows = [
@@ -248,7 +248,7 @@
       var ctr = makeCounters(g, [
         { x: 180, c: C.orange, label: "best Mask AP" },
         { x: 480, c: C.teal, label: "Mask AP · ResNet-101-FPN" },
-        { x: 780, c: C.blue, label: "COCO 2016 tracks won" }
+        { x: 780, c: C.blue, label: "COCO tasks: beats prior winners" }
       ]);
       return {
         update: function (t) {

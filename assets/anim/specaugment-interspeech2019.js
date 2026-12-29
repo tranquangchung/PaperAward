@@ -1,7 +1,7 @@
 /* specaugment-interspeech2019 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTspecaugment-interspeech2019.js"></script>
+ * Usage: <script src="assets/anim/specaugment-interspeech2019.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -201,7 +201,7 @@
 
   /* ============ scene 5 — results ============ */
   step("LibriSpeech test-other: 12.5% \u2192 6.8% word error with no augmentation, no language model, no extra data.",
-    "test-clean 2.8% (2.5% with LM) \u00b7 Switchboard-other 17.3% \u2192 14.6% \u00b7 WER lower is better",
+    "test-clean 2.8% (2.5% with LM) \u00b7 Switchboard CallHome 21.6% \u2192 14.6% (no LM) \u00b7 WER lower is better",
     function (g) {
       var rows = [
         ["LAS \u00b7 no augmentation", 12.5, C.grey],

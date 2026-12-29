@@ -136,7 +136,7 @@
 
   /* ============ scene 2 — sliding window, free labels ============ */
   step("Step 2: slide a window over the corpus. The center word plus its neighbors become free training labels.",
-    "paper: C = 10 sampled neighbors per center word",
+    "paper: C = 10 is the maximum window; the actual window is sampled per word",
     function (g) {
       var toks = ["the", "quick", "brown", "fox", "jumps", "over", "the", "lazy", "dog", "near", "the", "park"];
       var x0 = 60, cw = 68, i;

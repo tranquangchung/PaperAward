@@ -129,7 +129,7 @@
 
   /* ============ scene 3 — joint network ============ */
   step("The joint network turns a state pair into the next-label distribution.",
-    "Table 1: 512-d, 8 heads × 64, dense 2048→1024; joint = tanh(Linear + Linear) → softmax",
+    "Table 1: 512-d, 8 heads × 64, dense 2048→1024; softmax(Linear(tanh(Linear + Linear)))",
     function (g) {
       var aBox = S("rect", { x: 90, y: 170, width: 210, height: 56, rx: 8, fill: "none", stroke: C.blue, "stroke-width": 2, opacity: 0 }, g);
       var lBox = S("rect", { x: 90, y: 260, width: 210, height: 56, rx: 8, fill: "none", stroke: C.orange, "stroke-width": 2, opacity: 0 }, g);
@@ -218,7 +218,7 @@
       TX(g, 480, 126, "test-other WER (%) — left 512 except first bar (left 10, right 0)",
         { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
       var vals = [11.3, 7.7, 6.9, 5.6];
-      var labs = ["10/0 (0 ms)", "right 2 ≈1 s", "right 6 ≈3.2 s", "full 512/512"];
+      var labs = ["10/0 (left only)", "right 2 per layer", "right 6 per layer", "full 512/512"];
       var bars = [], tops = [], i;
       for (i = 0; i < 4; i++) {
         var x = 110 + i * 210;

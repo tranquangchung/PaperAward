@@ -219,7 +219,7 @@
     var k1t = TX(g, 580, 202, "'low' - known since merge 3", { "font-size": 15, fill: C.teal, opacity: 0 });
     var k1s = TX(g, 580, 226, "l o w -> lo -> low", { "font-size": 14, fill: C.dim, opacity: 0 });
     var k2 = S("rect", { x: 560, y: 254, width: 280, height: 62, rx: 10, fill: "#151c25", stroke: C.line, opacity: 0 }, g);
-    var k2t = TX(g, 580, 280, "'er\u00B7' - known since merges 1, 4", { "font-size": 15, fill: C.orange, opacity: 0 });
+    var k2t = TX(g, 580, 280, "'er\u00B7' - built by merge 4, from r\u00B7 (merge 1)", { "font-size": 15, fill: C.orange, opacity: 0 });
     var k2s = TX(g, 580, 304, "r \u00B7 -> r\u00B7,  e r\u00B7 -> er\u00B7", { "font-size": 14, fill: C.dim, opacity: 0 });
     var note = TX(g, 480, 396, "one fixed symbol set spells every word - the UNK symbol disappears entirely", { "font-size": 15, fill: C.dim, "text-anchor": "middle", opacity: 0 });
     var ct = makeCounters(g, [{ x: 180, c: C.teal, label: "piece 1: 'low'" }, { x: 480, c: C.orange, label: "piece 2: 'er\u00B7'" }, { x: 780, c: C.ink, label: "UNK needed" }]);
@@ -260,7 +260,7 @@
     var b1 = TX(g, 795, 190, "F1 rare", { "font-size": 15, fill: C.sub, "text-anchor": "middle", opacity: 0 });
     var b2 = TX(g, 795, 220, "41.8 vs 36.8", { "font-size": 19, "font-weight": 800, fill: C.teal, "text-anchor": "middle", opacity: 0 });
     var b3 = TX(g, 795, 246, "BPE-J90k vs back-off", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 });
-    var note = TX(g, 480, 396, "F1 on rare words (outside top 50k); BPE also posts the best BLEU (24.7) and chrF3 (54.1)", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 });
+    var note = TX(g, 480, 396, "F1 on rare words (outside top 50k); BPE-J90k also has the best chrF3 (54.1), but its BLEU (24.7) trails C2-50k (25.3)", { "font-size": 14, fill: C.dim, "text-anchor": "middle", opacity: 0 });
     var ct = makeCounters(g, [{ x: 180, c: C.teal, label: "F1 rare, BPE-J90k" }, { x: 480, c: C.ink, label: "BLEU (BPE-J90k)" }, { x: 780, c: C.blue, label: "chrF3" }]);
     return {
       update: function (t) {

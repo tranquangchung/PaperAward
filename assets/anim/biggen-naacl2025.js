@@ -142,7 +142,7 @@
     });
 
   /* ============ scene 3 — 103 LMs answer free-form ============ */
-  step("Step 3: 103 response LMs (1B–141B open, plus proprietary) answer every instance in free form.",
+  step("Step 3: 103 response LMs (1B–141B, plus 14 proprietary) answer every instance in free form.",
     "open generation — quality that multiple-choice tests cannot see",
     function (g) {
       S("rect", { x: 60, y: 116, width: 420, height: 64, rx: 10, fill: "#1b2530", stroke: C.line }, g);

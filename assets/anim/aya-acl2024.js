@@ -86,7 +86,7 @@
   var STEPS = [];
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
-  step("The problem: instruction data is English-first — 73% of popular datasets ignore everyone else.",
+  step("The problem: instruction data is English-first — 73% of popular IFT datasets are primarily English.",
     "one square = 1 popular instruction dataset — red = English-first, blue = covers other languages",
     function (g) {
       var i, cells = [];
@@ -214,7 +214,7 @@
       var ctr = makeCounters(g, [
         { x: 180, c: C.blue, label: "sample budget" },
         { x: 480, c: C.teal, label: "languages in the mix" },
-        { x: 780, c: C.red, label: "English share (was ~73%)" }
+        { x: 780, c: C.red, label: "English share of mixture" }
       ]);
       return {
         update: function (t) {
@@ -235,7 +235,7 @@
         }
       };
     });
-  step("Prune, then fine-tune: drop 19.66% of the English examples, train 30k steps.",
+  step("Prune, then fine-tune: remove 19.66% of English instances and 18.25% of multilingual ones (human annotations).",
     "within a fixed budget quality beats quantity — mT5 13B, Adafactor, lr 3e-4, batch 256",
     function (g) {
       var i, cells = [];

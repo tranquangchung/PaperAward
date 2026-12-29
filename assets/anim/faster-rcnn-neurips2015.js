@@ -1,7 +1,7 @@
 /* faster-rcnn-neurips2015 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTfaster-rcnn-neurips2015.js"></script>
+ * Usage: <script src="assets/anim/faster-rcnn-neurips2015.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -159,7 +159,7 @@
 
   /* ============ scene 3 — score and refine ============ */
   step("cls scores objectness; reg nudges the anchor onto the object (toy: P = 0.9).",
-    "anchor 256², toy GT 220×280 at IoU ≈ 0.85 > 0.7 → positive; offsets (0.039, −0.031, −0.152, 0.090) toy",
+    "anchor 256², toy GT 220×280 at IoU ≈ 0.80 > 0.7 → positive; offsets (0.039, −0.031, −0.152, 0.090) toy",
     function (g) {
       S("rect", { x: 50, y: 140, width: 300, height: 250, rx: 6, fill: "#141a21", stroke: C.line }, g);
       var anch = S("rect", { x: 125, y: 190, width: 150, height: 150, rx: 2, fill: "none", stroke: C.teal, "stroke-width": 2, "stroke-dasharray": "6 4" }, g);
@@ -169,7 +169,7 @@
       TX(g, 320, 372, "GT box 220×280 (toy)", { "font-size": 15, fill: C.orange });
       var rows = [
         ["P(object)", "0.9", C.teal],
-        ["IoU vs GT", "0.85 → positive", C.orange],
+        ["IoU vs GT", "0.80 → positive", C.orange],
         ["tx, ty (center)", "+0.039, −0.031", C.blue],
         ["tw, th (log size)", "−0.152, +0.090", C.blue],
         ["NMS keeps", "top 300 proposals", C.purple]
@@ -190,7 +190,7 @@
           var e = ease(t);
           inter.setAttribute("opacity", 0.25 * clamp(e * 2, 0, 1));
           for (var i = 0; i < txts.length; i++) txts[i].setAttribute("opacity", clamp(e * 6 - i, 0, 1));
-          ctr.set(["0.9", "0.85", "4"]);
+          ctr.set(["0.9", "0.80", "4"]);
         }
       };
     });
@@ -265,7 +265,7 @@
     });
 
   /* ============ scene 6 — results ============ */
-  step("Same detector, learned proposals win: 66.9 → 78.8 mAP on VOC 2007 (Table III).",
+  step("Same VOC 2007 data, learned proposals win: 69.9 vs 66.9 mAP for selective search (Table 3).",
     "VOC 2007 test: RPN shared 300 proposals 69.9 mAP; +COCO 78.8 — and proposals cost 10 ms, not 1510 ms",
     function (g) {
       var rows = [

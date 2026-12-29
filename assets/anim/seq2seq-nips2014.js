@@ -247,7 +247,7 @@
     });
 
   step("The cheap trick: read the source BACKWARDS. Perplexity drops 5.8 → 4.7.",
-    "reversal puts the words the decoder needs first — gradients cross fewer timesteps",
+    "reversal puts the first source words next to the first target words — many short-term dependencies (the paper's account; not fully explained)",
     function (g) {
       var xs = [180, 400, 620];
       TX(g, 125, 146, "FORWARD", { "font-size": 15, "font-weight": 800, fill: C.dim });
@@ -273,7 +273,7 @@
       TX(decB, 830, 323, "decoder", { "text-anchor": "middle", "font-size": 15, fill: C.sub });
       var longAr = arrow(g, 686, 179, 66, C.orange, 2.5);
       var shortAr = arrow(g, 686, 317, 66, C.teal, 2.5);
-      var lagT = TX(g, 420, 236, "\"The\" (→ French \"Le\") is read FIRST — its signal must survive 3 LSTM steps", { "text-anchor": "middle", "font-size": 14, fill: C.orange, opacity: 0 });
+      var lagT = TX(g, 420, 236, "\"The\" (→ French \"Le\") is read LAST, right before decoding — it sits next to the first target word", { "text-anchor": "middle", "font-size": 14, fill: C.orange, opacity: 0 });
       var lagB = TX(g, 420, 372, "\"The\" arrives RIGHT before the decoder — the gradient lag is tiny", { "text-anchor": "middle", "font-size": 14, fill: C.teal, opacity: 0 });
       var ctr = makeCounters(g, [
         { x: 180, c: C.dim, label: "test perplexity, forward" },

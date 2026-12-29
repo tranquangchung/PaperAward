@@ -120,7 +120,7 @@ step("mask 75% of the patches - scattered everywhere", "one image -> 196 patches
     }
   };
 });
-step("the big encoder runs on only 25% of the tokens", "that asymmetry is the whole speedup: 31 h vs ~108 h for ViT-L pretraining", function (g) {
+step("the big encoder runs on only 25% of the tokens", "that asymmetry is the whole speedup: ViT-H 34.5 h vs 119.6 h with mask tokens (Table 2; the latter estimated, ~3.5×)", function (g) {
   var gx = 104, gy = 140, p = 15, cs = 13, i;
   for (i = 0; i < 49; i++) S("rect", { x: gx + (i % 7) * p, y: gy + Math.floor(i / 7) * p, width: cs, height: cs, rx: 2, fill: C.blue }, g);
   TX(g, gx + 52, gy + 132, "49 visible", { "font-size": 14, fill: C.dim, "text-anchor": "middle" });
@@ -134,7 +134,7 @@ step("the big encoder runs on only 25% of the tokens", "that asymmetry is the wh
   TX(g, 104, 306, "training wall-clock, ViT-L / 1,600 epochs, same hardware:", { "font-size": 15, fill: C.sub });
   var bw1 = S("rect", { x: 180, y: 320, width: 0, height: 18, rx: 4, fill: C.dim }, g);
   var bw2 = S("rect", { x: 180, y: 352, width: 0, height: 18, rx: 4, fill: C.teal }, g);
-  TX(g, 168, 334, "BEiT", { "font-size": 14, fill: C.dim, "text-anchor": "end" });
+  TX(g, 168, 334, "BEiT est.", { "font-size": 14, fill: C.dim, "text-anchor": "end" });
   TX(g, 168, 366, "MAE", { "font-size": 14, fill: C.teal, "text-anchor": "end" });
   var v1 = TX(g, 190, 334, "108 h", { "font-size": 14, fill: C.dim, opacity: 0 });
   var v2 = TX(g, 190, 366, "31 h", { "font-size": 14, fill: C.teal, "font-weight": 700, opacity: 0 });

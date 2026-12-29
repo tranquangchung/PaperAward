@@ -1,7 +1,7 @@
 /* rnn-t-arxiv2012 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTrnn-t-arxiv2012.js"></script>
+ * Usage: <script src="assets/anim/rnn-t-arxiv2012.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -72,8 +72,8 @@
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
     /* ============ scene 1 — three networks, one output ============ */
-  step("The transducer is three pieces: H scans audio, F reads labels emitted so far, J mixes the two.",
-    "CTC scored frames independently — here the joint sees acoustic evidence AND the words already committed",
+  step("The transducer: F scans audio, G reads labels emitted so far, and their scores are added.",
+    "CTC scored frames independently — here each decision sees acoustic evidence AND the labels already emitted",
     function (g) {
       var i;
       for (i = 0; i < 6; i++) {
@@ -81,23 +81,23 @@
         TX(g, 79 + i * 50, 158, i === 5 ? "…" : "x" + (i + 1), { "font-size": 13, "text-anchor": "middle", fill: C.sub });
       }
       S("rect", { x: 60, y: 190, width: 300, height: 44, rx: 8, fill: "#1a222c", stroke: C.teal }, g);
-      TX(g, 210, 217, "H · transcription net (LSTM)", { "font-size": 15, "text-anchor": "middle", fill: C.teal });
+      TX(g, 210, 217, "F · transcription net (BiLSTM)", { "font-size": 15, "text-anchor": "middle", fill: C.teal });
       S("path", { d: "M360 212 L 560 160", fill: "none", stroke: C.teal, "stroke-width": 2 }, g);
       S("rect", { x: 560, y: 140, width: 60, height: 40, rx: 6, fill: C.teal, opacity: 0.25 }, g);
-      TX(g, 590, 165, "h_t", { "font-size": 15, "text-anchor": "middle", fill: C.teal });
+      TX(g, 590, 165, "f_t", { "font-size": 15, "text-anchor": "middle", fill: C.teal });
       for (i = 0; i < 4; i++) {
         S("rect", { x: 60 + i * 50, y: 288, width: 38, height: 30, rx: 5, fill: "#1a222c", stroke: C.blue }, g);
         TX(g, 79 + i * 50, 308, i === 3 ? "…" : "y" + (i + 1), { "font-size": 13, "text-anchor": "middle", fill: C.sub });
       }
       S("rect", { x: 60, y: 250, width: 300, height: 26, rx: 6, fill: "none", stroke: "none" }, g);
       S("rect", { x: 60, y: 340, width: 300, height: 44, rx: 8, fill: "#1a222c", stroke: C.blue }, g);
-      TX(g, 210, 367, "F · prediction net (labels so far)", { "font-size": 15, "text-anchor": "middle", fill: C.blue });
+      TX(g, 210, 367, "G · prediction net (labels so far)", { "font-size": 15, "text-anchor": "middle", fill: C.blue });
       S("path", { d: "M360 362 L 560 310", fill: "none", stroke: C.blue, "stroke-width": 2 }, g);
       S("rect", { x: 560, y: 290, width: 60, height: 40, rx: 6, fill: C.blue, opacity: 0.25 }, g);
       TX(g, 590, 315, "g_u", { "font-size": 15, "text-anchor": "middle", fill: C.blue });
       S("rect", { x: 660, y: 200, width: 240, height: 70, rx: 10, fill: "#1a222c", stroke: C.purple }, g);
-      TX(g, 780, 228, "J · joint", { "font-size": 16, "font-weight": 700, "text-anchor": "middle", fill: C.purple });
-      TX(g, 780, 252, "mix h_t with g_u", { "font-size": 14, "text-anchor": "middle", fill: C.sub });
+      TX(g, 780, 228, "f_t + g_u", { "font-size": 16, "font-weight": 700, "text-anchor": "middle", fill: C.purple });
+      TX(g, 780, 252, "add, then softmax", { "font-size": 14, "text-anchor": "middle", fill: C.sub });
       S("path", { d: "M620 160 L 668 220", fill: "none", stroke: C.teal, "stroke-width": 2 }, g);
       S("path", { d: "M620 310 L 668 250", fill: "none", stroke: C.blue, "stroke-width": 2 }, g);
       S("rect", { x: 660, y: 300, width: 240, height: 44, rx: 8, fill: C.purple, opacity: 0.2, stroke: C.purple }, g);
@@ -139,7 +139,7 @@
 
   /* ============ scene 3 — context breaks the tie (toy) ============ */
   step("Toy: audio alone ties 'recognize speech' vs 'wreck a nice beach' — but the predictor's context breaks the tie.",
-    "after emitting 'wreck a', F strongly favors the beach reading; J shifts probability even on neutral audio (toy numbers)",
+    "after emitting 'wreck a', G strongly favors the beach reading; the sum shifts probability even on neutral audio (toy numbers)",
     function (g) {
       TX(g, 60, 145, "audio alone — evidence tied", { "font-size": 16, fill: C.sub });
       var rows = [
@@ -156,7 +156,7 @@
         S("rect", { x: 360, y: 172 + i * 44, width: rows[i][1] * 3.4, height: 26, rx: 4, fill: rows[i][2] }, g);
         TX(g, 366 + rows[i][1] * 3.4, 191 + i * 44, "50% (toy)", { "font-size": 14, fill: C.sub });
       }
-      TX(g, 60, 300, "predictor has emitted “wreck a” — F pushes J", { "font-size": 16, "font-weight": 700, fill: C.teal });
+      TX(g, 60, 300, "predictor has emitted “wreck a” — G shifts the sum", { "font-size": 16, "font-weight": 700, fill: C.teal });
       for (i = 0; i < 2; i++) {
         TX(g, 60, 345 + i * 44, rows2[i][0], { "font-size": 16, fill: C.sub });
         S("rect", { x: 360, y: 327 + i * 44, width: rows2[i][1] * 3.4, height: 26, rx: 4, fill: rows2[i][2] }, g);
@@ -179,14 +179,14 @@
     function (g) {
       S("rect", { x: 60, y: 140, width: 840, height: 64, rx: 10, fill: "#1a222c", stroke: C.teal }, g);
       TX(g, 84, 168, "forward (Eq. 16)", { "font-size": 15, "font-weight": 700, fill: C.teal });
-      TX(g, 300, 168, "α(t,u) = α(t−1,u)·blank  +  α(t,u−1)·J(l_t, g_{u−1})", { "font-size": 16, fill: C.ink });
+      TX(g, 300, 168, "α(t,u) = α(t−1,u)·blank  +  α(t,u−1)·y(t,u−1)", { "font-size": 16, fill: C.ink });
       TX(g, 300, 192, "horizontal: consume a frame   ·   vertical: emit a label", { "font-size": 14, fill: C.dim });
       S("rect", { x: 60, y: 224, width: 840, height: 50, rx: 10, fill: "#1a222c", stroke: C.blue }, g);
       TX(g, 84, 254, "probability", { "font-size": 15, "font-weight": 700, fill: C.blue });
-      TX(g, 300, 254, "P(y|x) = α(T,U) · blank(l_T, U)   — all paths summed by the recursion", { "font-size": 16, fill: C.ink });
+      TX(g, 300, 254, "P(y|x) = α(T,U) · blank(T,U)   — all paths summed by the recursion", { "font-size": 16, fill: C.ink });
       S("rect", { x: 60, y: 294, width: 840, height: 50, rx: 10, fill: "#1a222c", stroke: C.purple }, g);
       TX(g, 84, 324, "decoding", { "font-size": 15, "font-weight": 700, fill: C.purple });
-      TX(g, 300, 324, "beam search, width 4000 — cached, one F step per extension", { "font-size": 16, fill: C.ink });
+      TX(g, 300, 324, "beam search, width 4000 — cached, one G step per extension", { "font-size": 16, fill: C.ink });
       TX(g, 60, 388, "the same lattice serves training, scoring and search", { "font-size": 15, fill: C.dim });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "gradient source" },
@@ -248,7 +248,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "How the RNN-T fuses audio and language", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "One network \u2014 encoder, predictor, joint \u2014 that outputs any-length transcription, trains exactly on the lattice, and streams.", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "One network \u2014 transcription plus prediction \u2014 that outputs any-length transcriptions and trains exactly on the lattice.", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

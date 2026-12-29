@@ -216,7 +216,7 @@
     });
 
   /* ============ scene 5 — scale matters (Table 3.9) ============ */
-  step("Scale flips arithmetic: 13B solves two-digit addition half the time; 175B solves it 100.0%.",
+  step("Scale flips arithmetic: the paper shows a big jump from 13B to 175B (Figure 3.10); 175B solves two-digit addition 100.0% (Table 3.9).",
     "Table 3.9: few-shot ability grows dramatically with model size",
     function (g) {
       var rows = [

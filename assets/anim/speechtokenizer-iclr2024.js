@@ -285,7 +285,7 @@ step("Step 6: the headline. On SLMTokBench (text-alignment MI vs reconstruction 
     TX(foot, 480, 370, "same tokens, both jobs: aligned with text AND faithful to the voice", { "font-size": 14, fill: C.dim, "text-anchor": "middle" });
     var counters = makeCounters(g, [
       { x: 180, c: C.teal, label: "best MI (L1 tokens)" },
-      { x: 480, c: C.blue, label: "reconstruction WER %" },
+      { x: 480, c: C.blue, label: "main-model recon WER %" },
       { x: 780, c: C.orange, label: "zero-shot TTS WER" }
     ]);
     counters.set(["32.9", "5.04", "6.5"]);

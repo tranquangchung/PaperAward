@@ -1,7 +1,7 @@
 /* swin-iccv2021 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/OUTswin-iccv2021.js"></script>
+ * Usage: <script src="assets/anim/swin-iccv2021.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -224,7 +224,7 @@
     });
 
   /* ============ scene 5 — results ============ */
-  step("Cascade Mask R-CNN: Swin beats same-size CNNs and DeiT at better speed (COCO box AP).",
+  step("Cascade Mask R-CNN: Swin beats same-size CNNs and DeiT at similar speed (COCO box AP).",
     "COCO val2017 box AP: Swin-T 50.5 @ 15.3 FPS vs ResNet-50 46.3; Swin-B 51.9",
     function (g) {
       var rows = [

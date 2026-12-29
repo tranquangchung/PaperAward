@@ -173,7 +173,7 @@ step("Step 3: same prompt, new question. The model copies the pattern and genera
   });
 
 /* ============ scene 4 — scale ============ */
-step("Step 4: scale. Small models gain nothing from chain-of-thought — extra steps just add noise. The gap opens around ~100B parameters: an emergent ability of scale.",
+step("Step 4: scale. Small models gain little or nothing from chain-of-thought — extra steps just add noise. The big gains come at very large scale: an emergent ability of scale.",
   "PaLM 540B: 17.9% standard → 56.9% chain-of-thought (Table 1)",
   function (g) {
     S("rect", { x: 60, y: 108, width: 14, height: 14, rx: 2, fill: "#3d4956" }, g);
@@ -194,7 +194,7 @@ step("Step 4: scale. Small models gain nothing from chain-of-thought — extra s
       r.cb = S("rect", { x: 310, y: y0 + 24, width: 0, height: 16, rx: 4, fill: i === 3 ? C.teal : C.blue }, g);
       r.cv = TX(g, 318, y0 + 37, "", { "font-size": 15, fill: i === 3 ? C.teal : C.ink, "font-family": "monospace", "font-weight": 700 });
     });
-    TX(g, 60, 390, "below ~100B, CoT ≈ noise — the jump is an emergent ability of scale", { "font-size": 15, fill: C.teal });
+    TX(g, 60, 390, "small models: CoT ≈ noise — the jump is an emergent ability of scale", { "font-size": 15, fill: C.teal });
     makeCounters(g, [
       { x: 180, c: C.orange, label: "no gain at small scale" },
       { x: 480, c: C.blue, label: "where the jump happens" },

@@ -277,7 +277,7 @@
     });
 
   /* ============ scene 6 — syntactic analogy accuracy (Table 2) ============ */
-  step("Step 6 (Table 2): syntactic analogy accuracy, %. Subword vectors win everywhere — Czech jumps +22.8 points.",
+  step("Step 6 (Table 2): syntactic analogy accuracy, %. Subword vectors win on syntax — Czech jumps +22.8 points.",
     "semantic tasks stay flat or dip (De 66.8 → 62.3): spelling captures form more than meaning",
     function (g) {
       legend(g, [{ c: C.blue, label: "cbow" }, { c: C.teal, label: "sisg (fastText)" }], 118);
@@ -319,7 +319,7 @@
     });
 
   /* ============ scene 7 — headline: similarity wins, one loss (Table 1) ============ */
-  step("Step 7 (Table 1): word-similarity Spearman ×100, cbow → sisg. fastText wins 8 of 9 datasets; English WS353 is the one loss.",
+  step("Step 7 (Table 1): word-similarity Spearman ×100, cbow → sisg. fastText wins 9 of 10 datasets; English WS353 is the one loss.",
     "9 Wikipedia languages · d = 300 · 5 passes · about 1.5× slower than word2vec",
     function (g) {
       legend(g, [{ c: C.blue, label: "cbow" }, { c: C.teal, label: "sisg (fastText)" }], 118);
@@ -358,7 +358,7 @@
             vals[i].setAttribute("x", X0 + w + 8);
             vals[i].textContent = f > 0.9 ? String(v) : "";
           }
-          ctr.set([e > 0.3 ? "8 / 9" : "—", e > 0.55 ? "62→70" : "—", e > 0.8 ? "60→66" : "—"]);
+          ctr.set([e > 0.3 ? "9 / 10" : "—", e > 0.55 ? "62→70" : "—", e > 0.8 ? "60→66" : "—"]);
         }
       };
     });

@@ -294,7 +294,7 @@
   step("New state of the art in 2019: GLUE 89.4, SQuAD 2.0 F1 92.2, RACE 89.4.",
     "test set — ALBERT-xxlarge ensemble vs the published best systems (Tables 9–10)",
     function (g) {
-      TX(g, 40, 120, "grey = previous best (RoBERTa) · teal = ALBERT-xxlarge ensemble", { "font-size": 14, fill: C.dim });
+      TX(g, 40, 120, "grey = RoBERTa (not the best earlier entry) · teal = ALBERT ensemble", { "font-size": 14, fill: C.dim });
       var groups = [
         ["GLUE avg", 88.5, 89.4],
         ["SQuAD 2.0 F1", 89.8, 92.2],
@@ -348,7 +348,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "How ALBERT makes BERT smaller and better", { "font-size": 33, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "Factor the word table, share one layer everywhere, judge segment order \u2014 18× smaller, new records.", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "Factor the word table, share one layer everywhere, judge segment order \u2014 far fewer parameters, new records.", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

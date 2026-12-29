@@ -190,7 +190,7 @@
 
   /* ============ scene 3 — channel attention + SE gating ============ */
   step("Step 3: not every filter carries speaker information. Each conv output gets learned channel-dependent attention (128-d bottleneck, softmax over time), and an SE block scales every channel by one sigmoid gate.",
-    "remove the SE block and relative EER worsens by 20.5% — the single biggest ablation hit",
+    "remove the SE block and EER rises from 1.01% to 1.27% (paper: SE gives 20.5% relative) — the single biggest ablation hit",
     function (g) {
       TX(g, 60, 136, "channels × time — brighter = more speaker info", { "font-size": 14, fill: C.sub });
       var info = [0.9, 0.15, 0.7, 0.1, 0.85, 0.3, 0.65, 0.2];
@@ -337,7 +337,7 @@
     "VoxCeleb1-O / 1-E / 1-H and VoxSRC 2019 — the 1024-channel version: 0.87% EER on VoxCeleb1-O",
     function (g) {
       var rows = [
-        ["E-end TDNN", "6.8M", 1.49, 1.81, 0],
+        ["E-TDNN", "6.8M", 1.49, 1.81, 0],
         ["ResNet34", "23.9M", 1.19, 1.57, 0],
         ["ECAPA-TDNN", "6.2M", 1.01, 1.32, 1],
         ["ECAPA-TDNN-1024", "14.7M", 0.87, 1.22, 1]

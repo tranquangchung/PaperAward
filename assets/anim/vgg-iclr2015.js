@@ -73,7 +73,7 @@
 
   /* ============ scene 1 — two 3x3 beat one 5x5 ============ */
   step("Two stacked 3x3 convs see the same 5x5 field as one 5x5 — for fewer weights.",
-    "toy weights on a 3-channel input: one 5x5 = 25·3 = 75; two 3x3 = 2·(9·3) = 54 → 28% fewer (+ an extra ReLU)",
+    "toy layer, 3 channels in and out: one 5x5 = 25·9 = 225; two 3x3 = 2·(9·9) = 162 → 28% fewer (+ an extra ReLU)",
     function (g) {
       var N = 9, cell = 21, i, j;
       function grid(x0, hl, hl2) {
@@ -92,9 +92,9 @@
       var left = grid(150, 2, 0), right = grid(600, 2, 1);
       TX(g, 150 + 4.5 * cell - 8, 132, "one 5x5 filter", { "font-size": 16, fill: C.orange, "text-anchor": "middle" });
       TX(g, 600 + 4.5 * cell - 8, 132, "two stacked 3x3", { "font-size": 16, fill: C.teal, "text-anchor": "middle" });
-      var l1 = TX(g, 150 + 4.5 * cell - 8, 372, "5x5 = 25 px · 25·3 = 75 weights", { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
-      var l2 = TX(g, 600 + 4.5 * cell - 8, 372, "5x5 field · 2·(9·3) = 54 weights", { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
-      TX(g, 480, 402, "same receptive field, 28% fewer weights, one more ReLU  (toy numbers: 3-channel input)",
+      var l1 = TX(g, 150 + 4.5 * cell - 8, 372, "5x5 = 25 px · 25·9 = 225 weights", { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
+      var l2 = TX(g, 600 + 4.5 * cell - 8, 372, "5x5 field · 2·(9·9) = 162 weights", { "font-size": 15, fill: C.sub, "text-anchor": "middle" });
+      TX(g, 480, 402, "same receptive field, 28% fewer weights, one more ReLU  (toy: 3 channels in and out)",
         { "font-size": 15, fill: C.dim, "text-anchor": "middle" });
       var ctr = makeCounters(g, [
         { x: 180, c: C.orange, label: "weights · one 5x5" },
@@ -103,7 +103,7 @@
       ]);
       return {
         update: function (t) {
-          var e = ease(t), k = Math.round(75 * e), k2 = Math.round(54 * e);
+          var e = ease(t), k = Math.round(225 * e), k2 = Math.round(162 * e);
           ctr.set([fmt(k), fmt(k2), e > 0.85 ? "≈ +7%" : "—"]);
         }
       };
@@ -164,7 +164,7 @@
       }
       var vals = [], lab = TX(g, 0, 0, "", { "font-size": 17, "font-weight": 700, fill: C.teal, "text-anchor": "middle" });
       for (i = 0; i < conf.length; i++) vals.push(TX(g, x0 + i * pitch + 35, base - conf[i][2] / 11 * hMax - 10, "", { "font-size": 17, "font-weight": 700, fill: C.ink, "text-anchor": "middle" }));
-      TX(g, 40, 130, "top-5 error (%) — lower is better; C swaps some 3x3 for 1x1 convs and loses", { "font-size": 15, fill: C.dim });
+      TX(g, 40, 130, "top-5 error (%) — lower is better; C uses 1x1 convs where D uses 3x3, and loses", { "font-size": 15, fill: C.dim });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "best config (D)" },
         { x: 480, c: C.orange, label: "params A → E" },

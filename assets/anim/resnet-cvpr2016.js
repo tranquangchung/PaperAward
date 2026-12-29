@@ -232,7 +232,7 @@
       };
     });
   step("The architecture is a pyramid: shrink the map, double the channels, grow depth inside each stage.",
-    "ResNet-50: stem 7×7 stride 2 + max-pool, then four stages with {3,4,6,3} × {1,2,3,1} blocks",
+    "ResNet-50: stem 7×7 stride 2 + max-pool, then four stages with {3,4,6,3} bottleneck blocks",
     function (g) {
       TX(g, 330, 132, "224 × 224 input → stem → 56 × 56", { "text-anchor": "middle", "font-size": 17, fill: C.sub });
       var st = [
@@ -264,7 +264,7 @@
       TX(g, 330, 392, "halve the map, double channels — depth grows inside each stage", { "text-anchor": "middle", "font-size": 15, fill: C.dim });
       var ctr = makeCounters(g, [
         { x: 180, c: C.blue, label: "stages" },
-        { x: 480, c: C.ink, label: "final channels (ResNet-50)" },
+        { x: 480, c: C.ink, label: "last stage base width" },
         { x: 780, c: C.teal, label: "ImageNet classes" }
       ]);
       return {
@@ -329,13 +329,13 @@
       };
     });
 
-  step("The ensemble won ILSVRC 2015: 3.57% top-5 — half the error of the 2014 winning VGG ensemble.",
-    "ImageNet val · 10-crop testing · single model 5.71% top-5 / 21.43% top-1 (ResNet-152)",
+  step("The ensemble won ILSVRC 2015: 3.57% top-5 — about half the error of the 2014 winner, GoogLeNet.",
+    "ensembles: test set · single model (val, 10-crop): 5.71% top-5 / 21.43% top-1 (ResNet-152)",
     function (g) {
       TX(g, 480, 124, "Top-5 error — how often the true label misses the top 5 guesses", { "font-size": 17, fill: C.sub, "text-anchor": "middle" });
       var rows = [
         { y: 178, lab: "single model — ResNet-152", v: 5.71, c: C.blue, bold: false },
-        { y: 248, lab: "2014 winner — VGG ensemble", v: 7.32, c: C.dim, bold: false },
+        { y: 248, lab: "2014 winner — GoogLeNet ensemble", v: 6.66, c: C.dim, bold: false },
         { y: 318, lab: "2015 winner — ResNet ensemble", v: 3.57, c: C.teal, bold: true }
       ];
       var els = [], i;
@@ -345,7 +345,7 @@
         els.push(S("rect", { x: 70, y: r.y + 12, width: 0, height: 30, rx: 6, fill: r.c, opacity: 0.9 }, g));
         els.push(TX(g, 505, r.y + 34, r.v.toFixed(2) + "%", { "font-size": 17, "font-weight": 800, fill: r.c, opacity: 0 }));
       }
-      var note6 = TX(g, 70, 402, "3.57% vs 7.32% — halving the previous best is a generational leap", { "font-size": 15, fill: C.dim, opacity: 0 });
+      var note6 = TX(g, 70, 402, "3.57% vs 6.66% — close to half the 2014 winner's error", { "font-size": 15, fill: C.dim, opacity: 0 });
       /* right card: top-1 comparison */
       S("rect", { x: 600, y: 160, width: 310, height: 190, rx: 12, fill: "#131a22", stroke: C.line, "stroke-width": 1.5 }, g);
       TX(g, 755, 195, "top-1 error, ImageNet val", { "text-anchor": "middle", "font-size": 16, fill: C.sub });
@@ -354,11 +354,11 @@
       TX(g, 835, 245, "21.43%", { "text-anchor": "middle", "font-size": 26, "font-weight": 800, fill: C.teal });
       TX(g, 835, 272, "ResNet-152", { "text-anchor": "middle", "font-size": 14, fill: C.teal });
       S("line", { x1: 630, y1: 292, x2: 880, y2: 292, stroke: C.line, "stroke-width": 1 }, g);
-      TX(g, 755, 322, "≈ right guess for 4 of every 19 images", { "text-anchor": "middle", "font-size": 15, fill: C.ink });
+      TX(g, 755, 322, "≈ wrong first guess for 1 image in 5", { "text-anchor": "middle", "font-size": 15, fill: C.ink });
       var ctr = makeCounters(g, [
         { x: 180, c: C.teal, label: "layers trained cleanly" },
         { x: 480, c: C.teal, label: "ensemble top-5 error" },
-        { x: 780, c: C.blue, label: "vs 2014 winner (7.32%)" }
+        { x: 780, c: C.blue, label: "vs 2014 winner (6.66%)" }
       ]);
       return {
         update: function (t) {
@@ -366,13 +366,13 @@
             var e = ease(clamp((t - k * 0.2) / 0.22, 0, 1)), r = rows[k];
             els[k * 3].setAttribute("opacity", e);
             els[k * 3 + 1].setAttribute("opacity", e * 0.9);
-            els[k * 3 + 1].setAttribute("width", r.v / 7.32 * 420 * e);
+            els[k * 3 + 1].setAttribute("width", r.v / 6.66 * 420 * e);
             els[k * 3 + 2].setAttribute("opacity", e);
           }
           note6.setAttribute("opacity", ease(clamp((t - 0.85) / 0.15, 0, 1)));
           ctr.set([
             "" + Math.round(152 * ease(clamp(t / 0.35, 0, 1))),
-            (7.32 - 3.75 * ease(clamp((t - 0.45) / 0.3, 0, 1))).toFixed(2),
+            (6.66 - 3.09 * ease(clamp((t - 0.45) / 0.3, 0, 1))).toFixed(2),
             ease(clamp((t - 0.75) / 0.2, 0, 1)) > 0.9 ? "half" : "…"
           ]);
         }

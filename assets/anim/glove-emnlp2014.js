@@ -86,7 +86,7 @@
       for (i = 0; i < 8; i++)
         ttx.push(TX(g, x0 + i * cw + 32, 177, toks[i], { "font-size": 14, fill: C.sub, "text-anchor": "middle", "font-family": "monospace" }));
       var win = S("rect", { x: x0, y: 150, width: 4 * cw, height: 44, rx: 8, fill: "none", stroke: C.teal, "stroke-width": 2 }, g);
-      var pairs = [["ice", "cream", "1/1"], ["ice", "cold", "1/3"], ["steam", "rose", "1/1"], ["steam", "lake", "1/4"]];
+      var pairs = [["ice", "cream", "1/1"], ["ice", "cold", "1/3"], ["steam", "rose", "1/1"], ["steam", "lake", "1/2"]];
       TX(g, 50, 236, "pairs inside the window get +1/d:", { "font-size": 15, fill: C.dim });
       var chips = [], ptx = [];
       for (i = 0; i < 4; i++) {
@@ -348,7 +348,7 @@
     var svg = S("svg", { viewBox: "0 0 960 540", width: "100%", style: "display:block;height:auto;" }, root);
     S("rect", { x: 0, y: 0, width: 960, height: 540, fill: C.bg }, svg);
     TX(svg, 40, 54, "GLOVE: WORDS FROM CO-OCCURRENCE COUNTS", { "font-size": 30, "font-weight": 800, fill: C.ink });
-    TX(svg, 40, 84, "One weighted regression on log counts — 75.0% analogy accuracy beats word2vec on the same corpus", { "font-size": 17, fill: C.sub });
+    TX(svg, 40, 84, "One weighted regression on log counts — 71.7% vs 69.1% for skip-gram on the same 6B corpus; 75.0% on 42B", { "font-size": 17, fill: C.sub });
     S("line", { x1: 40, y1: 496, x2: 920, y2: 496, stroke: C.line, "stroke-width": 1 }, svg);
     var footerTx = TX(svg, 40, 522, "", { "font-size": 16, fill: C.dim });
 

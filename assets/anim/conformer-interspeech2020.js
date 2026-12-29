@@ -1,7 +1,7 @@
 /* conformer-interspeech2020 — animated foundations explainer.
  * PaperAward site. Vanilla JS + inline SVG, no libraries. Same engine/style as
  * assets/anim/wav2vec2-neurips2020.js.
- * Usage: <script src="assets/anim/conformer-interspeech2020.js.js"></script>
+ * Usage: <script src="assets/anim/conformer-interspeech2020.js"></script>
  *        PaperAnim.mount(document.getElementById('stage'));
  * Optional: ?step=N (1-based) opens paused on that step.
  */
@@ -72,7 +72,7 @@
   function step(caption, footer, build) { STEPS.push({ caption: caption, footer: footer, build: build }); }
 
   /* ============ scene 1 — frame the sound ============ */
-  step("Step 1 — Frame the sound: 80-dim filterbank frames every 10 ms; a 10 s clip becomes ~1000 frames — the tokens the Transformer reads.",
+  step("Step 1 — Frame the sound: 80-dim filterbank frames every 10 ms; a 10 s clip gives ~1000, subsampled to ~250 tokens at 40 ms.",
     "frames are the vocabulary here: no lexicon, no graphemes — just vectors on a time axis",
     function (g) {
       var i, r, a = [], wv = [], mel = [], dots = mulberry32(31);
@@ -84,7 +84,7 @@
         for (i = 0; i < 24; i++) mel.push(S("rect", { x: 420 + i * 14, y: 140 + r * 14, width: 12, height: 12, rx: 2, fill: C.teal, "fill-opacity": 0.2 + dots() * 0.65, opacity: 0 }, g));
       }
       a.push(TX(g, 420, 272, "shown: 24 of the 1000 frames", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      a.push(TX(g, 60, 316, "10 s at 16 kHz → ~1000 frames, 80 dims each — every frame a token", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 316, "10 s → ~1000 frames of 80 dims → subsampled to ~250 tokens (40 ms)", { "font-size": 15, fill: C.sub, opacity: 0 }));
       a.push(TX(g, 60, 356, "the Transformer will read this grid; the conv will sharpen it", { "font-size": 14, fill: C.dim, opacity: 0 }));
       var cnt = makeCounters(g, [
         { x: 200, c: C.teal, label: "filterbank dims" },
@@ -144,7 +144,7 @@
     });
 
   /* ============ scene 3 — attention far, conv near ============ */
-  step("Step 3 — One frame looks at ALL ~1000 frames (attention), then a 32-frame kernel (~0.3 s) smooths it against its neighbors (conv).",
+  step("Step 3 — One frame looks at ALL ~250 frames (attention), then a 32-frame kernel (~1.3 s) smooths it against its neighbors (conv).",
     "attention gives global context but blurs local sounds; conv the other way round — the block needs both",
     function (g) {
       var i, a = [], gc = [], cells = [], win = [], dots = mulberry32(41);
@@ -157,7 +157,7 @@
         a.push(S("path", { d: "M " + x0 + " 136 Q " + mid + " " + top + " " + x1 + " 136", stroke: C.blue, "stroke-width": 1.4, fill: "none", opacity: 0 }, g));
       }
       a.push(TX(g, 60, 178, "relative position encoding keeps the fan honest", { "font-size": 14, fill: C.dim, opacity: 0 }));
-      a.push(TX(g, 60, 216, "conv: kernel 32 frames (~0.3 s, real) — shown compressed to 16 cells", { "font-size": 15, fill: C.sub, opacity: 0 }));
+      a.push(TX(g, 60, 216, "conv: kernel 32 frames (~1.3 s, real) — shown compressed to 16 cells", { "font-size": 15, fill: C.sub, opacity: 0 }));
       for (i = 0; i < 48; i++) cells.push(S("rect", { x: 60 + i * 9, y: 236, width: 8, height: 14, rx: 2, fill: C.orange, "fill-opacity": 0.25 + dots() * 0.6, opacity: 0 }, g));
       for (i = 0; i < 16; i++) win.push(S("rect", { x: 60 + (8 + i) * 9, y: 232, width: 8, height: 22, rx: 2, fill: "none", stroke: C.orange, "stroke-width": i === 0 || i === 15 ? 1.6 : 0.6, "stroke-opacity": i === 0 || i === 15 ? 1 : 0.35, opacity: 0 }, g));
       a.push(TX(g, 60, 282, "each channel is smoothed across its 32-frame window — local sound shapes survive", { "font-size": 14, fill: C.dim, opacity: 0 }));
@@ -173,13 +173,13 @@
           for (i = 0; i < 48; i++) gc[i].setAttribute("opacity", clamp((t - 0.15 - i * 0.004) / 0.06, 0, 1));
           for (i = 0; i < 48; i++) cells[i].setAttribute("opacity", clamp((t - 0.25 - i * 0.006) / 0.06, 0, 1));
           for (i = 0; i < 16; i++) win[i].setAttribute("opacity", clamp((t - 0.55 - i * 0.01) / 0.06, 0, 1));
-          cnt.set(t > 0.9 ? ["1000", "32", "0.3 s"] : ["", "", ""]);
+          cnt.set(t > 0.9 ? ["250", "32", "1.3 s"] : ["", "", ""]);
         }
       };
     });
 
   /* ============ scene 4 — stack 16 blocks + transducer ============ */
-  step("Step 4 — Stack the block 16× (Conformer M, dim 256); a 1-layer LSTM decoder spells characters under RNN-T loss — no frame alignment needed.",
+  step("Step 4 — Stack the block 16× (Conformer M, dim 256); a 1-layer LSTM decoder emits tokens under RNN-T loss — no frame alignment needed.",
     "RNN-T aligns in hidden: training never needs frame-level labels, only audio-text pairs",
     function (g) {
       var i, a = [], toks = [], dots = mulberry32(43);

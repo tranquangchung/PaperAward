@@ -119,7 +119,7 @@
     function (g) {
       var i, a = [];
       a.push(TX(g, 60, 140, "psi_t = (1 - (1 - sigma_min)*t)*x0 + t*x1", { "font-size": 18, "font-weight": 700, fill: C.ink, opacity: 0 }));
-      a.push(TX(g, 60, 168, "sigma_min = 0.1 (toy): a straight line from noise to data", { "font-size": 14, fill: C.dim, opacity: 0 }));
+      a.push(TX(g, 60, 168, "sigma_min = 0 (toy): a straight line from noise to data", { "font-size": 14, fill: C.dim, opacity: 0 }));
       a.push(S("line", { x1: 80, y1: 280, x2: 880, y2: 280, stroke: C.grey, "stroke-width": 1.5, opacity: 0 }, g));
       a.push(S("path", { d: "M213 280 L737 280", stroke: C.teal, "stroke-width": 2.5, opacity: 0 }, g));
       a.push(S("path", { d: "M737 274 L747 280 L737 286 z", fill: C.teal, opacity: 0 }, g));
