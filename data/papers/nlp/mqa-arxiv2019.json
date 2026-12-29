@@ -1,0 +1,595 @@
+{
+  "id": "mqa-arxiv2019",
+  "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+  "authors": [
+    "Noam Shazeer"
+  ],
+  "year": 2019,
+  "conference": "arXiv",
+  "venue": "arXiv 2019",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "attention",
+    "kv-cache",
+    "inference",
+    "llm",
+    "efficiency",
+    "transformer"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "1911.02150",
+  "pdf_url": "https://arxiv.org/pdf/1911.02150",
+  "code_url": null,
+  "tldr": "Transformer decoding is bottlenecked by re-reading per-head keys and values; sharing ONE set of keys and values across all attention heads cuts that memory traffic by a factor of the head count, with barely any quality loss.",
+  "why_it_matters": "Autoregressive decoding spends most of its time moving data, not computing it. By shrinking the key/value cache by a factor of $h$, multi-query attention (MQA) makes greedy decoding 12x faster while retaining equal or better beam-4 BLEU. It became a default component in production large language models (PaLM is a well-known user) and the direct ancestor of grouped-query attention (GQA) and other modern serving optimizations. A one-line code change bought a 12x decoding speedup, which is about as cheap as an inference win gets.",
+  "prerequisites": "- Attention and the Transformer encoder-decoder architecture\n- Multi-head attention: queries, keys, values, and output projections\n- Autoregressive (one token at a time) decoding and the KV-cache trick\n- Rough sense of the gap between memory bandwidth and compute speed on accelerators",
+  "problem": "Training a Transformer attention layer is fast and compute-bound: all positions are processed in parallel, so the arithmetic per byte of memory traffic is huge. Incremental decoding is the opposite. To emit token $i$, the decoder must attend over the cached keys and values of all $i$ previous tokens, reading that cache again for every single generated token. When the model dimension $d$ is comparable to the sequence length $n$, or the batch size $b$ is 1, the layer moves more memory than it can use for arithmetic: it is memory-bandwidth-bound, and generation crawls even on a fast chip. Prior fixes either cut sequence length (losing context), compress or binarize the cache (adding complexity and quality risk), or shrink the head count (which the paper shows measurably hurts quality). None attacks the real structure of the cache: the head dimension that multiplies every key and value tensor.",
+  "method": "The paper starts from the standard dot-product attention block. A query row $q$ compares itself against every key row in $K$, softmaxes the scores, and returns a weighted average of the values in $V$. Multi-head attention (MHA) projects the inputs into $h$ parallel spaces with learned matrices, runs $h$ independent attentions, and sums the per-head outputs after separate per-head output projections. The whole thing is a pipeline of einsum calls: project to per-head queries, keys and values; compute per-head logits with an einsum over the key dimension; softmax; mix per-head values; project and sum the heads.\n\nThe key insight is where the memory goes. The author separates two regimes. In batched attention (training, or encoder self-attention) all $n$ query rows are processed at once against $m$ keys, and the arithmetic takes $\\Theta(bnd^2)$ operations against $O(bnd + bhn^2 + d^2)$ bytes of traffic, a memory-to-arithmetic ratio of $O(1/k + 1/(bn))$ — generous whenever the batch or sequence is non-trivial. In incremental attention (decoding) only ONE query row is active per step, while the key and value cache still holds $m$ rows for EVERY head. Total memory access across the $n$ steps is $\\Theta(bn^2d + nd^2)$, a ratio of $\\Theta(n/d + 1/b)$: when the batch is 1 and the context is long, every operation is paid for by a memory read. That ratio, not FLOPs, is the wall.\n\nMQA's fix is surgical: remove the head dimension from the WRITE side only. Keys and values get ONE projection each, shared by all heads, so $P_k$ has shape $[d, k]$ instead of $[h, d, k]$ and the cached tensors are $[b, m, k]$ and $[b, m, v]$ instead of $[b, h, m, k]$ and $[b, h, m, v]$. Queries keep all $h$ heads, so each head still asks its own question. The per-head logits einsum changes from \"bhnk,bhmk->bhnm\" to \"bhnk,bmk->bhnm\", and every head attends against the same $K, V$. The author's code listing shows the change is literally deleting the letter h from the K and V einsums. Output projections stay per-head, so the head outputs are still summed through $h$ different matrices and the layer keeps its multi-head character on the read side.\n\nThe payoff: incremental MQA memory traffic ratio becomes $\\Theta(1/d + n/(dh) + 1/b)$. The offensive $n/d$ term that dominates long-context decoding is divided by $h$, and the cache itself is $h$ times smaller. The paper also notes Vaswani's $1/\\sqrt{k}$ scaling is simply folded into $P_q$ and $P_k$ and omitted from the formulas.\n\nExperiments keep quality honest by matching parameters: MQA models widen the feed-forward dimension ($d_{ff}$ 4096 to 5440 on WMT14, 8192 to 9088 on the language-modeling benchmark) so all variants have 211M (translation) or 192M (LM) parameters. The comparison set includes full MHA, local-attention variants with a 32-position decoder self-attention window, and head-shrinking alternatives that reduce $h$ to 1, 2 or 4 while shrinking per-head dimension and widening $d_{ff}$ to 6784 or 9984. Benchmarks are WMT14 English-German with a 6-layer transformer (tensor2tensor on 32-core TPUv3 pods) and the Billion Word Benchmark language-modeling task.\n\nThe analysis rests on explicit simplifying assumptions: the key/value length equals the query length ($m = n$), every head has the same width ($k = v = d$), and the context never exceeds the model dimension ($n \\leq d$). Under these, the batched layer performs $\\Theta(bnd^2)$ operations while touching only $O(bnd + bhn^2 + d^2)$ bytes — the inputs and outputs, the logits and weights, and the projection matrices respectively. The incremental layer performs the same $\\Theta(bnd^2)$ operations across all $n$ steps but touches $\\Theta(bn^2d + nd^2)$ bytes, because each of the $n$ steps re-reads the full per-head cache. The author also notes that Vaswani's $1/\\sqrt{k}$ temperature can be folded into $P_q$ and $P_k$, so the code omits it.\n\nOn the experimental side, translation models train for 100k steps (about 20 epochs) on batches of 128 sequences of 256-plus-256 tokens, roughly two hours each; decoding is measured on fixed shapes padded to length 128 so the per-step cost is clean. Quality uses greedy decoding on dev and beam-4 with $\\alpha = 0.6$ on test, scored with sacrebleu international. The head-shrinking baselines widen $d_{ff}$ to 6784 (WMT) or 9984 (LM) so that, like MQA's 5440 and 9088, parameter counts stay matched. The local-attention variant restricts decoder self-attention to the current plus previous 31 positions.",
+  "key_equations": [
+    {
+      "latex": "\\text{logits} = qK^\\top, \\quad y = \\text{softmax}(\\text{logits})\\,V",
+      "explanation": "The core attention operation. One query row $q$ is dotted against all $m$ key rows in $K$, producing $m$ scores; softmax turns them into weights; the output $y$ is the weighted average of the $m$ value rows in $V$.",
+      "intuition": "Pick the values that match the question you are asking: keys are labels, values are content, and the softmax weights say how much of each to copy.",
+      "symbols": [
+        {
+          "symbol": "q",
+          "meaning": "the query row being served, shape [k]"
+        },
+        {
+          "symbol": "K",
+          "meaning": "matrix of all m key rows, shape [m, k]"
+        },
+        {
+          "symbol": "V",
+          "meaning": "matrix of all m value rows, shape [m, v]"
+        },
+        {
+          "symbol": "logits",
+          "meaning": "m raw match scores, one per key"
+        },
+        {
+          "symbol": "y",
+          "meaning": "output row, shape [v]"
+        }
+      ]
+    },
+    {
+      "latex": "Q = XP_q,\\ K = MP_k,\\ V = MP_v,\\ O_i = \\text{softmax}(Q_iK^\\top + \\text{mask})V,\\ Y = \\sum_i O_iP_{o,i}",
+      "explanation": "Multi-head attention as einsums. $X$ is a batch of $n$ query rows, $M$ a batch of $m$ source rows; per-head projections $P_q, P_k, P_v$ create $h$ parallel attention computations (index $i$); each head's output is projected by its own $P_{o,i}$ and the $h$ results are summed into the final output.",
+      "intuition": "h readers each look at the same passage with their own question and their own summary style; the layer output is the sum of their summaries.",
+      "symbols": [
+        {
+          "symbol": "X, M",
+          "meaning": "batched query rows [b,n,d] and key/value source rows [b,m,d]"
+        },
+        {
+          "symbol": "P_q, P_k, P_v, P_o",
+          "meaning": "learned projections for queries, keys, values, and (per-head) outputs"
+        },
+        {
+          "symbol": "b",
+          "meaning": "batch size"
+        },
+        {
+          "symbol": "n, m",
+          "meaning": "number of query rows and key/value rows"
+        },
+        {
+          "symbol": "d, k, v",
+          "meaning": "model dimension and per-head key/value widths"
+        },
+        {
+          "symbol": "h",
+          "meaning": "number of attention heads"
+        },
+        {
+          "symbol": "mask",
+          "meaning": "-∞ added to logits at disallowed positions (padding or future tokens)"
+        },
+        {
+          "symbol": "O_i, Y",
+          "meaning": "per-head output [b,n,v] and final summed output [b,n,d]"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{batched MHA: } \\Theta(bnd^2) \\text{ ops, } O(bnd + bhn^2 + d^2) \\text{ memory} \\Rightarrow \\text{ratio } O\\!\\left(\\frac{1}{k} + \\frac{1}{bn}\\right)",
+      "explanation": "Training/encoder-style attention: all n queries hit the cache in one pass. FLOPs grow like $\\Theta(bnd^2)$ while memory traffic stays around $O(bnd + bhn^2 + d^2)$, so the memory-to-arithmetic ratio is only $O(1/k + 1/(bn))$ — low, which is exactly what modern GPUs/TPUs need. Attention is not the problem in this regime.",
+      "intuition": "When everyone reads the library at once, hauling the books around is cheap per page read — the workload is compute-bound.",
+      "symbols": [
+        {
+          "symbol": "\\Theta(\\cdot)",
+          "meaning": "asymptotic bound"
+        },
+        {
+          "symbol": "b",
+          "meaning": "batch size"
+        },
+        {
+          "symbol": "n",
+          "meaning": "sequence length (the paper sets m = n)"
+        },
+        {
+          "symbol": "d",
+          "meaning": "model dimension (paper assumes k = v = d and n <= d)"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{incremental MHA memory ratio: } \\Theta\\!\\left(\\frac{n}{d} + \\frac{1}{b}\\right)",
+      "explanation": "During decoding, ONE query row per step must read the whole cache $[b, h, m, k]$ and $[b, h, m, v]$. Amortized over the step's arithmetic, memory per operation grows like $\\Theta(n/d + 1/b)$: the longer the context (relative to $d$) or the smaller the batch, the more the layer is a memory-mover rather than a computer.",
+      "intuition": "One reader re-shelves the entire library every time they fetch a single book; that hauling, not the fetching, is the bottleneck.",
+      "symbols": [
+        {
+          "symbol": "n",
+          "meaning": "context length the cache holds (m = n in the analysis)"
+        },
+        {
+          "symbol": "d",
+          "meaning": "key/value width per head"
+        },
+        {
+          "symbol": "b",
+          "meaning": "batch size"
+        }
+      ]
+    },
+    {
+      "latex": "P_k \\in \\mathbb{R}^{d \\times k},\\quad P_v \\in \\mathbb{R}^{d \\times v} \\quad \\text{(were } \\mathbb{R}^{h \\times d \\times k},\\ \\mathbb{R}^{h \\times d \\times v}\\text{)}",
+      "explanation": "The MQA surgery. Key and value projections lose the head dimension: one shared projection each. Consequently the cached tensors shrink from $[b, h, m, k]$ / $[b, h, m, v]$ to $[b, m, k]$ / $[b, m, v]$. Queries keep all $h$ heads ($P_q$ unchanged), and per-head output projections $P_o$ are unchanged.",
+      "intuition": "Every head keeps its own question list, but the library it searches is a single shared copy instead of h copies.",
+      "symbols": [
+        {
+          "symbol": "P_k, P_v",
+          "meaning": "shared key/value projection matrices"
+        },
+        {
+          "symbol": "h",
+          "meaning": "number of query heads (unchanged)"
+        },
+        {
+          "symbol": "d, k, v",
+          "meaning": "model dimension, key width, value width"
+        },
+        {
+          "symbol": "[b, m, k]",
+          "meaning": "shape of the now-headless key cache"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{logits} = \\text{einsum}(\\text{bhnk},\\text{bmk} \\to \\text{bhnm}), \\quad \\text{was } \\text{einsum}(\\text{bhnk},\\text{bhmk} \\to \\text{bhnm})",
+      "explanation": "The per-head attention step: each head's $n$ queries produce logits against the SAME shared $K$, then softmax and mix the shared $V$. In code the entire change from MHA to MQA is deleting the h from the K and V einsum operands (and from the $P_k/P_v$ projections).",
+      "intuition": "h readers, one shared bookshelf: the logits differ per head only because the questions differ.",
+      "symbols": [
+        {
+          "symbol": "b, h, n, m",
+          "meaning": "batch, heads, query rows, key rows"
+        },
+        {
+          "symbol": "k",
+          "meaning": "key dimension"
+        },
+        {
+          "symbol": "einsum(a,b->c)",
+          "meaning": "batched tensor contraction, as in tensor2tensor code"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{incremental MQA memory ratio: } \\Theta\\!\\left(\\frac{1}{d} + \\frac{n}{dh} + \\frac{1}{b}\\right)",
+      "explanation": "With shared K/V, the cache reads shrink by a factor of $h$: the dominating $n/d$ term of the MHA ratio becomes $n/(dh)$. For $h = 8$, long-context decoding moves 8 times less memory per operation, which is what turns into the measured 12x faster decoder.",
+      "intuition": "Same hauling job, but now the library is one copy instead of h copies — the trip across memory shrinks with the head count.",
+      "symbols": [
+        {
+          "symbol": "n, d",
+          "meaning": "context length and key/value width"
+        },
+        {
+          "symbol": "h",
+          "meaning": "number of query heads — the divisor that kills the bottleneck"
+        },
+        {
+          "symbol": "b",
+          "meaning": "batch size"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BLEU (test, beam-4)",
+      "meaning": "Standard n-gram translation quality on WMT14 EN-DE with beam search.",
+      "better": "higher",
+      "context": "Table 1: MQA 28.5 vs multi-head baseline 28.4 — quality is equal or better."
+    },
+    {
+      "name": "Perplexity (dev)",
+      "meaning": "Perplexity of the held-out data; WMT uses ln-PPL, the LM benchmark uses per-word PPL.",
+      "better": "lower",
+      "context": "Table 1: 1.439 vs 1.424 ln-PPL; Table 3: 30.2 vs 29.9 PPL — costs are tiny."
+    },
+    {
+      "name": "Decoder latency (µs/output token)",
+      "meaning": "Incremental decoding time per generated token on one TPUv2 core, batch 128.",
+      "better": "lower",
+      "context": "Table 2: 3.8 µs vs 46 µs — the 12x decoding speedup, training unchanged."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "WMT14 English-German quality. Greedy decoding on dev; beam-4 with alpha 0.6 on test; all models 211M parameters (MQA variants widen d_ff to match).",
+      "columns": [
+        "Attention type",
+        "h",
+        "dk, dv",
+        "dff",
+        "ln(PPL) dev",
+        "BLEU dev",
+        "BLEU test beam-1/4"
+      ],
+      "rows": [
+        [
+          "multi-head",
+          "8",
+          "128",
+          "4096",
+          "1.424",
+          "26.7",
+          "27.7 / 28.4"
+        ],
+        [
+          "multi-query",
+          "8",
+          "128",
+          "5440",
+          "1.439",
+          "26.5",
+          "27.5 / 28.5"
+        ],
+        [
+          "multi-head local",
+          "8",
+          "128",
+          "4096",
+          "1.427",
+          "26.6",
+          "27.5 / 28.3"
+        ],
+        [
+          "multi-query local",
+          "8",
+          "128",
+          "5440",
+          "1.437",
+          "26.5",
+          "27.6 / 28.2"
+        ],
+        [
+          "multi-head",
+          "1",
+          "128",
+          "6784",
+          "1.518",
+          "25.8",
+          "—"
+        ],
+        [
+          "multi-head",
+          "2",
+          "64",
+          "6784",
+          "1.480",
+          "26.2",
+          "26.8 / 27.9"
+        ],
+        [
+          "multi-head",
+          "4",
+          "32",
+          "6784",
+          "1.488",
+          "26.1",
+          "—"
+        ],
+        [
+          "multi-head",
+          "8",
+          "16",
+          "6784",
+          "1.513",
+          "25.8",
+          "—"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Amortized TPUv2 microseconds per output token at sequence length 128 (fixed shapes via padding/masking). Decoder column is the incremental-attention cost.",
+      "columns": [
+        "Attention type",
+        "Training enc.+dec.",
+        "Inference enc.+dec.",
+        "Beam-4 enc.+dec."
+      ],
+      "rows": [
+        [
+          "multi-head",
+          "13.2",
+          "1.7 + 46",
+          "2.0 + 203"
+        ],
+        [
+          "multi-query",
+          "13.0",
+          "1.5 + 3.8",
+          "1.6 + 32"
+        ],
+        [
+          "multi-head local",
+          "13.2",
+          "1.7 + 23",
+          "1.9 + 47"
+        ],
+        [
+          "multi-query local",
+          "13.0",
+          "1.5 + 3.3",
+          "1.6 + 16"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Billion Word Benchmark language modeling, 192M-parameter transformer decoders, dev per-word perplexity. MQA widens d_ff to 9088 to match parameters.",
+      "columns": [
+        "Attention type",
+        "h",
+        "dk, dv",
+        "dff",
+        "dev-PPL"
+      ],
+      "rows": [
+        [
+          "multi-head",
+          "8",
+          "128",
+          "8192",
+          "29.9"
+        ],
+        [
+          "multi-query",
+          "8",
+          "128",
+          "9088",
+          "30.2"
+        ],
+        [
+          "multi-head",
+          "1",
+          "128",
+          "9984",
+          "31.2"
+        ],
+        [
+          "multi-head",
+          "2",
+          "64",
+          "9984",
+          "31.1"
+        ],
+        [
+          "multi-head",
+          "4",
+          "32",
+          "9984",
+          "31.0"
+        ],
+        [
+          "multi-head",
+          "8",
+          "16",
+          "9984",
+          "30.9"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "MQA decodes roughly 12x faster without hurting quality.",
+      "evidence": "Decoder cost falls from 46 to 3.8 µs per token (Table 2) while beam-4 test BLEU goes 28.4 to 28.5 (Table 1).",
+      "source": "Table 1, Table 2"
+    },
+    {
+      "claim": "Sharing K/V beats simply shrinking the head count.",
+      "evidence": "Head-shrinking to 1/2/4 heads costs up to 0.094 ln-PPL (1.424 to 1.518) and up to 1.3 LM PPL (29.9 to 31.2), while MQA costs only 0.015 ln-PPL and 0.3 PPL.",
+      "source": "Table 1, Table 3"
+    },
+    {
+      "claim": "Training is untouched and MQA composes with local attention.",
+      "evidence": "Training cost is 13.2 vs 13.0 µs/token (Table 2); multi-query local keeps beam-4 test BLEU at 28.2 with 16 µs decoder cost vs 47 for multi-head local.",
+      "source": "Table 1, Table 2"
+    }
+  ],
+  "remember": [
+    "Share keys and values across heads; keep one query per head.",
+    "Decoding is memory-bound; MQA cuts KV cache traffic by a factor of h.",
+    "Sharing KV barely costs quality — and beats shrinking the head count."
+  ],
+  "self_check": [
+    {
+      "q": "Why is incremental decoding memory-bound while training attention is not?",
+      "a": "In training all n queries consume the cache in one pass, so arithmetic per byte is large. In decoding one query row must re-read the whole per-head K/V cache every step, so memory traffic per operation grows like $n/d + 1/b$."
+    },
+    {
+      "q": "What exactly changes in the code from MHA to MQA?",
+      "a": "The head dimension is removed from the write side: $P_k$ and $P_v$ become [d, k] and [d, v], the caches become [b, m, k] and [b, m, v], and the K/V einsums lose their h operand (\"bhnk,bhmk->bhnm\" becomes \"bhnk,bmk->bhnm\"). Queries and output projections stay per-head."
+    },
+    {
+      "q": "Why is MQA better than reducing the number of heads?",
+      "a": "Head-shrinking removes representational capacity AND still shrinks d_ff savings into a worse trade: at matched parameters it loses up to 0.094 ln-PPL vs MQA's 0.015, and up to 1.3 LM PPL vs 0.3, because every head's queries lose their private K/V."
+    }
+  ],
+  "one_liner": "Share keys and values across all attention heads to shrink the KV cache, speeding up Transformer decoding by roughly 12x at almost no quality cost.",
+  "keywords": [
+    {
+      "term": "multi-query attention",
+      "meaning": "All heads share one set of keys and values; only queries stay per-head.",
+      "foundation": null
+    },
+    {
+      "term": "KV cache",
+      "meaning": "Cached keys and values from previous tokens; MQA shrinks it by h.",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "memory bandwidth",
+      "meaning": "Rate at which the chip can move data; the real bottleneck of one-query-per-step decoding.",
+      "foundation": null
+    },
+    {
+      "term": "multi-head attention",
+      "meaning": "h parallel attentions with separate projections, summed after per-head output projections.",
+      "foundation": "attention"
+    },
+    {
+      "term": "incremental decoding",
+      "meaning": "Generating one token at a time, each step attending over the full cached context.",
+      "foundation": "autoregressive-generation"
+    },
+    {
+      "term": "local attention",
+      "meaning": "Restricting attention to a window (here: current plus previous 31 positions); composes with MQA.",
+      "foundation": null
+    },
+    {
+      "term": "perplexity",
+      "meaning": "Exponentiated average cross-entropy of a language model; lower is better.",
+      "foundation": "language-modeling"
+    }
+  ],
+  "time_to_read": {
+    "quick": 4,
+    "full": 12
+  },
+  "read_first": [
+    "attention-neurips2017"
+  ],
+  "read_next": [
+    "gqa-emnlp2023",
+    "flashattention-neurips2022",
+    "vllm-sosp2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n  subgraph mha[\"Multi-head attention (baseline)\"]\n    q1[\"h queries Q[b,h,n,k]\"] --> a1[\"h independent attentions\"]\n    k1[\"h keys K[b,h,m,k]\"] --> a1\n    v1[\"h values V[b,h,m,v]\"] --> a1\n  end\n  subgraph mqa[\"Multi-query attention (this paper)\"]\n    q2[\"h queries (unchanged)\"] --> a2[\"h attentions over shared KV\"]\n    k2[\"1 shared key K[b,m,k]\"] --> a2\n    v2[\"1 shared value V[b,m,v]\"] --> a2\n  end\n  mha -. \"delete h from K, V einsums\" .-> mqa",
+    "caption": "MQA keeps h distinct query heads but replaces h private key/value tensors with one shared set — the cache shrinks by a factor of h."
+  },
+  "animation": {
+    "src": "assets/anim/mqa-arxiv2019.js",
+    "caption": "How MQA shrinks decoding memory: 8 heads keep their queries but share one K/V cache, cutting the per-token cache read h-fold - 46 to 3.8 us/token on TPUv2 (Table 2) at equal quality."
+  },
+  "paper_figures": [],
+  "idea_in_5": "Generating text one token at a time forces the decoder to re-read the entire key and value cache at every step. That makes decoding memory-bandwidth-bound, not compute-bound. Multi-query attention keeps one query per head but shares a single set of keys and values across all heads. The cache shrinks by a factor equal to the head count, cutting decode traffic dramatically. Translation and language-model quality barely move, and beam-4 BLEU even improves slightly.",
+  "analogy": "Picture four analysts who each maintain an identical copy of the same reference library. MQA makes them share one library: each analyst keeps only their own question list, nobody stores four copies of the books, and fetching an answer gets dramatically cheaper.",
+  "toy_example": "Take $h = 4$ heads, $k = v = 64$, a cache of $m = 1000$ tokens, batch $b = 1$. Baseline multi-head attention caches $2 \\cdot b h m k = 2 \\cdot 1 \\cdot 4 \\cdot 1000 \\cdot 64 = 512{,}000$ numbers for keys and values; multi-query caches $2 \\cdot b m k = 2 \\cdot 1 \\cdot 1000 \\cdot 64 = 128{,}000$ — a $4\\times$ reduction. Each decoding step must re-read that cache, so memory traffic drops by the same factor, while each head still computes its own scores $q_iK^\\top$ against the shared tensors.",
+  "walkthrough": [
+    {
+      "title": "Start from the multi-head block",
+      "what": "Batched MHA projects X and M into per-head Q, K, V with [h, d, k]-style projections, runs h attentions, sums per-head output projections.",
+      "why": "You need the exact einsum pipeline before you can see which dimension MQA deletes."
+    },
+    {
+      "title": "Delete h from the key and value projections",
+      "what": "$P_k$ becomes [d, k] and $P_v$ becomes [d, v]; the caches become single tensors [b, m, k] and [b, m, v].",
+      "why": "This is the whole memory win: every cached tensor loses the head multiplier."
+    },
+    {
+      "title": "Keep h query heads untouched",
+      "what": "$P_q$ stays [h, d, k]; each head still produces its own queries and logits.",
+      "why": "Diversity of questions is preserved — only the library being searched is shared."
+    },
+    {
+      "title": "Rewrite the attention einsums",
+      "what": "Logits go from einsum(bhnk, bhmk->bhnm) to einsum(bhnk, bmk->bhnm); softmax and value-mixing follow the same pattern.",
+      "why": "This is literally the paper's code diff: remove the h from the K and V operands."
+    },
+    {
+      "title": "Keep per-head output projections",
+      "what": "Each head's output is projected by its own $P_o$ slice and the h results are summed into the layer output.",
+      "why": "The layer stays multi-headed on the read side, which protects quality."
+    },
+    {
+      "title": "Recount the incremental memory ratio",
+      "what": "The MHA decoding ratio Theta(n/d + 1/b) becomes Theta(1/d + n/(dh) + 1/b) for MQA.",
+      "why": "The offensive n/d term shrinks by h — the theoretical reason decoding speeds up."
+    },
+    {
+      "title": "Widen d_ff to match parameters",
+      "what": "MQA models widen the feed-forward layer (4096 to 5440 on WMT14; 8192 to 9088 for the LM) so all variants have identical parameter counts.",
+      "why": "Otherwise the speedup could be confounded with simply having a smaller model."
+    },
+    {
+      "title": "Combine with local attention and measure",
+      "what": "A decoder-self-attention window of current + previous 31 positions is combined with MQA; quality, BLEU, and µs/token are measured on WMT14 and Billion Word.",
+      "why": "Shows MQA composes with other efficiency tricks and delivers the 12x decode win."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: baseline multi-head attention (einsum style, as in the paper)\nQ = einsum(\"bnd,hdv->bhnv\", X, P_q)   # per-head queries\nK = einsum(\"bmd,hdv->bhmd\", M, P_k)   # per-head keys\nV = einsum(\"bmd,hdv->bhmd\", M, P_v)   # per-head values\n\n# Step 2: shared key/value projections - drop the head dim\nP_k = randn(d, k)                      # was [h, d, k]\nP_v = randn(d, v)                      # was [h, d, v]\nK = einsum(\"bmd,dk->bmk\", M, P_k)      # one shared key cache\nV = einsum(\"bmd,dv->bmv\", M, P_v)      # one shared value cache\n\n# Step 3: queries keep all h heads\nQ = einsum(\"bnd,hdv->bhnv\", X, P_q)   # unchanged from baseline\n\n# Step 4: every head attends to the SAME K, V\nlogits = einsum(\"bhnk,bmk->bhnm\", Q, K)   # was bhmk in K operand\nweights = softmax(logits + mask)\n\n# Step 5: per-head outputs, per-head projections, sum\nO = einsum(\"bhnm,bmv->bhnv\", weights, V)\nY = einsum(\"bhnv,hdv->bnd\", O, P_o)       # P_o still per-head\n\n# Step 6: decoding now reloads only [b, m, k] and [b, m, v]\n# ratio Theta(n/d + n/(dh) + 1/b): the n/d term divided by h\n\n# Step 7: widen d_ff (4096->5440 WMT14, 8192->9088 LM)\n# so parameter counts match the baseline exactly\n\n# Step 8: optionally add a local-attention window (current + prev 31)\n# in decoder self-attention; measure BLEU and us-per-token",
+    "caption": "MHA to MQA: delete the head dimension from K, V and their einsums; queries and output projections stay per-head."
+  },
+  "experiments": "All experiments run on 32-core TPUv3 pods with tensor2tensor and mesh-tensorflow. Translation: WMT14 English-German, 6-layer encoder-decoder, d_model 1024, 8 heads with dk = dv = 128, 100k steps on batches of 128 sequences of 256+256 tokens (~2h per model); every variant is sized to 211M parameters. Language modeling: transformer decoder on the Billion Word Benchmark, 6 layers, d_model 1024, d_ff 8192, 136k steps (~3h), 192M parameters. Quality (Tables 1 and 3): MQA loses only 0.015 ln-PPL and 0.2 BLEU dev on WMT14 (and actually beats baseline beam-4 test BLEU, 28.5 vs 28.4) and 0.3 PPL on the LM benchmark; head-shrinking alternatives are consistently worse. Speed (Table 2): training is unchanged (13.2 vs 13.0 µs/token amortized), greedy decoding drops from 46 to 3.8 µs per token (12x), and beam-4 decoding from 203 to 32 µs per token (6x). MQA also stacks cleanly with local attention.",
+  "limitations": "MQA trades a little capacity for speed: all heads must share one key/value space, and every table shows a small consistent quality loss (Table 1 and Table 3). Results come from 2019-scale models (211M/192M parameters, 128-token sequences), so the exact µs/token numbers will not transfer to modern serving stacks, though the memory-ratio argument still does. The paper is a short technical report: no formal peer review, no figures, and no ablation over the number of query heads or over mixing shared and private K/V — a gap that GQA later filled by interpolating between MQA and full multi-head attention. The local-attention combination is also slightly worse on test beam-4 (28.2 vs 28.5) than MQA alone.",
+  "impact": "MQA made the KV cache — and its memory-bandwidth wall — a first-class design target for LLM inference. Production models adopted it (PaLM is the canonical example), and it directly seeds the family of cache-shrinking attentions: GQA groups heads into a few shared K/V sets, and multi-head latent attention compresses the cache along the feature dimension. Together with FlashAttention (better arithmetic reuse) and PagedAttention/vLLM (better cache management), MQA is one of the pillars of modern cheap LLM serving.",
+  "reading_guide": "Read Section 2 first: the two complexity ratios (batched vs incremental) are the whole argument — everything else is consequence. Then look at the code listing showing the einsum diff; it takes two minutes and makes the idea permanent. Table 2 is the punchline table (the 46 to 3.8 µs decoder numbers); Tables 1 and 3 just prove quality survives. Skip nothing else — the paper is nine pages.",
+  "discussion_questions": [
+    "Why does sharing K/V across heads hurt quality less than reducing the number of heads, given both reduce attention capacity?",
+    "The MQA quality loss is small at 211M parameters and 128-token sequences. Would you expect it to grow or shrink at 70B parameters and 100k-token contexts?",
+    "GQA interpolates between MQA (one KV set) and MHA (h KV sets). Where should the sweet spot be, and what does that say about how much redundancy exists across heads?",
+    "MQA attacks cache traffic; FlashAttention attacks arithmetic efficiency. Why do the two compose instead of overlapping?",
+    "If you removed the per-head output projections too (full single-head-style read), what would break?"
+  ],
+  "glossary": [
+    {
+      "term": "multi-query attention (MQA)",
+      "explanation": "Multi-head attention in which all heads share a single set of keys and values while retaining h separate query heads."
+    },
+    {
+      "term": "KV cache",
+      "explanation": "Memory holding previously computed keys and values so each decoding step does not recompute them; MQA shrinks it by a factor of h."
+    },
+    {
+      "term": "incremental attention",
+      "explanation": "Decoding-mode attention where a single query row attends over the whole cached context each step, as opposed to batched attention over all n rows."
+    },
+    {
+      "term": "memory-bandwidth-bound",
+      "explanation": "A regime where runtime is set by how fast data moves, not how fast arithmetic runs; incremental MHA at batch 1 sits here."
+    },
+    {
+      "term": "local attention",
+      "explanation": "Attention restricted to a window of nearby positions; here the decoder self-attention sees the current plus previous 31 positions."
+    },
+    {
+      "term": "perplexity (PPL)",
+      "explanation": "Exponentiated average negative log-likelihood per token; lower means the model assigns higher probability to held-out text."
+    },
+    {
+      "term": "BLEU",
+      "explanation": "N-gram overlap score between a translation and references; higher is better. This paper reports sacrebleu international, beam-4 with alpha 0.6 on test."
+    },
+    {
+      "term": "einsum",
+      "explanation": "Einstein summation notation for tensor contractions, e.g. \"bhnk,bmk->bhnm\" contracts the k dimension of per-head queries with shared keys."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/1911.02150",
+    "https://arxiv.org/pdf/1911.02150"
+  ],
+  "verified": true
+}

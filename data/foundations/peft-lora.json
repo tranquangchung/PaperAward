@@ -1,0 +1,209 @@
+{
+  "id": "peft-lora",
+  "title": "Parameter-Efficient Fine-Tuning (adapters, LoRA)",
+  "group": "Efficiency",
+  "one_liner": "Freeze the pretrained matrix and learn a thin low-rank correction instead of the whole thing.",
+  "keywords": [
+    {
+      "term": "LoRA",
+      "meaning": "Frozen pretrained matrix plus a trainable low-rank product BA."
+    },
+    {
+      "term": "adapter bottleneck",
+      "meaning": "Two thin MLP layers between blocks; only they receive gradients."
+    },
+    {
+      "term": "low rank r",
+      "meaning": "Width of the trainable bottleneck; sets capacity and parameter count."
+    },
+    {
+      "term": "alpha scaling",
+      "meaning": "Constant alpha/r that keeps update size stable when r changes."
+    },
+    {
+      "term": "merge at inference",
+      "meaning": "Add BA into W0 once so serving sees no extra operations."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"x\"] --> B[\"frozen W0 path\"]\n  A --> C[\"A then B, r wide\"]\n  B --> D[\"sum\"]\n  C --> D\n  D --> E[\"loss\"]\n  E --> F[\"grads into A, B only\"]\n  F --> G[\"merge BA into W0\"]",
+    "caption": "The frozen path and the trainable low-rank path run in parallel; gradients touch only the thin pair, and the pair can later be folded into W0."
+  },
+  "key_idea": "Full fine-tuning writes gradients into every weight of a giant matrix. Parameter-efficient fine-tuning (PEFT) freezes that matrix and trains only a thin side path: a bottleneck MLP (adapter) or a low-rank product BA (LoRA). Because the rank r is far below the width d, a fraction of a percent of parameters carries the whole task, one frozen copy serves every task, and LoRA's correction can be merged back into the weights so serving costs nothing extra.",
+  "toy_example": "(toy numbers) Freeze a 4x4 $W_0$ and train $r=2$: $A = [[1,0,-1,0],[0,1,0,-1]]$ and $B$ stacks rows $(1,0),(0,1),(1,0),(0,1)$. Then $BA$ has rank $2$ and simply repeats rows one and two, so the update can only move inside a 2-dimensional corner of weight space. On a real 768x768 projection with $r=8$, LoRA trains $2 \\cdot 768 \\cdot 8 = 12288$ parameters instead of $589824$, i.e. $2.08\\%$. Adapter toy: $h = (1,0,-1,0)$, $W_{down} h = (1,-1)$, ReLU keeps $(1,0)$, and $W_{up}(1,0) = (2,0,1,0)$, so $h' = (3,0,0,0)$ after the residual add.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: freeze the pretrained weight\nW0 = load_pretrained(d, k); freeze(W0)\n# Step 2: low-rank pair; B zero so the delta starts at zero\nA = gaussian(r, k); B = zeros(d, r)\n# Step 3: forward = frozen path plus scaled low-rank path\nh = W0 @ x + (alpha / r) * B @ (A @ x)\n# Step 4: loss backward; gradients exist only for A and B\nloss = cross_entropy(model(x), y); loss.backward()\n# Step 5: the optimizer touches only the thin pair\nupdate(A, B, lr)\n# Step 6: merge once for serving; the adapter vanishes\nW0 = W0 + (alpha / r) * B @ A\nserve(W0)",
+    "caption": "Six steps: freeze, init the pair, run both paths, train A and B only, then merge."
+  },
+  "key_equations": [
+    {
+      "latex": "W' = W_0 + \\Delta W = W_0 + B A",
+      "intuition": "All task knowledge enters through the product of two thin matrices; the big matrix never moves.",
+      "symbols": [
+        {
+          "symbol": "W'",
+          "meaning": "adapted weight matrix used by the fine-tuned model"
+        },
+        {
+          "symbol": "W_0",
+          "meaning": "frozen pretrained weight matrix of shape d x k"
+        },
+        {
+          "symbol": "B",
+          "meaning": "up-projection matrix of shape d x r"
+        },
+        {
+          "symbol": "A",
+          "meaning": "down-projection matrix of shape r x k"
+        },
+        {
+          "symbol": "r",
+          "meaning": "rank, the width of the trainable bottleneck"
+        }
+      ]
+    },
+    {
+      "latex": "\\Delta W = \\frac{\\alpha}{r} B A",
+      "intuition": "The constant alpha/r keeps the size of the update roughly stable when you change the rank.",
+      "symbols": [
+        {
+          "symbol": "\\alpha",
+          "meaning": "fixed scaling constant chosen with the rank"
+        },
+        {
+          "symbol": "r",
+          "meaning": "rank of the low-rank pair"
+        },
+        {
+          "symbol": "B A",
+          "meaning": "raw low-rank delta before scaling"
+        }
+      ]
+    },
+    {
+      "latex": "h' = h + W_{up} \\, \\sigma(W_{down} \\, h)",
+      "intuition": "The adapter is a residual bottleneck: the main path is untouched, the side path compresses and expands.",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "activation entering the adapter block"
+        },
+        {
+          "symbol": "h'",
+          "meaning": "output activation after the residual add"
+        },
+        {
+          "symbol": "W_{down}",
+          "meaning": "d x r bottleneck down-projection"
+        },
+        {
+          "symbol": "W_{up}",
+          "meaning": "r x d bottleneck up-projection"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "nonlinearity, usually ReLU or GELU"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{rank}(\\Delta W) \\le r",
+      "intuition": "The correction can only explore an r-dimensional subspace of weight space, which is why few parameters suffice.",
+      "symbols": [
+        {
+          "symbol": "\\Delta W",
+          "meaning": "weight change learned by PEFT"
+        },
+        {
+          "symbol": "r",
+          "meaning": "rank bound set by the bottleneck width"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{2 d r}{d^2} = \\frac{2r}{d}",
+      "intuition": "Trainable fraction of a square d x d matrix: the share shrinks linearly as r gets smaller than d.",
+      "symbols": [
+        {
+          "symbol": "d",
+          "meaning": "model width, rows and columns of the projection"
+        },
+        {
+          "symbol": "r",
+          "meaning": "rank of the low-rank pair"
+        },
+        {
+          "symbol": "2dr",
+          "meaning": "trainable parameters per adapted matrix"
+        }
+      ]
+    },
+    {
+      "latex": "B = 0, \\quad A \\sim \\mathcal{N}(0, \\sigma_A^2)",
+      "intuition": "Starting B at zero makes the delta exactly zero, so step 0 reproduces the pretrained function.",
+      "symbols": [
+        {
+          "symbol": "B",
+          "meaning": "up-projection, initialized to all zeros"
+        },
+        {
+          "symbol": "A",
+          "meaning": "down-projection, random Gaussian keeps it symmetric-breaking"
+        },
+        {
+          "symbol": "\\sigma_A",
+          "meaning": "Gaussian standard deviation for A"
+        }
+      ]
+    },
+    {
+      "latex": "W_{merged} = W_0 + \\frac{\\alpha}{r} B A",
+      "intuition": "Fold the trained pair into the frozen matrix once; serving then runs a plain dense matmul.",
+      "symbols": [
+        {
+          "symbol": "W_{merged}",
+          "meaning": "single matrix used at inference time"
+        },
+        {
+          "symbol": "W_0",
+          "meaning": "frozen pretrained weights"
+        },
+        {
+          "symbol": "\\frac{\\alpha}{r} B A",
+          "meaning": "scaled trained correction added once"
+        }
+      ]
+    }
+  ],
+  "remember": [
+    "LoRA trains 0.5-2% of parameters and merges away at inference.",
+    "Rank r is the dial: bigger r, more capacity, more parameters.",
+    "Adapters and LoRA both leave the frozen backbone untouched."
+  ],
+  "pitfalls": [
+    "Forgetting the alpha/r scaling makes the effective step size change with r.",
+    "Initializing B nonzero perturbs W0 at step zero instead of starting clean.",
+    "Unmerged adapters add a small matmul per layer at serving time."
+  ],
+  "origin": {
+    "paper": "Hu et al., 'LoRA: Low-Rank Adaptation of Large Language Models', 2021",
+    "url": "https://arxiv.org/abs/2106.09685"
+  },
+  "learn_more": [
+    {
+      "title": "Houlsby et al., 'Parameter-Efficient Transfer Learning for NLP' (adapters)",
+      "url": "https://arxiv.org/abs/1902.00751",
+      "type": "article"
+    },
+    {
+      "title": "Dettmers et al., 'QLoRA: Efficient Finetuning of Quantized LLMs'",
+      "url": "https://arxiv.org/abs/2305.14314",
+      "type": "article"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/f-peft-lora.js",
+    "caption": "Four scenes: the frozen path beside the thin trainable pair, rank as a capacity dial, adapters vs LoRA side by side, and the merge that erases the adapter at serving time."
+  }
+}

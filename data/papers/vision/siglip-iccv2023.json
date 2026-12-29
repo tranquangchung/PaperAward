@@ -1,0 +1,219 @@
+{
+  "id": "siglip-iccv2023",
+  "title": "Sigmoid Loss for Language Image Pre-Training",
+  "authors": ["Xiaohua Zhai", "Basil Mustafa", "Alexander Kolesnikov", "Lucas Beyer"],
+  "year": 2023,
+  "conference": "ICCV",
+  "venue": "ICCV 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": ["contrastive learning", "loss function", "vision-language pre-training", "distributed training", "efficiency", "ablation study"],
+  "difficulty": 2,
+  "arxiv_id": "2303.15343",
+  "pdf_url": "https://arxiv.org/pdf/2303.15343",
+  "code_url": "https://github.com/google-research/big_vision",
+  "tldr": "Replace CLIP's softmax contrastive loss with a pairwise sigmoid loss: every image-text pair is scored independently, removing global normalization, enabling larger batches on fewer chips and better accuracy at small batch sizes.",
+  "why_it_matters": "The loss function is the cheapest knob in vision-language pre-training. Swapping softmax for a per-pair sigmoid makes training simpler, memory-lighter and distributed-friendly, improves accuracy exactly where resources are limited (small batches, few chips), and shows that a modest 32k batch size suffices — democratising an expensive recipe.",
+  "prerequisites": "CLIP-style contrastive pre-training, softmax and cross-entropy, transformer encoders, data-parallel training with all-gather.",
+  "problem": "CLIP-style contrastive pre-training ties its loss to the whole batch: the softmax normalizes over all pairwise similarities, so every device must see every embedding, a $|B|\\times|B|$ similarity matrix must be materialized, and quality depends on batch size — making language-image pre-training expensive, communication-heavy and batch-size-sensitive.",
+  "method": "CLIP and ALIGN train an image tower $f$ and a text tower $g$ so that matching image-text pairs land close in a shared embedding space while mismatched pairs stay far apart. For a mini-batch $B = \\{(I_1,T_1),(I_2,T_2),\\dots\\}$ of $|B|$ pairs, the standard softmax objective normalizes scaled cosine similarities twice — once over all texts for each image, then over all images for each text: $$L_{softmax} = -\\frac{1}{2|B|}\\sum_{i=1}^{|B|}\\left[\\log\\frac{e^{t\\,x_i\\cdot y_i}}{\\sum_{j=1}^{|B|} e^{t\\,x_i\\cdot y_j}} + \\log\\frac{e^{t\\,x_i\\cdot y_i}}{\\sum_{j=1}^{|B|} e^{t\\,x_j\\cdot y_i}}\\right]$$ where $x_i = f(I_i)/\\|f(I_i)\\|_2$ and $y_i = g(T_i)/\\|g(T_i)\\|_2$ are L2-normalized embeddings and $t = \\exp(t')$ is a global learnable temperature. Every denominator spans the whole batch, so the task is 'pick the right class': each image must identify its caption among all $|B|$ captions. This coupling is what makes distributed training awkward: computing any row of the similarity matrix requires every embedding on every device, so implementations all-gather embeddings and often materialize the full $|B|\\times|B|$ block in memory, and quality depends on batch size.\n\nSigLIP replaces this with a pairwise sigmoid loss. Each pair $(I_i,T_j)$ becomes an independent binary-classification example: label $+1$ for the true match ($i=j$) and $-1$ otherwise, denoted $z_{ij}$. The loss is $$L_{sigmoid} = -\\frac{1}{|B|}\\sum_{i=1}^{|B|}\\sum_{j=1}^{|B|} \\log\\frac{1}{1+e^{z_{ij}(-t\\,x_i\\cdot y_j + b)}}$$ where $b$ is an additional learnable bias; the paper's code (Algorithm 1) computes the equivalent $-\\log\\sigma(z_{ij}\\,(t\\,x_i\\cdot y_j + b))$ form. Two design choices matter. First, the imbalance is enormous: at a batch size of 16k there are about 268M negative examples for only 16k positives. Second, at initialization this imbalance would dominate the loss and trigger huge corrective steps, so the bias is initialized to $b=-10$ with $t' = \\log 10$ (hence $t=10$): with random embeddings every logit starts near $-10$, which is precisely the log-odds of the matching prior $1/|B|$, so training begins close to the prior instead of over-correcting. Table 4 ablates this: $b=-10$ yields 63.0% ImageNet zero-shot versus 61.7% for $b=0$ and 62.0% with no bias, and the collapse to 53.7% for $(b=0,\\, t'=\\log 1)$ shows the two initializations are coupled.\n\nThe per-pair decomposition also unlocks a chunked, memory-efficient implementation. With per-device batch $b = |B|/D$ across $D$ devices, the double sum over pairs splits into per-device blocks: each device computes the loss for its own images against texts it receives in turn by swapping negatives across devices, accumulates the partial losses, and finishes with one cheap cross-device sum. There is no all-gather and only a $b\\times b$ block is ever materialized; Figure 1's mock setup uses three devices, a global batch of 12, and a highlighted 4×4 square. Negatives are swapped across devices at every step, so each device's images are always scored against fresh cross-device negatives while the effective global batch is preserved — the memory footprint drops from $|B|\\times|B|$ to $b\\times b$ with no change to the statistics seen by the optimizer.\n\nStabilization and scaling complete the recipe. Large batches make transformer pre-training unstable: gradient-norm spikes translate into large-magnitude weight updates, and reducing Adam/AdaFactor's $\\beta_2$ from 0.999 to 0.95 damps them (Figure 5). Sweeping batch size from 512 to one million shows performance saturating around 32k for both losses — SigLiT peaks at 84.7% at a 256k batch — so the 'good news is that 32k is sufficient'. SigLiT (locked-image tuning: frozen pre-trained vision tower, text tower trained with the LION optimizer) reaches 84.5% ImageNet zero-shot in two days on four TPU-v4 chips. mSigLIP extends to over 100 languages with a 250k vocabulary using bottlenecked token embeddings ($N\\times K$ lookup plus $K\\times W$ projection with $K=96$, $W=768$), losing only about half a percent versus full embeddings. Finally, when fine-tuning a pre-trained image tower, disabling weight decay on those weights is essential (Figure 4): decay degrades the pre-trained representation, while without it SigLIP reaches 71% zero-shot on 16 TPU-v4 chips in three days. The huge positive-negative imbalance turns out to be harmless: masking negatives toward 1:1.6 collapses the Random and Easy curves but leaves Hard nearly flat (Figure 6), so most negative-side learning comes from hard examples. And the per-pair formulation pays off beyond efficiency — under image, text and batch corruption the sigmoid-trained models stay above their softmax counterparts as corruption probability rises (Figure 7).",
+  "key_equations": [
+    {
+      "latex": "L_{softmax} = -\\frac{1}{2|B|}\\sum_{i=1}^{|B|}\\left[\\log\\frac{e^{t\\,x_i\\cdot y_i}}{\\sum_{j=1}^{|B|} e^{t\\,x_i\\cdot y_j}} + \\log\\frac{e^{t\\,x_i\\cdot y_i}}{\\sum_{j=1}^{|B|} e^{t\\,x_j\\cdot y_i}}\\right], \\quad x_i = \\frac{f(I_i)}{\\|f(I_i)\\|_2},\\ y_i = \\frac{g(T_i)}{\\|g(T_i)\\|_2},\\ t = \\exp(t')",
+      "explanation": "The CLIP/InfoNCE baseline: for each image, a softmax over all texts in the batch (image→text term), plus the symmetric text→image term, averaged over the batch. Denominators span all $|B|$ pairs, so the loss couples the whole batch and needs every embedding everywhere.",
+      "intuition": "A multiple-choice exam: each image must pick its caption from all captions; the choice set is the batch.",
+      "symbols": [
+        {"symbol": "f(\\cdot), g(\\cdot)", "meaning": "image and text encoder towers (ViT and transformer)"},
+        {"symbol": "x_i, y_i", "meaning": "L2-normalized image/text embeddings; dot product is cosine similarity"},
+        {"symbol": "t = \\exp(t')", "meaning": "global learnable temperature (log-space parameter t'), sharpens similarities"},
+        {"symbol": "|B|", "meaning": "mini-batch size in pairs; also defines the 'class count' of the exam"},
+        {"symbol": "i, j", "meaning": "image index (row) and text index (column) of the similarity matrix"}
+      ]
+    },
+    {
+      "latex": "L_{sigmoid} = -\\frac{1}{|B|}\\sum_{i=1}^{|B|}\\sum_{j=1}^{|B|} \\log\\frac{1}{1+e^{z_{ij}(-t\\,x_i\\cdot y_j + b)}}, \\qquad z_{ij} = \\begin{cases} +1 & i=j \\\\ -1 & \\text{otherwise}\\end{cases}",
+      "explanation": "Each of the $|B|^2$ pairs is an independent binary-classification example: $z_{ij}$ labels matched pairs $+1$ and unmatched $-1$; the term $L_{ij}$ is a sigmoid (logistic) loss on the shifted similarity. No denominator couples pairs, so the loss is a plain sum. The code uses the equivalent $-\\log\\sigma(z_{ij}(t\\,x_i\\cdot y_j + b))$ form (Algorithm 1).",
+      "intuition": "A pile of yes/no questions — 'do these two belong together?' — instead of one exam with the full class list.",
+      "symbols": [
+        {"symbol": "z_{ij}", "meaning": "pair label: +1 for the matched pair, -1 for every other combination"},
+        {"symbol": "t", "meaning": "learnable temperature exp(t'), initialized to t' = log 10 (i.e. t=10)"},
+        {"symbol": "b", "meaning": "learnable bias, initialized to -10 so training starts at the matching prior"},
+        {"symbol": "x_i\\cdot y_j", "meaning": "cosine similarity between image i and text j"},
+        {"symbol": "L_{ij}", "meaning": "per-pair loss; the total is their average over i"}
+      ]
+    },
+    {
+      "latex": "L = -\\frac{1}{|B|}\\sum_{d_i=1}^{D}\\sum_{d_j=1}^{D}\\sum_{i=b d_i}^{b(d_i+1)}\\sum_{j=b d_j}^{b(d_j+1)} L_{ij}, \\qquad b = \\frac{|B|}{D}",
+      "explanation": "The chunked reformulation: the double sum over pairs is regrouped into per-device blocks. Each device $d_i$ owns images $i \\in [b d_i,\\, b(d_i+1))$; texts (negatives) are swapped across the $D$ devices in turn, each device computes only its local block of $L_{ij}$, partial losses accumulate, and one cross-device sum finishes — no all-gather, only a $b\\times b$ block in memory.",
+      "intuition": "Instead of everyone reading the whole gradebook, each device grades one block of the matrix and the totals are added at the end.",
+      "symbols": [
+        {"symbol": "D", "meaning": "number of data-parallel devices (TPU chips)"},
+        {"symbol": "b = |B|/D", "meaning": "per-device batch size; the materialized block is b× b"},
+        {"symbol": "d_i, d_j", "meaning": "device indices of the image block and of the text (negative) block"},
+        {"symbol": "L_{ij}", "meaning": "independent per-pair sigmoid loss — the reason chunking is trivial here"}
+      ]
+    }
+  ],
+  "metrics": [
+    {"name": "ImageNet zero-shot top-1", "meaning": "Classification accuracy on ImageNet-1k without task-specific training, by nearest-neighbor over text prompts.", "better": "higher", "context": "Headline transfer metric; SigLIP-L/576 reaches 82.1 vs 80.4 for EVA-CLIP-L/576 and 75.5 for CLIP-L/256 (Table 3)."},
+    {"name": "XM3600 text-to-image retrieval", "meaning": "Average over 36 languages of recall@1 for retrieving the matching image given a query text.", "better": "higher", "context": "Multilingual task; mSigLIP ViT-B reaches 42.6 R@1, state of the art for a Base model (Section 4.6)."},
+    {"name": "COCO R@1 (I→T / T→I)", "meaning": "Recall@1 for image-to-text and text-to-image retrieval on MSCOCO in the shared embedding space.", "better": "higher", "context": "SigLIP-L/576: I→T 70.6, T→I 52.7; SigLIP-B/196: 64.4 / 47.2 vs CLIP-B 52.4 / 33.1 (Table 3)."}
+  ],
+  "experiments": "Batch-size sweeps from 512 to 1M for SigLiT (Figure 2 left, Figure 3), SigLIP vs a CLIP baseline trained on WebLI (Figure 2 middle), and multilingual mSigLIP (Table 2, Figure 2 right); small-hardware runs on 4-32 TPU-v4 chips (Table 1); scaled comparison against CLIP, OpenCLIP, EVA-CLIP and CLIPA-v2 across ImageNet, ImageNet-v2, ReaL, ObjectNet and COCO (Table 3); ablations of $\\beta_2$ stabilization (Figure 5), negative-to-positive ratio (Figure 6), bias/temperature initialization (Table 4), label-noise robustness (Figure 7) and weight-decay fine-tuning (Figure 4).",
+  "limitations": "Top numbers still require web-scale data (WebLI, LiT) and serious accelerator fleets; the pairwise view assumes unmatched pairs are truly unrelated, so duplicate or misaligned web pairs act as false negatives; gains over softmax at very large batch sizes are small (sigmoid mainly wins below 16k and in memory); the study centers on classification/retrieval transfer, not on generation or detection downstreams.",
+  "impact": "Made language-image pre-training cheaper and more accessible: the chunked sigmoid loss became standard in the big_vision codebase, SigLIP encoders are the default vision towers in several open vision-language models, and the '32k batch is sufficient' result (with saturation at 32k even for 1M-scale runs) reshaped batch-size expectations for contrastive learning.",
+  "reading_guide": "Read Section 3 for the two losses and the chunked trick (Figure 1), Table 3 for the headline comparison, then the ablations in 4.4-4.10 which explain every design choice (weight decay, $\\beta_2$, bias init, negative ratio, noise robustness).",
+  "discussion_questions": [
+    "Why does the softmax loss force an all-gather in data-parallel training while the sigmoid loss does not?",
+    "Is the saturation at 32k batch size a property of the loss, of web-data redundancy, or of the optimizer schedule?",
+    "How do false negatives (duplicate captions in web pairs) interact with the pairwise sigmoid view?",
+    "Could efficient hard-negative mining close the gap that random and easy negatives cannot?"
+  ],
+  "glossary": [
+    {"term": "InfoNCE / softmax contrastive loss", "explanation": "Batch-level loss where each anchor picks its match among all in-batch candidates via a softmax; the CLIP objective."},
+    {"term": "sigmoid loss (pairwise)", "explanation": "Binary cross-entropy applied independently to every image-text pair with label $+1$/$-1$; no global normalization."},
+    {"term": "learnable temperature", "explanation": "Scalar $t=\\exp(t')$ that scales cosine similarities before the loss; shared globally and trained."},
+    {"term": "bias initialization", "explanation": "Setting $b=-10$ makes initial logits equal the log-odds of the matching prior $1/|B|$, avoiding early over-correction."},
+    {"term": "SigLiT / locked-image tuning", "explanation": "Recipe with a frozen pre-trained vision tower and a trained text tower; image embeddings can be precomputed."},
+    {"term": "chunked loss", "explanation": "Per-device block computation of the pairwise loss with negatives swapped across devices; avoids all-gather and full-matrix memory."},
+    {"term": "batch composition", "explanation": "The positive:negative mix in a batch; ablated by masking negatives randomly, hard or easy (Figure 6)."},
+    {"term": "zero-shot transfer", "explanation": "Evaluating embeddings on a task (e.g. ImageNet classification) without any task-specific training."}
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2303.15343",
+    "https://arxiv.org/pdf/2303.15343",
+    "https://github.com/google-research/big_vision"
+  ],
+  "verified": true,
+  "one_liner": "CLIP's softmax becomes independent per-pair binary classification, so the loss is simpler, memory-cheaper, and better at small batch sizes.",
+  "figure_anim": {
+    "figure": "assets/figs/siglip-iccv2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      { "caption": "SigLIP computes the loss across $N$ devices: because the sigmoid loss scores every image-text pair independently, the full batch matrix never has to live on one device." },
+      { "caption": "(a) Initially each device holds only 4 image and 4 text representations - yet the loss needs all pairs, including positives held by other devices.", "focus": [[0.004, 0.0, 0.252, 0.995]] },
+      { "caption": "(b) Each device computes the highlighted block of the loss for its own representations - the diagonal of the matrix carries the positive pairs.", "focus": [[0.252, 0.0, 0.500, 0.995]] },
+      { "caption": "(c) Texts are swapped across devices, so device 1 now pairs $I_{1:4}$ with $T_{5:8}$; its new loss term is accumulated with the previous one.", "focus": [[0.501, 0.0, 0.749, 0.995]] },
+      { "caption": "(d) Swapping repeats until every image has met every text; a final cross-device sum $\\Sigma$ assembles the full loss - no all-gather of embeddings needed.", "focus": [[0.750, 0.0, 0.996, 0.995]] }
+    ]
+  },
+  "keywords": [
+    {"term": "sigmoid loss", "meaning": "Per-pair binary cross-entropy on image-text matches; no global normalization needed.", "foundation": "cross-entropy"},
+    {"term": "contrastive pre-training", "meaning": "Joint image-text embedding learned from weak web supervision.", "foundation": "vision-language"},
+    {"term": "temperature scaling", "meaning": "Learnable t=exp(t') sharpens similarity logits before the sigmoid.", "foundation": "vision-language"},
+    {"term": "learned bias", "meaning": "b initialized to -10 keeps the loss near the matching prior at start."},
+    {"term": "chunked loss", "meaning": "Per-device loss over swapped negatives; avoids all-gather and full similarity matrix."},
+    {"term": "batch-size scaling", "meaning": "Quality saturates near 32k; one-million batches give only minor gains."},
+    {"term": "SigLiT", "meaning": "Locked-image tuning: frozen pre-trained vision tower, trained text tower."},
+    {"term": "zero-shot transfer", "meaning": "Classification or retrieval without any task-specific training.", "foundation": "vision-language"}
+  ],
+  "time_to_read": {"quick": 15, "full": 40},
+  "read_first": ["clip-icml2021", "vit-iclr2021"],
+  "read_next": ["blip-icml2022", "llava-neurips2023"],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Mini-batch of image-text pairs] --> B[Image tower f, text tower g]\n  B --> C[L2-normalized embeddings x, y]\n  C --> D[logits = t x·y + b]\n  D --> E{Pairwise sigmoid per pair}\n  E --> F[+1 pairs: pull together]\n  E --> G[-1 pairs: push apart]\n  F --> H[Mean over pairs = loss]\n  G --> H",
+    "caption": "Each pair is scored on its own; no normalization couples the batch."
+  },
+  "animation": {"src": "assets/anim/siglip-iccv2023.js", "caption": "Six scenes: softmax vs sigmoid view, the loss with bias, batch-size sweep, small-hardware results, bias ablation, and the headline Table 3 comparison."},
+  "idea_in_5": "CLIP aligns vision and text towers by comparing every image against every text in the batch. Softmax makes each image pick its caption from all captions, needing the whole similarity matrix. SigLIP scores each pair independently with a sigmoid, as matched or unmatched. No global normalization means no all-gather, less memory, and larger batches on the same chips. Result: better small-batch accuracy, 84.5% ImageNet zero-shot on four chips, and 32k batches suffice.",
+  "analogy": "Softmax is a quiz where each image must choose the correct caption from the whole class list; the sigmoid is a series of yes/no questions: 'do these two belong together?' The second needs no class list, so it works with fewer students and less bookkeeping.",
+  "toy_example": "Take two images and two captions with cosine similarities: matched pairs $x_1\\cdot y_1 = 0.9$, $x_2\\cdot y_2 = 0.7$; unmatched $x_1\\cdot y_2 = 0.2$, $x_2\\cdot y_1 = 0.3$. With $t=10$, $b=-10$, logits are $t\\cdot sim + b$: $-1$ for the first positive, $-3$ for the second, $-8$ and $-7$ for the negatives. Sigmoid losses $-\\log\\sigma(\\cdot)$ are $\\approx 1.31$, $\\approx 3.05$, $\\approx 0.0003$, $\\approx 0.0009$: at the start, negatives already 'agree' with the prior and contribute nothing, while the two positives carry all the learning. Gradient descent then pushes matched similarities up, one pair at a time.",
+  "walkthrough": [
+    {"title": "Encode the batch", "what": "Image tower $f$ and text tower $g$ embed every image and caption of the mini-batch.", "why": "Contrastive learning needs a shared embedding space to score pairs in."},
+    {"title": "L2-normalize embeddings", "what": "Project to unit norm: $x_i = f(I_i)/\\|f(I_i)\\|_2$, same for texts.", "why": "Dot products become cosine similarities, bounded and geometry-clean."},
+    {"title": "Score every pair", "what": "Compute $t\\,x_i\\cdot y_j$ for all $|B|^2$ pairs and add bias $b$.", "why": "The sigmoid views every combination as its own binary example."},
+    {"title": "Apply pair labels", "what": "Set $z_{ij}=+1$ on the diagonal (matched) and $-1$ elsewhere.", "why": "Turns the batch into a labeled binary-classification dataset."},
+    {"title": "Average sigmoid losses", "what": "Loss is the mean of $-\\log\\sigma(z_{ij}\\cdot\\text{logit})$ over pairs.", "why": "Independent terms: no softmax denominator couples the batch."},
+    {"title": "Chunk across devices", "what": "Each device grades one $b\\times b$ block over swapped negatives; sum at the end.", "why": "Removes the all-gather and the full-matrix memory blow-up."}
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: encode images and texts with the two towers\nimg_emb = image_tower(images)   # [n, dim]\ntxt_emb = text_tower(texts)     # [n, dim]\n# Step 2: L2-normalize so dot products are cosines\nzimg = l2_normalize(img_emb)\nztxt = l2_normalize(txt_emb)\n# Step 3: scale by learnable temperature t = exp(t_prime), add bias b\nlogits = dot(zimg, ztxt.T) * t + b\n# Step 4: labels: +1 for matched pairs, -1 otherwise\nlabels = 2 * eye(n) - ones(n)\n# Step 5: per-pair sigmoid loss, averaged over images\nloss = -sum(log_sigmoid(labels * logits)) / n\n# Step 6: chunked: per-device blocks over swapped negatives\nloss = cross_device_sum(block_loss(zimg, ztxt, labels))",
+    "caption": "Algorithm 1 in eight lines: normalize, score, label, sigmoid, average, chunk."
+  },
+  "results_tables": [
+    {
+      "caption": "SigLiT and SigLIP results on limited hardware: sigmoid loss is memory-efficient and unlocks large batches with few chips.",
+      "columns": ["Setup", "Image", "Text", "BS", "#TPUv4", "Days", "INet-0"],
+      "rows": [
+        ["SigLiT", "B/8 (frozen)", "L*", "32 k", "4", "1", "79.8"],
+        ["SigLiT", "g/14 (frozen)", "L", "20 k", "4", "2", "84.5"],
+        ["SigLIP (finetune)", "B/16", "B", "16 k", "16", "3", "71.0"],
+        ["SigLIP (from scratch)", "B/16", "B", "32 k", "32", "2", "72.1"],
+        ["SigLIP (from scratch)", "B/16", "B", "32 k", "32", "5", "73.4"]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Multilingual SigLIP (100+ languages) trained for 30B seen examples: 32k batch is sufficient, larger batches hurt retrieval.",
+      "columns": ["Batch size", "INet-0", "XM3600 avg", "XM de", "XM en", "XM hi", "XM ru", "XM zh"],
+      "rows": [
+        ["16 k", "71.6", "34.8", "54.7", "46.5", "9.1", "50.1", "30.7"],
+        ["32 k", "73.2", "34.9", "54.8", "46.2", "8.5", "49.9", "32.5"],
+        ["64 k", "73.2", "34.4", "55.4", "46.5", "7.9", "49.7", "32.0"],
+        ["128 k", "73.2", "33.6", "54.3", "46.6", "8.1", "48.6", "30.6"],
+        ["240 k", "73.1", "32.7", "54.7", "46.6", "7.3", "49.3", "23.7"]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Scaled SigLIP vs published models: outperforms CLIP, OpenCLIP, EVA-CLIP and CLIPA-v2 on zero-shot classification and retrieval.",
+      "columns": ["Method", "ViT size", "#Patches", "ImageNet", "v2", "ReaL", "ObjectNet", "COCO I→T", "COCO T→I"],
+      "rows": [
+        ["CLIP", "B", "196", "68.3", "61.9", "-", "55.3", "52.4", "33.1"],
+        ["OpenCLIP", "B", "196", "70.2", "62.3", "-", "56.0", "59.4", "42.3"],
+        ["EVA-CLIP", "B", "196", "74.7", "67.0", "-", "62.3", "58.7", "42.2"],
+        ["SigLIP", "B", "196", "76.2", "69.6", "82.8", "70.7", "64.4", "47.2"],
+        ["SigLIP", "B", "1024", "79.2", "73.0", "84.9", "74.7", "67.6", "50.4"],
+        ["CLIP", "L", "256", "75.5", "69.0", "-", "69.9", "56.3", "36.5"],
+        ["EVA-CLIP", "L", "256", "79.8", "72.9", "-", "75.3", "63.7", "47.5"],
+        ["SigLIP", "L", "256", "80.5", "74.2", "85.9", "77.9", "69.5", "51.1"],
+        ["SigLIP", "L", "576", "82.1", "75.9", "87.0", "81.0", "70.6", "52.7"],
+        ["EVA-CLIP", "E (5B)", "256", "82.0", "75.7", "-", "79.6", "68.8", "51.1"],
+        ["SigLIP", "SO (400M)", "729", "83.2", "77.2", "87.5", "82.9", "70.2", "52.0"]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Bias and temperature initialization ablation (Base, 8k batch, 900M examples): b = −10 with t′ = log 10 is best.",
+      "columns": ["b", "t′", "INet-0", "Pet-0", "C100-0"],
+      "rows": [
+        ["n/a", "log 10", "62.0", "81.8", "59.9"],
+        ["-10", "log 10", "63.0", "82.4", "61.0"],
+        ["-10", "log 1", "61.0", "80.0", "60.4"],
+        ["0", "log 10", "61.7", "79.9", "59.0"],
+        ["0", "log 1", "53.7", "73.2", "53.8"]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "results_takeaways": [
+    {"claim": "Sigmoid beats softmax below 16k batch and matches it above.", "evidence": "SigLiT ImageNet 0-shot at 2k batch: sigmoid 82.2 vs softmax 81.2; both saturate near 32k; SigLiT peaks at 84.7 (256k).", "source": "Figure 2 left; Section 4.1"},
+    {"claim": "A Large-size SigLIP (L/576) beats much larger published CLIP models.", "evidence": "SigLIP-L/576 reaches 82.1 vs CLIP-L/256 75.5 and EVA-CLIP-E (5B) 82.0; SigLIP SO-400M tops Table 3 at 83.2.", "source": "Table 3"},
+    {"claim": "Four TPU-v4 chips suffice for strong SigLiT models.", "evidence": "Frozen g/14 tower, batch 20k, two days: 84.5%; from-scratch SigLIP 73.4% on 32 chips in five days, vs ~2500 TPUv3-days for CLIP's 72.6%.", "source": "Table 1; Section 4.5"}
+  ],
+  "remember": [
+    "Sigmoid loss scores each pair independently; no global softmax.",
+    "Learnable bias b = −10 starts training at the matching prior.",
+    "32k batch size is enough; 1M batches barely help."
+  ],
+  "self_check": [
+    {"q": "Why does softmax contrastive training need an all-gather across devices?", "a": "Each image's softmax denominator sums over every text in the batch, so every device must hold every embedding; the sigmoid's per-pair terms need only locally swapped negatives."},
+    {"q": "What do b = −10 and t′ = log 10 accomplish at initialization?", "a": "They place all initial logits near −10, the log-odds of the 1/|B| matching prior, so early steps do not over-correct the hundreds of millions of negatives."},
+    {"q": "Why disable weight decay when fine-tuning the pre-trained image tower?", "a": "Decay erodes the pre-trained representation (visible in ImageNet 10-shot transfer); without it the curve stays flat and zero-shot transfer is stable."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "softmax / cross-entropy", "one_line": "Multi-class loss whose normalization couples every example in the batch.", "learn": "https://en.wikipedia.org/wiki/Cross_entropy"},
+    {"concept": "CLIP contrastive pre-training", "one_line": "Shared image-text space trained with batch-level softmax similarities.", "learn": "clip-icml2021"},
+    {"concept": "data-parallel all-gather", "one_line": "Collecting every device's embeddings before a coupled loss can run.", "learn": "https://docs.pytorch.org/docs/stable/distributed.html"}
+  ],
+  "paper_figures": [
+    {"file": "assets/figs/siglip-iccv2023/fig1.png", "label": "Figure 1", "section": "method", "what_to_see": "Watch the yellow 4×4 block move: each device computes loss only against its own images plus swapped-in negatives; a final cross-device sum replaces the all-gather.", "caption": "Figure 1: Efficient loss implementation demonstrated via a mock setup with 3 devices and a global batch size of 12. There are no all-gathers, and at any point in time only the bright yellow square (size 4 × 4) is materialized in memory."},
+    {"file": "assets/figs/siglip-iccv2023/fig2.png", "label": "Figure 2", "section": "results", "what_to_see": "Left: sigmoid (solid) leads at small batches and both saturate by 32k; middle: SigLIP peaks at 32k while softmax needs 98k; right: multilingual mSigLIP degrades past 32k.", "caption": "Figure 2: The effect of pre-training batch size. Left: SigLiT results, trained for 18B seen examples. Sigmoid loss outperforms the softmax loss significantly with small batch sizes, and performs similarly at larger batch sizes. We successfully trained an SigLiT model with up to one million batch size. However, performance for both sigmoid and softmax saturate at around 32 k batch size. Middle: SigLIP results, trained for 9B seen examples. Both sigmoid loss and softmax loss saturate at a reasonable batch size, while the peak of the sigmoid loss comes earlier and slightly outperforms the peak of the softmax loss. A very large batch size hurts both losses. Right: mSigLIP results, trained for 30B seen examples. With a multilingual setup using over 100 languages, 32 k batch size is surprisingly sufficient and scaling beyond that hurts performance on a 36-language cross-modal retrieval task."},
+    {"file": "assets/figs/siglip-iccv2023/fig3.png", "label": "Figure 3", "section": "results", "what_to_see": "X-axis 450M–18B examples seen: the 262k-batch curves start below the 8k curves but overtake them by about 900M examples seen.", "caption": "Figure 3: SigLiT ImageNet 0-shot transfer results with different training durations. Large batch size results in a big performance boost, but needs a sufficiently long schedule to ramp up, as for short schedules, very large batch size results in a small number of gradient update steps."},
+    {"file": "assets/figs/siglip-iccv2023/fig4.png", "label": "Figure 4", "section": "method", "what_to_see": "Top: fine-tuning without encoder weight decay (green) stays above plain fine-tune (blue) and from-scratch (orange); bottom: the same fix flattens the 10-shot curve.", "caption": "Figure 4: Top: SigLIP with pre-trained encoders ramps up quickly. However, only disabling weight decay on the pre-trained encoder weights leads to stable behavior and good ImageNet 0-shot transfer results. Bottom: ImageNet 10-shot transfer results, where decaying the pre-trained weights leads to deterioration of the pre-trained model visual representation quality. Disabling weight decay flattens the curve."},
+    {"file": "assets/figs/siglip-iccv2023/fig5.png", "label": "Figure 5", "section": "results", "what_to_see": "β2 = 0.95 (green) damps the gradient-norm and weight-update spikes that β2 = 0.999 (orange) turns into destabilizing loss spikes.", "caption": "Figure 5: The effect of Adam and AdaFactor's β2. As we increase batch-size, we observe more frequent training instability. This instability seen in the loss curves (top) is caused by spikes in gradient norm (middle) leading to large parameter updates (bottom). Decreasing the β2 momentum stabilizes training. Occasional gradient spikes still happen (see step at 2B), but do not destabilize the training process."},
+    {"file": "assets/figs/siglip-iccv2023/fig6.png", "label": "Figure 6", "section": "results", "what_to_see": "Masking negatives toward 1:1.6 collapses the Random and Easy curves but keeps Hard nearly flat: most negative-side learning comes from hard examples.", "caption": "Figure 6: The effect of batch composition. We simulate various batch compositions by masking out negatives, either randomly, keeping only the hardest, or the easiest. With no masking, we have 16 k negatives for each positive in the batch (1:16 k) and the strongest masking we apply (1:1.6) results in almost balanced minibatches. In one setting we match total pairs seen by training for significantly longer. We observe ImageNet 0-shot score, the final value of the learned bias, and the average logits of positive and negative pairs. Overall, the imbalance does not seem to be detrimental, but finding an efficient way of mining negatives might be beneficial."},
+    {"file": "assets/figs/siglip-iccv2023/fig7.png", "label": "Figure 7", "section": "results", "what_to_see": "Under every corruption (image, text, batch), sigmoid-trained models (green) stay above softmax (dashed) as the corruption probability rises.", "caption": "Figure 7: Sigmoid-training increases robustness to data noise. Titles show the type of corruption applied, and x-axes show the probability with which they are applied. With increasing corruption severity, M-scale models trained with sigmoid loss for 3.6 billion examples retain superiority over corresponding softmax baseline."}
+  ]
+}

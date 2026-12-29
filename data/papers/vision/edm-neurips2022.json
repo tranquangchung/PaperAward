@@ -1,0 +1,711 @@
+{
+  "id": "edm-neurips2022",
+  "title": "Elucidating the Design Space of Diffusion-Based Generative Models",
+  "authors": [
+    "Tero Karras",
+    "Miika Aittala",
+    "Timo Aila",
+    "Samuli Laine"
+  ],
+  "year": 2022,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2022",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "diffusion",
+    "generative-models",
+    "image-synthesis",
+    "sampling",
+    "ode",
+    "cifar10",
+    "imagenet"
+  ],
+  "difficulty": 5,
+  "arxiv_id": "2206.00364",
+  "pdf_url": "https://arxiv.org/pdf/2206.00364",
+  "code_url": "https://github.com/NVlabs/edm",
+  "tldr": "EDM decomposes diffusion models into sampler, noise schedule, and preconditioning, then fixes each piece: a rho=7 schedule, unit-variance preconditioning, log-normal noise training, and 2nd-order Heun sampling reach CIFAR-10 FID 1.79 at only 35 network evaluations.",
+  "why_it_matters": "EDM is the de facto training and sampling recipe for modern diffusion image models: the sigma(t)=t schedule, the cskip/cout/cin/cnoise preconditioning, and Heun-2nd-order sampling are reused across the Stable Diffusion ecosystem, and the paper's component-by-component methodology turned diffusion design from folklore into an auditable engineering space. It cut sampling cost by up to 300x at equal quality.",
+  "prerequisites": "Familiarity with denoising diffusion probabilistic models (DDPM), the score function and score-based generative models (Song et al.), and basic ODE numerics (Euler and Heun steps) helps. See the diffusion and image-generation-metrics foundations.",
+  "problem": "By 2022, diffusion research had splintered into variants - DDPM, iDDPM, score-SDE, probability-flow ODE, DDIM - each bundling its own solver, noise schedule, and network parameterization into one package. Nobody could say which component actually mattered: comparing two methods meant comparing three design choices at once. Meanwhile samplers needed hundreds to thousands of sequential network evaluations, making diffusion models slow to run. The paper asks: decompose the design space, audit each piece in isolation, and rebuild the best combination.",
+  "method": "EDM starts from one question: which parts of a diffusion pipeline actually matter? The authors decompose every existing method - DDPM, iDDPM, score-SDE, probability-flow ODE, DDIM - into three independent design choices: the ODE/SDE solver, the noise schedule, and the denoiser preconditioning. They then audit each choice in isolation, replace the ones that hurt, and re-measure.\n\nSampling. The probability-flow ODE is $dx = -\\dot{\\sigma}(t)\\,\\sigma(t)\\,\\nabla_x \\log p(x;\\, \\sigma(t))\\, dt$ (Eq. 1). The first finding is that the ODE's curvature is dominated by the schedule. With the variance-preserving (VP) schedule of Song et al., trajectories flatten into horizontal lines at large sigma and only point toward data near sigma = 0, so a solver wastes steps on nearly straight segments and then must take tiny steps through the sharp turn near the data; the variance-exploding (VE) variant has the opposite pathology - extreme curvature near the data. DDIM's schedule is already intermediate, but the authors go further: with sigma(t) = t and s(t) = 1 the ODE collapses to $dx/dt = (x - D(x; t))/t$, where D is the denoiser, and the direction field is simple and near-linear at both extremes. In this well-conditioned form a classical 2nd-order Heun scheme (Algorithm 1) becomes cheap: one Euler step, then a trapezoidal correction averaging the gradient at the step's start and end, cutting local truncation error from $O(h^2)$ to $O(h^3)$. The correction needs a second denoiser call, so the sampler uses 2N evaluations for N steps - still far fewer than the 256-8192 of prior samplers - and the final step at sigma = 0 falls back to a single Euler step. An adaptive RK45 solver with the same schedule performs no better - the cost of a sophisticated solver outweighs its benefits.\n\nSchedule. The noise level of step i follows $\\sigma_i = \\left(\\sigma_{max}^{1/\\rho} + \\frac{i}{N-1}\\left(\\sigma_{min}^{1/\\rho} - \\sigma_{max}^{1/\\rho}\\right)\\right)^{\\rho}$ (Eq. 5), with $\\rho = 7$, $\\sigma_{max} = 100$, $\\sigma_{min} = 0.002$, and $\\sigma_N = 0$. A small rho packs steps at low noise; rho = 7 balances step density between the coarse-noise region, where the trajectory turns, and the fine-noise region, where detail is formed.\n\nPreconditioning. The raw denoiser is a poor function to learn: its input and output scales vary by orders of magnitude across sigma. The paper parameterizes it as $D_\\theta(x; \\sigma) = c_{skip}(\\sigma)\\, x + c_{out}(\\sigma)\\, F_\\theta\\big(c_{in}(\\sigma)\\, x;\\; c_{noise}(\\sigma)\\big)$ (Eq. 7), choosing $c_{skip} = \\sigma_{data}^2/(\\sigma^2 + \\sigma_{data}^2)$, $c_{out} = \\sigma\\, \\sigma_{data}/\\sqrt{\\sigma^2 + \\sigma_{data}^2}$, $c_{in} = 1/\\sqrt{\\sigma^2 + \\sigma_{data}^2}$, and $c_{noise} = \\tfrac{1}{4}\\ln \\sigma$. The residual network $F_{\\theta}$ therefore sees unit-variance inputs and predicts unit-variance targets at every noise level, and the skip connection lets it estimate either the clean signal or the noise, or a mix.\n\nTraining. Rewriting the weighted denoising loss in terms of the network output (Eq. 8) reveals an effective weight $\\lambda(\\sigma)\\, c_{out}(\\sigma)^2$ and an effective target $\\left(y - c_{skip}(\\sigma)(y+n)\\right)/c_{out}(\\sigma)$, with $\\lambda = (\\sigma^2 + \\sigma_{data}^2)/(\\sigma\\, \\sigma_{data})^2$. The noise level is drawn from a log-normal distribution $\\ln \\sigma \\sim \\mathcal{N}(-1.2,\\, 1.2^2)$ rather than uniformly, concentrating training on the noise levels that matter most. Training also augments images with small random translations, which smooths the learned vector field.\n\nStochastic sampler. For harder datasets the deterministic path is not enough, so Algorithm 2 adds Langevin-style churn: before each step the noise level is temporarily raised to $\\hat{t} = t + \\gamma t$ with $\\gamma = S_{churn}/N$ inside $[S_{tmin}, S_{tmax}]$, and fresh noise of scale $S_{noise}$ (slightly above 1) is injected. The four hyperparameters {S_churn, S_tmin, S_tmax, S_noise} are grid-searched per dataset. The striking finding (Fig. 5b-c): with the old training recipe stochasticity helps CIFAR-10 greatly; with the EDM recipe it hurts there but helps again on ImageNet-64 - training and sampling choices interact.\n\nValidation. Every change is measured in isolation. On pre-trained models the new sampler alone improves ImageNet-64 FID from 2.07 to 1.55 without retraining; retraining with the full EDM recipe reaches 1.36. On CIFAR-10 the Table 2 ladder shows each component contributing: the full recipe - hyperparameters, capacity redistribution, preconditioning, the log-normal loss, and augmentation - takes conditional FID from 2.48 (config A) to 1.79 at just 35 NFE, beating prior records of 1.85 and 2.10.",
+  "key_equations": [
+    {
+      "latex": "dx = -\\dot{\\sigma}(t)\\, \\sigma(t)\\, \\nabla_x \\log p(x;\\, \\sigma(t))\\, dt",
+      "explanation": "The probability-flow ODE (Eq. 1): a sample x is advected against the score field of the noised data distribution at the current noise level sigma(t). Following this ODE from pure noise to sigma = 0 transports the Gaussian prior into the data distribution. Every diffusion sampler is a discretization of this single equation; the design space is which solver, schedule, and denoiser parameterization you plug in.",
+      "intuition": "Push samples against the score field as noise shrinks; the cloud of samples morphs into the data distribution.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "current sample (image)"
+        },
+        {
+          "symbol": "sigma(t)",
+          "meaning": "noise level at time t"
+        },
+        {
+          "symbol": "\\dot{\\sigma}(t)",
+          "meaning": "time derivative of the noise level"
+        },
+        {
+          "symbol": "nabla_x log p(x; sigma)",
+          "meaning": "score function of the noised distribution"
+        },
+        {
+          "symbol": "t",
+          "meaning": "time / noise-scale parameter"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathbb{E}_{y\\sim p_{data},\\; n\\sim\\mathcal{N}(0,\\sigma^2 I)} \\left\\| D(y+n;\\, \\sigma) - y \\right\\|_2^2",
+      "explanation": "The denoising objective (Eq. 2): the ideal denoiser D minimizes the expected squared error between its output and the clean image y when fed a noisy version y + n. This per-noise-level regression is what every diffusion network is actually trained to do.",
+      "intuition": "Given a noisy image, guess the clean one; the better this guess, the better the score estimate built from it.",
+      "symbols": [
+        {
+          "symbol": "D(x; sigma)",
+          "meaning": "ideal denoiser function"
+        },
+        {
+          "symbol": "y",
+          "meaning": "clean training image"
+        },
+        {
+          "symbol": "n",
+          "meaning": "Gaussian noise of level sigma"
+        },
+        {
+          "symbol": "sigma",
+          "meaning": "noise level"
+        },
+        {
+          "symbol": "p_{\\text{data}}",
+          "meaning": "distribution of real images"
+        }
+      ]
+    },
+    {
+      "latex": "\\nabla_x \\log p(x;\\, \\sigma) = \\frac{D(x;\\, \\sigma) - x}{\\sigma^2}",
+      "explanation": "The score-denoiser relation (Eq. 3): the score of the noised distribution equals the denoiser's residual (denoised guess minus input) divided by sigma squared. Training a denoiser network therefore hands you the score needed by the ODE - no separate score model required.",
+      "intuition": "The direction from input to denoised guess points toward higher probability; dividing by noise variance turns it into the score.",
+      "symbols": [
+        {
+          "symbol": "nabla_x log p(x; sigma)",
+          "meaning": "score function"
+        },
+        {
+          "symbol": "D(x; sigma)",
+          "meaning": "denoiser output at level sigma"
+        },
+        {
+          "symbol": "x",
+          "meaning": "noisy input"
+        },
+        {
+          "symbol": "sigma^2",
+          "meaning": "noise variance"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{dx}{dt} = \\frac{x - D(x;\\, t)}{t}",
+      "explanation": "The simplified ODE obtained with sigma(t) = t and s(t) = 1: the probability-flow ODE reduces to the denoiser residual scaled by 1/t. The resulting direction field is near-linear at both the large-sigma and small-sigma ends (Figure 3c), which is exactly the condition under which classical solvers like Heun are efficient.",
+      "intuition": "Move the sample toward its denoised version, at a rate proportional to the current noise level. No exotic solver needed.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "current sample"
+        },
+        {
+          "symbol": "t",
+          "meaning": "noise level, used as time"
+        },
+        {
+          "symbol": "D(x; t)",
+          "meaning": "denoiser at level t"
+        }
+      ]
+    },
+    {
+      "latex": "x_{i+1} = x_i + (t_{i+1} - t_i)\\left(\\tfrac{1}{2} d_i + \\tfrac{1}{2} d'_i\\right), \\qquad d_i = \\frac{x_i - D(x_i;\\, t_i)}{t_i}",
+      "explanation": "The Heun-2nd-order step of Algorithm 1: take an Euler step with direction $d_i$ to $t_{i+1}$, evaluate the direction $d'_i$ at the predicted endpoint, then average the two. The averaging cancels the first-order curvature term, cutting local truncation error from $O(h^2)$ to $O(h^3)$ at the cost of one extra denoiser call; the final step at $\\sigma = 0$ uses plain Euler.",
+      "intuition": "Guess where the step lands, re-measure the slope there, and average the two slopes - a cheap accuracy upgrade.",
+      "symbols": [
+        {
+          "symbol": "x_i",
+          "meaning": "sample at step i"
+        },
+        {
+          "symbol": "t_i",
+          "meaning": "noise level at step i"
+        },
+        {
+          "symbol": "d_i",
+          "meaning": "Euler direction at x_i"
+        },
+        {
+          "symbol": "d'_i",
+          "meaning": "direction at the predicted endpoint"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of steps (2N denoiser calls)"
+        }
+      ]
+    },
+    {
+      "latex": "\\sigma_i = \\left( \\sigma_{max}^{1/\\rho} + \\frac{i}{N-1}\\left(\\sigma_{min}^{1/\\rho} - \\sigma_{max}^{1/\\rho}\\right) \\right)^{\\rho}",
+      "explanation": "The noise schedule (Eq. 5): the N noise levels are equispaced in the $\\sigma^(1/\\rho)$ domain, with $\\sigma_N = 0$ appended. rho = 7 with $\\sigma_{\\max} = 100$ and $\\sigma_{\\min} = 0.002$ packs steps both where the ODE turns (moderate noise) and where detail forms (low noise), instead of spending them at the extremes.",
+      "intuition": "Place noise levels on a power curve so steps cluster where the trajectory actually curves, not where it is straight.",
+      "symbols": [
+        {
+          "symbol": "sigma_i",
+          "meaning": "noise level of step i"
+        },
+        {
+          "symbol": "\\sigma_{\\max} = 100",
+          "meaning": "initial noise level"
+        },
+        {
+          "symbol": "\\sigma_{\\min} = 0.002",
+          "meaning": "final non-zero noise level"
+        },
+        {
+          "symbol": "rho = 7",
+          "meaning": "schedule exponent"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of steps"
+        },
+        {
+          "symbol": "i",
+          "meaning": "step index"
+        }
+      ]
+    },
+    {
+      "latex": "D_\\theta(x;\\, \\sigma) = c_{skip}(\\sigma)\\, x + c_{out}(\\sigma)\\, F_\\theta\\big(c_{in}(\\sigma)\\, x;\\; c_{noise}(\\sigma)\\big)",
+      "explanation": "The preconditioning (Eq. 7): the denoiser is a sigma-dependent skip connection plus a scaled residual network. With Table 1's choices (sigma_data = 0.5), c_in normalizes the input to unit variance, c_out scales the network output so the denoiser output stays at data scale, c_skip lets the model estimate anything between clean signal and pure noise, and c_noise = (1/4) ln sigma feeds the network a well-scaled conditioning input.",
+      "intuition": "The network only ever sees and predicts unit-variance quantities; sigma-dependent scaling around it absorbs the huge scale changes.",
+      "symbols": [
+        {
+          "symbol": "F_{\\theta}",
+          "meaning": "the residual network that is trained"
+        },
+        {
+          "symbol": "c_{\\text{skip}}(\\sigma)",
+          "meaning": "skip-connection weight (signal/noise mix)"
+        },
+        {
+          "symbol": "c_in(sigma)",
+          "meaning": "input scaling"
+        },
+        {
+          "symbol": "c_{\\text{out}}(\\sigma)",
+          "meaning": "output scaling"
+        },
+        {
+          "symbol": "c_{\\text{noise}}(\\sigma)",
+          "meaning": "noise-level conditioning input"
+        },
+        {
+          "symbol": "\\sigma_{\\text{data}} = 0.5",
+          "meaning": "standard deviation of normalized data"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\mathbb{E}_{\\sigma, y, n}\\left\\{ \\lambda(\\sigma)\\, c_{out}(\\sigma)^2 \\left\\| F_\\theta\\big(c_{in}(\\sigma)(y+n);\\; c_{noise}(\\sigma)\\big) - \\frac{y - c_{skip}(\\sigma)(y+n)}{c_{out}(\\sigma)} \\right\\|_2^2 \\right\\}",
+      "explanation": "The training loss rewritten in terms of the network output (Eq. 8): it exposes an effective weight lambda(sigma) c_out(sigma$)^{2}$ and an effective target (y - c_skip(y+n))/c_out for $F_{\\theta}$, with $\\lambda = (\\sigma^2 +$ sigma_$data^{2}$)/(sigma sigma_data$)^{2}$ balancing noise levels. Combined with the log-normal noise distribution $\\ln \\sigma \\sim N(-1.2, 1.2^2)$, training concentrates capacity where the denoiser matters.",
+      "intuition": "Once preconditioning is fixed, the loss says exactly what the network should predict and how much each noise level counts.",
+      "symbols": [
+        {
+          "symbol": "lambda(sigma)",
+          "meaning": "loss weight per noise level"
+        },
+        {
+          "symbol": "F_{\\theta}",
+          "meaning": "trained network"
+        },
+        {
+          "symbol": "y",
+          "meaning": "clean image"
+        },
+        {
+          "symbol": "n",
+          "meaning": "noise sample"
+        },
+        {
+          "symbol": "sigma",
+          "meaning": "noise level drawn from p_train"
+        },
+        {
+          "symbol": "p_{\\text{train}}",
+          "meaning": "log-normal density over sigma (Pmean=-1.2, Pstd=1.2)"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{t}_i = t_i + \\gamma_i t_i, \\quad \\gamma_i = \\min\\left(\\frac{S_{churn}}{N},\\, \\sqrt{2}-1\\right), \\quad \\hat{x}_i = x_i + \\sqrt{\\hat{t}_i^2 - t_i^2}\\; \\epsilon_i",
+      "explanation": "The stochastic sampler's churn step (Algorithm 2): within the range [S_tmin, S_tmax] the noise level is temporarily raised by a factor $\\gamma_i$ and fresh noise of scale S_noise is injected, moving the sample to a higher noise level before continuing. Langevin-style re-denoising lets the sampler correct accumulated errors - useful on ImageNet-64, harmful on CIFAR-10 once training is EDM-quality.",
+      "intuition": "Occasionally add a little noise and denoise again, so the sampler can self-correct mistakes it has already made.",
+      "symbols": [
+        {
+          "symbol": "gamma_i",
+          "meaning": "churn factor per step, clamped by sqrt(2)-1"
+        },
+        {
+          "symbol": "S_{\\text{churn}}",
+          "meaning": "overall amount of stochasticity"
+        },
+        {
+          "symbol": "S_{\\text{tmin}},\\ S_{\\text{tmax}}",
+          "meaning": "noise-level range where churn is active"
+        },
+        {
+          "symbol": "epsilon_i",
+          "meaning": "fresh Gaussian noise"
+        },
+        {
+          "symbol": "S_{\\text{noise}}",
+          "meaning": "injection scale, set slightly above 1"
+        },
+        {
+          "symbol": "\\hat{t}",
+          "meaning": "temporarily increased noise level"
+        }
+      ]
+    }
+  ],
+  "experiments": "### Sampling efficiency (Figure 2)\nOn pre-trained models, replacing only the sampler cuts the number of network evaluations (NFE) needed to reach within 3% of the best observed FID: 7.3x fewer for the VP ODE, 300x fewer for the VE ODE, and 3.2x fewer for DDIM on class-conditional ImageNet-64. On CIFAR-10 the EDM sampler needs 35 NFE, far fewer than the VP and VE samplers in Figure 2 (their exact counts are read from the plot, not stated in the text). Throughput reaches 26.3 CIFAR-10 images per second on a single V100.\n\n### Training ablation (Table 2)\nConfigs A-F add one component at a time: baseline, adjusted hyperparameters, redistributed capacity, the EDM preconditioning, the EDM loss, and non-leaky augmentation. CIFAR-10 class-conditional FID goes 2.48 (VP) / 3.11 (VE) at config A to 1.79 / 1.79 at config F; unconditional goes 3.01 / 3.77 to 1.97 / 1.98. Every component contributes; the EDM loss (config E) and augmentation (F) improve things most.\n\n### ImageNet-64 (Section 5, Figure 5c)\nWith a pre-trained model and no retraining, the EDM sampler alone improves FID from 2.07 to 1.55. Retraining with the full EDM recipe reaches 1.36 (with S_churn around 40) - state of the art at 64x64, ahead of cascaded diffusion (1.48), classifier-free guidance (1.55), and StyleGAN-XL (1.52).\n\n### Stochasticity (Figures 4, 5b-c)\nWith the original training setup of Song et al., stochastic sampling (S_churn > 0) is highly beneficial on CIFAR-10 while deterministic sampling is poor. With the EDM training setup the situation reverses on CIFAR-10: S_churn = 0 is best and churn hurts. On ImageNet-64, the harder task, stochastic sampling becomes useful again.",
+  "limitations": "The stochastic sampler requires a per-dataset grid search over {S_churn, S_tmin, S_tmax, S_noise}, and too much churn loses detail and desaturates images - partially counteracted by setting S_noise slightly above 1. Evaluation is FID-centric on CIFAR-10 and ImageNet-64; precision/recall and human evaluation are not the focus. The 2nd-order Heun sampler doubles network calls per step (2N NFE), so the savings, while large, are not free. The preconditioning constants assume data normalized to sigma_data = 0.5, and the rho = 7 schedule and log-normal training distribution were tuned per dataset family rather than derived from first principles.",
+  "impact": "EDM's recipe - the sigma(t)=t schedule, c_skip/c_out/c_in/c_noise preconditioning, log-normal noise sampling, and Heun-2 sampling - became the default training and sampling configuration for diffusion image models and is reused throughout the Stable Diffusion ecosystem and NVIDIA's follow-up work. The paper's component-by-component audit methodology also set the template for how diffusion design is argued about afterwards: measure each piece in isolation, on pre-trained models when possible.",
+  "reading_guide": "Read DDPM first for the denoising objective, then this paper's Section 3 (the unified ODE framework) and Section 4 (the design space). Figures 2-3 are the fastest route to intuition for why the schedule matters; Figure 5 shows the training/sampling interaction. Appendix B derives the preconditioning choices. Follow with guided-diffusion for how guidance interacts with EDM-style models, and flow-matching for an alternative simplification of the same direction field.",
+  "discussion_questions": [
+    "Why does the rho = 7 schedule beat both the VP and VE schedules for solver efficiency, and what would happen if rho were 1 or 20?",
+    "The paper shows stochasticity helps with the old training recipe but hurts on CIFAR-10 with the EDM recipe. What does this say about how training and sampling choices interact?",
+    "Heun-2 doubles the network calls per step yet still cuts total NFE by 7.3-300x. Under what conditions does higher-order stepping stop paying for itself?"
+  ],
+  "glossary": [
+    {
+      "term": "score function",
+      "explanation": "The gradient of the log probability of the noised data, grad_x log p(x; sigma); it points toward higher density and drives the ODE."
+    },
+    {
+      "term": "probability-flow ODE",
+      "explanation": "A deterministic ODE whose solutions preserve the marginals of the underlying SDE; the object all samplers discretize."
+    },
+    {
+      "term": "NFE",
+      "explanation": "Number of function evaluations - denoiser network calls - needed to generate one image; the paper's main efficiency currency."
+    },
+    {
+      "term": "preconditioning",
+      "explanation": "Sigma-dependent scaling of the network input, output, and skip connection so the network sees unit-variance quantities at every noise level."
+    },
+    {
+      "term": "churn",
+      "explanation": "Stochastic sampler's temporary noise injection (S_churn) that lets Langevin dynamics correct accumulated errors."
+    },
+    {
+      "term": "Heun's method",
+      "explanation": "A 2nd-order Runge-Kutta ODE solver: Euler step plus trapezoidal averaging of the direction field at step endpoints."
+    },
+    {
+      "term": "FID",
+      "explanation": "Frechet Inception Distance between features of generated and real images; lower is better, the standard diffusion benchmark."
+    },
+    {
+      "term": "VP / VE",
+      "explanation": "Variance-preserving and variance-exploding diffusion schedules - the two classical noise-scale parameterizations EDM audits."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2206.00364",
+    "https://github.com/NVlabs/edm"
+  ],
+  "verified": true,
+  "one_liner": "Audit diffusion design piece by piece: a rho=7 noise schedule, unit-variance preconditioning, and Heun-2 sampling reach CIFAR-10 FID 1.79 with just 35 network calls.",
+  "keywords": [
+    {
+      "term": "diffusion",
+      "meaning": "Generative models that denoise pure noise into data through learned steps.",
+      "foundation": null
+    },
+    {
+      "term": "score function",
+      "meaning": "Gradient of log-density of noised data; the direction field samplers follow.",
+      "foundation": null
+    },
+    {
+      "term": "probability-flow ODE",
+      "meaning": "Deterministic ODE preserving SDE marginals; the object EDM's sampler discretizes.",
+      "foundation": null
+    },
+    {
+      "term": "noise schedule",
+      "meaning": "How noise levels are spaced across steps; rho=7 balances curve and detail.",
+      "foundation": null
+    },
+    {
+      "term": "preconditioning",
+      "meaning": "Sigma-dependent scaling keeping network input/output at unit variance.",
+      "foundation": null
+    },
+    {
+      "term": "image generation metrics",
+      "meaning": "FID and friends quantify sample quality; EDM's currency is FID at low NFE.",
+      "foundation": null
+    },
+    {
+      "term": "flow matching",
+      "meaning": "Related program: learn a velocity field transporting noise to data.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 50
+  },
+  "read_first": [
+    "ddpm-neurips2020",
+    "ddim-iclr2021"
+  ],
+  "read_next": [
+    "guided-diffusion-neurips2021",
+    "flow-matching-iclr2023"
+  ],
+  "diagram": {
+    "mermaid": "graph TD\n  A[Diffusion model design] --> B[Sampler: Euler / Heun-2 / SDE+churn]\n  A --> C[Noise schedule: VP / VE / DDIM / rho=7]\n  A --> D[Preconditioning: eps-pred / EDM c_skip+c_out+c_in]\n  B --> E[EDM combination]\n  C --> E\n  D --> E\n  E --> F[CIFAR-10 FID 1.79 at 35 NFE]\n  E --> G[ImageNet-64 FID 1.36 SOTA]"
+  },
+  "animation": {
+    "src": "assets/anim/edm-neurips2022.js",
+    "caption": "Five scenes: why old schedules bend the ODE, the rho=7 noise ladder, Heun-2 in action, the Table-2 ablation ladder, and the headline 1.79 / 1.36 results."
+  },
+  "idea_in_5": "Diffusion methods bundle solver, schedule, and preconditioning into one package, hiding which piece matters. EDM separates the three and audits each in isolation. A rho=7 noise schedule plus sigma(t)=t straightens the ODE so Heun-2 sampling works cheaply. Preconditioning and log-normal noise training keep the network's job unit-variance at every noise level. The result: CIFAR-10 FID 1.79 at 35 network evaluations, and ImageNet-64 state of the art at 1.36.",
+  "analogy": "Old diffusion samplers are like driving a winding mountain road in one gear. EDM measures the curvature first: it re-grades the road (schedule), sets the engine at a comfortable RPM (preconditioning), then uses smarter steering (Heun-2) - arriving in 35 steps instead of thousands.",
+  "toy_example": "Take $N = 4$ steps with $\\rho = 7$, $\\sigma_{max} = 100$, $\\sigma_{min} = 0.002$. Eq. 5 gives the ladder $\\sigma = [100,\\; 11.9,\\; 0.549,\\; 0.002]$ (then $\\sigma_N = 0$). A linear ladder $[100,\\; 66.7,\\; 33.4,\\; 0.002]$ wastes its middle steps above $\\sigma = 30$ where the ODE is nearly straight, while the rho ladder spends them between $\\sigma = 0.5$ and $12$, where the trajectory bends and detail forms.",
+  "walkthrough": [
+    {
+      "title": "Start from pure noise",
+      "what": "Sample $x$ from a Gaussian at $\\sigma_{max} = 100$; at that noise level the data distribution is indistinguishable from noise.",
+      "why": "Any Gaussian start works - the ODE transport does the rest."
+    },
+    {
+      "title": "Build the noise ladder",
+      "what": "Eq. 5 places $N$ levels equispaced in $\\sigma^{1/\\rho}$ with $\\rho = 7$, from $\\sigma_{max} = 100$ down to $\\sigma_{min} = 0.002$, then $\\sigma_N = 0$.",
+      "why": "Steps cluster where the ODE bends; $\\rho = 7$ beat the VP and VE schedules."
+    },
+    {
+      "title": "Evaluate the preconditioned denoiser",
+      "what": "$D_\\theta$ (Eq. 7) rescales input and output with $c_{in}$, $c_{out}$, $c_{skip}$, $c_{noise}$ from Table 1, so the network sees unit-variance quantities.",
+      "why": "One well-conditioned task at every noise level - no scale juggling inside the network."
+    },
+    {
+      "title": "Take an Euler step",
+      "what": "The direction $d_i = (x_i - D(x_i; t_i))/t_i$ moves the sample toward its denoised version across $[t_i, t_{i+1}]$.",
+      "why": "First-order and cheap, but curvature in the field causes systematic error."
+    },
+    {
+      "title": "Apply the Heun correction",
+      "what": "Re-evaluate the direction at the predicted endpoint and average the two; local error drops from $O(h^2)$ to $O(h^3)$. The final step uses Euler only.",
+      "why": "One extra network call buys 2nd-order accuracy - the reason 35 NFE suffice."
+    },
+    {
+      "title": "Optionally churn (stochastic mode)",
+      "what": "At the start of each iteration, raise the level to $\\hat{t} = t + \\gamma t$ with $\\gamma = S_{churn}/N$ and inject fresh noise (Algorithm 2).",
+      "why": "Langevin self-correction helps ImageNet-64; with EDM training it hurts CIFAR-10."
+    },
+    {
+      "title": "Output the clean image",
+      "what": "At $\\sigma = 0$ the sample is the generated image: 35 NFE on CIFAR-10, 26.3 images per second on a single V100.",
+      "why": "Deterministic, reproducible, and fast enough for practical use."
+    }
+  ],
+  "pseudocode": "```\n# Step 1: Initialize at pure noise\nx ~ N(0, sigma_max^2 * I),   sigma_max = 100\n# Step 2: Build the noise ladder (Eq. 5)\nfor i in 0..N-1:\n    sigma_i = (sigma_max^(1/rho) + i/(N-1) * (sigma_min^(1/rho) - sigma_max^(1/rho)))^rho   # rho = 7\n# Step 3: Evaluate the preconditioned denoiser (Eq. 7, Table 1)\nd = (x - D_theta(x; t)) / t\n# Step 4: Euler step to the next noise level\nx_pred = x + (t_next - t) * d\n# Step 5: Heun correction (Algorithm 1)\nd_pred = (x_pred - D_theta(x_pred; t_next)) / t_next\nx = x + (t_next - t) * (0.5 * d + 0.5 * d_pred)    # Euler-only fallback when t_next = 0\n# Step 6: Optional stochastic churn (Algorithm 2, start of each iteration)\ngamma = S_churn / N   if t in [S_tmin, S_tmax]   else 0\nx = x + sqrt((t + gamma*t)^2 - t^2) * eps,         eps ~ N(0, S_noise^2 * I)\n# Step 7: Output the clean image at sigma = 0   (35 NFE on CIFAR-10)\nreturn x\n```",
+  "results_tables": [
+    {
+      "caption": "CIFAR-10 FID as training components are added one at a time, evaluated with the EDM deterministic sampler (lower is better). Config A's unconditional row uses pre-trained models.",
+      "columns": [
+        "Training configuration",
+        "CIFAR-10 cond. VP",
+        "CIFAR-10 cond. VE",
+        "CIFAR-10 uncond. VP",
+        "CIFAR-10 uncond. VE",
+        "NFE"
+      ],
+      "rows": [
+        [
+          "A Baseline [49]",
+          "2.48",
+          "3.11",
+          "3.01",
+          "3.77",
+          "35"
+        ],
+        [
+          "B + Adjust hyperparameters",
+          "2.18",
+          "2.48",
+          "2.51",
+          "2.94",
+          "35"
+        ],
+        [
+          "C + Redistribute capacity",
+          "2.08",
+          "2.52",
+          "2.31",
+          "2.83",
+          "35"
+        ],
+        [
+          "D + Our preconditioning",
+          "2.09",
+          "2.64",
+          "2.29",
+          "3.10",
+          "35"
+        ],
+        [
+          "E + Our loss function",
+          "1.88",
+          "1.86",
+          "2.05",
+          "1.99",
+          "35"
+        ],
+        [
+          "F + Non-leaky augmentation",
+          "1.79",
+          "1.79",
+          "1.97",
+          "1.98",
+          "35"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "NFE needed by the EDM sampler on pre-trained models versus the original samplers; dots mark the cheapest NFE within 3% of the best observed FID.",
+      "columns": [
+        "Pre-trained model",
+        "EDM sampler NFE",
+        "NFE reduction"
+      ],
+      "rows": [
+        [
+          "VP (DDPM++ cont.), CIFAR-10 uncond.",
+          "35",
+          "7.3x"
+        ],
+        [
+          "VE (NCSN++ cont.), CIFAR-10 uncond.",
+          "27",
+          "300x"
+        ],
+        [
+          "DDIM (ADM dropout), ImageNet-64 cond.",
+          "79",
+          "3.2x"
+        ]
+      ],
+      "source": "Figure 2"
+    },
+    {
+      "caption": "ImageNet-64 class-conditional FID: sampler-only upgrade versus full retraining.",
+      "columns": [
+        "Setup",
+        "FID"
+      ],
+      "rows": [
+        [
+          "Pre-trained model, original sampler",
+          "2.07"
+        ],
+        [
+          "Pre-trained model, EDM sampler only",
+          "1.55"
+        ],
+        [
+          "Retrained, original training setup",
+          "1.57"
+        ],
+        [
+          "Retrained, EDM recipe (S_churn ~ 40)",
+          "1.36"
+        ]
+      ],
+      "source": "Section 5, Figure 5c"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "FID",
+      "meaning": "Frechet Inception Distance between features of generated and real images.",
+      "better": "lower",
+      "context": "1.79 CIFAR-10 conditional and 1.36 ImageNet-64, both state of the art."
+    },
+    {
+      "name": "NFE",
+      "meaning": "Number of denoiser network evaluations per generated image.",
+      "better": "lower",
+      "context": "35 on CIFAR-10 versus 256 (VP) and 8192 (VE) for the original samplers; 26.3 images/sec on a V100."
+    },
+    {
+      "name": "S_churn",
+      "meaning": "Amount of stochastic noise injection in the churn sampler.",
+      "better": "tuned per dataset",
+      "context": "0 is best on CIFAR-10 with EDM training; around 40 helps ImageNet-64."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Replacing only the sampler cuts NFE by 7.3-300x at equal quality",
+      "evidence": "Heun-2 + the rho=7 schedule + sigma(t)=t applied to pre-trained VP/VE/DDIM models; dots mark the cheapest NFE within 3% of best FID.",
+      "source": "Figure 2"
+    },
+    {
+      "claim": "EDM training sets CIFAR-10 records: 1.79 conditional and 1.97 unconditional at 35 NFE",
+      "evidence": "Table 2 ladder A-F: the EDM loss (E) and augmentation (F) contribute most; final config beats prior records of 1.85 and 2.10.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "ImageNet-64: sampler alone lifts 2.07 to 1.55; retraining reaches SOTA 1.36",
+      "evidence": "2.07 -> 1.55 with no retraining; 1.36 retrained with S_churn ~ 40, ahead of cascaded diffusion 1.48 and StyleGAN-XL 1.52.",
+      "source": "Section 5, Figure 5c"
+    }
+  ],
+  "remember": [
+    "Separate sampler, schedule, and preconditioning - then audit each piece alone.",
+    "The rho=7 schedule plus sigma(t)=t straightens the ODE for Heun-2.",
+    "Preconditioning to unit variance made 35-NFE sampling possible."
+  ],
+  "self_check": [
+    {
+      "q": "Why does the VP schedule make ODE solving expensive?",
+      "a": "Its trajectories flatten at large sigma and only point toward data near sigma = 0, so the solver must crawl through a sharp turn; the rho=7 schedule with sigma(t)=t keeps the field near-linear instead."
+    },
+    {
+      "q": "What exactly does preconditioning fix?",
+      "a": "Denoiser input and output scales vary by orders of magnitude across sigma. c_in and c_out normalize both to unit variance, c_skip lets the network predict signal, noise, or a mix, and c_noise feeds a well-scaled conditioning input."
+    },
+    {
+      "q": "When does the stochastic sampler help?",
+      "a": "On the harder ImageNet-64 task (S_churn ~ 40) or with the old training recipe on CIFAR-10. With EDM training on CIFAR-10, churn is harmful and S_churn = 0 is best - training and sampling choices interact."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "score function",
+      "one_line": "Gradient of the log-density of noised data; points toward higher probability.",
+      "learn": null
+    },
+    {
+      "concept": "denoising diffusion",
+      "one_line": "Train a network to recover clean images from noisy ones at many noise levels.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "ODE solvers",
+      "one_line": "Euler and Heun steps approximate ODE solutions; the error order sets the step count.",
+      "learn": null
+    },
+    {
+      "concept": "FID",
+      "one_line": "Frechet distance between Inception features of real and generated images.",
+      "learn": "image-generation-metrics"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/edm-neurips2022/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Tank and airplane images at increasing noise levels: noisy inputs (a) turn into color-saturated mush, while the ideal denoiser outputs (b) restore the shape, then fade toward a blurry gray blob.",
+      "caption": "Figure 1: Denoising score matching on CIFAR-10. (a) Images from the training set corrupted with varying levels of additive Gaussian noise. High levels of noise lead to oversaturated colors; we normalize the images for cleaner visualization. (b) Optimal denoising result from minimizing Eq. 2 analytically (see Appendix B.3). With increasing noise level, the result approaches dataset mean."
+    },
+    {
+      "file": "assets/figs/edm-neurips2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "ODE trajectories from two data peaks: in (a) they flatten early, in (b) they curve wildly near the data, in (c) they run nearly straight — straight paths need fewer solver steps.",
+      "caption": "Figure 3: A sketch of ODE curvature in 1D where p_data is two Dirac peaks at x = ± 1. Horizontal t axis is chosen to show σ ∈ [0, 25] in each plot, with insets showing σ ∈ [0, 1] near the data. Example local gradients are shown with black arrows. (a) Variance preserving ODE of Song et al. [49] has solution trajectories that flatten out to horizontal lines at large σ. Local gradients start pointing towards data only at small σ. (b) Variance exploding variant has extreme curvature near data and the solution trajectories are curved everywhere. (c) With the schedule used by DDIM [47] and us, as σ increases the solution trajectories approach straight lines that point towards the mean of data. As σ → 0, the trajectories become linear and point towards the data manifold."
+    },
+    {
+      "file": "assets/figs/edm-neurips2022/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "With EDM training (a), final loss is flat across all noise levels while sampling concentrates at mid-range sigma; on CIFAR-10 (b) churn now hurts, but on ImageNet-64 (c) it helps again.",
+      "caption": "Figure 5: (a) Observed initial (green) and final loss per noise level, representative of the the 32×32 (blue) and 64×64 (orange) models considered in this paper. The shaded regions represent the standard deviation over 10k random samples. Our proposed training sample density is shown by the dashed red curve. (b) Effect of S_churn on unconditional CIFAR-10 with 256 steps (NFE = 511). For the original training setup of Song et al. [49], stochastic sampling is highly beneficial (blue, green), while deterministic sampling (S_churn = 0) leads to relatively poor FID. For our training setup, the situation is reversed (orange, red); stochastic sampling is not only unnecessary but harmful. (c) Effect of S_churn on class-conditional ImageNet-64 with 256 steps (NFE = 511). In this more challenging scenario, stochastic sampling turns out to be useful again. Our training setup improves the results for both deterministic and stochastic sampling."
+    },
+    {
+      "file": "assets/figs/edm-neurips2022/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "FID versus NFE for three models. Each dot marks its curve's cheapest budget within 3% of best FID; our red curve hits that bar at just 35 (VP), 27 (VE), and 79 (ImageNet-64) evaluations.",
+      "caption": "Figure 2: Comparison of deterministic sampling methods using three pre-trained models. For each curve, the dot indicates the lowest NFE whose FID is within 3% of the lowest observed FID."
+    },
+    {
+      "file": "assets/figs/edm-neurips2022/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Adding churn to our sampler (purple) beats disabling its parts and the deterministic baseline on CIFAR-10 and ImageNet-64; best FIDs labeled 2.27, 2.23, and 1.55 at a few hundred NFE.",
+      "caption": "Figure 4: Evaluation of our stochastic sampler (Algorithm 2). The purple curve corresponds to optimal choices for ⦃S_churn, Sₜₘᵢₙ, Sₜₘₐₓ, Sₙₒᵢₛₑ⦄; orange, blue, and green correspond to disabling the effects of S_(tmin,tmax) and/or Sₙₒᵢₛₑ. The red curves show reference results for our deterministic sampler (Algorithm 1), equivalent to setting S_churn = 0. The dashed black curves correspond to the original stochastic samplers from previous work: Euler–Maruyama [49] for VP, predictor-corrector [49] for VE, and iDDPM [37] for ImageNet-64. The dots indicate lowest observed FID."
+    },
+    {
+      "file": "assets/figs/edm-neurips2022/fig12.png",
+      "label": "Figure 12",
+      "section": "results",
+      "what_to_see": "Sample grids on ImageNet-64, CIFAR-10, FFHQ and AFHQv2 at NFE 7 to 79: pictures sharpen quickly, and the FID rows show steady improvement as the step budget grows.",
+      "caption": "Figure 12: Image quality and FID as a function of NFE using our deterministic sampler. At 32×32 resolution, reasonable image quality is reached around NFE = 13, but FID keeps improving until NFE = 35. At 64×64 resolution, reasonable image quality is reached around NFE = 19, but FID keeps improving until NFE = 79."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/edm-neurips2022/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "A 1D sketch explaining EDM's design choice: data is two peaks (orange), and each panel draws ODE trajectories under a different noise schedule."
+      },
+      {
+        "caption": "Variance-preserving ODE: trajectories flatten into horizontal lines at large $\\sigma$, so local gradients start pointing towards the data only at small $\\sigma$.",
+        "focus": [
+          [
+            0.015,
+            0.08,
+            0.32,
+            0.97
+          ]
+        ]
+      },
+      {
+        "caption": "Variance-exploding ODE: extreme curvature near the data — trajectories bend wildly everywhere and the time axis must stretch to 600.",
+        "focus": [
+          [
+            0.33,
+            0.08,
+            0.64,
+            0.97
+          ]
+        ]
+      },
+      {
+        "caption": "The EDM/DDIM schedule: as $\\sigma$ grows, trajectories approach straight lines pointing at the data mean, becoming linear near the data manifold.",
+        "focus": [
+          [
+            0.655,
+            0.08,
+            0.975,
+            0.97
+          ]
+        ]
+      },
+      {
+        "caption": "Key point: straight, low-curvature trajectories need few solver steps — this is how EDM reaches a top FID with only 35 network calls."
+      }
+    ]
+  }
+}

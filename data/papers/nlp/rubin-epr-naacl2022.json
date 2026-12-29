@@ -1,0 +1,615 @@
+{
+  "id": "rubin-epr-naacl2022",
+  "title": "Learning To Retrieve Prompts for In-Context Learning",
+  "authors": [
+    "Ohad Rubin",
+    "Jonathan Herzig",
+    "Jonathan Berant"
+  ],
+  "year": 2022,
+  "conference": "NAACL",
+  "venue": "NAACL 2022",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "in-context learning",
+    "prompt retrieval",
+    "dense retrieval",
+    "contrastive learning",
+    "semantic parsing",
+    "large language models"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2112.08633",
+  "pdf_url": "https://arxiv.org/pdf/2112.08633v2",
+  "code_url": "https://github.com/OhadRubin/EPR",
+  "tldr": "EPR trains a small dense retriever to pick in-context examples: a scoring LM labels training examples by how likely they make the gold output, and contrastive learning turns those labels into a test-time retrieval model.",
+  "why_it_matters": "In-context learning makes a frozen large LM follow a task from a handful of examples, but Liu et al. (2021) showed performance swings wildly with the chosen examples. Hand-picking or surface similarity does not fix this. EPR shows the LM itself can teach a lightweight retriever which examples help: a 2.7B scoring model labels training data, a BERT-sized retriever learns from the labels, and the same retriever then helps far larger inference models such as GPT-J, GPT-3 and CODEX. Because only the retriever is trained, the method works even when the big LM is an API you cannot touch, and retrieval at test time is sub-linear instead of running the LM hundreds of times per query.",
+  "prerequisites": "Familiarity with pre-trained language models, in-context learning and prompting, dense retrieval or contrastive learning (DPR-style), and semantic parsing / meaning representations such as the ones in BREAK, MTOP and SMCALFLOW.",
+  "problem": "Given a training set of input-output pairs and a frozen inference LM, which training examples should be placed in the prompt for a new test input? Unsupervised similarity (SBERT, BM25) retrieves surface-lookalikes, which Liu et al. (2021) showed is a weak proxy for usefulness; supervised retrievers trained on task-specific surface heuristics (Das et al., 2021) do not generalize; and running the LM itself over sampled candidates at test time (Shin et al., 2021) is prohibitively expensive. The paper needs a signal that measures whether an example actually helps the LM decode the right output, cheap enough to train a retriever offline.",
+  "key_equations": [
+    {
+      "latex": "s(\\bar{e}_l) = \\mathrm{Prob}_{\\hat{g}}(y \\mid \\bar{e}_l, x)",
+      "explanation": "The scoring function. For a training example with input $x$ and target $y$, a candidate prompt $\\bar{e}_l$ (retrieved from an unsupervised retriever) is scored by a frozen scoring LM $\\hat{g}$: it is the probability $\\hat{g}$ assigns to the gold target $y$ conditioned on the candidate placed in front of the input. High score means the candidate really helps the LM produce the right answer, not merely that it looks similar.",
+      "intuition": "A good example is one that makes the gold output likely, so let the LM itself grade every candidate by its likelihood of the gold target.",
+      "symbols": [
+        {
+          "symbol": "s(\\bar{e}_l)",
+          "meaning": "score of candidate prompt $\\bar{e}_l$"
+        },
+        {
+          "symbol": "x, y",
+          "meaning": "the training example input and its gold output"
+        },
+        {
+          "symbol": "\\bar{e}_l",
+          "meaning": "the $l$-th candidate prompt from the unsupervised retriever"
+        },
+        {
+          "symbol": "\\hat{g}",
+          "meaning": "the frozen scoring language model (GPT-NEO 2.7B)"
+        },
+        {
+          "symbol": "\\mathrm{Prob}_{\\hat{g}}",
+          "meaning": "probability assigned by the scoring LM"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = -\\log \\frac{e^{\\mathrm{sim}(x_i, e_i^+)}}{e^{\\mathrm{sim}(x_i, e_i^+)} + \\sum_{j=1}^{2B-1} e^{\\mathrm{sim}(x_i, e_{i,j}^-)}}",
+      "explanation": "The contrastive training loss for the dense retriever. Each training example becomes a query $x_i$ with its top-scoring candidate $e_i^+$ as the positive and bottom-scoring candidates as hard negatives. A batch of $B$ queries contributes one hard negative per other query (giving $2B-1$ negatives in total when combined with sampled negatives), and the loss is the softmax-style negative log-likelihood of the positive against all negatives. Similarity $\\mathrm{sim}(x, e) = E_X(x)^{\\top} E_P(e)$ is the inner product of two BERT-base CLS encoders.",
+      "intuition": "Train the retriever so the inputs of good prompts sit near their queries and the inputs of bad prompts do not - a retrieval-aware fine-tune of two BERTs.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "the contrastive negative log-likelihood loss"
+        },
+        {
+          "symbol": "x_i",
+          "meaning": "query (input) of the $i$-th training example"
+        },
+        {
+          "symbol": "e_i^+",
+          "meaning": "top-$k$ scored candidate, treated as a positive prompt"
+        },
+        {
+          "symbol": "e_{i,j}^-",
+          "meaning": "the $j$-th hard negative candidate for query $i$"
+        },
+        {
+          "symbol": "B",
+          "meaning": "batch size (effective batch $\\approx B^2$ via in-batch negatives)"
+        },
+        {
+          "symbol": "\\mathrm{sim}(\\cdot, \\cdot)",
+          "meaning": "inner product $E_X(x)^{\\top} E_P(e)$ of the two encoders"
+        },
+        {
+          "symbol": "E_X, E_P",
+          "meaning": "BERT-base CLS encoders for query and prompt"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y} = \\hat{g}\\big([\\bar{e}'_L; \\dots; \\bar{e}'_1; x_{\\mathrm{test}}]\\big) \\quad \\text{s.t.} \\quad \\sum_{i=1}^{L} |\\bar{e}'_i| + |x_{\\mathrm{test}}| + |\\hat{y}| \\leq C",
+      "explanation": "The inference-time prompt construction. At test time EPR retrieves the $L$ highest-scoring training examples with a FAISS maximum inner-product search, then greedily fills the context window of $C$ tokens (2048 for GPT-NEO) with the prompt examples in decreasing similarity order, reserving room for the test input and the expected output. The frozen inference LM decodes the answer greedily from the assembled sequence.",
+      "intuition": "Pack the best examples first into the context window until it is full, then let the frozen LM decode the answer from the whole packed prompt.",
+      "symbols": [
+        {
+          "symbol": "\\hat{y}",
+          "meaning": "the decoded prediction for the test input"
+        },
+        {
+          "symbol": "\\bar{e}'_i",
+          "meaning": "the $i$-th retrieved prompt example (truncated to fit)"
+        },
+        {
+          "symbol": "x_{\\mathrm{test}}",
+          "meaning": "the new test input"
+        },
+        {
+          "symbol": "C",
+          "meaning": "context window size in tokens (2048)"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of retrieved examples kept"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluated on three supervised semantic-parsing datasets: BREAK (44K train / 7K dev / 8K test, LF-EM on dev and the official NEM on test), MTOP (16K / 2K / 4K English split, EM) and SMCALFLOW (44K sampled from 134K train, 15K dev, EM). The scoring LM is GPT-NEO 2.7B (trained on The Pile 825GB). In the LM-as-a-service setup the inference LM is GPT-NEO itself (Table 2 dev: EPR 31.9 / 64.2 / 54.3 vs the best baseline CBR 25.7 / 57.0 / 51.4; test Table 3: EPR 23.9 vs CBR 18.4 on BREAK and 64.4 vs 57.5 on MTOP). In the LM-as-a-proxy setup (Table 5, 1000-example dev samples with GPT-NEO scoring) the same EPR index beats the best baseline on every inference LM tried: GPT-3 175B (BREAK 25.3 vs 21.3), CODEX (MTOP 66.1 vs 60.6), GPT-J 6B (BREAK 31.5 vs 26.7, MTOP 65.4 vs 58.0) and GPT-NEO (MTOP 63.6 vs 55.4). Ablations: BM25 candidates beat SBERT candidates; scoring on the target $y$ alone slightly beats scoring the full pair; $k=5$ positives and negatives works well. One-shot (Table 4): EPR reaches 23.0 LF-EM, beating the best baseline CBR by 8.5 points and even the BM25-ORACLE (18.0); the ANYCORRECT-ORACLE is 53.6, showing large headroom. Analysis (Table 7, Figure 4): on copied patterns EPR scores 55.1 Exact vs 29.7 on novel patterns for BREAK, and copied patterns are almost always drawn from the top-ranked prompts.",
+  "limitations": "Candidates are scored independently, so interactions between prompts (redundancy, complementarity) are ignored and the same example can occupy several prompt slots; the candidate pool is bounded by the unsupervised retriever, so an example that would help but is never retrieved by surface similarity can never become a positive; the quality of the labels is capped by the scoring LM (a weak or mismatched scorer yields weak training signal); and everything is demonstrated on structured sequence-to-sequence tasks with short targets, so transfer to open-ended generation, where \"probability of the gold output\" is fuzzy, is untested. EPR also requires a training set with gold outputs and one offline training run per task.",
+  "impact": "EPR made LM-grounded prompt selection a standard ingredient of in-context learning: instead of retrieving surface-similar examples, later work scores candidates by how much they actually improve the LM. It is the natural bridge between dense-passage-retrieval machinery (DPR, FAISS) and prompt engineering, and its \"train a small retriever with a big LM as teacher\" recipe now appears in RLPrompt-style work on discrete prompt optimization. Practically it is cheap: one BERT-sized retriever and an index replace hundreds of LM calls per query, and it works when the inference LM is a closed API.",
+  "reading_guide": "Read Section 1 (intro) and Section 2 (the Liu et al. 2021 finding that prompt choice matters, and why surface similarity fails) first. Section 3 defines EPR: read the scoring equation, the contrastive loss and the inference procedure together with Figures 1 and 2. Tables 2 and 5 are the two headline results; Table 4 (one-shot) and Tables 6-7 (analysis, copying) are the most informative follow-ups. Appendix A.2 lists all hyperparameters if you want to reproduce.",
+  "discussion_questions": [
+    "Why does scoring candidates by the probability of the gold target capture \"usefulness\" better than embedding similarity, and when might it fail (e.g. tasks with many valid outputs)?",
+    "EPR scores each candidate independently - what would a set-level objective that models interactions between the selected prompts look like, and what would it cost at training time?",
+    "The scoring LM (2.7B) and the inference LM (up to 175B) differ greatly, yet transfers work. What does this say about how much prompt choice and model scale each contribute to in-context learning?"
+  ],
+  "glossary": [
+    {
+      "term": "in-context learning",
+      "explanation": "Conditioning a frozen LM on a few example-input/output pairs placed in the prompt, so it completes the pattern for a new input without any weight updates."
+    },
+    {
+      "term": "prompt retrieval",
+      "explanation": "Selecting which training examples to place in the prompt for a given test input; the retrieved set acts as the task specification."
+    },
+    {
+      "term": "EPR (Efficient Prompt Retrieval)",
+      "explanation": "A dense retriever trained offline so that at test time the best prompt examples can be found with a sub-linear vector search instead of expensive LM scoring."
+    },
+    {
+      "term": "scoring LM",
+      "explanation": "The frozen LM (GPT-NEO 2.7B) used during training to label candidates: it measures the probability of the gold output given a candidate prompt."
+    },
+    {
+      "term": "unsupervised retriever",
+      "explanation": "A surface-similarity retriever (BM25) used only to generate the candidate pool; BM25 on the target $y$ beat SBERT paraphrase similarity."
+    },
+    {
+      "term": "hard negatives",
+      "explanation": "The lowest-scoring candidates for a query: examples that look plausible but provably do not help, used as the negative class in contrastive training."
+    },
+    {
+      "term": "FAISS",
+      "explanation": "A library for maximum inner-product search over large vector indexes; EPR indexes all training-example embeddings once so test-time retrieval is fast."
+    },
+    {
+      "term": "LM-as-a-service vs LM-as-a-proxy",
+      "explanation": "Two evaluation setups: the LM itself answers at test time, or a different, often larger LM answers while EPR (trained with a small scorer) selects the prompt."
+    },
+    {
+      "term": "LF-EM / NEM",
+      "explanation": "Evaluation metrics for BREAK: label-free exact match on development (LF-EM) and the official normalized exact match on test (NEM)."
+    }
+  ],
+  "sources": [
+    "https://aclanthology.org/2022.naacl-main.191/",
+    "https://arxiv.org/abs/2112.08633"
+  ],
+  "verified": true,
+  "one_liner": "Train a BERT-sized retriever, labeled by a small LM on the probability of the gold output, to pick in-context examples for any frozen LM.",
+  "keywords": [
+    {
+      "term": "prompt retrieval",
+      "meaning": "picking which training examples go into the in-context prompt"
+    },
+    {
+      "term": "contrastive training",
+      "meaning": "positives vs hard negatives teach the retriever what helps",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "LM-as-teacher",
+      "meaning": "a small frozen LM labels candidates for offline training"
+    },
+    {
+      "term": "in-batch negatives",
+      "meaning": "other queries in the batch supply extra negatives, effectively $B^2$",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "FAISS index",
+      "meaning": "precomputed embeddings make test-time retrieval sub-linear"
+    },
+    {
+      "term": "meaning representation parsing",
+      "meaning": "the structured seq2seq tasks BREAK, MTOP, SMCALFLOW"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 40
+  },
+  "read_first": [
+    "gpt3-neurips2020",
+    "dpr-emnlp2020"
+  ],
+  "read_next": [
+    "prompt-order-acl2021",
+    "sbert-emnlp2019"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  subgraph TRAIN[Training: label with a small LM]\n    X[training input x] --> UR[BM25 over targets y]\n    Y[gold output y] --> UR\n    UR --> CAND[50 candidate examples]\n    CAND --> SC[GPT-NEO 2.7B scores Prob y given cand x]\n    SC --> TOP[top-5 positives]\n    SC --> BOT[bottom-5 hard negatives]\n    TOP --> CT[DPR-style contrastive training of BERT encoders]\n    BOT --> CT\n  end\n  subgraph TEST[Inference: any frozen LM]\n    QT[test input] --> ENC[query encoder E_X]\n    CT --> ENC\n    CT --> IDX[FAISS index of training examples]\n    ENC --> MIPS[max inner-product search]\n    IDX --> MIPS\n    MIPS --> FILL[fill 2048-token context]\n    FILL --> G[big LM decodes answer]\n  end",
+    "caption": "EPR training and inference: a small scoring LM labels candidates for contrastive training of a dense retriever; at test time the retriever fills the context of any frozen LM."
+  },
+  "idea_in_5": "In-context learning depends on which examples you put in the prompt. Surface similarity is a poor proxy for usefulness, and scoring many candidates with the LM itself is too expensive at test time. EPR has a small LM score each retrieved training example by the probability it gives the gold output. Top and bottom scorers become positives and hard negatives for contrastively training a small dual-encoder retriever. At test time one vector search fills any frozen LM context.",
+  "analogy": "EPR is like a sous-chef grading recipe cards: the head chef (small LM) tastes every card and marks the ones that work, a fast apprentice (retriever) learns the chef's taste, and the apprentice hands the right cards to whichever head chef is on duty - even a bigger one.",
+  "toy_example": "BREAK training example: input \"the show was great and funny\", target \"comedy(modal(great), film(show))\". BM25 over targets yields 50 candidates such as \"amazing and hilarious\" with target \"comedy(modal(amazing), film(movie))\". GPT-NEO conditions on each candidate plus a new input \"this film was terrible\" and scores the probability of the gold target \"tragedy(modal(terrible), film(movie))\". The candidate making that target most likely becomes a positive; one pushing probability toward \"comedy\" becomes a hard negative. After training, for a new input the retriever returns five helpful examples in one vector search, and GPT-NEO decodes the meaning representation from them.",
+  "method": "EPR (Efficient Prompt Retrieval) turns the question \"which examples help?\" into a supervised retrieval problem, and answers it in two phases: an offline training phase that labels training examples by their actual usefulness to a language model, and an inference phase where a small dense retriever finds the best prompt examples for a new input in sub-linear time.\n\n**Setup.** The task is standard in-context learning for structured prediction. There is a training set $D = \\{(x, y)\\}$ of input-target pairs and a frozen inference LM $g$. For a new input $x_{\\mathrm{test}}$, the prompt is a sequence of training examples $[(e_1, y_1); \\dots; (e_L, y_L)]$ followed by $x_{\\mathrm{test}}$, and $g$ decodes the target. The whole game is choosing which examples to place there. Liu et al. (2021) showed this choice swings accuracy dramatically and that surface similarity is an unreliable proxy: examples that look alike may mislead the LM, while examples that look different may teach the right pattern.\n\n**Phase 1: label candidates with the LM itself.** For every training example $(x, y)$, EPR first builds a candidate pool with an unsupervised retriever $R_u$. The pool is generated by retrieving on the target only - BM25 indexed over the targets $y$ returns the $L = 50$ training examples with the most similar targets. Each candidate $\\bar{e}_l$ is then scored by a frozen scoring LM $\\hat{g}$ with the scoring function $s(\\bar{e}_l) = \\mathrm{Prob}_{\\hat{g}}(y \\mid \\bar{e}_l, x)$: place the candidate in front of the query, condition on the gold output, and read off the probability. The intuition is that a candidate is useful exactly when it makes the correct output more likely - this measures behavioral usefulness rather than surface resemblance. Ablations show BM25 beats SBERT paraphrase similarity as the pool generator, and scoring on $y$ alone is slightly better than scoring the full pair $(x, y)$.\n\n**Phase 2: contrastive training of a dense retriever.** The scored pool becomes training data: the top-$k$ candidates ($k = 5$) are positives and the bottom-$k$ are hard negatives - examples that look plausible to a surface retriever but demonstrably do not help. The retriever is a dual encoder: BERT-base CLS pools $E_X$ for the query $x$ and $E_P$ for the prompt example $e$, and similarity is the inner product $\\mathrm{sim}(x, e) = E_X(x)^{\\top} E_P(e)$. Training follows the DPR recipe: for each query, a softmax-style cross-entropy over its positive and $2B-1$ negatives (its own hard negatives plus in-batch negatives from the other $B-1$ queries in the batch, giving an effective batch of about $B^2$ pairs). Because the labels are LM-derived, no human annotation of \"good prompts\" is needed; the whole training set is relabeled offline with one pass of the scoring LM.\n\n**Phase 3: inference.** All training-example embeddings $E_P(e)$ are indexed once in FAISS. For a test input, $E_X$ encodes $x_{\\mathrm{test}}$ and a maximum inner-product search returns the top-scoring examples. The retriever greedily fills the context window of $C = 2048$ tokens with examples in decreasing score order, reserving room for $x_{\\mathrm{test}}$ and the expected output, then the inference LM decodes greedily from the packed sequence $[\\bar{e}'_L; \\dots; \\bar{e}'_1; x_{\\mathrm{test}}]$. Test-time cost is one vector search plus one LM call - no candidate scoring loop.\n\n**Two deployment regimes.** In LM-as-a-service the scoring LM and the inference LM are the same model (GPT-NEO 2.7B), which is the practical case for closed APIs. In LM-as-a-proxy a small scoring LM trains the retriever, but a different - often much larger - LM does inference: the paper tries GPT-J 6B, GPT-3 175B and CODEX (GPT-3 fine-tuned on code), all scored by the same GPT-NEO-based index. The transfer works because what the retriever learns is \"which examples teach this task\", not \"which examples suit one specific model\".\n\n**Datasets and metrics.** Three semantic-parsing benchmarks with gold structured targets: BREAK (44K/7K/8K; LF-EM on dev, NEM on test), English MTOP (16K/2K/4K, EM) and SMCALFLOW (44K sampled from 134K, 15K dev, EM). Baselines span random, unsupervised (SBERT, BM25), test-time LM search (BRUTEFORCE), supervised surface retrievers (DR-BM25, CBR) and oracles (BM25-ORACLE scores test examples with BM25 against the gold output sequence; LM-ORACLE retrieves L candidates with BM25 then ranks them by the scoring LM; ANYCORRECT-ORACLE picks any example that alone yields the correct answer).\n\n**Design choices worth noting.** The number of positives and negatives is $k = 5$ each; larger values dilute the signal because mid-ranked candidates are rarely informative. Self-scoring - letting a model score candidates for its own inference - is checked and generally helps (GPT-J improves from 31.5 to 33.6 on BREAK with its own scorer), but the gain is not essential, which is why the proxy setup is viable: the retriever trained on GPT-NEO labels still beats the best baseline for GPT-J, GPT-3 and CODEX, and GPT-J-based inference even beats CODEX and GPT-3 inference despite being 30x smaller, evidence that prompt quality, not model size, is the bottleneck on these tasks.",
+  "walkthrough": [
+    {
+      "title": "Retrieve candidate pool with BM25 on targets",
+      "what": "For each training example, BM25 indexed over the gold targets $y$ returns the 50 most target-similar training examples as candidates.",
+      "why": "The pool must be cheap and recall-oriented; BM25 on $y$ beats SBERT paraphrase similarity."
+    },
+    {
+      "title": "Score every candidate with the scoring LM",
+      "what": "The frozen scoring LM (GPT-NEO 2.7B) computes $s(\\bar{e}_l) = \\mathrm{Prob}_{\\hat{g}}(y \\mid \\bar{e}_l, x)$ for each candidate.",
+      "why": "Usefulness is behavioral: an example helps exactly when it makes the gold output more likely."
+    },
+    {
+      "title": "Label top-$k$ positives and bottom-$k$ hard negatives",
+      "what": "With $k = 5$, the five highest-scoring candidates become positives and the five lowest become hard negatives for that query.",
+      "why": "Hard negatives are surface-plausible but provably unhelpful, exactly the confusion surface retrievers make."
+    },
+    {
+      "title": "Contrastively train the dual BERT encoders",
+      "what": "BERT-base encoders $E_X$ (query) and $E_P$ (prompt) are trained with the DPR-style loss using own hard negatives plus in-batch negatives ($\\approx B^2$ pairs).",
+      "why": "Turns LM-derived labels into a fast vector-space notion of \"works as a prompt\"."
+    },
+    {
+      "title": "Index the training set in FAISS",
+      "what": "All training-example embeddings $E_P(e)$ are computed once and stored in a FAISS maximum inner-product index.",
+      "why": "Makes test-time prompt selection sub-linear instead of hundreds of LM calls per query."
+    },
+    {
+      "title": "Encode the test input and search",
+      "what": "For $x_{\\mathrm{test}}$, $E_X$ produces a query vector and the index returns the highest inner-product training examples.",
+      "why": "The trained similarity now ranks by expected usefulness, not surface overlap."
+    },
+    {
+      "title": "Fill the context window",
+      "what": "Retrieved examples are packed in decreasing score order until the 2048-token context would overflow, leaving room for $x_{\\mathrm{test}}$ and the output.",
+      "why": "A fixed budget forces the retriever to spend tokens on the most helpful examples first."
+    },
+    {
+      "title": "Decode greedily with the inference LM",
+      "what": "The frozen inference LM (GPT-NEO, GPT-J, GPT-3 or CODEX) greedily decodes the target from the packed prompt $[\\bar{e}\\,^{\\prime}_L; \\dots; \\bar{e}\\,^{\\prime}_1; x_{\\mathrm{test}}]$.",
+      "why": "No fine-tuning of the big LM; the same trained index serves every inference model."
+    }
+  ],
+  "figure_anim": {
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"focus": [], "caption": "Prompt retrieval at a glance: a question from the BREAK dataset is sent to a retriever, which pulls similar training examples from an index, and the question together with those examples forms a prompt for an inference language model that decodes the answer."},
+      {"focus": [[0.0, 0.08, 0.3, 0.32], [0.33, 0.09, 0.58, 0.24], [0.68, 0.11, 0.99, 0.26]], "caption": "The pipeline's three inputs: a retriever index holding encoded training examples on the left, the retrieval module in the middle, and the test question on the right asking for the length of the longest river in the USA."},
+      {"focus": [[0.0, 0.34, 1.0, 0.86]], "caption": "The retriever returns three similar training examples, shown in blue boxes, each paired with its program in a red box below, so the prompt carries both the natural language questions and their gold answers."},
+      {"focus": [[0.33, 0.7, 0.62, 0.82], [0.28, 0.84, 0.68, 0.99]], "caption": "The question and the retrieved examples are concatenated into one prompt and handed to the inference language model, which uses the worked examples as in-context demonstrations."},
+      {"focus": [[0.28, 0.84, 0.68, 0.99]], "caption": "The model decodes the output program step by step, mirroring the structure of the retrieved examples, producing rivers, the USA, the lengths, and finally the length of the fourth river."}
+    ]
+  },  "pseudocode": "# Step 1: retrieve candidates\nfor (x, y) in training_set:\n    candidates[x] = BM25_index_on_targets.query(y, topL=50)\n# Step 2: score candidates with the scoring LM\nfor x in training_set:\n    for e in candidates[x]:\n        score[e] = logProb(scoringLM, prefix=e, input=x, target=y)\n# Step 3: label positives and hard negatives\npositives[x] = top_k(candidates[x], key=score, k=5)\nnegatives[x] = bottom_k(candidates[x], key=score, k=5)\n# Step 4: contrastive training of dual encoders\nfor batch in batches(positives, negatives):\n    loss = dpr_loss(E_X, E_P, batch)   # in-batch negatives, ~B^2 pairs\n    update(E_X, E_P, loss)\n# Step 5: index training examples\nfaiss_index.add([E_P(e) for e in all_training_examples])\n# Step 6: test-time retrieval\nq = E_X(x_test)\nretrieved = faiss_index.max_inner_product_search(q)\n# Step 7: fill the context budget\nprompt = []\nbudget = 2048\nfor e in retrieved:\n    if tokens(e) + tokens(x_test) + output_budget > budget: break\n    prompt.append(e)\n# Step 8: decode with the frozen inference LM\ny_pred = inferenceLM.greedy_decode(prompt + [x_test])",
+  "results_tables": [
+    {
+      "caption": "Development results, GPT-NEO as both scoring and inference LM (LF-EM / EM). EPR beats every baseline and even the BM25-ORACLE on MTOP and SMCALFLOW.",
+      "columns": [
+        "method",
+        "BREAK",
+        "MTOP",
+        "SMCALFLOW"
+      ],
+      "rows": [
+        [
+          "RANDOM",
+          "1.7",
+          "7.3",
+          "8.9"
+        ],
+        [
+          "SBERT",
+          "21.6",
+          "48.7",
+          "43.6"
+        ],
+        [
+          "BM25",
+          "26.0",
+          "52.9",
+          "46.1"
+        ],
+        [
+          "BRUTEFORCE",
+          "7.7",
+          "18.1",
+          "11.1"
+        ],
+        [
+          "DR-BM25",
+          "23.6",
+          "50.2",
+          "43.1"
+        ],
+        [
+          "CBR",
+          "25.7",
+          "57.0",
+          "51.4"
+        ],
+        [
+          "EPR",
+          "31.9",
+          "64.2",
+          "54.3"
+        ],
+        [
+          "BM25-ORACLE",
+          "32.3",
+          "58.9",
+          "47.3"
+        ],
+        [
+          "LM-ORACLE",
+          "43.1",
+          "71.6",
+          "73.7"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "LM-as-a-proxy: same GPT-NEO-scored EPR index, different inference LMs (1000-example dev samples). EPR wins on every inference LM.",
+      "columns": [
+        "inference LM",
+        "dataset",
+        "RANDOM",
+        "BM25",
+        "CBR",
+        "EPR"
+      ],
+      "rows": [
+        [
+          "GPT-3",
+          "BREAK",
+          "4.2",
+          "20.1",
+          "21.3",
+          "25.3"
+        ],
+        [
+          "GPT-3",
+          "MTOP",
+          "7.6",
+          "52.5",
+          "54.8",
+          "62.6"
+        ],
+        [
+          "GPT-3",
+          "SMCALFLOW",
+          "5.8",
+          "35.3",
+          "41.6",
+          "46.5"
+        ],
+        [
+          "CODEX",
+          "BREAK",
+          "8.9",
+          "24.5",
+          "24.2",
+          "29.5"
+        ],
+        [
+          "CODEX",
+          "MTOP",
+          "10.8",
+          "60.6",
+          "59.4",
+          "66.1"
+        ],
+        [
+          "CODEX",
+          "SMCALFLOW",
+          "7.2",
+          "45.1",
+          "48.7",
+          "50.3"
+        ],
+        [
+          "GPT-J",
+          "BREAK",
+          "3.3",
+          "26.7",
+          "26.7",
+          "31.5"
+        ],
+        [
+          "GPT-J",
+          "MTOP",
+          "8.8",
+          "56.6",
+          "58.0",
+          "65.4"
+        ],
+        [
+          "GPT-J",
+          "SMCALFLOW",
+          "10.6",
+          "50.4",
+          "50.9",
+          "57.4"
+        ],
+        [
+          "GPT-NEO",
+          "BREAK",
+          "1.0",
+          "22.8",
+          "25.8",
+          "29.9"
+        ],
+        [
+          "GPT-NEO",
+          "MTOP",
+          "7.6",
+          "52.8",
+          "55.4",
+          "63.6"
+        ],
+        [
+          "GPT-NEO",
+          "SMCALFLOW",
+          "8.0",
+          "46.1",
+          "50.1",
+          "53.5"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "One-shot BREAK dev (LF-EM): EPR beats the best baseline by 8.5 points and approaches the BM25-ORACLE, while ANYCORRECT-ORACLE shows the headroom.",
+      "columns": [
+        "method",
+        "one-shot",
+        "full-context"
+      ],
+      "rows": [
+        [
+          "RANDOM",
+          "1.1",
+          "1.7"
+        ],
+        [
+          "BM25",
+          "15.2",
+          "26.0"
+        ],
+        [
+          "DR-BM25",
+          "14.1",
+          "23.6"
+        ],
+        [
+          "CBR",
+          "14.5",
+          "25.7"
+        ],
+        [
+          "EPR",
+          "23.0",
+          "31.9"
+        ],
+        [
+          "BM25-ORACLE",
+          "18.0",
+          "32.3"
+        ],
+        [
+          "LM-ORACLE",
+          "33.3",
+          "43.1"
+        ],
+        [
+          "ANYCORRECT-ORACLE",
+          "53.6",
+          "-"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BREAK dev LF-EM",
+      "meaning": "label-free exact match on the BREAK development set",
+      "better": "higher",
+      "context": "EPR 31.9 vs best baseline CBR 25.7 and BM25 26.0 with GPT-NEO"
+    },
+    {
+      "name": "MTOP dev EM",
+      "meaning": "exact match on English MTOP development",
+      "better": "higher",
+      "context": "EPR 64.2 vs CBR 57.0; beats the BM25-ORACLE (58.9)"
+    },
+    {
+      "name": "BREAK one-shot LF-EM",
+      "meaning": "exact match with a single prompt example on BREAK dev",
+      "better": "higher",
+      "context": "EPR 23.0 vs CBR 14.5, +8.5 over the best baseline"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "LM-graded labels beat surface similarity: EPR tops every baseline on all three datasets.",
+      "evidence": "BREAK 31.9 vs 26.0 (BM25), MTOP 64.2 vs 57.0 (CBR), SMCALFLOW 54.3 vs 51.4 (CBR); EPR even exceeds the BM25-ORACLE on MTOP and SMCALFLOW.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "A small scoring LM transfers to much larger inference LMs.",
+      "evidence": "With the same GPT-NEO-scored index, EPR beats the best baseline for GPT-3 (BREAK 25.3 vs 21.3), CODEX (MTOP 66.1 vs 60.6) and GPT-J (BREAK 31.5 vs 26.7).",
+      "source": "Table 5"
+    },
+    {
+      "claim": "In the one-shot regime EPR nearly doubles some baselines.",
+      "evidence": "BREAK one-shot: EPR 23.0 vs CBR 14.5 and BM25 15.2; the ANYCORRECT-ORACLE at 53.6 shows large remaining headroom.",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "Grade prompt candidates by the LM probability of the gold output, not by similarity.",
+    "Top-5 positives and bottom-5 hard negatives train a BERT dual encoder contrastively.",
+    "One FAISS index serves every frozen inference LM, even 175B ones."
+  ],
+  "self_check": [
+    {
+      "q": "Why is BM25 on the target $y$ used only to build the candidate pool, never to select the final prompt?",
+      "a": "Because surface similarity is recall-oriented but imprecise: it must not miss useful examples, while the LM scoring stage is what decides actual usefulness. EPR keeps BM25 cheap recall and lets the LM decide."
+    },
+    {
+      "q": "What breaks if the scoring LM is much worse at the task than the inference LM?",
+      "a": "The labels degrade: candidates that would help the big LM may score low, so positives become noisy and hard negatives may actually be good. The proxy experiments suggest modest mismatch is tolerable, but the scorer sets the ceiling of the signal."
+    },
+    {
+      "q": "Why do in-batch negatives matter for this training?",
+      "a": "Each batch of $B$ queries supplies $B-1$ extra negatives per query, making the effective batch about $B^2$ and the softmax much sharper without extra forward passes - the same trick that makes DPR work."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "in-context learning",
+      "one_line": "Steering a frozen LM with example pairs placed in its prompt.",
+      "learn": "in-context-learning"
+    },
+    {
+      "concept": "dense retrieval",
+      "one_line": "Embedding queries and documents and searching by vector similarity, as in DPR.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "inner-product similarity",
+      "one_line": "Score = dot product of two embeddings; what FAISS maximizes here.",
+      "learn": "cosine-similarity"
+    },
+    {
+      "concept": "transformer encoders",
+      "one_line": "The BERT-base CLS encoders producing the two embedding spaces.",
+      "learn": "transformer"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/rubin-epr-naacl2022/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "The retrieval pipeline: a BREAK question goes to the retriever, similar training examples are pulled from the index, and both are passed to the inference LM which decodes the output.",
+      "caption": "Figure 1: An overview of prompt retrieval: Given a question from BREAK, one retrieves similar training examples from an index of the training set. The question and training examples (the prompt) are passed to an inference LM that decodes the output."
+    },
+    {
+      "file": "assets/figs/rubin-epr-naacl2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "EPR training: an unsupervised retriever proposes candidates for a training example, a scoring LM grades them, top-k become positives and bottom-k negatives, and the dense retriever is trained on those labels.",
+      "caption": "Figure 2: An overview of our approach for training EPR. Given a training example, we use an unsupervised retriever Ru to obtain a set of candidates. We then pass the candidates to a scoring LM and label the top-k and the bottom-k as positive and negative examples, respectively. Last, we use this training data to train a dense retriever."
+    },
+    {
+      "file": "assets/figs/rubin-epr-naacl2022/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "t-SNE of the EPR representations over BREAK training examples: clusters align with the semantic operations (MODIFY, ADDDRESSSEE, etc.), showing the retriever learns task structure, not surface form.",
+      "caption": "Figure 3: A t-SNE projection and clustering of the representations learned by EPR for the training examples in BREAK. An interactive version displaying individual examples is available here."
+    },
+    {
+      "file": "assets/figs/rubin-epr-naacl2022/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Log-scale histogram of index distance from test instance to the example containing the copied pattern: copied patterns almost always come from highly-ranked (close) prompts, validating the retriever ranking.",
+      "caption": "Figure 4: On the subset of copied patterns we plot the distribution of the distance from the test instance to the example containing the pattern. Shown on the BREAK validation set using EPR in the LM-as-a-service setup using GPT-NEO. Note that the y-axis is in log-scale."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/rubin-epr-naacl2022.js",
+    "caption": "Six scenes: the same frozen LM answers correctly or wrongly depending on the prompt examples, BM25 proposes 50 candidates that GPT-NEO grades by the probability of the gold output, top-5 positives and bottom-5 hard negatives contrastively train a BERT dual encoder, one FAISS search fills the 2048-token context at test time, the same GPT-NEO-scored index lifts GPT-3 CODEX and GPT-J alike, and the Table 2 headline numbers."
+  }
+}

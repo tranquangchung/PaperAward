@@ -1,0 +1,577 @@
+{
+  "id": "loopformer-iclr2026",
+  "title": "LoopFormer: Elastic-Depth Looped Transformers for Latent Reasoning via Shortcut Modulation",
+  "authors": [
+    "Ahmadreza Jeddi",
+    "Marco Ciccone",
+    "Babak Taati"
+  ],
+  "year": 2026,
+  "conference": "ICLR",
+  "venue": "ICLR 2026",
+  "domain": "ml",
+  "tags": [
+    "looped transformers",
+    "latent reasoning",
+    "weight tying",
+    "depth elasticity",
+    "diffusion",
+    "adaptive compute"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2602.11451",
+  "pdf_url": "https://arxiv.org/pdf/2602.11451",
+  "code_url": "https://loopformer.github.io",
+  "tldr": "Train one small transformer stack to iterate a variable number of times by conditioning each loop on time and step size, with a shortcut-consistency loss, so inference compute can be dialed up or down without retraining.",
+  "why_it_matters": "Deployment budgets differ wildly: a phone cannot spend what a datacenter can. Looped transformers reuse weights to reason deeply, but prior versions lock in one loop count at training time. LoopFormer makes the loop count a training-time variable too, so a single ~1B-parameter model serves many compute budgets with graceful degradation instead of collapse.",
+  "prerequisites": "Familiarity with transformer language models, weight tying / recurrent depth, and diffusion-style continuous-time conditioning helps; RMSNorm and residual connections are assumed.",
+  "problem": "Looped transformers apply the same block stack repeatedly to build depth at inference, but every prior method fixes the loop count during training. A model trained for $L$ loops degrades sharply when run with fewer loops, so one checkpoint cannot serve many compute budgets. The paper asks: can a single looped model support any budget $M \\le L$ at inference without retraining, while matching fixed-budget baselines at each budget?",
+  "method": "### The looped backbone\n\nLoopFormer is a GPT-style decoder whose depth comes from *repeated application* of a shared stack. Let $\\Phi_k$ be a stack of $k$ transformer blocks with shared weights. Starting from token plus positional embeddings $h^{(0)} = E_{\\mathrm{tok}}(X) + E_{\\mathrm{pos}}$, loop $i$ computes $h^{(i)} = \\Phi_k(h^{(i-1)}; t_{i-1}, \\Delta_i)$. Notation $(k \\otimes L)$ means $k$ blocks unrolled $L$ times, costing roughly $kL$ block-FLOPs; $(kL \\otimes 1)$ is the non-looped model of the same depth.\n\n### Time and step conditioning (shortcut modulation)\n\nA budget $M$ defines a *trajectory* $\\bm{\\Delta}_M = (\\Delta_1, \\ldots, \\Delta_M)$ with $t_0 = 0 < t_1 < \\cdots < t_M = 1$ and $\\Delta_i = t_i - t_{i-1}$, so $\\sum_{i=1}^{M} \\Delta_i = 1$. The maximal-trajectory is $L$ uniform steps, $\\Delta_i = 1/L$. Each loop is told two things: *where it is* in normalized time ($t_{i-1}$) and *how big the step is* ($\\Delta_i$). Both are mapped through sine-cosine frequency embeddings $\\varphi(\\tau) = \\mathrm{MLP}([\\cos(\\tau\\omega_1), \\sin(\\tau\\omega_1), \\ldots])$ into $e_t$ and $e_\\Delta$, summed into a loop-conditioning vector $c = e_t + e_\\Delta$. A zero-initialized modulator (SiLU + linear producing $4d$ values) splits $c$ into RMSNorm scales $(\\gamma_{\\mathrm{msa}}, \\gamma_{\\mathrm{mlp}})$ and residual gates $(\\alpha_{\\mathrm{msa}}, \\alpha_{\\mathrm{mlp}})$, applied DiT-style:\n\n$$x \\leftarrow x + \\alpha_{\\mathrm{msa}} \\odot \\mathrm{MHSA}(\\mathrm{RMSNorm}(x) \\odot (1 + \\gamma_{\\mathrm{msa}}))$$\n$$x \\leftarrow x + \\alpha_{\\mathrm{mlp}} \\odot \\mathrm{FFN}(\\mathrm{RMSNorm}(x) \\odot (1 + \\gamma_{\\mathrm{mlp}}))$$\n\nThis extends TMLT (Xu & Sato, 2024), which conditions on time only. Zero-init means the model starts as an unmodulated looped network and learns to modulate.\n\n### Shortcut-consistency training\n\nThe core trick: train on *variable-length trajectories*. Each batch runs two forward passes. The **max trajectory** has $L$ loops with some schedule $\\bm{\\Delta}_L$; a **shortcut** samples a length $S \\sim \\mathcal{U}\\{1, \\ldots, L-1\\}$ and builds a uniform discrete schedule $\\bm{\\Delta}_S$ summing to 1. Both passes share $h^{(0)}$ and the same $\\Phi_k$. Three losses combine, with $\\lambda_1 = \\lambda_2 = 0.1$ in all experiments:\n\n$$\\mathcal{L} = \\mathcal{L}_L + \\lambda_1 \\mathcal{L}_S + \\lambda_2 \\mathcal{L}_{\\mathrm{cons}}$$\n\nwhere $\\mathcal{L}_L$ and $\\mathcal{L}_S$ are next-token cross-entropies at $h^{(L)}$ and $h^{(S)}$, and the consistency term is self-distillation inside the loop:\n\n$$\\mathcal{L}_{\\mathrm{cons}} = \\lVert \\mathrm{stopgrad}(h^{(L)}) - h^{(S)} \\rVert^2.$$\n\nThe stop-gradient makes the long trajectory the teacher: short trajectories are pulled toward the state the full loop count would reach, so every budget inherits the quality of the longest one. The gradient flows only through $h^{(S)}$; training costs about $1.5\\times$ the FLOPs of fixed-loop training ($2C_{io} + \\tfrac{3L}{2}C_1$, roughly $1.3\\times$ wall-clock on $4\\times$H100), and inference FLOPs equal a vanilla looped model.\n\n### Inference: elastic depth\n\nAt inference the user picks any $M \\le L$ and any schedule $\\bm{\\Delta}_M$; default is uniform $\\Delta_i = 1/M$. The network scales smoothly because it learned what every prefix of the trajectory means. Evaluation compares FLOP-matched looped variants against a 24-layer, $\\sim$1B non-looped transformer (Base), trained GPT-style on a deduplicated The Pile subset for 25B tokens under Chinchilla scaling, with $k \\in \\{1,2,3\\}$ and $L \\in \\{8, 12, 24\\}$.\n\nThree design choices deserve extra attention because they are what make the elastic behavior possible. First, the conditioning is deliberately minimal: a single vector built from two scalars, injected with zero-initialized gates, so the shared stack never has to guess how deep it is being asked to run. Second, the shortcut schedule is uniform on purpose. If short trajectories were trained with the same non-uniform schedules the long trajectory might use, the model would have to interpolate between incompatible time layouts; uniform steps give every budget a clean, self-consistent view of the same normalized interval. Third, the two-pass batch is cheap insurance: the long pass is exactly what standard looped training would do anyway, and the short pass plus the consistency pull cost about half as much again, so the whole recipe stays close to the FLOPs of an ordinary run while buying every intermediate budget. Empirically the payoff shows up as a smooth accuracy-versus-FLOPs curve: instead of one operating point chosen at training time, the deployed model exposes a dial, and the paper reports that modest budgets already recover a large share of the full-depth quality, which is precisely what a latency-constrained deployment wants. The failure modes are also predictable: with too few training loops the shortcut never sees enough supervision, and with a very large L the consistency term dominates early training, so the schedule length is the main hyperparameter to tune when transferring the recipe. The recipe is deliberately simple to adopt: it reuses the standard next-token objective on the deep route, adds two auxiliary terms with fixed weights, and never changes the backbone, so it can be layered on top of an existing decoder-only pretraining run without architectural surgery.",
+  "limitations": "Budgets are chosen per sequence, not adapted per token or instance (the model does not decide when to stop thinking). Training carries a ~$1.5\\times$ FLOP overhead versus fixed-loop training. The representation analyses (curvature, anisotropy, entropy, CKA) are correlational, not causal evidence that depth-elasticity causes better reasoning.",
+  "impact": "LoopFormer turns 'how many layers' from a deployment-time compromise into a training-time design variable: one checkpoint spans 6x to 24x compute budgets. It narrows the perplexity gap between looped and fixed-depth models and is the first looped LM to scale gracefully under aggressive compute cuts, which matters for on-device and budget-flexible serving of reasoning models.",
+  "reading_guide": "Start with Figure 1 for the architecture and trajectory idea, then Section 3.2 for the modulation math, then Table 1 for the main budget sweep. Appendix B.1 quantifies the training overhead honestly, and Figure 6 shows trajectory choice matters even at fixed budget.",
+  "discussion_questions": [
+    "Why does conditioning on step size $\\Delta_i$ beat conditioning on time $t$ alone, as in TMLT?",
+    "Why does the consistency loss need the stop-gradient on the long trajectory rather than treating both passes symmetrically?",
+    "How would you pick the maximum budget L for a new task, and what does the elastic-depth curve tell you when accuracy saturates?"
+  ],
+  "glossary": [
+    {
+      "term": "looped transformer",
+      "explanation": "A network that applies the same block stack repeatedly; depth at inference equals loops times blocks."
+    },
+    {
+      "term": "trajectory",
+      "explanation": "A sequence of normalized step sizes $\\Delta_i$ summing to 1; the budget $M$ is its length."
+    },
+    {
+      "term": "shortcut",
+      "explanation": "A training-time pass with fewer loops ($S < L$) than the max trajectory, used as the student in consistency training."
+    },
+    {
+      "term": "AdaLN modulation",
+      "explanation": "DiT-style conditioning that injects a vector as RMSNorm scales and residual gates around MHSA and FFN."
+    },
+    {
+      "term": "(k ⊗ L)",
+      "explanation": "Shorthand: a $k$-block stack applied $L$ times, costing about $kL$ block-FLOPs."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2602.11451",
+    "https://loopformer.github.io"
+  ],
+  "verified": true,
+  "one_liner": "A looped transformer conditioned on time and step size, trained with shortcut consistency, so any budget from 1 to L loops works from one checkpoint.",
+  "keywords": [
+    {
+      "term": "looped transformer",
+      "meaning": "One shared block stack applied repeatedly to buy depth by iterating.",
+      "foundation": "attention"
+    },
+    {
+      "term": "depth elasticity",
+      "meaning": "One trained model serving many loop budgets without retraining.",
+      "foundation": "residual-connection"
+    },
+    {
+      "term": "shortcut consistency",
+      "meaning": "Self-distillation pulling short loop trajectories toward the long one.",
+      "foundation": null
+    },
+    {
+      "term": "AdaLN modulation",
+      "meaning": "DiT-style injection of conditioning as norms-scales and residual gates.",
+      "foundation": "normalization"
+    },
+    {
+      "term": "latent reasoning",
+      "meaning": "Extra compute spent in hidden states instead of generated tokens.",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "diffusion",
+      "meaning": "Time-conditioned iterative refinement; the design LoopFormer borrows from.",
+      "foundation": "diffusion"
+    }
+  ],
+  "time_to_read": {
+    "quick": 9,
+    "full": 22
+  },
+  "read_first": [
+    "llama-arxiv2023"
+  ],
+  "read_next": [
+    "toolformer-neurips2023",
+    "react-iclr2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"token + position embeddings h0\"] --> B[\"loop 1: Phi_k(h0; t0, D1)\"]\n  B --> C[\"loop 2: Phi_k(h1; t1, D2)\"]\n  C --> D[\"... shared weights ...\n\"]\n  D --> E[\"loop M: conditioned on t(M-1), D(M)\"]\n  E --> F[\"LM head -> next-token distribution\"]\n  G[\"trajectory Delta_M, sum = 1\"] -.-> B\n  G -.-> C\n  G -.-> E\n  H[\"training: max path L loops + shortcut S loops\"] -.-> E"
+  },
+  "animation": {
+  "src": "assets/anim/loopformer-iclr2026.js",
+  "caption": "5 animated steps: LoopFormer stacks k=3 blocks and re-runs the same weights M times; each visit is conditioned on its position in time t ... Headline (Table 1): avg zero-shot accuracy 44.81 / 43.73 / 40.36 at 24× / 12× / 6× budgets vs 44.69 / 41.5 / 37.59 for TMLT / TMLT-EE."
+},
+  "idea_in_5": "Looped transformers reuse one block stack many times, so depth costs loops, not parameters. Prior looped models fix the loop count during training and collapse when run shorter. LoopFormer conditions every loop on normalized time and step size, DiT-style. Training runs a long trajectory and random short shortcuts together, distilling the long one into the short. Inference can then pick any budget with no retraining.",
+  "analogy": "Think of a sculptor who polishes a statue in passes. A fixed model only knows one full polishing schedule. LoopFormer learns 'rough pass, medium pass, final touch' at every stage, so a tired sculptor can stop after two passes and the statue still looks intentional.",
+  "toy_example": "Take a looped model with max budget $L = 8$, so the full trajectory is eight uniform steps of $\\Delta_i = 0.125$ each. At inference you can ask for $M = 4$ loops. The default uniform schedule is $\\Delta_i = 1/4 = 0.25$, visiting time points 0, 0.25, 0.5, 0.75, 1.0. But schedules need not be uniform: the paper's exhaustive search finds good ones that are coarse early and fine late, e.g. $[0.4, 0.3, 0.2, 0.1]$, which still sums to 1.0 and visits 0, 0.4, 0.7, 0.9, 1.0. Both trajectories cost exactly four passes through the shared stack, yet at that identical compute the schedule choice moves perplexity by about 1.4 points on (3x8) at $M = 4$ - the schedule itself is a tunable knob.",
+  "paper_figures": [
+    {
+      "file": "assets/figs/loopformer-iclr2026/architecture-budget-conditioning.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Left: shared LoopFormer Block looped K times, with RMSNorm scale/gate and MHSA/FFN residuals modulated by time and step size. Right: at one loop the hidden state barely moves; at full budget tokens commit to 'Paris'.",
+      "caption": "Figure 1: (a) LoopFormer conditions each loop on normalized time t and step size Δt, modulating RMSNorm scales and gating the MHSA/FFN residuals. (b) During inference, shorter-budget trajectories (M < L) approximate the full L-step route; more budget yields progressively refined next-token distributions while preserving utility at low budget."
+    },
+    {
+      "file": "assets/figs/loopformer-iclr2026/perplexity-scaling.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Pile perplexity vs inference FLOPs for 1, 2, and 3 blocks. LoopFormer (green) ends lowest at the largest budget for every k, and extra loops keep reducing perplexity smoothly instead of collapsing; at the tightest 6x budget a naive-elastic variant is slightly better on Pile for 3 blocks, so the green curve does not dominate everywhere.",
+      "caption": "Figure 2: Scaling with layers and loops. Perplexity on The Pile across (k, L) and inference budgets M ≤L; larger k lowers perplexity at fixed M, and additional loops further reduce it."
+    },
+    {
+      "file": "assets/figs/loopformer-iclr2026/accuracy-scaling.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Average zero-shot accuracy over 10 tasks vs FLOPs. At 3 blocks, LoopFormer climbs past TMLT-EE and stays near the 24-layer Base dot while never collapsing at 6x.",
+      "caption": "Figure 3: Scaling with layers and loops. Average zero-shot reasoning accuracy on 10 tasks for the same settings; more loops improve reasoning at fixed k. Across budgets, LoopFormer scales smoothly without collapse and consistently outperforms other looped baselines."
+    },
+    {
+      "file": "assets/figs/loopformer-iclr2026/representation-metrics.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Curvature, anisotropy, and prompt entropy across normalized depth. Early-exit baselines stay flat (little change per loop); LoopFormer's curves rise through mid-depth and taper, showing sustained, useful evolution.",
+      "caption": "Figure 4: Representation metrics over normalized depth. Panels show (a) curvature, (b) anisotropy, and (c) normalized prompt entropy. Early-exit baselines remain flat, indicating minimal change with additional loop steps, whereas LoopFormer exhibits sustained evolution that rises through mid-depths and tapers near the end, suggesting useful depth-elastic dynamics."
+    },
+    {
+      "file": "assets/figs/loopformer-iclr2026/cka-heatmaps.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Cross-step CKA similarity heatmaps. Base-Loop-EE-Cons is nearly uniform yellow (every loop repeats the same state); LoopFormer shows progressive drift, especially toward later steps.",
+      "caption": "Figure 5: CKA similarity across loop steps. Each heatmap reports cross-step CKA within a model family. Depth-elastic baselines show high CKA (indicating little change across loops), suggesting stagnation. LoopFormer exhibits progressive drift, especially toward the later steps."
+    },
+    {
+      "file": "assets/figs/loopformer-iclr2026/schedule-spreads.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "All length-M step schedules colored best-to-worst. Even at fixed budget the choice matters: spreads reach ~1.4 ppl, and the best schedules put coarse steps early and fine steps late.",
+      "caption": "Figure 6: Performance across length-M trajectories. (a,b) enumerate all M=4 schedules for LoopFormer (3 ⊗8), reporting perplexity and average zero-shot accuracy; (c) shows perplexity for M=6 schedules of (2 ⊗12). Even at fixed budget, trajectory choice matters: spreads are large, and top schedules allocate coarser steps early and finer steps late."
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "h^{(i)} = \\Phi_k\\big(h^{(i-1)};\\, t_{i-1}, \\Delta_i\\big), \\qquad \\sum_{i=1}^{M} \\Delta_i = 1",
+      "explanation": "Each loop applies the shared $k$-block stack $\\Phi_k$ to the previous hidden state, told its position in normalized time ($t_{i-1}$) and its step size ($\\Delta_i$); steps of any budget $M$ must cover the full interval.",
+      "intuition": "Depth is a journey from 0 to 1, not a fixed number of stops; the network knows where it is and how far it jumps.",
+      "symbols": [
+        {
+          "symbol": "h^{(i)}",
+          "meaning": "hidden token states after loop i"
+        },
+        {
+          "symbol": "\\Phi_k",
+          "meaning": "shared stack of k transformer blocks, applied identically every loop"
+        },
+        {
+          "symbol": "t_{i-1}",
+          "meaning": "normalized time at the start of loop i, t₀ = 0"
+        },
+        {
+          "symbol": "\\Delta_i",
+          "meaning": "step size of loop i; uniform default is 1/M"
+        },
+        {
+          "symbol": "M",
+          "meaning": "inference budget: number of loops actually run, M ≤ L"
+        },
+        {
+          "symbol": "L",
+          "meaning": "maximum loops the model was trained with"
+        }
+      ]
+    },
+    {
+      "latex": "x \\leftarrow x + \\alpha_{\\mathrm{msa}} \\odot \\mathrm{MHSA}\\big(\\mathrm{RMSNorm}(x) \\odot (1 + \\gamma_{\\mathrm{msa}})\\big)",
+      "explanation": "The conditioning vector $c = e_t + e_\\Delta$ (sine embeddings of $t$ and $\\Delta t$ through a zero-initialized MLP) produces RMSNorm scales $\\gamma$ and residual gates $\\alpha$ that modulate both the attention and FFN branches.",
+      "intuition": "Like DiT's adaLN: the schedule steers what each loop amplifies or damps, so short and long runs behave differently from identical weights.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "residual stream inside one block of the shared stack"
+        },
+        {
+          "symbol": "c",
+          "meaning": "loop-conditioning vector $e_t + e_\\Delta$"
+        },
+        {
+          "symbol": "\\gamma_{\\mathrm{msa}}",
+          "meaning": "learned scale applied after RMSNorm, from the modulator"
+        },
+        {
+          "symbol": "\\alpha_{\\mathrm{msa}}",
+          "meaning": "residual gate on the MHSA branch output"
+        },
+        {
+          "symbol": "\\varphi(\\tau)",
+          "meaning": "sine-cosine frequency embedding of a scalar, then MLP"
+        },
+        {
+          "symbol": "\\omega_k",
+          "meaning": "$k$-th frequency $\\exp(-(k-1)\\log 10000 / (D_f/2))$"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\mathcal{L}_L + \\lambda_1 \\mathcal{L}_S + \\lambda_2 \\mathcal{L}_{\\mathrm{cons}}, \\qquad \\mathcal{L}_{\\mathrm{cons}} = \\lVert \\mathrm{stopgrad}(h^{(L)}) - h^{(S)} \\rVert^2",
+      "explanation": "Every batch computes a max trajectory ($L$ loops) and a random shortcut ($S$ loops); both are cross-entropy-trained, and the shortcut's final state is pulled toward the stop-gradient teacher state of the full run. $\\lambda_1 = \\lambda_2 = 0.1$.",
+      "intuition": "Self-distillation inside one forward pass: early exits inherit the full-depth answer, which is why short budgets stop degrading.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}_L",
+          "meaning": "next-token cross-entropy after the full L-loop trajectory"
+        },
+        {
+          "symbol": "\\mathcal{L}_S",
+          "meaning": "same loss for the sampled shortcut of length S"
+        },
+        {
+          "symbol": "S",
+          "meaning": "shortcut length sampled uniformly from $\\{1, \\ldots, L-1\\}$"
+        },
+        {
+          "symbol": "stopgrad(\\cdot)",
+          "meaning": "teacher state: gradient flows only through $h^{S}$"
+        },
+        {
+          "symbol": "\\lambda_1, \\lambda_2",
+          "meaning": "loss weights, both 0.1 in all experiments"
+        }
+      ]
+    }
+  ],
+  "experiments": "Table 1 sweeps (3x8) looped models at three inference budgets (24x, 12x, 6x FLOPs) against fixed-depth and looped baselines on Pile perplexity plus 10 zero-shot reasoning tasks; Figures 2-3 show perplexity and accuracy scaling over (k, L) and budgets; Figures 4-5 analyze representation dynamics (curvature, anisotropy, entropy, CKA); Figure 6 exhaustively enumerates M=4 and M=6 schedules; Table 2 is parameter-matched, Table 3 FLOPs-matched training (34k vs 50k iterations). Headlines: LoopFormer(3x8) reaches Pile 10.28 and Avg 44.81 at 24x, edging TMLT's 44.69 at identical parameter count (both are 3 blocks x 8 loops), and at 12x/6x it beats the TMLT-EE elastic baseline (43.73 vs 41.5; 40.36 vs 37.59); at the tightest 6x budget a naive-elastic looped model still edges LoopFormer on both Pile perplexity (12.61 vs 14.3) and average accuracy (40.97 vs 40.36).",
+  "walkthrough": [
+    {
+      "title": "Sample a batch",
+      "what": "Draw a batch (X, Y) from a deduplicated The Pile subset; 25B tokens total, Chinchilla-compliant, NanoGPT-style GPT decoder.",
+      "why": "Everything downstream happens inside one standard language-modeling batch."
+    },
+    {
+      "title": "Build the max trajectory",
+      "what": "Pick an L-loop schedule Delta_L whose steps sum to 1, e.g. L=8 uniform steps of 0.125 for (3x8).",
+      "why": "Defines the teacher path: the most compute this batch may spend."
+    },
+    {
+      "title": "Sample a shortcut",
+      "what": "Draw S uniformly from {1, ..., L-1} and build a uniform S-step schedule Delta_S summing to 1.",
+      "why": "Exposes the same weights to many shorter budgets in one batch."
+    },
+    {
+      "title": "Run both passes",
+      "what": "Compute h(L) and h(S) with the same shared stack Phi_k, each loop conditioned on its (t, Delta t) pair.",
+      "why": "Two forward passes per batch train long and short trajectories jointly."
+    },
+    {
+      "title": "Score both exits",
+      "what": "Cross-entropy losses $L_L$ and $L_S$ at both final states through the shared LM head.",
+      "why": "Both the full budget and the shortcut must predict well on their own."
+    },
+    {
+      "title": "Distill long into short",
+      "what": "Add consistency loss $\\lVert\\mathrm{stopgrad}(h^{(L)}) - h^{(S)}\\rVert^2$ with weight 0.1; gradient flows only through $h^{(S)}$.",
+      "why": "Short trajectories inherit the full-depth representation instead of drifting."
+    },
+    {
+      "title": "Update and reuse",
+      "what": "Update theta on $L_L + 0.1\\,L_S + 0.1\\,L_{cons}$; at inference choose any $M \\le L$ with a schedule.",
+      "why": "One checkpoint then serves every compute budget, defaulting to uniform steps."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: sample a training batch from the deduplicated Pile subset\n(X, Y) = sample_batch(corpus)\n# Step 2: build the max trajectory of L loops (steps sum to 1)\nDelta_L = sample_schedule(L)  # e.g. L=8 uniform -> 0.125 each\n# Step 3: sample shortcut length S ~ U{1,...,L-1} and its uniform trajectory\nS = uniform_int(1, L - 1)\nDelta_S = uniform_schedule(S)\n# Step 4: run the long and short passes with the shared stack Phi_k\nh_L = Phi_k(E_tok(X) + E_pos, Delta_L)\nh_S = Phi_k(E_tok(X) + E_pos, Delta_S)\n# Step 5: next-token cross-entropy at both exits\nL_full  = CE(lm_head(h_L), Y)\nL_short = CE(lm_head(h_S), Y)\n# Step 6: shortcut-consistency self-distillation (teacher: stopgrad(h_L))\nL_cons = norm2(stopgrad(h_L) - h_S)\n# Step 7: update theta; lambdas are 0.1 in all experiments\ntheta -= lr * grad(L_full + 0.1 * L_short + 0.1 * L_cons)"
+  },
+  "results_tables": [
+    {
+      "caption": "Table 1 (24x budget): (3x8) looped models vs fixed-depth and looped baselines",
+      "columns": [
+        "Model",
+        "Params/FLOPs",
+        "Pile ppl",
+        "FWE ppl",
+        "OWT ppl",
+        "Avg acc"
+      ],
+      "rows": [
+        [
+          "Base (24x1)",
+          "24x / 24x",
+          9.49,
+          20.7,
+          20.08,
+          45.27
+        ],
+        [
+          "Base-Loop (3x8)",
+          "3x / 24x",
+          10.91,
+          24.53,
+          24.53,
+          42.88
+        ],
+        [
+          "TMLT (3x8)",
+          "3x / 24x",
+          10.38,
+          22.87,
+          21.99,
+          44.69
+        ],
+        [
+          "TMLT-EE (3x8)",
+          "3x / 24x",
+          10.7,
+          24.07,
+          23.17,
+          44.03
+        ],
+        [
+          "Base-Loop-EE-Cons (3x8)",
+          "3x / 24x",
+          11.56,
+          25.33,
+          24.41,
+          43.25
+        ],
+        [
+          "LoopFormer (3x8)",
+          "3x / 24x",
+          10.28,
+          22.87,
+          21.98,
+          44.81
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 1 (12x budget): depth-elastic models cut to half the loops",
+      "columns": [
+        "Model",
+        "Pile ppl",
+        "FWE ppl",
+        "OWT ppl",
+        "Avg acc"
+      ],
+      "rows": [
+        [
+          "Base (12x1)",
+          9.98,
+          22.24,
+          21.41,
+          44.93
+        ],
+        [
+          "Naive-Loop-EE (3x4)",
+          11.66,
+          26.74,
+          25.81,
+          42.59
+        ],
+        [
+          "Base-Loop-EE-Cons (3x4)",
+          12.0,
+          27.72,
+          26.68,
+          41.1
+        ],
+        [
+          "TMLT-EE (3x4)",
+          12.18,
+          28.28,
+          27.11,
+          41.5
+        ],
+        [
+          "LoopFormer (3x4)",
+          11.12,
+          25.02,
+          24.21,
+          43.73
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 1 (6x budget): aggressive compute cuts - naive elastic models collapse",
+      "columns": [
+        "Model",
+        "Pile ppl",
+        "FWE ppl",
+        "OWT ppl",
+        "Avg acc"
+      ],
+      "rows": [
+        [
+          "Base (6x1)",
+          11.13,
+          25.28,
+          24.28,
+          42.73
+        ],
+        [
+          "Naive-Loop-EE (3x2)",
+          12.61,
+          29.36,
+          28.38,
+          40.97
+        ],
+        [
+          "Base-Loop-EE-Cons (3x2)",
+          15.07,
+          35.95,
+          34.88,
+          38.62
+        ],
+        [
+          "TMLT-EE (3x2)",
+          15.79,
+          37.83,
+          37.84,
+          37.59
+        ],
+        [
+          "LoopFormer (3x2)",
+          14.3,
+          33.45,
+          32.46,
+          40.36
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 3: FLOPs-matched training - LoopFormer sees 34k iterations vs 50k for baselines",
+      "columns": [
+        "Model",
+        "Pile ppl",
+        "FWE ppl",
+        "OWT ppl",
+        "Avg acc"
+      ],
+      "rows": [
+        [
+          "Base (24x1)",
+          9.49,
+          20.7,
+          20.08,
+          45.27
+        ],
+        [
+          "Base-Loop (3x8)",
+          10.91,
+          24.53,
+          24.53,
+          42.88
+        ],
+        [
+          "TMLT (3x8)",
+          10.38,
+          22.87,
+          21.99,
+          44.69
+        ],
+        [
+          "LoopFormer (3x8)",
+          10.71,
+          23.66,
+          22.78,
+          44.21
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Perplexity",
+      "meaning": "Exponentiated held-out cross-entropy of next-token prediction; lower is better.",
+      "better": "lower",
+      "context": "Evaluated on The Pile, FineWeb-Edu, and OpenWebText held-out sets."
+    },
+    {
+      "name": "Average zero-shot accuracy",
+      "meaning": "Mean accuracy across 10 reasoning and commonsense tasks with no task training.",
+      "better": "higher",
+      "context": "COPA, HellaSwag, Lambada, OBQA, PIQA, RACE, SciQ, ARC, SIQA, WinoGrande."
+    },
+    {
+      "name": "Inference FLOP budget",
+      "meaning": "Compute multiplier relative to the 24-layer base, set by blocks times loops.",
+      "better": "lower",
+      "context": "Table 1 reports 24x, 12x, and 6x budgets for the same (3x8) checkpoint."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "One checkpoint scales smoothly across budgets instead of collapsing",
+      "evidence": "The same (3x8) LoopFormer scores Pile 10.28 / Avg 44.81 at 24x, 11.12 / 43.73 at 12x, and 14.3 / 40.36 at 6x, beating TMLT-EE at both cut budgets (12.18 / 41.5 and 15.79 / 37.59).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Depth-elastic training is affordable",
+      "evidence": "Two forward passes per batch cost ~1.5x the FLOPs of fixed-loop training (2C_io + 1.5L*C1), about 1.3x wall-clock on 4xH100; inference FLOPs equal a vanilla looped model.",
+      "source": "Appendix B.1"
+    },
+    {
+      "claim": "Under FLOPs-matched training LoopFormer stays competitive with fewer tokens",
+      "evidence": "Trained 34k iterations vs 50k for baselines (~8B fewer Pile tokens), LoopFormer(3x8) still reaches Avg 44.21 vs TMLT's 44.69.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "One shared stack, unrolled many times, each loop told time t and step size Dt.",
+    "Shortcut-consistency training distills the long trajectory into every short exit.",
+    "At inference, pick any budget M <= L; no retraining, smooth scaling."
+  ],
+  "self_check": [
+    {
+      "q": "Why do earlier depth-elastic baselines (TMLT-EE, Base-Loop-EE) collapse at 6x budget while LoopFormer does not?",
+      "a": "They were never trained on short trajectories, so their early exits see hidden states outside their training distribution; LoopFormer's consistency loss makes every prefix of the trajectory a trained operating point."
+    },
+    {
+      "q": "Does shortcut consistency change inference cost?",
+      "a": "No. It only affects training (~1.5x FLOPs, ~1.3x wall-clock on 4xH100). Inference runs M loops through the shared stack at vanilla looped-model cost."
+    },
+    {
+      "q": "Why does looped modeling still trail the 24-layer non-looped Base on perplexity?",
+      "a": "Weight tying limits parameter memorization; the paper shows looped models excel on reasoning tasks at iso-FLOPs and that conditioning narrows the perplexity gap, not closes it."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Language modeling",
+      "one_line": "Predict the next token from the text so far.",
+      "learn": "language-modeling"
+    },
+    {
+      "concept": "Residual connections",
+      "one_line": "Add block outputs to the stream so gradients flow through depth.",
+      "learn": "residual-connection"
+    },
+    {
+      "concept": "Normalization",
+      "one_line": "Rescale activations per layer to stabilize training.",
+      "learn": "normalization"
+    },
+    {
+      "concept": "Attention",
+      "one_line": "Each token mixes information from earlier tokens via dot products.",
+      "learn": "attention"
+    }
+  ],
+  "award": null,
+  "figure_anim": {"figure": "assets/figs/loopformer-iclr2026/architecture-budget-conditioning.png", "source": "Figure 1 of the paper", "steps": [{"caption": "Left (a): LoopFormer recycles one shared block K times, exiting when loop i reaches the budget M. Right (b): the same weights, run with different loop budgets, walk the hidden state from noise to a committed answer.", "focus": []}, {"caption": "The looped backbone: tokens are embedded once ($E_{tok}$), then the same gold LoopFormer Block is applied repeatedly inside the dashed K-times region — depth costs loops, not parameters.", "focus": [[0.03, 0.3, 0.3, 0.97]]}, {"caption": "A budget M fixes a trajectory of step sizes. Each loop is told where it sits in normalized time (t) and how big its step is; sine embeddings of both are summed into the conditioning vector c.", "focus": [[0.14, 0.5, 0.3, 0.95]]}, {"caption": "Shortcut modulation (middle expansion): a zero-initialized modulator turns c into RMSNorm scales and residual gates, DiT-style — rescaling attention and FFN inputs and gating their residual contributions at every loop.", "focus": [[0.295, 0.03, 0.515, 0.85]]}, {"caption": "Exit path: once loop i reaches the budget M, the final hidden state passes through one RMS Norm and the LM Head to produce next-token logits.", "focus": [[0.05, 0.05, 0.28, 0.32]]}, {"caption": "Budget M=1: with a single loop the token trajectories from t=0 to t=1 stay tangled and near-flat, and the next-token bars remain small — almost no reasoning happens.", "focus": [[0.51, 0.15, 1.0, 0.38]]}, {"caption": "Budget M=2: one more step lets the trajectories begin to converge, and the next-token distribution starts favoring the right answer.", "focus": [[0.51, 0.39, 1.0, 0.58]]}, {"caption": "Full budget M=L: every loop steps on its own schedule, trajectories fan out decisively, and 'Paris' dominates the next-token bars — more loops buy strictly better answers, chosen at inference with no retraining.", "focus": [[0.51, 0.6, 1.0, 0.82]]}]}
+}

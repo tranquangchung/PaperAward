@@ -1,0 +1,620 @@
+{
+  "id": "quest-icml2024",
+  "title": "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference",
+  "year": 2024,
+  "difficulty": 3,
+  "domain": "ml",
+  "verified": true,
+  "conference": "ICML",
+  "venue": "ICML 2024",
+  "arxiv_id": "2406.10774",
+  "pdf_url": "https://arxiv.org/pdf/2406.10774",
+  "code_url": "https://github.com/mit-han-lab/Quest",
+  "award": null,
+  "authors": [
+    "Jiaming Tang",
+    "Yilong Zhao",
+    "Kan Zhu",
+    "Guangxuan Xiao",
+    "Baris Kasikci",
+    "Song Han"
+  ],
+  "tags": [
+    "kv-cache",
+    "sparse-attention",
+    "long-context",
+    "inference-efficiency",
+    "llm-serving"
+  ],
+  "tldr": "Long-context decoding is bottlenecked by reading the whole KV cache. Quest scores each KV-cache page with a query-aware upper bound built from per-page min/max keys, loads only the Top-K pages, and cuts self-attention time 7x with negligible accuracy loss.",
+  "one_liner": "Query-aware KV-cache page selection that loads only the Top-K critical pages per decode step, speeding long-context inference up to 7x.",
+  "idea_in_5": "Decoding one token must read the entire KV cache, so long contexts become memory-bandwidth bound. Prior sparsity methods evict tokens based on past attention, permanently discarding evidence. Quest notices which tokens matter depends on the current query, so eviction is the wrong frame. It keeps per-page channel-wise min and max key vectors as cheap metadata. Each step it scores every page with a sign-aware upper bound of its contribution and attends only to the Top-K pages, matching full-attention accuracy.",
+  "analogy": "A librarian who shelves everything but re-checks the catalog when a new question arrives: for each bookshelf she keeps summary cards (smallest and largest tag values), scans the cards for that question, and fetches only shelves whose cards could matter — never throwing books away.",
+  "problem": "Autoregressive decoding must read the full KV cache for every generated token. For a 7B model at 32K context that is about 16 GB of reads per step — over half of decode latency on commodity GPUs — and the cost grows linearly with context length. Prior accelerators (H2O, TOVA, StreamingLLM) shrink the cache by evicting tokens judged unimportant from historical attention, but criticality actually depends on the future query, so evicted evidence can make long-dependency tasks fail outright.",
+  "why_it_matters": "Long-context serving cost is dominated by KV-cache bandwidth, not FLOPs. Quest attacks exactly that bottleneck without touching model weights, needing no training, no re-quantization, and only small per-page metadata. It composes with FlashAttention-style kernels and weight quantization, and its page-granularity design keeps GPU coalesced memory access, making query-aware sparse attention practical in real serving stacks.",
+  "prerequisites": "Familiarity with transformer self-attention and the key/value cache used during autoregressive decoding; basic awareness of GPU memory hierarchy (bandwidth vs compute) helps. No CUDA knowledge required.",
+  "reading_guide": "Start with Figure 1 for the query-aware vs query-agnostic contrast, then Section 3.3-3.5 for the min/max page metadata, score bound, and memory analysis. Algorithm 1 on page 4 is the whole method in pseudocode. Results: Table 1 (passkey), Figure 7 (LongBench), Figures 9-10 (kernel and end-to-end latency).",
+  "discussion_questions": [
+    "Quest's score is an upper bound summed over channels, not the true max attention within a page. When does this bound become loose, and could a tighter statistic (e.g., per-page L2 norms) select better pages?",
+    "Why do the first two transformer layers keep the full KV cache, and would a learned per-layer budget do better than the fixed rule?",
+    "Page granularity was chosen for memory coalescing. How would token-level query-aware selection change the bandwidth analysis, and what would it cost in indexing?",
+    "Quest scores pages with one query vector per decode step. In multi-query settings (beam search, speculative decoding), whose query should define criticality?",
+    "The method assumes criticality depends on the current query only. Could accumulated multi-step query statistics (like H2O's history) be combined with query-aware selection without losing far-away evidence?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2406.10774",
+    "https://github.com/mit-han-lab/Quest"
+  ],
+  "method": "Quest accelerates the decode phase of long-context inference by replacing dense attention over the whole KV cache with two-stage, query-aware sparse attention. The starting observation is that decoding a single token requires reading every cached key and value once, so latency grows linearly with context: for Llama-7B at 32K tokens the cache is roughly 16 GB, and reading it alone costs more than half of the per-token latency on an RTX 4090. Prior methods shrink this by evicting tokens deemed unimportant from the accumulated attention history, but the paper's motivating experiment (Figure 2) shows that which tokens matter depends strongly on the current query: a token that received almost no attention when queried by one word receives heavy attention when queried by another. Discarding tokens therefore risks destroying evidence that a future query needs, and the right frame is not eviction but per-query selection over an intact cache.\n\nThe core design keeps the full KV cache in memory and adds cheap metadata. The cache is organized into pages of S key/value pairs each (the paper uses a page size of 16, chosen so page loads stay memory-coalesced on GPUs). For every page, Quest maintains a channel-wise maximum vector and a channel-wise minimum vector over all keys in that page. Updating these vectors when a new token arrives is a per-channel running max/min, O(d) work per token with no attention computation (Algorithm 1). The metadata is tiny relative to the cache: two vectors of dimension d per page, i.e., a factor of 2/S of the page's key storage.\n\nAt each decode step, stage 1 estimates every page's criticality for the current query vector Q. The exact quantity of interest would be the largest attention weight inside a page, but computing it needs every key in the page — the very read we want to avoid. Quest instead uses a per-channel bound: for channel i, the product q_i k_i is at most max(q_i m_i, q_i M_i), where m_i and M_i are the page's minimum and maximum key values on that channel. Taking the max covers both signs of q_i, and the bound holds for every key in the page regardless of the key's actual value. Summing these per-channel maxima over all d channels gives the page score, an upper bound on the total dot product any key in the page could have with Q. Computing one page's score touches only the two metadata vectors — a handful of bytes — so scoring all pages costs about 2/S of a full cache read. Pages are then ranked and the Top-K by score are selected; the top-K operator itself takes only 5-10 microseconds.\n\nStage 2 loads the full keys and values of just the Top-K pages and runs standard exact self-attention on that reduced set, reusing existing FlashAttention-style kernels with a gathered page list. The selected set changes every step as the query changes, so tokens are never destroyed: a page skipped in one step can be reloaded in the next, which is exactly the property query-agnostic eviction lacks. In the memory analysis, loading metadata for all pages costs 2M*L/S bytes while stage 2 costs 2M*K*S bytes for K selected tokens out of L total, so Quest reads a fraction 1/S + K*S/L of the full cache. With 16-pair pages and a 64K context, this yields roughly an 8x reduction in memory movement, and the reduction composes with weight quantization.\n\nTwo engineering details complete the design. First, the paper measures per-layer sparsity (Figure 3) and finds the first two transformer layers cannot be sparsified without hurting perplexity, so Quest — like its baselines in the experiments — keeps the full cache for those layers and applies page selection from layer three onward. Second, because selection happens per query and per layer with plain arithmetic on metadata, the whole scheme is implemented as dedicated CUDA kernels on top of FlashInfer and adds no training, no weights change, and no architectural modification. The result is a method whose only state is the per-page min/max vectors, whose accuracy depends on one tunable budget K, and whose speedup comes directly from reading less memory rather than computing less.",
+  "experiments": "Models: LongChat-7b-v1.5-32k (32K context) and Yarn-Llama-2-7b-128k (100K+), Llama-2-7B based, evaluated on PG19, passkey retrieval, and six LongBench datasets against eviction baselines H2O, TOVA, and StreamingLLM, with FlashInfer as the dense-kernel baseline. Accuracy: on PG19 language modeling with a 4096-token budget (~1/8 of 32K), Quest's perplexity closely tracks the full-cache curve while H2O* and TOVA* degrade, especially near 32K. On passkey retrieval, Quest reaches 99% accuracy at a 64-token budget on the 10K test (LongChat) and 100% at 2048 tokens on the 100K test (Yarn-Llama-2-7b-128k), while all three eviction baselines stay below 10% because they discard the answer before the question arrives. On all six LongBench datasets (Qasper, HotpotQA, GovReport, TriviaQA, NarrativeQA, MultiFieldQA), Quest at a 1K budget matches full-cache accuracy — lossless with KV sparsity of 1/5 to 1/10 across datasets — while baselines still trail even at 4096 tokens. Efficiency: kernel-level, Quest cuts self-attention time 7.03x versus FlashInfer at 32K context with a 2048 budget (stage-wise speedups 1.69x/2.92x/4.86x at shorter lengths); end-to-end decode, 1.74x faster with FP16 weights and 2.23x with 4-bit AWQ quantization at 32K. Under the same-accuracy constraint, Quest is 3.82x faster than TOVA on GovReport and 4.54x on TriviaQA.",
+  "limitations": "Quest is a decode-stage accelerator: the prefill/context phase still runs full attention (the paper uses FlashAttention with the full cache there), and single-batch decode was measured — multi-request serving interference is not characterized. The fixed heuristic that the first two layers keep a full cache is a tuned choice, not a learned policy, and the top-K budget is a global hyperparameter applied uniformly across layers. The page-score bound can be loose: summing per-channel maxima overstates pages whose high channels do not co-occur in any single key, so selected pages may include some that matter less than a tighter estimator would find. The bound assumes single-head-per-step scoring with the current query only; combining with history-based signals (as H2O does) is left open, and long-multi-step queries (e.g., agentic loops where several tokens matter) are only implicitly covered.",
+  "impact": "Quest reframed KV-cache acceleration around query-aware selection instead of eviction, and became a standard component of the efficient long-context stack: its min/max page bound is the basis of production sparse-attention kernels (it ships in FlashInfer), and follow-up systems build query-aware page selection into serving engines. The 2/S metadata design showed that near-lossless 10x+ KV compression is achievable with pure memory-bandwidth arguments and commodity kernels, influencing later retrieval-style and sparse-attention accelerators for long-context serving.",
+  "glossary": [
+    {
+      "term": "KV cache",
+      "explanation": "The stored key and value tensors for all previous tokens, re-read at every decode step; the dominant memory cost of long-context inference."
+    },
+    {
+      "term": "Page",
+      "explanation": "A fixed-size block of S key/value pairs (16 in the paper) that Quest stores, scores, and loads as one unit for memory coalescing."
+    },
+    {
+      "term": "Query-aware sparsity",
+      "explanation": "Selecting which cached tokens to attend to based on the current query vector, as opposed to query-agnostic rules based on history or position."
+    },
+    {
+      "term": "Min/Max key metadata",
+      "explanation": "Per-page channel-wise minimum and maximum key vectors, cheap side data that bounds every key's dot product with the query."
+    },
+    {
+      "term": "Upper-bound page score",
+      "explanation": "Sum over channels of max(q_i*m_i, q_i*M_i); provably at least as large as the dot product of Q with any key in the page."
+    },
+    {
+      "term": "Top-K pages",
+      "explanation": "The K highest-scoring pages loaded in stage 2 for exact attention; the only tunable budget in the method."
+    },
+    {
+      "term": "Query-agnostic sparsity",
+      "explanation": "Baseline family (StreamingLLM, H2O, TOVA) that keeps tokens by historical attention or position; evicts permanently and can discard future-critical evidence."
+    },
+    {
+      "term": "Recall rate",
+      "explanation": "Fraction of full-attention's selected tokens that Quest's selection recovers; Quest stays close to full attention across decoding rounds."
+    },
+    {
+      "term": "Passkey retrieval",
+      "explanation": "Long-context probe task: find a short passkey buried in meaningless text; tests long-range dependency, where eviction baselines fail."
+    },
+    {
+      "term": "Page size",
+      "explanation": "Number of KV pairs S per page; larger pages amortize metadata better but make selection coarser — the paper trades off at 16."
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "U_i = \\max(q_i m_i,\\; q_i M_i), \\qquad \\mathrm{score}(Q, p) = \\sum_{i=1}^{d} U_i",
+      "explanation": "Page score in stage 1: for each channel $i$, the product of the query component $q_i$ with any key component is bounded by $\\max(q_i m_i, q_i M_i)$, where $m_i$ and $M_i$ are the page's minimum and maximum key values on that channel. Taking the maximum handles both signs of $q_i$, and summing the per-channel bounds over all $d$ channels yields an upper bound on the dot product $q \\cdot k$ for every key $k$ in the page $p$. Scoring a page therefore needs only the two metadata vectors, about $2/S$ of a full cache read.",
+      "intuition": "Each page carries a two-sided summary card; the query reads the card and gets a guaranteed ceiling on how much any token in the page could matter.",
+      "symbols": [
+        {
+          "symbol": "$Q$",
+          "meaning": "current query vector"
+        },
+        {
+          "symbol": "$q_i$",
+          "meaning": "component $i$ of the query"
+        },
+        {
+          "symbol": "$m_i$",
+          "meaning": "per-channel minimum key value in the page"
+        },
+        {
+          "symbol": "$M_i$",
+          "meaning": "per-channel maximum key value in the page"
+        },
+        {
+          "symbol": "$U_i$",
+          "meaning": "per-channel upper bound on $q_i k_i$"
+        },
+        {
+          "symbol": "$d$",
+          "meaning": "hidden dimension (channels)"
+        },
+        {
+          "symbol": "$S$",
+          "meaning": "page size (KV pairs per page)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{load\\ fraction} = \\frac{2M \\cdot L/S + 2M \\cdot K \\cdot S}{2M \\cdot L} = \\frac{1}{S} + \\frac{K \\cdot S}{L}",
+      "explanation": "Memory-movement analysis: with $M$ bytes per vector, $L$ tokens in the cache, page size $S$, and $K$ selected tokens, Quest reads all pages' metadata ($2M \\cdot L/S$ bytes) plus the full keys and values of the selected pages ($2M \\cdot K \\cdot S$ bytes), against $2M \\cdot L$ for dense attention. With $S = 16$ and a 64K context the fraction approaches $1/S$, an $8\\times$ reduction in memory load, before the $K \\cdot S / L$ term is added.",
+      "intuition": "The speedup is a bandwidth calculation: skip $1 - 1/S - KS/L$ of the reads and attention time falls proportionally.",
+      "symbols": [
+        {
+          "symbol": "$M$",
+          "meaning": "bytes per key/value vector"
+        },
+        {
+          "symbol": "$L$",
+          "meaning": "total context length (tokens)"
+        },
+        {
+          "symbol": "$K$",
+          "meaning": "token budget selected per step"
+        },
+        {
+          "symbol": "$S$",
+          "meaning": "page size"
+        },
+        {
+          "symbol": "$2M$",
+          "meaning": "one key plus one value vector"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Attn}(Q, K, V) = \\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d_k}}\\right) V",
+      "explanation": "The standard attention Quest still computes exactly — but only over the gathered Top-K pages instead of the whole cache. Stage 1 never approximates attention values; it only decides which pages stage 2 loads, so the output differs from dense attention only by dropping tokens whose bound says they cannot matter much.",
+      "intuition": "Same math as textbook attention, just fed a smaller, freshly chosen set of keys and values every step.",
+      "symbols": [
+        {
+          "symbol": "$K, V$",
+          "meaning": "keys and values of selected pages"
+        },
+        {
+          "symbol": "$d_k$",
+          "meaning": "key dimension"
+        },
+        {
+          "symbol": "$\\sqrt{d_k}$",
+          "meaning": "softmax scaling factor"
+        }
+      ]
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/quest-icml2024/fig1-overview.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Three panels: dense attention costs $O(T)$ reads with 100% accuracy; query-agnostic sparsity costs $O(L)$ but drops accuracy to 2% by evicting; Quest's query-aware sparsity keeps $O(L)$ cost and 100% accuracy by re-selecting tokens per query.",
+      "caption": "Comparison between Dense Attention(a), Query-Agnostic Sparsity (b) and Quest's Query-aware Sparsity (c). Quest significantly speeds up self-attention while maintaining high accuracy by dynamically determining the critical tokens based on the current query. T represents the total sequence length and L represents the number of critical tokens for attention."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig2-attention.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "Attention heatmap for the prompt 'A is B. C is D. A is': token B is nearly ignored when the query is 'D' (red X) but strongly attended when the query is 'is' (green check) — criticality depends on the query.",
+      "caption": "The attention map of prompt \"A is B. C is D. A is\". Each row represents the attention scores of previous tokens queried by the tokens on the left. When queried with \"D\", token \"B\" has a low attention score, showing \"B\" is not critical for generation. However, the \"is\" strongly attends to \"B\". Therefore, the criticality of tokens strongly correlates with the current query token."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig3-sparsity.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "Per-layer sparsity of LongChat-7B: the first two layers stay below 10% sparsity (must keep full cache), all other layers exceed 90%, and Quest's estimate tracks the oracle curve closely.",
+      "caption": "The query aware sparsity for each layer in LongChat-7B model. We measure the sparsity by eliminating KV cache tokens while making sure the perplexity on PG19 increases less than 0.01. For the first two layers, the sparsity is below 10%, while for the rest of the layers, the sparsity is larger than 90%, showing great potential for optimization. Quest closely aligns with the oracle."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig5-two-stage.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "The two stages end to end: reduced min/max keys per page; stage 1 computes element-wise products with the current query, per-channel max, then sum for each page score (39 selected, 32 dropped); stage 2 loads only Top-K pages' full KV for exact attention.",
+      "caption": "Quest performs self-attention in two stages. In stage 1, Quest estimates the criticality of pages by performing element-wise product between the current Query vector and both Min Key and Max Key vectors in each KV cache page. Quest gets the sum of the per-channel maximal value for each page as the page criticality estimation. In stage 2, only Top-K KV cache pages are loaded to perform sparse self-attention with the current Query."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig6-pg19.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "PG19 perplexity from 0 to 32K input tokens with a 4096 budget: Quest (red) hugs the Full-cache curve (green) across all lengths, while H2O* and TOVA* drift higher, especially past 25K (inset zoom).",
+      "caption": "Language modeling evaluation of Quest on PG19 dataset. We prompt the model with 0 to 32000 tokens from the PG19 test set and measure the perplexity of output tokens. H2O* and TOVA* indicate that for the first two layers of models, we do not apply these two algorithms to prune the KV Cache, as analyzed in Sec 3.4, which better preserves the model performance. Quest also uses a full cache in the first two layers of the model. Quest can closely match the performance of the full cache model."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig7-longbench.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Six LongBench subplots of F1 versus KV budget (256 to 4096): Quest (red) reaches the dashed full-accuracy line by 512-1024 tokens on every dataset, while StreamingLLM, H2O, and TOVA stay well below even at 4096.",
+      "caption": "We evaluate Quest and baselines across six long context datasets with various token budgets. Quest constantly surpassing all baselines at all datasets and all token budgets. For most of the dataset, Quest reaches comparable accuracy with a 1K token budget. To evaluate the impact of different methods on the model's ability to retrieve long-dependency information, we simulate decoding by feeding the task's question to the model token by token."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig10-e2e.png",
+      "label": "Figure 10",
+      "section": "results",
+      "what_to_see": "End-to-end decode latency bars at 8K/16K/32K contexts: Quest (colored by budget 512-4096) beats FlashInfer (orange) at every point — 1.74x with FP16 weights, 2.23x with 4-bit AWQ — and barely grows as context lengthens.",
+      "caption": "End-to-end latency of Quest. For all sequence lengths, Quest significantly outperforms FlashInfer. Increasing the sequence lengths only slightly changes the latency of Quest. At a given sequence length, Quest's latency slightly increases as the token budget grows. With sequence length 32K, token budget 2048, 4-bit weight quantization, Quest speedup end-to-end inference by 2.23x."
+    },
+    {
+      "file": "assets/figs/quest-icml2024/fig11-efficiency.png",
+      "label": "Figure 11",
+      "section": "results",
+      "what_to_see": "Same-accuracy comparison: (a) context length each method needs for lossless accuracy — Quest needs 512-5120 tokens where Full needs 5819-24723; (b) attention latency at that accuracy — Quest is 3.8x faster than TOVA on GovReport and 4.5x on TriviaQA.",
+      "caption": "Efficiency comparison of Quest with baselines under the same accuracy constraint. (a) Tokens budgets needed for comparable accuracy by different attention methods. Full denotes the original attention, which means the average context length of benchmarks. (b) Inference latency of different attention methods for comparable accuracy. Quest boosts 3.82x speed on GovReport compared to TOVA."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Passkey retrieval accuracy: 10K-token test on LongChat-7b-v1.5-32k (Table 1, part i). Quest keeps near-perfect accuracy from a 64-token budget while eviction baselines stay at or below 8%.",
+      "columns": [
+        "Method",
+        "Budget 32",
+        "Budget 64",
+        "Budget 128",
+        "Budget 256",
+        "Budget 512"
+      ],
+      "rows": [
+        [
+          "H2O",
+          "0%",
+          "1%",
+          "1%",
+          "1%",
+          "3%"
+        ],
+        [
+          "TOVA",
+          "0%",
+          "1%",
+          "1%",
+          "3%",
+          "8%"
+        ],
+        [
+          "StreamingLLM",
+          "1%",
+          "1%",
+          "1%",
+          "3%",
+          "5%"
+        ],
+        [
+          "Quest (ours)",
+          "65%",
+          "99%",
+          "99%",
+          "99%",
+          "100%"
+        ]
+      ]
+    },
+    {
+      "caption": "Passkey retrieval accuracy: 100K-token test on Yarn-Llama-2-7b-128k (Table 1, part ii). Quest hits 100% with a 2048-token budget — about 2% of the sequence — where baselines never exceed 10%.",
+      "columns": [
+        "Method",
+        "Budget 256",
+        "Budget 512",
+        "Budget 1024",
+        "Budget 2048",
+        "Budget 4096"
+      ],
+      "rows": [
+        [
+          "H2O",
+          "2%",
+          "2%",
+          "2%",
+          "2%",
+          "4%"
+        ],
+        [
+          "TOVA",
+          "2%",
+          "2%",
+          "2%",
+          "2%",
+          "10%"
+        ],
+        [
+          "StreamingLLM",
+          "1%",
+          "1%",
+          "1%",
+          "2%",
+          "4%"
+        ],
+        [
+          "Quest (ours)",
+          "88%",
+          "92%",
+          "96%",
+          "100%",
+          "100%"
+        ]
+      ]
+    },
+    {
+      "caption": "Attention latency (microseconds) under the same-accuracy constraint on LongBench (Figure 11b): context each method needs in panel (a) drives these per-step costs.",
+      "columns": [
+        "Dataset",
+        "Full",
+        "TOVA",
+        "Quest",
+        "Quest speedup vs TOVA"
+      ],
+      "rows": [
+        [
+          "Qasper",
+          "161.8",
+          "141.9",
+          "43.2",
+          "3.3x"
+        ],
+        [
+          "HotpotQA",
+          "377.1",
+          "143.1",
+          "77.7",
+          "1.8x"
+        ],
+        [
+          "GovReport",
+          "315.0",
+          "272.4",
+          "71.3",
+          "3.8x"
+        ],
+        [
+          "TriviaQA",
+          "352.8",
+          "274.3",
+          "60.4",
+          "4.5x"
+        ],
+        [
+          "NarrativeQA",
+          "551.2",
+          "357.5",
+          "187.2",
+          "1.9x"
+        ],
+        [
+          "MultiFieldQA",
+          "222.2",
+          "222.0",
+          "64.6",
+          "3.4x"
+        ]
+      ]
+    }
+  ],
+  "keywords": [
+    {
+      "term": "query-aware sparsity",
+      "meaning": "selecting KV-cache tokens per current query instead of by history"
+    },
+    {
+      "term": "KV cache pages",
+      "meaning": "blocks of 16 key/value pairs stored and loaded as one unit"
+    },
+    {
+      "term": "min/max metadata",
+      "meaning": "per-page channel-wise min and max key vectors bounding all dot products"
+    },
+    {
+      "term": "upper-bound score",
+      "meaning": "sum of per-channel max products; ceiling on any page token's importance"
+    },
+    {
+      "term": "top-K selection",
+      "meaning": "only the K highest-scoring pages are loaded for exact attention"
+    },
+    {
+      "term": "memory-bandwidth bound",
+      "meaning": "decode latency dominated by cache reads, not arithmetic"
+    },
+    {
+      "term": "KV eviction",
+      "meaning": "baselines that permanently discard tokens; fail long-dependency tasks",
+      "foundation": "kv-cache"
+    }
+  ],
+  "time_to_read": {
+    "quick": 7,
+    "full": 16
+  },
+  "read_first": [
+    "flashattention-neurips2022"
+  ],
+  "read_next": [
+    "h2o-neurips2023",
+    "flashattention2-arxiv2023",
+    "flashattention3-arxiv2024"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Self-attention",
+      "one_line": "Queries dot products against cached keys and values to produce each new token.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "KV cache",
+      "one_line": "Stored keys/values for past tokens, re-read every decode step.",
+      "learn": null
+    },
+    {
+      "concept": "GPU memory bandwidth",
+      "one_line": "Decode is bandwidth-bound: latency tracks bytes read, not FLOPs.",
+      "learn": null
+    },
+    {
+      "concept": "Sparse attention",
+      "one_line": "Computing attention on a selected subset of tokens to cut cost.",
+      "learn": null
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[New token inserted] --> B[Update page min/max key vectors]\n  B --> C[Stage 1: score every page with current query]\n  C --> D[Sum per-channel max of q_i*m_i, q_i*M_i]\n  D --> E[Rank pages, pick Top-K]\n  E --> F[Stage 2: load Top-K pages only]\n  F --> G[Exact attention on selected pages]\n  G --> H[Generate next token]\n  H --> A"
+  },
+  "toy_example": "Say a page holds four tokens and one channel has key values 0.2, 0.5, -0.1, 0.9, so its min is $m = -0.1$ and max is $M = 0.9$. The current query has $q_i = 2$ on that channel. Quest computes $\\max(2 \\times -0.1,\\; 2 \\times 0.9) = 1.8$. No token in the page can contribute more than 1.8 from this channel, whatever its exact key is. Repeating this per channel and summing gives the page's score — here pages scoring below the Top-K cutoff never get read. A page whose true best token was worth 1.2 but whose bound says 1.8 still ranks fairly; the bound overestimates, never underestimates, so important pages are not lost.",
+  "walkthrough": [
+    {
+      "title": "Organize cache into pages and track metadata",
+      "what": "Split the KV cache into pages of $S = 16$ pairs; per page store channel-wise min and max key vectors, updated as tokens arrive.",
+      "why": "Two tiny vectors per page replace reading every key during scoring — $2/S$ of a cache read."
+    },
+    {
+      "title": "Score pages against the current query",
+      "what": "For each page, compute $\\max(q_i m_i, q_i M_i)$ per channel and sum over all $d$ channels to get the page's upper-bound score.",
+      "why": "The bound covers every key in the page regardless of sign, so no important page can be under-scored."
+    },
+    {
+      "title": "Select Top-K pages",
+      "what": "Rank all page scores and keep the $K$ highest; the ranking operator costs 5-10 microseconds.",
+      "why": "Only pages that could matter get read; the rest stay in memory untouched."
+    },
+    {
+      "title": "Load and attend exactly",
+      "what": "Fetch the full keys and values of the Top-K pages and run standard attention on that gathered set.",
+      "why": "Output stays exact on selected tokens — approximation happens only in which pages are considered."
+    },
+    {
+      "title": "Keep first two layers dense",
+      "what": "Apply full-cache attention in layers 1-2 and page selection from layer 3 onward.",
+      "why": "Measured per-layer sparsity shows the first two layers cannot be pruned without hurting perplexity."
+    },
+    {
+      "title": "Repeat per token, never evict",
+      "what": "Every new decode step re-scores pages with the fresh query; skipped pages can be reloaded later.",
+      "why": "Query-awareness means future queries keep their evidence — unlike eviction, which discards it forever."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Self-attention speedup",
+      "meaning": "Kernel time versus FlashInfer at same context and budget.",
+      "better": "higher",
+      "context": "7.03x at 32K context with 2048 budget"
+    },
+    {
+      "name": "End-to-end decode latency",
+      "meaning": "Time to generate one token including all operators.",
+      "better": "lower",
+      "context": "1.74x faster FP16, 2.23x faster with 4-bit AWQ at 32K"
+    },
+    {
+      "name": "Passkey accuracy at budget",
+      "meaning": "Accuracy of retrieving a buried passkey under a token budget.",
+      "better": "higher",
+      "context": "99% at 64 tokens on 10K test; 100% at 2048 on 100K test"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Query-aware selection preserves long-dependency accuracy that eviction destroys.",
+      "evidence": "Passkey: Quest 99-100% accuracy from tiny budgets while H2O, TOVA, StreamingLLM stay under 10%.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "A 1K-token budget matches full-cache accuracy on all six LongBench datasets.",
+      "evidence": "Lossless with KV sparsity 1/5 to 1/10 across Qasper, HotpotQA, GovReport, TriviaQA, NarrativeQA, MultiFieldQA.",
+      "source": "Figure 7"
+    },
+    {
+      "claim": "Reading less memory translates directly into real speedups.",
+      "evidence": "7.03x self-attention at 32K; 2.23x end-to-end with 4-bit weights; 3.8x faster than TOVA at equal accuracy on GovReport.",
+      "source": "Figures 9-11"
+    }
+  ],
+  "remember": [
+    "Token criticality depends on the current query; evicting tokens loses future evidence.",
+    "A page's min/max key vectors give a cheap, sign-safe upper bound on every token's importance.",
+    "Selection, not compression: keep the cache intact and load only the Top-K pages each step."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Quest use an upper bound on the dot product instead of estimating the true maximum attention in a page?",
+      "a": "Computing the true maximum requires reading every key in the page — the exact cost Quest avoids. The min/max bound needs only two metadata vectors and never underestimates, so important pages are not missed."
+    },
+    {
+      "q": "Why do H2O and TOVA fail the passkey test while Quest succeeds?",
+      "a": "Eviction methods discard tokens judged unimportant from past attention, but the passkey's answer is critical only for a future query. Quest never discards: it re-scores all pages against the current query and can reload any page."
+    },
+    {
+      "q": "Where does Quest's 8x memory reduction come from with page size 16?",
+      "a": "Load fraction is 1/S + K*S/L: reading all pages' metadata costs 1/16 of the cache, and the selected pages add a small term, so total reads drop roughly 8x at long contexts."
+    }
+  ],
+  "pseudocode": "\n# Step 1: on inserting a new key k into page p, update metadata\nfor i in 1..dim:\n    M_p[i] = max(M_p[i], k[i]);  m_p[i] = min(m_p[i], k[i])\n# Step 2: at each decode step, score every page against query Q\nfor each page p:\n    score[p] = 0\n    for i in 1..dim:\n        score[p] += max(Q[i] * m_p[i], Q[i] * M_p[i])\n# Step 3: rank pages by score and take the Top-K budget\nselected = top_k_pages(score, K)\n# Step 4: load full keys and values only for selected pages\ngathered_kv = load(KV_cache, selected)\n# Step 5: run exact attention on the gathered pages\nout = softmax(Q * gathered_keys^T / sqrt(dim)) * gathered_values\n# Step 6: repeat steps 2-5 for the next token; layers 1-2 stay dense\ngenerate_next_token(out)\n",
+  "figure_anim": {
+    "figure": "assets/figs/quest-icml2024/fig5-two-stage.png",
+    "source": "Figure 5 of the paper",
+    "steps": [
+      {
+        "caption": "The KV cache is split into pages; Stage 1 scores every page against the current query, and Stage 2 computes attention only on the Top-K pages.",
+        "focus": []
+      },
+      {
+        "caption": "Top: the key cache organized into pages of 16 tokens each — Page 1, Page 2, ... Page N.",
+        "focus": [
+          [
+            0.02,
+            0.03,
+            0.99,
+            0.28
+          ]
+        ]
+      },
+      {
+        "caption": "Reduced keys: each page keeps element-wise min and max key vectors — the metadata that lets Quest score a page without loading it.",
+        "focus": [
+          [
+            0.02,
+            0.29,
+            0.83,
+            0.4
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 1: the current query is multiplied element-wise with each page's min and max keys; per-channel max, then sum, gives an upper-bound score for the page.",
+        "focus": [
+          [
+            0.02,
+            0.4,
+            0.81,
+            0.7
+          ],
+          [
+            0.81,
+            0.36,
+            0.99,
+            0.47
+          ]
+        ]
+      },
+      {
+        "caption": "Page 2's bound of 39 survives the Top-K cut (check), while Page N's bound of 32 is eliminated (red cross).",
+        "focus": [
+          [
+            0.41,
+            0.61,
+            0.47,
+            0.7
+          ],
+          [
+            0.69,
+            0.61,
+            0.77,
+            0.7
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 2: full keys and values are loaded only for the Top-K pages (blue) and standard attention runs on them; the crossed-out Page N is skipped, never evicted.",
+        "focus": [
+          [
+            0.02,
+            0.71,
+            0.81,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Query-aware selection makes self-attention up to 7x faster with negligible accuracy loss; the first two layers stay dense and selection starts at layer 3.",
+        "focus": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,929 @@
+{
+  "id": "yarn-iclr2024",
+  "title": "YaRN: Efficient Context Window Extension of Large Language Models",
+  "authors": [
+    "Bowen Peng",
+    "Jeffrey Quesnelle",
+    "Honglu Fan",
+    "Enrico Shippole"
+  ],
+  "year": 2024,
+  "conference": "ICLR",
+  "venue": "ICLR 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "long-context",
+    "llm",
+    "rope",
+    "context-extension",
+    "positional-encoding"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2309.00071",
+  "pdf_url": "https://arxiv.org/pdf/2309.00071",
+  "code_url": "https://github.com/jquesnelle/yarn",
+  "tldr": "YaRN stretches an LLM's context window with a tiny fine-tune: rotate low-frequency RoPE dimensions slowly, leave high-frequency ones alone, and recalibrate attention with one fitted temperature. It needs 10x fewer tokens and 2.5x fewer steps than prior methods.",
+  "why_it_matters": "Every LLM ships with a training context limit, and simply feeding it longer prompts breaks perplexity because rotary positions fall outside the range the model learned. Position-interpolation and NTK-aware extensions cost 640 to 64,000 A100-hours in the paper's Table 4. YaRN reaches 32k-128k contexts in a couple hundred A100-hours, needs minimal implementation effort as a drop-in replacement for PI, and its temperature rule was used for both the 7B and 13B Llama 2 models.",
+  "prerequisites": "Transformer attention and the KV cache, rotary position embeddings (RoPE) at a basic level, perplexity as a language-model metric, and fine-tuning loops with learning rates.",
+  "problem": "LLMs are trained on sequences of a fixed length (e.g. 4k tokens for Llama 2) and learn their positional structure only within that range. RoPE encodes position by rotating query/key vectors at per-dimension angles proportional to position; at inference on a 32k prompt, the rotation angles for late tokens are exactly those the model never saw in training, so attention scores drift and perplexity can explode. The obvious fix - position interpolation (PI), which squeezes all positions into the trained range by dividing every rotation angle by the extension factor $s = L'/L$ - does work, but it compresses even the highest-frequency dimensions, whose rotations distinguish neighbouring tokens. Those high frequencies then become nearly identical after compression, the model must relearn fine-grained local ordering, and perplexity degrades badly past $s \\approx 8$. The alternative, NTK-aware scaling (raising the RoPE base $b$), preserves high frequencies but changes all dimensions at once and requires empirically finding a new base; published versions cost from 640 up to 64,000 A100-hours. What was missing was a method that (a) treats each dimension according to how many rotations it actually performs inside the training window, (b) needs a small fine-tuning budget, and (c) does not touch the attention kernel, so Flash Attention 2 still applies.",
+  "method": "The paper's central observation is that RoPE dimensions are not equal citizens: each dimension $d$ rotates at angle $\\theta_d$ per token, so its wavelength is $\\lambda_d = 2\\pi b^{2d/|D|}$. A dimension whose wavelength is far longer than the training context $L$ - say $\\lambda_d \\gg L$ - completes only a tiny fraction $r(d) = L/\\lambda_d$ of a turn across the whole training window; the model has essentially no signal about where it sits, so compressing its position barely harms anything. A dimension with $\\lambda_d \\ll L$ spins many times inside training; its rotation pattern is finely calibrated, and compressing it makes neighbouring tokens look almost identical. Position interpolation compresses both kinds by the same factor $s$; NTK-aware scaling raises the base to protect the fast ones but still perturbs everything. YaRN starts from the middle ground called NTK-by-parts: it classifies dimensions by their rotation count $r(d)$ and applies a partial interpolation $h(\\theta_d) = (1-\\gamma(r(d)))\\cdot\\theta_d/s + \\gamma(r(d))\\cdot\\theta_d$, where the ramp $\\gamma$ is 0 for $r(d) < \\alpha$ (long-wavelength dimensions get fully interpolated, positions divided by $s$), 1 for $r(d) > \\beta$ (short-wavelength dimensions left untouched), and a linear blend in between. For Llama models the paper finds $\\alpha = 1$, $\\beta = 32$ works well.\n\nThe second, original ingredient is an attention temperature. YaRN divides the softmax logits by a temperature $t$, which the paper shows has a uniform impact on perplexity regardless of data sample or token position over the extended window (Appendix A.3): attention becomes $\\mathrm{softmax}(q_m^T k_n / (t\\sqrt{|D|}))$. Rather than fine-tuning $t$, they derive it: fitting the scaling $1/\\sqrt{t} = 0.1\\ln(s) + 1$ on LLaMA 7B/13B/33B/65B with no fine-tuning at all, on 896 16k-token RedPajama documents, sweeps to a minimum at about $1.208$ for $s=8$ - and the optimum transfers unchanged to Llama 2 7B/13B/70B, to different token positions within a document, and to different random samples. Crucially, dividing the softmax by $t$ is mathematically identical to scaling the rotary embeddings by $1/\\sqrt{t}$ - a 'length scaling' trick - so the implementation never touches the attention kernel: no code changes beyond the rotary embedding, zero runtime overhead, and full Flash Attention 2 compatibility.\n\nCombining NTK-by-parts with the fitted temperature is YaRN itself. Fine-tuning is then cheap: Llama 2 7B/13B reach 64k context in 400 training steps on a single 64k-token PG19 chunk batch (global batch 64, AdamW, lr 2e-5, FSDP + Flash Attention 2), and reaching 128k adds only 200 more steps from the finished 64k (s=16) checkpoint - the model extrapolates 2x beyond the length it was fine-tuned on. A no-fine-tune variant, Dynamic YaRN, recomputes $s$ per forward pass as $\\max(1, l'/L)$ where $l'$ is the current prompt length (and, for KV-cached decoding, stores kv-embeddings before rotary is applied, since the rotation changes when $s$ changes); this gives more than 2x extension with zero fine-tuning. The result: state-of-the-art long-context perplexity on 128k Proof-pile documents and GovReport at 32k fixed windows, with downstream benchmarks (ARC-c, HellaSwag, MMLU, TruthfulQA) essentially intact, at 128-384 A100-hours versus 640-64,000 for previous approaches.\n\nTwo design decisions deserve emphasis. First, everything happens inside the rotary embedding: methods like ReRoPE or LM-Infinite modify the attention computation itself and are therefore incompatible with Flash Attention 2, the standard kernel for efficient training and inference; YaRN's equations fold entirely into the position encoding, so its extension is free at inference time and applies to any Flash-Attention-enabled model. Second, the evaluation is deliberately layered. Perplexity alone can hide failures, so the paper pairs sliding-window perplexity on 128k-token Proof-pile documents and GovReport with passkey retrieval - a synthetic needle-in-a-haystack task where the key sits at a uniform random position and the model must echo it back - which directly probes whether long-range dependencies survive the extension. Downstream leaderboard benchmarks then check that the fine-tune did not quietly trade general ability for long-context ability. The consistency across all four families of measurement, at two model sizes and two extension scales, is what makes YaRN's claim of a 'cheap, general' extension credible rather than a perplexity artifact.",
+  "key_equations": [
+    {
+      "latex": "\\theta_d = b^{-2d/|D|}",
+      "explanation": "RoPE assigns each pair-of-dimensions $d$ a rotation angle $\\theta_d$ per token, decaying geometrically with the RoPE base $b = 10000$. Dimension 0 rotates by 1 radian per token; the last dimension rotates almost imperceptibly. This spread of speeds is what lets one scheme encode both coarse and fine position.",
+      "intuition": "Like clock hands: dimension 0 is the second hand (spins fast), the last is the hour hand (barely moves).",
+      "symbols": [
+        {
+          "symbol": "\\theta_d",
+          "meaning": "rotation angle per token for dimension pair d"
+        },
+        {
+          "symbol": "b",
+          "meaning": "RoPE base, 10000 by default"
+        },
+        {
+          "symbol": "d",
+          "meaning": "dimension-pair index, 0 … |D|/2 − 1"
+        },
+        {
+          "symbol": "|D|",
+          "meaning": "head dimension (number of scalar dims)"
+        }
+      ]
+    },
+    {
+      "latex": "f'_{W}(x_m, m, \\theta) = f_W(x_m, g(m), h(\\theta))",
+      "explanation": "The unified convention for all context-extension methods: keep the attention weights $W$ fixed and transform RoPE in two places - $g$ remaps the integer position $m$, and $h$ rescales the rotation angles. PI sets $g(m) = m/s$, $h(\\theta) = \\theta$; NTK-by-parts and YaRN set $g(m) = m$ and reshape $h$ instead.",
+      "intuition": "Every interpolation method is just two knobs: squeeze the position axis, or squeeze the rotation speeds, or both.",
+      "symbols": [
+        {
+          "symbol": "f_W",
+          "meaning": "RoPE rotation applied to query/key by weights W"
+        },
+        {
+          "symbol": "x_m",
+          "meaning": "token vector at position m"
+        },
+        {
+          "symbol": "m",
+          "meaning": "integer token position (0-indexed)"
+        },
+        {
+          "symbol": "g",
+          "meaning": "position remapping function"
+        },
+        {
+          "symbol": "h",
+          "meaning": "rotation-angle rescaling function"
+        },
+        {
+          "symbol": "s",
+          "meaning": "extension factor L'/L"
+        }
+      ]
+    },
+    {
+      "latex": "\\lambda_d = 2\\pi b^{2d/|D|}, \\qquad r(d) = \\frac{L}{\\lambda_d}",
+      "explanation": "The wavelength $\\lambda_d$ is how many tokens dimension $d$ needs to complete one full rotation; $r(d)$ counts how many rotations it makes across the entire training context $L$. For Llama-2-7B at $L = 4096$, $r$ ranges from about 652 for the fastest dimension down to a tiny fraction for the slowest - a spread of over three orders of magnitude, which is why uniform treatment wastes effort.",
+      "intuition": "r(d) measures how much 'training experience' a dimension has: many turns means sharp calibration, few turns means it is nearly blind.",
+      "symbols": [
+        {
+          "symbol": "\\lambda_d",
+          "meaning": "wavelength (tokens per full rotation) of dimension d"
+        },
+        {
+          "symbol": "r(d)",
+          "meaning": "number of rotations within training context L"
+        },
+        {
+          "symbol": "b",
+          "meaning": "RoPE base"
+        },
+        {
+          "symbol": "L",
+          "meaning": "original training context length"
+        },
+        {
+          "symbol": "d",
+          "meaning": "dimension-pair index"
+        }
+      ]
+    },
+    {
+      "latex": "b' = b \\cdot s^{|D|/(|D|-2)}",
+      "explanation": "NTK-aware scaling (Definition 3): keep positions as they are ($g(m) = m$) but raise the RoPE base from $b$ to $b'$. Raising the base stretches all wavelengths multiplicatively, protecting high-frequency dimensions from compression at the cost of perturbing every dimension at once. The exponent comes from NTK theory for random-feature regression: it makes the smallest wavelength grow exactly by the factor $s$. The new base must be found empirically and $s$ no longer describes the true context extension since the method extrapolates beyond it.",
+      "intuition": "One global dial: raise the base and every wavelength stretches together, so fast dimensions keep their resolution.",
+      "symbols": [
+        {
+          "symbol": "b'",
+          "meaning": "new (inflated) RoPE base"
+        },
+        {
+          "symbol": "b",
+          "meaning": "original RoPE base, 10000"
+        },
+        {
+          "symbol": "s",
+          "meaning": "nominal extension factor"
+        },
+        {
+          "symbol": "|D|",
+          "meaning": "head dimension"
+        }
+      ]
+    },
+    {
+      "latex": "h(\\theta_d) = (1 - \\gamma(r(d)))\\,\\frac{\\theta_d}{s} + \\gamma(r(d))\\,\\theta_d",
+      "explanation": "YaRN's angle rescaling (from NTK-by-parts, Definition 1): each dimension interpolates by its own share. If $r(d) < \\alpha$ the dimension's wavelength far exceeds the training context, so it gets the full PI treatment $\\theta_d / s$; if $r(d) > \\beta$ its rotation is finely calibrated and is left untouched; in between the two blend linearly through the ramp $\\gamma$. For Llama models $\\alpha = 1$, $\\beta = 32$ works well.",
+      "intuition": "Triage by experience: blind dimensions get compressed freely, expert dimensions keep their angles, the middle blends.",
+      "symbols": [
+        {
+          "symbol": "h(\\theta_d)",
+          "meaning": "rescaled rotation angle for dimension d"
+        },
+        {
+          "symbol": "\\theta_d",
+          "meaning": "original rotation angle of dimension d"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "ramp function in [0, 1]"
+        },
+        {
+          "symbol": "r(d)",
+          "meaning": "rotations of dimension d within context L"
+        },
+        {
+          "symbol": "s",
+          "meaning": "extension factor L'/L"
+        },
+        {
+          "symbol": "\\alpha, \\beta",
+          "meaning": "ramp bounds on r (1 and 32 for Llama)"
+        }
+      ]
+    },
+    {
+      "latex": "\\gamma(r) = \\begin{cases} 0 & r < \\\\alpha \\\\ 1 & r > \\\\beta \\\\ \\dfrac{r - \\alpha}{\\beta - \\alpha} & \\text{otherwise} \\end{cases}",
+      "explanation": "The ramp that decides how much of position interpolation each dimension receives, as a function of its rotation count. It is 0 below $\\alpha$ (fully interpolate), 1 above $\\beta$ (fully preserve), and linearly blends between - a smooth version of the hard 'high vs low frequency' split, avoiding a discontinuity in attention behaviour near the boundary.",
+      "intuition": "A smooth on/off switch: how many turns a dimension made in training decides how much its angles get squeezed.",
+      "symbols": [
+        {
+          "symbol": "\\gamma(r)",
+          "meaning": "interpolation share for a dimension with r rotations"
+        },
+        {
+          "symbol": "r",
+          "meaning": "rotations within training context"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "lower ramp bound (0 => full interpolation below)"
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "upper ramp bound (1 => untouched above)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{softmax}\\!\\left(\\frac{q_m^\\top k_n}{t\\sqrt{|D|}}\\right)",
+      "explanation": "YaRN's second ingredient: an attention temperature $t$ that rescales the softmax logits (Eq. 14 divides the logits by $t$). The paper finds the temperature has a uniform impact on perplexity regardless of data sample or token position over the extended window (Appendix A.3), so its value comes from a fitted law (Eq. 15) rather than per-model tuning. The paper implements this by scaling the rotary embeddings by $1/\\sqrt{t}$ ('length scaling'), so the attention kernel is untouched - zero overhead, Flash Attention 2 compatible.",
+      "intuition": "A single fitted temperature puts the logits back where perplexity is minimized for that extension factor, like one preset that tunes the whole system.",
+      "symbols": [
+        {
+          "symbol": "q_m",
+          "meaning": "query vector at position m"
+        },
+        {
+          "symbol": "k_n",
+          "meaning": "key vector at position n"
+        },
+        {
+          "symbol": "t",
+          "meaning": "attention temperature; $t \\approx 0.69$ at $s = 8$, so logits are scaled up by $1/t \\approx 1.46$"
+        },
+        {
+          "symbol": "|D|",
+          "meaning": "head dimension (standard √(|D|) scaling included)"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{1}{\\sqrt{t}} = 0.1\\,\\ln(s) + 1",
+      "explanation": "The fitted recipe for the temperature (Eq. 15). Sweeping $1/\\sqrt{t}$ on LLaMA models with no fine-tuning (fixing $s = 8$, 896 16k-token RedPajama documents) gives a clean perplexity minimum at $1/\\sqrt{t} \\approx 1.208$ for $s = 8$, consistent across random samples and token positions; the logarithmic law fits the sweep and transfers unchanged to Llama 2 7B/13B/70B. Fine-tuned YaRN therefore needs no per-model temperature search.",
+      "intuition": "One logarithmic formula predicts the right temperature for any extension factor, fitted once and reused everywhere.",
+      "symbols": [
+        {
+          "symbol": "t",
+          "meaning": "attention temperature"
+        },
+        {
+          "symbol": "s",
+          "meaning": "extension factor L'/L"
+        }
+      ]
+    },
+    {
+      "latex": "s = \\max\\left(1, \\frac{l'}{L}\\right)",
+      "explanation": "Dynamic Scaling (Section 3.4): instead of one fixed extension factor for the whole deployment, recompute $s$ per forward pass from the actual prompt length $l'$. Short prompts keep $s = 1$ (native RoPE, no degradation); long prompts get exactly the interpolation they need. Combined with NTK-aware scaling it is called Dynamic NTK; combined with YaRN it gives Dynamic YaRN, which extends context more than 2x with no fine-tuning at all. With a KV cache, kv-embeddings must be stored before rotary application, because the rotation changes when $s$ changes.",
+      "intuition": "Don't commit to one stretch factor: measure each prompt and stretch only as much as it needs.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "extension factor for the current pass"
+        },
+        {
+          "symbol": "l'",
+          "meaning": "current prompt length in tokens"
+        },
+        {
+          "symbol": "L",
+          "meaning": "original training context length"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\nAll fine-tunes start from Llama 2 7B / 13B (4k pretraining context) or LLaMA 7B (2k context, for ablations). Training data: PG19 documents chunked to 64k tokens with BOS/EOS appended; global batch 64, AdamW ($\\beta_1 = 0.9$, $\\beta_2 = 0.95$), lr 2e-5, no weight decay, 20-step linear warmup, FSDP + Flash Attention 2. Extension to 64k (s=16) costs 400 steps; to 128k, 200 additional steps starting from the finished 64k checkpoint. Evaluation: sliding-window perplexity ($S = 256$) on GovReport and Proof-pile test splits, passkey retrieval, and the HF Open LLM Leaderboard benchmarks (25-shot ARC-C, 10-shot HellaSwag, 5-shot MMLU, 0-shot TruthfulQA).\n\n## Main result: 32k-128k extrapolation (Table 1)\nWith only 64k-token training data, YaRN-trained Llama 2 models reach 128k-token documents: 7B gets ppl 2.42 at 65,536 tokens (s=16 row) and the s=32 model extrapolates to 2.37 at 131,072; the 13B s=32 row reaches 2.24. The s=16 rows degrade past their trained 64k window (ppl > 10 at 131,072), while the s=32 rows - trained to only 64k - still extrapolate cleanly to 128k, a 2x generalization beyond fine-tuning length.\n\n## Method comparison under equal budget (Tables 2, Figure 3)\nOn LLaMA 7B extended 2k to 32k (2k x 16) with 400 steps, YaRN keeps perplexity low across every context window and passes passkey retrieval where PI and NTK-aware fail; downstream (ARC-c / HellaSwag / MMLU / TruthfulQA) the unextended model scores 51.0/77.8/35.7/34.3, PI drops to 44.8/70.2/25.9/34.1, NTK-aware to 47.4/73.9/27.7/32.6, NTK-by-parts to 48.5/76.6/32.7/33.4, and YaRN to 48.1/77.2/30.0/35.1 - and YaRN is the only extension that keeps TruthfulQA above the unextended model (35.1 vs 34.3).\n\n## Llama 2 downstream (Table 3)\nLlama 2 7B YaRN at 4k x 16 scores 52.3/78.8/42.5/38.2 versus 53.1/77.8/43.8/39.0 unextended - a drop of only ~0.48 average points at s=16; 13B drops from 59.4/82.1/55.8/37.4 to 58.0/82.2/51.9/37.3 at 4k x 32. Going further from s=16 to s=32 costs just ~0.49 average points, and HellaSwag even improves at 7B (77.8 -> 78.8).\n\n## Cost (Table 4)\nA100 GPU-hours: YaRN 2k->32k on LLaMA costs 128; Llama 2 4k->64k costs 256 and 4k->128k costs 256+128. Chen et al.'s PI fine-tune (2k->16k) costs 640; Xiong et al.'s NTK-aware (4k->~50k) costs 64,000; Roziere et al.'s Code Llama (4k->~100k via base inflation) costs 6,400. YaRN is 5-500x cheaper.\n\n## Temperature fitting (Figures 4-6)\nFixing $s = 8$ on 896 16k-token RedPajama documents, the 1/sqrt(t) sweep has a sharp perplexity minimum near 1.208 (68% band = 1 std); the optimum is stable when plotted per 2048-token segment and per random sample, which motivates the fitted law $1/\\sqrt{t} = 0.1\\ln(s) + 1$ and its transfer to Llama 2.\n\n## Fine-tuning budget vs no fine-tuning (Table 6)\nFor 4k->8k on Llama 2 7B: no extension degrades past 4096 (ppl - at 6144/8192), PI unfine-tuned plateaus (3.83/3.65), YaRN unfine-tuned still works (3.60/3.49), and 400 YaRN steps match 1000 PI steps (3.51/3.35 vs 3.51/3.34 at 6144/8192 - effectively equal with 2.5x less training steps and data).\n\n## Dynamic YaRN (Table 8, Figure 8)\nOn a fixed 32k window with GovReport (50 documents), without Dynamic Scaling, YaRN 7B (s=16) gets 3.59 vs 3.67 for the Together.ai 32k PI model and 4.44 for Code Llama 7B 100k (NTK-aware); 13B YaRN 3.35 vs 4.22 for Code Llama 13B 100k. Without any fine-tuning (Figure 8), Dynamic YaRN on original Llama 2 (native 4096-token context) tracks RoPE within its training window and degrades more gracefully than Dynamic-PI on a long GovReport sample.\n\n## Method x scale comparison (Table 5, Figure 7)\nTable 5 compares all methods at 2k x 2/4/8 extension on LLaMA 7B (2k pretraining): YaRN attains the lowest perplexity at every scale, fine-tuned or not. On 1.28M-token Proof-pile documents truncated to each model's window (Figure 7, Table 7), YaRN-trained models hold lower sliding-window perplexity where the Together-32k PI model blows up past 32k.",
+  "limitations": "YaRN requires at least a short fine-tune for best results (the no-fine-tune Dynamic variant trades some quality for zero training); the ramp bounds alpha and beta and the temperature law were fitted on Llama-family models, so other RoPE bases or architectures may need re-fitting; the temperature is a single global constant per scale, so perplexity still degrades somewhat with s at fixed budget; the paper evaluates up to 128k tokens with sliding-window perplexity and retrieval tasks, not full downstream reasoning over 128k inputs; and like all interpolation methods it changes the positional statistics, which is visible as small downstream benchmark movements (MMLU drops a few points on LLaMA 7B at 2k->32k).",
+  "impact": "The paper proposes YaRN as a drop-in replacement for PI with minimal implementation effort, and releases results for Llama 2 7B and 13B up to 128k tokens (Tables 1, 3 and 4). Later models and checkpoints that use YaRN are outside this paper's scope.",
+  "reading_guide": "Start with Sections 2.1-2.3 to internalize the unified $g, h$ convention and why PI fails at high $s$ - everything else is built on that frame. Then read Definition 1 (NTK-by-parts) and Definition 2 (YaRN = ramp + temperature) carefully; Equations 10-15 are the whole method. Section 3.3 (YaRN, temperature fitting) is worth a slow pass: Figures 4-6 show how the optimum was located and why it transfers. Skip the NTK theory background in Section 3.1 on first read - the empirical recipe matters more than the Fourier-feature derivation. Section 3.4 (Dynamic Scaling) is short and practical. Tables 1, 3, and 4 are the headline results; Tables 2, 5, and 6 are the method-comparison and training-budget evidence. Appendix B.7 (Figure 8) is the most convincing no-fine-tune demo.",
+  "discussion_questions": [
+    "Why does uniform position interpolation degrade at large s while NTK-by-parts does not - what exactly is lost when high-frequency dimensions are compressed?",
+    "The temperature 1/sqrt(t) is implemented by scaling rotary embeddings by 1/sqrt(t). Why are these two operations equivalent, and why does that matter for Flash Attention 2?",
+    "A model fine-tuned to 64k with s=32 (trained on 64k data) extrapolates to 128k. What does this say about the difference between interpolation and extrapolation in YaRN's parameterization?",
+    "Dynamic YaRN needs no fine-tuning yet scores worse than fine-tuned YaRN at long contexts. Where does the missing quality come from, and when would you choose each?",
+    "The ramp bounds alpha=1, beta=32 were found for Llama. What experiments would you run to set them for a model with a different base or head dimension?"
+  ],
+  "glossary": [
+    {
+      "term": "RoPE",
+      "explanation": "Rotary Position Embedding: encodes position by rotating query/key vectors; each dimension rotates at its own angle per token."
+    },
+    {
+      "term": "Position interpolation (PI)",
+      "explanation": "Compress all positions by s so they stay in the trained range; simple but hurts high-frequency resolution."
+    },
+    {
+      "term": "NTK-aware scaling",
+      "explanation": "Raise the RoPE base b to $b*s^(|D|/(|D|-2))$; protects fast dimensions but perturbs all of them at once."
+    },
+    {
+      "term": "NTK-by-parts",
+      "explanation": "Interpolate each RoPE dimension separately according to how many rotations it makes within the training context."
+    },
+    {
+      "term": "Wavelength",
+      "explanation": "Tokens needed for one dimension to complete a full rotation: $\\lambda_d = 2*\\pi*b^(2d/|D|)$."
+    },
+    {
+      "term": "Attention temperature",
+      "explanation": "A scalar t dividing softmax logits (Eq. 14); its value comes from the fitted law in Eq. 15. Implemented here via rotary scaling by 1/sqrt(t)."
+    },
+    {
+      "term": "Dynamic scaling",
+      "explanation": "Recompute the extension factor per forward pass as max(1, l'/L) from the actual prompt length."
+    },
+    {
+      "term": "Sliding-window perplexity",
+      "explanation": "Average ppl over windows of S tokens (here S=256) slid across a long document."
+    },
+    {
+      "term": "Extrapolation vs interpolation",
+      "explanation": "Interpolation reuses positions inside the trained range; extrapolation goes beyond it. YaRN's s=32 model, trained at 64k, still works at 128k."
+    },
+    {
+      "term": "Flash Attention 2",
+      "explanation": "Memory-efficient exact attention kernel; YaRN avoids touching it by folding the temperature into the rotary embeddings."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2309.00071",
+    "https://openreview.net/forum?id=J2zNNerDSZh",
+    "https://github.com/jquesnelle/yarn"
+  ],
+  "verified": true,
+  "one_liner": "Triage RoPE dimensions by training experience, add one fitted attention temperature, and stretch an LLM's context 8-32x in a few hundred GPU-hours.",
+  "keywords": [
+    {
+      "term": "RoPE",
+      "meaning": "Rotary embeddings rotate query/key vectors to encode position",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "Position interpolation",
+      "meaning": "Squeeze positions into the trained range by factor s",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "NTK-aware scaling",
+      "meaning": "Inflate RoPE base to protect high-frequency dimensions",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "Attention temperature",
+      "meaning": "Divide softmax logits by a fitted temperature t",
+      "foundation": "softmax"
+    },
+    {
+      "term": "KV cache",
+      "meaning": "Reuse past keys/values; interacts with dynamic scaling",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "Flash Attention 2",
+      "meaning": "Fast exact attention kernel YaRN stays compatible with",
+      "foundation": "flash-attention-io"
+    },
+    {
+      "term": "Perplexity",
+      "meaning": "Exponentiated cross-entropy; the paper's main metric",
+      "foundation": "perplexity"
+    },
+    {
+      "term": "Fine-tuning",
+      "meaning": "Short continued training adapts weights to long context",
+      "foundation": "fine-tuning"
+    }
+  ],
+  "time_to_read": {
+    "quick": 20,
+    "full": 60
+  },
+  "read_first": [
+    "llama2-arxiv2023",
+    "alibi-iclr2022"
+  ],
+  "read_next": [
+    "flashattention2-arxiv2023",
+    "streamingllm-iclr2024",
+    "longformer-arxiv2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[\"RoPE dimensions<br/>wavelength λd\"] --> B{\"r(d) = L/λd<br/>rotations in training?\"}\n    B -->|\"r < α = 1<br/>long wavelength\"| C[\"full interpolation<br/>θd / s\"]\n    B -->|\"α ≤ r ≤ β\"| D[\"blend via ramp γ(r)\"]\n    B -->|\"r > β = 32<br/>short wavelength\"| E[\"keep θd untouched\"]\n    C --> F[\"NTK-by-parts angles<br/>h(θd)\"]\n    D --> F\n    E --> F\n    F --> G[\"scale rotary embeddings<br/>by 1/√t = 0.1·ln(s)+1\"]\n    G --> H[\"YaRN positions<br/>no attention code changes\"]\n    H --> I[\"fine-tune 400 steps<br/>→ 64k, +200 → 128k\"]",
+    "caption": "YaRN pipeline: dimensions are triaged by rotation count, blended angles plus a fitted temperature give the new positions."
+  },
+  "animation": {
+    "src": "assets/anim/yarn-iclr2024.js",
+    "caption": "From uniform interpolation to YaRN: triage dimensions, apply the ramp, fit the temperature, and see the cost collapse."
+  },
+  "idea_in_5": "RoPE gives each attention dimension its own rotation speed, and dimensions vary in how many turns they make inside the training window. Slow dimensions barely sense position, so compressing them is cheap; fast ones are finely calibrated and must stay untouched. YaRN interpolates positions only for slow dimensions, through a smooth ramp on rotation count. A fitted attention temperature then recalibrates long-range attention, folded into the rotary code. Result: 32k-128k contexts in a few hundred GPU-hours.",
+  "analogy": "Extending context is like stretching a rubber map. Position interpolation shrinks the whole map uniformly, so street-level detail blurs. YaRN stretches only the unmarked wilderness and leaves the marked city center alone - then sets the temperature so distant landmarks stay proportionate in your view.",
+  "toy_example": "Take a toy RoPE with |D| = 8 (four dimension pairs), base b = 100, training context L = 1024. Wavelengths $2*\\pi*100^(2d/8)$ come out as about 6.3, 19.9, 62.8, and 198.7 tokens, so the rotation counts r(d) = L/lambda are about 163, 51, 16, and 5. With s = 8 (target 8192), alpha = 1 and beta = 32: dimensions 0 and 1 (r = 163 and 51, both above beta) keep their angles untouched - they spun dozens of times during training; dimension 2 (r = 16) blends half-and-half, gamma = (16-1)/31; dimension 3 (r = 5, near alpha) is almost fully interpolated to theta/s, stretching along with the positions. Finally the rotary angles are scaled by 1/sqrt(t) = 0.1*ln(8) + 1 about 1.21, the fitted temperature for s = 8.",
+  "walkthrough": [
+    {
+      "title": "Measure each dimension",
+      "what": "Compute wavelength $\\lambda_d = 2*\\pi*b^(2d/|D|)$ and rotation count $r(d) = L/\\lambda_d$ for every RoPE dimension pair.",
+      "why": "The triage needs to know which dimensions experienced many rotations in training and which barely moved."
+    },
+    {
+      "title": "Classify dimensions",
+      "what": "Mark dimensions with r(d) < alpha as interpolate-fully, r(d) > beta as keep-untouched, and the rest as blended.",
+      "why": "Slow dimensions carry little learned positional signal; fast ones carry fine local ordering that compression would destroy."
+    },
+    {
+      "title": "Blend with the ramp",
+      "what": "Set gamma(r) linearly from 0 to beta-alpha boundaries and compute $h(\\theta_d) = (1-\\gamma)*\\theta_d/s + \\gamma*\\theta_d$.",
+      "why": "A smooth transition avoids a discontinuity in attention behaviour at the frequency boundary."
+    },
+    {
+      "title": "Fit the temperature",
+      "what": "Use 1/sqrt(t) = 0.1*ln(s) + 1 (fitted on no-fine-tune sweeps) to get the attention temperature for the chosen s.",
+      "why": "Temperature shifts move perplexity uniformly across samples and positions (Appendix A.3), so the fitted law locates the perplexity minimum for that s."
+    },
+    {
+      "title": "Fold temperature into RoPE",
+      "what": "Scale the rotary embeddings by 1/sqrt(t) instead of modifying the softmax denominator.",
+      "why": "The two are equivalent, and this keeps the attention kernel untouched - Flash Attention 2 still works, zero overhead."
+    },
+    {
+      "title": "Fine-tune briefly",
+      "what": "Run ~400 steps on long documents (64k chunks, global batch 64, lr 2e-5) to adapt weights to the new positions.",
+      "why": "Interpolated positions are in-distribution for the mechanism but not for the weights; a short tune realigns them."
+    },
+    {
+      "title": "Extrapolate or go dynamic",
+      "what": "Push beyond the fine-tune length (64k-trained reaches 128k), or skip training and recompute s = max(1, l'/L) per prompt.",
+      "why": "YaRN's parameterization generalizes past training length, and dynamic scaling gives a free no-training extension."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: measure wavelengths and rotation counts\nfor d in range(D // 2):\n    theta[d] = b ** (-2 * d / D)\n    lambda_d = 2 * pi / theta[d]\n    r[d] = L / lambda_d          # rotations within training context\n\n# Step 2 + 3: ramp-blended angle rescaling\nfor d in range(D // 2):\n    gamma = clamp((r[d] - alpha) / (beta - alpha), 0, 1)\n    h_theta[d] = (1 - gamma) * theta[d] / s + gamma * theta[d]\n\n# Step 4: fitted attention temperature\ninv_sqrt_t = 0.1 * log(s) + 1    # e.g. s=8 -> 1.208\n\n# Step 5: fold temperature into rotary embeddings (length scaling)\nrotary_angles[d] = h_theta[d] * inv_sqrt_t\n# attention kernel untouched: softmax(q k^T / sqrt(D)) as usual\n\n# Step 6: short fine-tune on long documents\n# Step 7: extrapolate (64k-trained -> 128k) or dynamic s = max(1, l'/L)",
+    "caption": "YaRN step by step: triage, ramp, temperature, fold into RoPE, short fine-tune."
+  },
+  "metrics": [
+    {
+      "name": "Sliding-window perplexity (S = 256)",
+      "meaning": "Average ppl over 256-token windows across long documents",
+      "better": "lower",
+      "context": "YaRN Llama 2 13B at 128k: 2.24 vs PI/NTK baselines that diverge"
+    },
+    {
+      "name": "Passkey retrieval accuracy",
+      "meaning": "Find a hidden key placed at a random position in a long prompt",
+      "better": "higher",
+      "context": "Fine-tuned YaRN 7B retrieves at 32k where PI fails"
+    },
+    {
+      "name": "A100 GPU-hours to extend",
+      "meaning": "Total fine-tuning compute for the context extension",
+      "better": "lower",
+      "context": "YaRN 128-384 h vs 640 h (PI) vs 6,400 h (Code Llama) vs 64,000 h (NTK-aware)"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1: sliding-window perplexity (S = 256) of ten 128k Proof-pile documents over Llama 2 models extended via YaRN. Models trained on only 64k data still extrapolate to 128k at s = 32.",
+      "columns": [
+        "Model",
+        "Steps",
+        "Config",
+        "8192",
+        "16384",
+        "32768",
+        "65536",
+        "131072"
+      ],
+      "rows": [
+        [
+          "7B YaRN",
+          "400",
+          "4k x 16",
+          "3.51",
+          "2.99",
+          "2.65",
+          "2.42",
+          "> 10"
+        ],
+        [
+          "7B YaRN",
+          "400+200",
+          "4k x 32",
+          "3.56",
+          "3.04",
+          "2.70",
+          "2.45",
+          "2.37"
+        ],
+        [
+          "13B YaRN",
+          "400",
+          "4k x 16",
+          "3.25",
+          "2.79",
+          "2.50",
+          "2.29",
+          "> 10"
+        ],
+        [
+          "13B YaRN",
+          "400+200",
+          "4k x 32",
+          "3.29",
+          "2.83",
+          "2.53",
+          "2.31",
+          "2.24"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 2: downstream benchmarks (ARC-c / HellaSwag / MMLU / TruthfulQA) for LLaMA 7B extended 2k to 32k (2k x 16) with 400 training steps. YaRN keeps TruthfulQA above the unextended model (35.1 vs 34.3), which no other extension achieves.",
+      "columns": [
+        "Method",
+        "ARC-c",
+        "HellaSwag",
+        "MMLU",
+        "TruthfulQA"
+      ],
+      "rows": [
+        [
+          "None (native 2k)",
+          "51.0",
+          "77.8",
+          "35.7",
+          "34.3"
+        ],
+        [
+          "PI",
+          "44.8",
+          "70.2",
+          "25.9",
+          "34.1"
+        ],
+        [
+          "NTK-aware",
+          "47.4",
+          "73.9",
+          "27.7",
+          "32.6"
+        ],
+        [
+          "NTK-by-parts",
+          "48.5",
+          "76.6",
+          "32.7",
+          "33.4"
+        ],
+        [
+          "YaRN",
+          "48.1",
+          "77.2",
+          "30.0",
+          "35.1"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Table 3: Llama 2 7B/13B extended with YaRN and evaluated on Open LLM Leaderboard benchmarks. Going from s = 16 to s = 32 costs an average of only 0.49%.",
+      "columns": [
+        "Model",
+        "Config",
+        "ARC-c",
+        "HellaSwag",
+        "MMLU",
+        "TruthfulQA"
+      ],
+      "rows": [
+        [
+          "7B",
+          "None",
+          "53.1",
+          "77.8",
+          "43.8",
+          "39.0"
+        ],
+        [
+          "7B",
+          "YaRN 4k x 16",
+          "52.3",
+          "78.8",
+          "42.5",
+          "38.2"
+        ],
+        [
+          "7B",
+          "YaRN 4k x 32",
+          "52.1",
+          "78.4",
+          "41.7",
+          "37.3"
+        ],
+        [
+          "13B",
+          "None",
+          "59.4",
+          "82.1",
+          "55.8",
+          "37.4"
+        ],
+        [
+          "13B",
+          "YaRN 4k x 16",
+          "58.1",
+          "82.3",
+          "52.8",
+          "37.8"
+        ],
+        [
+          "13B",
+          "YaRN 4k x 32",
+          "58.0",
+          "82.2",
+          "51.9",
+          "37.3"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Table 4: A100 GPU-hours required for each published context extension. YaRN reaches 32k-128k in 128-384 hours, 5-500x cheaper than prior methods.",
+      "columns": [
+        "Work",
+        "Method",
+        "Extension",
+        "A100 hours"
+      ],
+      "rows": [
+        [
+          "LLaMA (this work)",
+          "YaRN",
+          "2k x 16 -> 32k",
+          "128"
+        ],
+        [
+          "Llama 2 (this work)",
+          "YaRN",
+          "4k x 16 -> 64k",
+          "256"
+        ],
+        [
+          "Llama 2 (this work)",
+          "YaRN",
+          "4k x 32 -> 128k",
+          "256 + 128"
+        ],
+        [
+          "Chen et al.",
+          "PI",
+          "2k x 8 -> 16k",
+          "640"
+        ],
+        [
+          "Xiong et al.",
+          "NTK-aware",
+          "4k x 44.2 -> ~50k",
+          "64000"
+        ],
+        [
+          "Roziere et al. (Code Llama)",
+          "NTK-aware (ABF)",
+          "4k x 88.6 -> ~100k",
+          "6400"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Table 6: perplexity for Llama 2 7B extended 4k to 8k at different context lengths. 400 YaRN steps match 1000 PI steps with 2.5x less training steps and data, and unfine-tuned YaRN already beats unfine-tuned PI.",
+      "columns": [
+        "Method",
+        "2048",
+        "4096",
+        "6144",
+        "8192"
+      ],
+      "rows": [
+        [
+          "None",
+          "4.00",
+          "3.58",
+          "-",
+          "-"
+        ],
+        [
+          "PI (unfine-tuned)",
+          "4.30",
+          "3.84",
+          "3.83",
+          "3.65"
+        ],
+        [
+          "YaRN (unfine-tuned)",
+          "4.03",
+          "3.61",
+          "3.60",
+          "3.49"
+        ],
+        [
+          "PI (1000 steps)",
+          "3.92",
+          "3.51",
+          "3.51",
+          "3.34"
+        ],
+        [
+          "YaRN (400 steps)",
+          "3.91",
+          "3.50",
+          "3.51",
+          "3.35"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Table 8: GovReport perplexity (50 documents) at a fixed 32k window, without Dynamic Scaling. YaRN beats both the Together 32k PI model and Code Llama's NTK-aware extensions at every size.",
+      "columns": [
+        "Model",
+        "Extension",
+        "ppl @ 32k"
+      ],
+      "rows": [
+        [
+          "Llama 2 7B",
+          "YaRN s = 16",
+          "3.59"
+        ],
+        [
+          "Llama 2 7B",
+          "YaRN s = 32",
+          "3.64"
+        ],
+        [
+          "Together 32k",
+          "PI",
+          "3.67"
+        ],
+        [
+          "Llama 2 13B",
+          "YaRN s = 16",
+          "3.35"
+        ],
+        [
+          "Llama 2 13B",
+          "YaRN s = 32",
+          "3.39"
+        ],
+        [
+          "Code Llama 13B",
+          "NTK-aware 100k",
+          "4.22"
+        ],
+        [
+          "Code Llama 7B",
+          "NTK-aware 100k",
+          "4.44"
+        ]
+      ],
+      "source": "Table 8"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Trained on 64k, YaRN models still reach 128k documents (ppl 2.37 / 2.24) - real extrapolation.",
+      "evidence": "Table 1, s = 32 rows trained on 64k data evaluated at 131,072 tokens",
+      "source": "Table 1"
+    },
+    {
+      "claim": "YaRN extends context 5-500x more cheaply than previous methods: 128-384 A100-hours to 32k-128k versus 640 to 64,000.",
+      "evidence": "Table 4 cost comparison against PI, NTK-aware, and Code Llama fine-tunes",
+      "source": "Table 4"
+    },
+    {
+      "claim": "The temperature law 1/sqrt(t) = 0.1 ln(s) + 1 is fitted and recommended for LLaMA and Llama 2.",
+      "evidence": "Figures 4-6 sweeps stable across samples and segments; Tables 2-3 downstream results",
+      "source": "Figures 4-6"
+    }
+  ],
+  "remember": [
+    "Triage RoPE dimensions by rotations-in-training; squeeze the slow, spare the fast.",
+    "One fitted temperature law 1/sqrt(t) = 0.1 ln(s) + 1 transfers across models.",
+    "Folding temperature into RoPE keeps Flash Attention 2 - zero runtime overhead."
+  ],
+  "self_check": [
+    {
+      "q": "Why does uniform position interpolation hurt at large s?",
+      "a": "It compresses high-frequency dimensions too; their rotations become nearly identical between neighbouring tokens, destroying fine local ordering the model relies on."
+    },
+    {
+      "q": "How is the attention temperature implemented without touching the attention kernel?",
+      "a": "Dividing softmax logits by t is equivalent to scaling the rotary embeddings by 1/sqrt(t), so only the RoPE code changes."
+    },
+    {
+      "q": "What is Dynamic YaRN and what caveat does it have with a KV cache?",
+      "a": "Recompute s = max(1, l'/L) per forward pass so short prompts keep native RoPE; with a KV cache you must store kv-embeddings before applying RoPE because the rotation depends on s."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Positional encoding",
+      "one_line": "How transformers inject token order; RoPE does it by rotating query/key vectors.",
+      "learn": "positional-encoding"
+    },
+    {
+      "concept": "Softmax attention",
+      "one_line": "Query-key scores become weights via softmax; temperature rescales those scores.",
+      "learn": "softmax"
+    },
+    {
+      "concept": "KV cache",
+      "one_line": "Past keys/values are cached for decoding; dynamic scaling interacts with it.",
+      "learn": "kv-cache"
+    },
+    {
+      "concept": "Flash Attention",
+      "one_line": "Exact attention without materializing the score matrix; must stay untouched.",
+      "learn": "flash-attention-io"
+    },
+    {
+      "concept": "Fine-tuning",
+      "one_line": "Short continued training on long documents adapts weights to new positions.",
+      "learn": "fine-tuning"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/yarn-iclr2024/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The method map: PI compresses everything, NTK-aware inflates the base, NTK-by-parts/YaRN treat dimensions individually.",
+      "caption": "Figure 1: An outline of the relationship between different interpolation methods."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Training loss curves for LLaMA 7B at 32k: YaRN converges fastest and lowest under the same 400-step budget.",
+      "caption": "Figure 2: Training loss curves for the LLaMA 7B model extended to 32k context size using different interpolation techniques. The graph on the right is zoomed in."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Left: sliding-window perplexity on 128k Proof-pile documents; right: passkey retrieval - YaRN leads both.",
+      "caption": "Figure 3: Sliding window perplexity (S = 256) of ten 128k Proof-pile documents and passkey retrieval accuracy at different prompt lengths for finetuned LLaMA 7B models fine-tuned to 32k context for 400 steps using different interpolation techniques. YaRN outperforms other interpolation methods given the same training budget."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "The 1/sqrt(t) sweep at s = 8: a clear perplexity minimum near 1.208 with a 1-standard-deviation band.",
+      "caption": "Figure 4: Fix s = 8, compare the LLaMA 7b perplexity on 896 16k-token documents over different scaling 1/√t. The shaded area represents 1 standard deviation (68%)."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Per-segment perplexity change: the optimal temperature is the same for early and late token positions.",
+      "caption": "Figure 5: Fix s = 8, compare the mean of perplexity change percentages (ppl(t)−ppl(t=1))/ppl(t=1) at different segments of token positions on 896 16k-token documents over different scaling 1/√t."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig6.png",
+      "label": "Figure 6",
+      "section": "method",
+      "what_to_see": "Which 1/sqrt(t) wins per sample: the vote is concentrated, so the fitted law transfers across documents.",
+      "caption": "Figure 6: The sample counts (out of the 896 samples) with minimal perplexity at a given 1/√t for a given segment of token positions over the 16k-token range."
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Sliding-window perplexity on 1.28M-token Proof-pile documents truncated to each model's window: YaRN-trained models hold up at 64k/128k where the Together-32k PI model blows up.",
+      "caption": "Figure 7: Sliding window perplexity (S = 256) of a 1.28M-token Proof-pile documents truncated to the context window size of the fine-tuned model"
+    },
+    {
+      "file": "assets/figs/yarn-iclr2024/fig8.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "No fine-tuning: on one long GovReport sample, native RoPE blows up beyond Llama 2's 4096-token training length while Dynamic-YaRN degrades gracefully.",
+      "caption": "Figure 8: The comparison between RoPE, Dynamic-PI and Dynamic-YaRN using Llama 2 on a long GovReport sample. This model has not been finetuned for long context."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/yarn-iclr2024/fig1.png",
+    "source": "Figure 1: An outline of the relationship between different interpolation methods.",
+    "steps": [
+      {
+        "step": 1,
+        "caption": "Everything starts from RoPE, the rotary position encoding used by modern LLMs. Every method in this map is one way of adapting RoPE to contexts longer than what the model saw while training.",
+        "focus": [[0.0, 0.32, 0.17, 0.68]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 2,
+        "caption": "The first branch is Position Interpolation: it rescales all positions uniformly, squeezing the extended context back into the position range the model already knows.",
+        "focus": [[0.24, 0.05, 0.45, 0.38]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 3,
+        "caption": "The second branch is NTK-aware Interpolation: instead of compressing positions, it inflates the base rotation wavelength, which keeps high-frequency components closer to the original behavior.",
+        "focus": [[0.24, 0.58, 0.45, 0.93]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 4,
+        "caption": "The first bridge toward the final method: apply a ramp function over dimensions, so that different frequency dimensions get interpolated by different amounts instead of all the same.",
+        "focus": [[0.42, 0.0, 0.74, 0.63]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 5,
+        "caption": "The dashed arrow marks the insight worth keeping from NTK-aware Interpolation: scale dimensions differently, stretching coarse ones while leaving fine detail nearly untouched.",
+        "focus": [[0.42, 0.63, 0.67, 1.0]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 6,
+        "caption": "Both threads meet at NTK-by-parts Interpolation, which applies this per-dimension scaling in explicit parts, treating each frequency band with its own rule.",
+        "focus": [[0.57, 0.30, 0.74, 0.66]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 7,
+        "caption": "One final refinement is added on the way out: temperature scaling of attention, which compensates for the entropy change the interpolation introduces in the attention logits.",
+        "focus": [[0.72, 0.08, 0.90, 0.60]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 8,
+        "caption": "The result is YaRN: NTK-by-parts interpolation combined with attention temperature scaling, the recipe that extends context windows with minimal fine-tuning.",
+        "focus": [[0.84, 0.30, 1.0, 0.66]],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  }
+}

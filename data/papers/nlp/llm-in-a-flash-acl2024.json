@@ -1,0 +1,576 @@
+{
+  "id": "llm-in-a-flash-acl2024",
+  "title": "LLM in a flash: Efficient Large Language Model Inference with Limited Memory",
+  "authors": [
+    "Keivan Alizadeh",
+    "Iman Mirzadeh",
+    "Dmitry Belenko",
+    "S. Karen Khatamifard",
+    "Minsik Cho",
+    "Carlo C Del Mundo",
+    "Mohammad Rastegari",
+    "Mehrdad Farajtabar"
+  ],
+  "venue": "ACL 2024",
+  "conference": "ACL",
+  "year": 2024,
+  "arxiv_id": "2312.11514",
+  "pdf_url": "https://aclanthology.org/2024.acl-long.678.pdf",
+  "code_url": null,
+  "sources": [
+    "https://arxiv.org/abs/2312.11514",
+    "https://aclanthology.org/2024.acl-long.678/"
+  ],
+  "verified": true,
+  "domain": "nlp",
+  "difficulty": 2,
+  "one_liner": "Streams only each token's activated neurons from flash to DRAM, running 7B LLMs in half their memory up to 20-25x faster than naive loading.",
+  "tldr": "LLMs don't fit in device DRAM. Keep weights in flash and stream only the FFN neurons each token activates, predicted by a low-rank probe, reused over a sliding window, and read in large bundles - 20-25x faster than naive loading.",
+  "idea_in_5": "A 7-billion parameter model needs over 14GB of memory, more than a phone has. Standard practice loads everything into DRAM, capping model size. Instead, keep all weights in flash and load only what the next token needs. A low-rank probe predicts which neurons will activate, and a sliding window reuses recent ones so most reads are skipped. Bundling up-projection columns with down-projection rows makes the remaining reads big enough for flash to be fast.",
+  "problem": "Personal devices cannot hold large language models in DRAM. A 7B model in half precision needs about 14GB, exceeding most laptops and phones, and quantization alone does not remove the requirement that the whole model be resident. The standard workaround - loading the full model once and running from DRAM - is impossible when the model is bigger than memory. Naively streaming weights from flash per forward pass is far worse: flash has roughly 100x less bandwidth than DRAM and random small reads run about 5x slower than large sequential ones, so per-token latency balloons to multiple seconds.",
+  "why_it_matters": "On-device LLMs would keep private data local and work without connectivity, but only if models fit small memories. This paper shows that with activation sparsity, a tiny trained probe, and hardware-aware read patterns, a 7B model runs comfortably in half its parameter footprint - up to 2x the model size relative to available DRAM - with per-token latency of 84 ms on an RTX 4090 versus 2218 ms for naive loading. The same recipe transfers to CPU, Metal, and NVIDIA backends.",
+  "analogy": "Imagine a library where your desk fits three books. Rather than hauling the collection each time you need one page, ask a librarian for the three shelves you'll cite, keep them while the topic lasts, and order them in bulk - the courier charges per trip, not per book.",
+  "keywords": [
+    {
+      "term": "activation sparsity",
+      "meaning": "most ReLU FFN outputs are zero, so most weights go unused per token"
+    },
+    {
+      "term": "low-rank predictor",
+      "meaning": "tiny trained probe forecasting which neurons will activate"
+    },
+    {
+      "term": "sliding window",
+      "meaning": "DRAM cache of neurons needed by the last k tokens"
+    },
+    {
+      "term": "row-column bundling",
+      "meaning": "storing up-projection columns next to down-projection rows for 2x reads"
+    },
+    {
+      "term": "flash offloading",
+      "meaning": "keeping model weights in storage and loading them on demand"
+    },
+    {
+      "term": "on-device inference",
+      "meaning": "running LLMs locally on memory-constrained personal hardware"
+    }
+  ],
+  "tags": [
+    "inference-efficiency",
+    "edge-deployment",
+    "sparsity",
+    "systems",
+    "llm"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "prerequisites": "A working knowledge of transformer decoders and their feed-forward networks (FFN), plus the basic idea that ReLU networks produce mostly-zero activations. Familiarity with DRAM versus SSD storage hierarchies helps but is explained in the paper.",
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer",
+      "one_line": "decoder architecture whose attention plus FFN blocks define which weights a token touches",
+      "learn": "https://paperaward.github.io/paper/transformer/"
+    },
+    {
+      "concept": "Decoder LLMs",
+      "one_line": "concrete 6-8B models (OPT, Falcon, Persimmon, Phi-2, Llama 2) used throughout the experiments",
+      "learn": "https://paperaward.github.io/paper/opt-arxiv2022/"
+    },
+    {
+      "concept": "Model compression",
+      "one_line": "quantization and pruning are the classic alternatives this offloading approach complements",
+      "learn": "https://paperaward.github.io/paper/llm-compression-survey-tacl2024/"
+    }
+  ],
+  "read_first": [
+    "transformer"
+  ],
+  "read_next": [
+    "opt-arxiv2022",
+    "llama2-arxiv2023",
+    "llm-compression-survey-tacl2024"
+  ],
+  "method": "The paper is organized around a simple hardware-informed cost model for per-token latency. Total latency decomposes into three additive pieces: the I/O cost of reading weights from flash, the memory-management cost of updating the in-DRAM cache, and the compute cost of the forward pass itself. Because flash offers roughly 100 GB of capacity against DRAM's 10 GB but only about 1 GB/s of usable bandwidth against DRAM's 100 GB/s, the I/O term dominates: any scheme that must move gigabytes of weights per token loses. Two measurements from the hardware drive the design. First, random small reads from flash are slow because of multi-phase overheads (OS, drivers, interrupt handling, flash controller) that amortize over long transfers - a 1 GiB linear read on an M1 Max exceeds 6 GiB/s while scattered 4 KB reads get a small fraction of that, with throughput growing steadily with chunk size and with the number of parallel threads (32 threads used in the implementation). Second, FFN layers in transformer LLMs are extremely sparse under ReLU-style activations: OPT 6.7B shows about 97 percent sparsity, and models with smooth activations (Falcon, Llama 2) can be fine-tuned - relufication with ReLU or FATReLU - to reach 90-95 percent sparsity at little accuracy cost.\n\nThe method attacks the I/O term from three directions. First, reduce data transferred. Embeddings and attention weights (about one third of the model) are kept resident in DRAM permanently - the selective persistence strategy - while FFN weights are streamed. To know which FFN weights are needed, a small low-rank predictor, trained per layer on 10,000 C4 samples for two epochs (about four hours on an A100), maps the current layer's attention output through two thin matrices of rank r (128 for most OPT layers, 1024 for the sensitive final four) and thresholds a sigmoid at 0.5 (0.7 for Persimmon). Elements it flags as inactive are never loaded; false negatives cluster near zero preactivation and cost almost nothing in output quality (Table 1 shows no zero-shot degradation on OPT).\n\nSecond, exploit reuse across tokens. Consecutive tokens share most of their active neurons, and the aggregated usage curve s_agg(k) flattens as k grows. A sliding window of the last k tokens (k=4 for OPT, k=5 in the paper's illustration) keeps the union of their predicted neurons in DRAM; each new token only pays for the incremental set s_agg(k+1) - s_agg(k), which shrinks over time. On OPT this cuts the per-token neuron demand from about 10 percent of model size to 2.4 percent.\n\nThird, make every remaining read big. For neuron i, the i-th column of the up projection and the i-th row of the down projection are always used together, so the flash layout stores them adjacently as one 2 x d_model bundle - 32 KiB for a 16-bit OPT - doubling chunk size and lifting sparse-read throughput from 1.25 GB/s to 2.25 GB/s. The authors also report a negative result: bundling neurons with their most co-activated friends fails because the busiest neurons are the closest friend of nearly everyone, so those popular weights get reloaded repeatedly.\n\nFinally, memory management is made allocation-free. Each layer's cache is preallocated once at a fixed size shaped R_i x 2 x d_model with pointers, biases, and a last_k_active vector; deletions swap the outgoing row with the last row in place and new rows append at the end, so a token step rewrites only O(c x d_model) entries instead of reallocating and copying. The FFN output is order-invariant over neurons, so rows can sit in any order. Speculative decoding is integrated by keeping the window aligned with the alpha-fraction of draft tokens expected to survive verification, yielding a 1.4x further speedup (60 ms versus 84 ms per token on GPU with lambda=4). Across five models and three backends, the combination turns a 2196 ms I/O cost into 87 ms (Table 2) and end-to-end per-token latency from over 2 seconds to as low as 84 ms on an RTX 4090 (Table 3).",
+  "key_equations": [
+    {
+      "latex": "T_{token} \\approx \\frac{D}{B(c,\\, t)} + T_{mem} + T_{compute}",
+      "name": "Inference cost model",
+      "explanation": "Per-token latency is the flash I/O time (data volume $D$ divided by throughput $B$) plus memory-management and compute terms. Throughput $B$ grows with read chunk size $c$ and thread count $t$, which is why the method both shrinks $D$ and grows $c$.",
+      "intuition": "You are rate-limited by the slowest road: move less, but move it in truck-sized chunks.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "bytes loaded from flash per token"
+        },
+        {
+          "symbol": "B(c, t)",
+          "meaning": "flash read throughput for chunk size $c$ over $t$ threads"
+        },
+        {
+          "symbol": "T_{mem}",
+          "meaning": "DRAM cache management overhead per token"
+        },
+        {
+          "symbol": "T_{compute}",
+          "meaning": "forward-pass compute time per token"
+        }
+      ]
+    },
+    {
+      "latex": "D_k = s_{agg}(k+1) - s_{agg}(k)",
+      "name": "Sliding-window incremental load",
+      "explanation": "With a window of the last $k$ tokens held in DRAM, a new token only loads the neurons it needs beyond the union already cached. Since aggregate usage $s_{agg}(k)$ grows with decreasing slope, larger $k$ means smaller per-token transfers at the cost of more cached DRAM.",
+      "intuition": "Don't repack the toolbox each job - keep the tools the last few jobs used and buy only the new ones.",
+      "symbols": [
+        {
+          "symbol": "D_k",
+          "meaning": "flash data loaded per token under window size $k$"
+        },
+        {
+          "symbol": "s_{agg}(k)",
+          "meaning": "cumulative neuron usage across $k$ tokens"
+        },
+        {
+          "symbol": "k",
+          "meaning": "sliding-window size in tokens"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y}_i = \\mathbb{1}\\!\\left[\\sigma\\left(\\mathbf{W}_{down}\\, \\mathbf{W}_{up}\\, \\mathbf{h}\\right)_i > \\tau\\right]",
+      "name": "Low-rank activation predictor",
+      "explanation": "A rank-$r$ bottleneck network maps the attention output $\\mathbf{h}$ of the current layer to a prediction of which FFN intermediate neurons ReLU will activate. Only predicted-positive neurons' weights are loaded; training uses a balanced loss over positives and negatives.",
+      "intuition": "A tiny cheap probe answers which 3 percent of the library the next token will cite.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{h}",
+          "meaning": "attention output of the current layer"
+        },
+        {
+          "symbol": "\\mathbf{W}_{up} \\in \\mathbb{R}^{r \\times d_{model}}",
+          "meaning": "first predictor matrix, rank $r$"
+        },
+        {
+          "symbol": "\\mathbf{W}_{down} \\in \\mathbb{R}^{d_{ffn} \\times r}",
+          "meaning": "second predictor matrix"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "sigmoid threshold (0.5 for OPT, 0.7 for Persimmon)"
+        },
+        {
+          "symbol": "\\hat{y}_i",
+          "meaning": "predicted activation of neuron $i$"
+        }
+      ]
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[New token arrives] --> B[Low-rank predictor scores FFN neurons]\n    B --> C{Neurons inside sliding window cache?}\n    C -->|yes, cached| E[No flash read needed]\n    C -->|no| D[Load incremental neurons from flash]\n    D --> F[Bundled 2x chunks: up-proj column + down-proj row]\n    E --> G[Update DRAM cache in place: swap-delete, append]\n    F --> G\n    G --> H[Attention + FFN forward pass]\n    H --> I[Next token]\n    I --> B"
+  },
+  "pseudocode": "INPUT: layers 1..L, window size k, DRAM budget ~50% of model\nPRECOMPUTE: flash layout stores up-proj column i next to down-proj row i\n            per layer: preallocate matrix R_i x 2*d_model, pointers, num_rows=0\n            keep embeddings + attention weights resident in DRAM always\nfor each generated token t:\n    h = attention_output(x_t)                 # from DRAM-resident weights\n    for each FFN layer l:\n        y = sigmoid(W_down W_up h_l) > tau    # predictor, rank r\n        needed = union(predicted neurons over last k tokens)\n        delta  = needed - cache.last_k_active # incremental set\n        for each neuron j in delta:           # parallel reads, 32 threads\n            load 2*d_model bytes from flash   # bundled row+column chunk\n            append to matrix at num_rows; num_rows += 1\n        delete stale neurons: swap with last row, num_rows -= c\n        out_l = matrix[:, :d_model] @ relu(x) then @ matrix[:, d_model:].T\n    emit next token",
+  "walkthrough": [
+    {
+      "title": "Measure the hardware first",
+      "what": "Benchmark flash: ~1 GB/s effective bandwidth vs DRAM's 100 GB/s, and read throughput that climbs with chunk size and 32 parallel threads.",
+      "why": "This cost model dictates both design goals: transfer less data and transfer it in bigger contiguous chunks."
+    },
+    {
+      "title": "Persist the cheap third",
+      "what": "Keep embeddings and attention weights (~1/3 of the model) resident in DRAM permanently; stream only FFN weights on demand.",
+      "why": "Attention is dense and reused by every token; the FFN holds ~2/3 of weights but is 90-97% sparse."
+    },
+    {
+      "title": "Predict before reading",
+      "what": "A rank-128 low-rank probe on the attention output flags which FFN neurons will activate; only those weights are fetched, with no measurable zero-shot loss on OPT.",
+      "why": "Loading only each window's new neurons instead of every activated one is the biggest latency cut - 6.7 GB to 0.9 GB per token."
+    },
+    {
+      "title": "Reuse across a window",
+      "what": "Cache the union of predicted neurons for the last k=4 tokens; each new token loads only the incremental set, dropping per-token demand to 2.4% of the model.",
+      "why": "Adjacent tokens activate overlapping neurons, so reuse turns repeated loads into rare incremental ones."
+    },
+    {
+      "title": "Read in bundles",
+      "what": "Flash layout pairs each up-projection column with its down-projection row, doubling chunk size to 32 KiB and sparse throughput from 1.25 to 2.25 GB/s.",
+      "why": "Flash punishes small random reads; co-located data pays the latency-to-first-byte once per pair."
+    },
+    {
+      "title": "Manage memory in place",
+      "what": "Preallocated per-layer matrices with pointer vectors; deletions swap rows to the end in place, new neurons append - no reallocation or mass copying.",
+      "why": "Rewriting 25% of cached FFN data per token would otherwise dominate the memory-management cost."
+    }
+  ],
+  "toy_example": "Generate 'Once upon a time there was a kid...' with window k=5. For the first window (Once..There), the predictor's union of active neurons is loaded once - a big transfer. When 'Was' arrives, most of its neurons are already cached from 'There'; only a few new bundles are read and a couple of stale neurons are swapped out in place. By 'Dream', the incremental set is a tiny fraction of the FFN: aggregated usage s_agg(k) keeps flattening, so late tokens read almost nothing. Meanwhile every load is a 32 KiB bundled chunk across 32 threads, not a scattered 4 KB read. Result: about 0.2 GB moved per token instead of 13.4 GB.",
+  "experiments": "Setup: one sequence at a time, C4 validation subset with 128-token prompts and 256 generated tokens, roughly half the model's size available in DRAM (65% for the smaller Phi-2). Hardware: Apple M1 Max (1TB SSD), Apple M2 Ultra (2TB SSD), and a Linux box with a 24GB RTX 4090; backends are CPU (float32), Metal (float16), and CUDA (bfloat16). Models: OPT 6.7B, relufied Falcon 7B, Persimmon 8B, Phi-2 2.7B, and FATReLU-sparsified Llama 2 7B. Baselines: naive loading (move the missing half of the model every forward pass - the theoretical I/O optimum without sparsity) and a hybrid variant. Table 2 ablates the three techniques on I/O latency; Table 3 reports end-to-end latency across five models; Table 4 and Table 1 check predictor accuracy and zero-shot metrics; Figure 7 sweeps the memory-latency tradeoff (35-80% of model in DRAM); Figure 8 and Table 5 cover long generations (1000 tokens), nucleus sampling, and speculative decoding (lambda=4, 1.4x). A power note reports lower instantaneous power but higher total energy for the sparse setup. Implementation borrows dynamism-friendly Metal kernels from MLX and uses MTLStorageModeShared unified-memory tensors.",
+  "results_tables": [
+    {
+      "name": "Table 2 - I/O latency ablation (OPT 6.7B 16-bit, M1 Max, half memory)",
+      "columns": [
+        "Predictor",
+        "Windowing",
+        "Bundling",
+        "DRAM (GB)",
+        "Flash->DRAM (GB)",
+        "Throughput (GB/s)",
+        "I/O latency (ms)"
+      ],
+      "rows": [
+        [
+          "x",
+          "x",
+          "x",
+          "0",
+          "13.4",
+          "6.10",
+          "2196"
+        ],
+        [
+          "check",
+          "x",
+          "x",
+          "6.7",
+          "6.7",
+          "6.10",
+          "1090"
+        ],
+        [
+          "check",
+          "check",
+          "x",
+          "4.8",
+          "0.9",
+          "1.25",
+          "738"
+        ],
+        [
+          "check",
+          "check",
+          "check",
+          "6.5",
+          "0.2",
+          "1.25",
+          "164"
+        ],
+        [
+          "check",
+          "check",
+          "check",
+          "6.5",
+          "0.2",
+          "2.25",
+          "87"
+        ]
+      ]
+    },
+    {
+      "name": "Table 3 - End-to-end per-token latency (ms, total)",
+      "columns": [
+        "Model",
+        "Method",
+        "Backend",
+        "I/O",
+        "Mem",
+        "Compute",
+        "Total"
+      ],
+      "rows": [
+        [
+          "OPT 6.7B",
+          "Naive",
+          "CPU",
+          "2196",
+          "0",
+          "986",
+          "3182"
+        ],
+        [
+          "OPT 6.7B",
+          "All",
+          "CPU",
+          "105",
+          "58",
+          "506",
+          "669"
+        ],
+        [
+          "OPT 6.7B",
+          "All",
+          "Metal M2",
+          "26",
+          "8",
+          "271",
+          "305"
+        ],
+        [
+          "OPT 6.7B",
+          "All",
+          "GPU",
+          "30",
+          "34",
+          "20",
+          "84"
+        ],
+        [
+          "OPT 6.7B",
+          "Speculative",
+          "GPU",
+          "38.5",
+          "9.5",
+          "12",
+          "60"
+        ],
+        [
+          "Falcon 7B",
+          "Naive",
+          "CPU",
+          "2295",
+          "0",
+          "800",
+          "3095"
+        ],
+        [
+          "Falcon 7B",
+          "All",
+          "CPU",
+          "161",
+          "92",
+          "453",
+          "706"
+        ],
+        [
+          "Persimmon 8B",
+          "All",
+          "CPU",
+          "283",
+          "98",
+          "660",
+          "1041"
+        ],
+        [
+          "Phi-2 2.7B",
+          "All",
+          "CPU",
+          "211",
+          "76",
+          "259",
+          "546"
+        ],
+        [
+          "Llama 2 7B",
+          "All",
+          "CPU",
+          "279",
+          "152",
+          "563",
+          "994"
+        ]
+      ]
+    },
+    {
+      "name": "Table 1 - Zero-shot accuracy with predictors (OPT 6.7B)",
+      "columns": [
+        "Task",
+        "OPT 6.7B",
+        "With predictor"
+      ],
+      "rows": [
+        [
+          "Arc Easy",
+          "66.1",
+          "66.2"
+        ],
+        [
+          "Arc Challenge",
+          "30.6",
+          "30.6"
+        ],
+        [
+          "HellaSwag",
+          "50.3",
+          "49.8"
+        ]
+      ]
+    },
+    {
+      "name": "Table 6 - Active neuron percentage, OPT vs quantized model",
+      "columns": [
+        "Layer",
+        "OPT 6.7B",
+        "Quantized"
+      ],
+      "rows": [
+        [
+          "1",
+          "1.56%",
+          "1.42%"
+        ],
+        [
+          "16",
+          "2.66%",
+          "2.44%"
+        ],
+        [
+          "32",
+          "5.36%",
+          "5.45%"
+        ],
+        [
+          "average",
+          "3.30%",
+          "3.27%"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The three techniques compose: I/O latency falls from 2196 ms to 87 ms per token.",
+      "evidence": "Table 2 ablation on M1 Max adds hybrid, predictor, windowing, bundling one at a time (13.4 GB -> 0.2 GB, throughput 1.25 -> 2.25 GB/s).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "End-to-end speedups reach 4.8x on CPU and 20-25x on GPU over naive loading.",
+      "evidence": "OPT 6.7B: 3182 -> 669 ms CPU, 2218 -> 84 ms RTX 4090; similar gains on Falcon, Persimmon, Phi-2, Llama 2.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "The predictor costs essentially no accuracy on OPT.",
+      "evidence": "Arc Easy 66.1 -> 66.2, Arc Challenge 30.6 -> 30.6, HellaSwag 50.3 -> 49.8; false negatives cluster near zero.",
+      "source": "Table 1, Figure 3a"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Per-token inference latency (ms)",
+      "meaning": "time to generate one token including flash I/O and cache management",
+      "better": "lower",
+      "context": "Table 3 spans naive (>2000 ms) to 60 ms with speculative decoding"
+    },
+    {
+      "name": "Flash read throughput (GB/s)",
+      "meaning": "effective bandwidth of sparse weight reads, growing with chunk size and threads",
+      "better": "higher",
+      "context": "1.25 GB/s scattered vs 2.25 bundled vs 6.1 dense on M1 Max"
+    },
+    {
+      "name": "DRAM footprint (% of model)",
+      "meaning": "fraction of parameters kept resident for the sliding-window scheme",
+      "better": "lower",
+      "context": "52.1% of OPT 6.7B total, with FFN cache at 15.5%"
+    }
+  ],
+  "award": null,
+  "paper_figures": [
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig1_teaser.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Average inference latency for a single token when only half of the model's memory is available: Our method selectively loads parameters on demand for each token generation step.",
+      "caption": "Figure 1: Average inference latency for a single token when only half of the model's memory is available: Our method selectively loads parameters on demand for each token generation step. The latency represents the time required to repeatedly load parameters from flash memory, combined with the time needed for computations."
+    },
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig2_hardware.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "(a) Flash memory offers significantly higher capacity but suffers from much lower bandwidth compared to DRAM and CPU/GPU caches and registers.",
+      "caption": "Figure 2: (a) Flash memory offers significantly higher capacity but suffers from much lower bandwidth compared to DRAM and CPU/GPU caches and registers. (b) The throughput for random reads in flash memory increases with the size of sequential chunks and the number of threads."
+    },
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig3_predictor.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "(a) Preactivations of tokens in one sequence in OPT 6.7B.",
+      "caption": "Figure 3: (a) Preactivations of tokens in one sequence in OPT 6.7B. The blue graph shows the preactivation of elements that the predictor detected as positive while the green graph is for up projection. As it can be seen most of the False Positives are close to 0 and False Negatives constitute a small portion of the elements. (b) A small low-rank predictor finds out which intermediate neurons are going to be activated."
+    },
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig4_window.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "(a) Aggregated neuron usage of the tenth layer of Falcon 7B: the slope of aggregated neuron usage is decreasing. Other layers exhibit the same pattern.",
+      "caption": "Figure 4: (a) Aggregated neuron usage of the tenth layer of Falcon 7B: the slope of aggregated neuron usage is decreasing. Other layers exhibit the same pattern. (b) Rather than deleting neurons that were brought to DRAM we keep the active neurons of past k tokens (we use k = 5): when the new token \"Was\" is being processed only a small fraction of new weights need to be loaded."
+    },
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig5_bundling.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "By bundling columns of the up project and rows of the down project layer, we can load 2x chunks instead of reading columns or rows separately.",
+      "caption": "Figure 5: By bundling columns of the up project and rows of the down project layer, we can load 2x chunks instead of reading columns or rows separately."
+    },
+    {
+      "file": "assets/figs/llm-in-a-flash-acl2024/fig7_memlatency.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "By bringing more of our model (OPT-6.7B) parameters into DRAM, the latency can be reduced on the GPU machine.",
+      "caption": "Figure 7: By bringing more of our model (OPT-6.7B) parameters into DRAM, the latency can be reduced on the GPU machine."
+    }
+  ],
+  "remember": [
+    "Sparsity means only a few FFN neurons matter per token",
+    "Flash rewards big bundled reads and punishes small random ones",
+    "Cache recent neurons and load only what changed"
+  ],
+  "self_check": [
+    {
+      "q": "Why can't the method simply keep half the model in DRAM and read the rest naively?",
+      "evidence": "The hybrid baseline still transfers at least half the model (6.7 GB) every token at 6.10 GB/s = 1090 ms, because a dense forward pass touches all weights.",
+      "a": "Without sparsity every token needs every weight, so at least the non-resident half must move each step; only activation sparsity plus prediction shrinks the transfer to 0.2 GB."
+    },
+    {
+      "q": "What makes a false negative in the predictor nearly free?",
+      "evidence": "Figure 3a: missed elements have preactivations close to zero, so dropping their weights barely changes the FFN output; Table 1 shows no zero-shot degradation on OPT.",
+      "a": "Near-zero activations contribute almost nothing to the output, so skipping those weights is numerically harmless."
+    },
+    {
+      "q": "Why does bundling the up-projection column with the down-projection row double throughput?",
+      "evidence": "Table 2: throughput rises from 1.25 to 2.25 GB/s once bundling is added; Figure 2b shows throughput growing with chunk size.",
+      "a": "The two pieces are always used together for a neuron, so storing them adjacently turns two small reads into one 32 KiB read, amortizing the latency-to-first-byte."
+    }
+  ],
+  "impact": "The paper reframed on-device LLM inference as a hardware-aware data-loading problem rather than a compression problem, and its combination of activation prediction, windowed caching, and storage-oriented layouts became a reference design for running 7B models on laptops and phones. The reported speedups - 4-5x on CPU, 20-25x on GPU - made models twice the size of available DRAM practical, and the honest negative result on co-activation bundling steered later work away from a tempting dead end. Because the techniques are orthogonal to quantization, they stack with it, pointing toward 4-bit models well under 2 GB of DRAM on smartphones.",
+  "limitations": "Evaluation assumes single-sequence inference with about half the model in memory, and the method depends on ReLU-style activation sparsity - models with smooth activations need relufication or FATReLU fine-tuning first (which itself costs accuracy, e.g., Phi-2 MMLU 57 to 54.3). The sparse setup draws lower instantaneous power but more total energy per generation than a dense model, and a systematic power and thermal analysis is left to future work. Only greedy and nucleus sampling were studied for long generations; prompt processing and multi-batch serving are untested, speculative decoding support is preliminary (lambda=4), and the co-activation bundling idea failed as designed. Predictor quality varies by model - Persimmon needed a 0.7 threshold and Phi-2's middle layers needed mixed-rank predictors.",
+  "discussion_questions": [
+    "How would the windowing scheme behave under batching, where many sequences compete for one DRAM cache?",
+    "Could the low-rank predictor be trained jointly with relufication so sparsity and prediction co-adapt?",
+    "What happens when flash throughput degrades thermally during very long generations on a phone?",
+    "Would mixture-of-experts routing make the predictor unnecessary, since the router already names the active experts?"
+  ],
+  "glossary": [
+    {
+      "term": "activation sparsity",
+      "explanation": "the fraction of FFN intermediate neurons outputting zero for a given token; 90-97% in ReLU-style LLMs"
+    },
+    {
+      "term": "relufication",
+      "explanation": "fine-tuning a dense LLM with ReLU (or FATReLU) activations to induce high sparsity with little accuracy loss"
+    },
+    {
+      "term": "low-rank predictor",
+      "explanation": "small two-matrix bottleneck network that forecasts which FFN neurons will activate from the attention output"
+    },
+    {
+      "term": "sliding window",
+      "explanation": "DRAM cache holding the union of predicted active neurons for the last k tokens so each new token loads only the increment"
+    },
+    {
+      "term": "row-column bundling",
+      "explanation": "flash layout that stores the up-projection column and down-projection row of each neuron adjacently to double read chunk size"
+    },
+    {
+      "term": "latency to first byte",
+      "explanation": "fixed delay before any data arrives from storage; amortized by larger chunks and more parallel threads"
+    },
+    {
+      "term": "speculative decoding",
+      "explanation": "a draft model proposes several tokens that the large model verifies in one pass; here adapted to the windowed cache"
+    },
+    {
+      "term": "unified memory",
+      "explanation": "Apple architecture where CPU and GPU address the same buffers directly, avoiding redundant copies"
+    }
+  ],
+  "reading_guide": "Read Figure 1 first for the headline result, then Section 2 for the two hardware facts (bandwidth gap, chunk-size-dependent throughput) that motivate everything. Section 3 is the core: take the predictor (Figure 3), the window (Figure 4), and the bundling layout (Figure 5) in that order, and skim the DRAM-management details (Figure 6) only if you care about systems implementation. Tables 2 and 3 are the results to memorize; Table 1 reassures you accuracy survives. Appendix D's negative result on co-activation bundling is worth ten minutes - it explains why popular neurons cannot be bundled. Appendix F sketches the smartphone extension to 4-bit weights."
+}

@@ -1,0 +1,646 @@
+{
+  "id": "e2tts-slt2024",
+  "title": "E2 TTS: Embarrassingly Easy Fully Non-Autoregressive Zero-Shot TTS",
+  "authors": [
+    "Sefik Emre Eskimez",
+    "Xiaofei Wang",
+    "Manthan Thakker",
+    "Canrun Li",
+    "Chung-Hsien Tsai",
+    "Zhen Xiao",
+    "Hemin Yang",
+    "Zirun Zhu",
+    "Min Tang",
+    "Xu Tan",
+    "Yanqing Liu",
+    "Sheng Zhao",
+    "Naoyuki Kanda"
+  ],
+  "year": 2024,
+  "conference": "SLT",
+  "venue": "IEEE SLT 2024",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "tts",
+    "zero-shot",
+    "flow-matching",
+    "non-autoregressive",
+    "speech-synthesis"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2406.18009",
+  "pdf_url": "https://arxiv.org/pdf/2406.18009",
+  "code_url": "https://github.com/microsoft/e2tts-test-suite",
+  "tldr": "Zero-shot TTS with only two modules: a flow-matching Transformer that generates mel spectrograms from characters padded with filler tokens, plus a vocoder. No grapheme-to-phoneme, no duration model, no alignment search — and still human-level naturalness.",
+  "why_it_matters": "Before E2 TTS, every top zero-shot system carried a stack of specialist modules: a grapheme-to-phoneme converter, a duration predictor, monotonic alignment search, or frame-wise phoneme alignment. Each was a hand-crafted pipeline stage that could fail. E2 TTS showed that one vanilla Transformer, trained to infill masked audio, can learn all of those mappings jointly — and beat Voicebox and NaturalSpeech 3 on naturalness while matching the ground truth on WER and speaker similarity. The paper became the recipe behind F5-TTS and a reference point for the 'simple TTS' wave of 2024.",
+  "prerequisites": "- **Mel spectrograms** — the time-frequency image of speech that TTS models generate before a vocoder turns it into a waveform; see the spectrogram page.\n- **Flow matching / diffusion models** — E2 TTS's generator is a conditional flow-matching model; if diffusion-based generation is new, read the diffusion foundation first.\n- **Autoregressive vs non-autoregressive generation** — why VALL-E-style codec language models decode tokens one by one, and what it costs; the VITS and Glow-TTS pages show the NAR alternative.\n- **Transformer basics** — the generator is a vanilla Transformer with U-Net-style skip connections; see the transformer page.",
+  "problem": "Zero-shot TTS must clone a speaker's voice from a few seconds of reference audio and read a new text in that voice. The strong 2023-2024 systems each added complexity on top of complexity: VALL-E decoded neural-audio-codec tokens autoregressively and needed repetition-aware sampling to survive hallucinations; NaturalSpeech 2/3 ran diffusion over codec latents with frame-wise phoneme alignment from a separate duration model; Voicebox used flow matching but still conditioned on a frame-wise phoneme sequence produced by a G2P converter, a phoneme aligner, and a duration model. Every one of those stages can mispronounce, mis-time, or blow up — and each had to be trained and debugged separately. The question E2 TTS asks: what is the minimum a zero-shot TTS system needs?",
+  "method": "E2 TTS makes two radical claims about zero-shot TTS. First, you do not need autoregression. Second, you do not need phonemes. The whole system is two modules — a flow-matching mel spectrogram generator and a BigVGAN vocoder — and the generator is a vanilla Transformer with U-Net-style skip connections. Every piece of machinery that TTS pipelines historically carried (grapheme-to-phoneme conversion, duration modeling, monotonic alignment search, phoneme-level alignment) is absorbed into a single network trained to fill in masked audio.\n\nTraining. One utterance is a transcription $y = (c_1, \\ldots, c_M)$ of $M$ characters and its 100-dimensional log mel-filterbank features $\\hat{s} \\in \\mathbb{R}^{D \\times T}$, extracted every 10.7 ms from 24 kHz audio. The key trick is equation (1): pad $y$ with a special filler token $\\langle F\\rangle$ until the extended sequence $\\hat{y}$ has exactly $T$ tokens, one per mel frame. The fillers carry no linguistic content; they exist so that the character sequence and the acoustic sequence have the same length, which implicitly hands alignment and duration to the network without ever computing them. A random binary temporal mask $m \\in \\{0,1\\}^{D \\times T}$ zeroes out between 70% and 100% of the frames, and the network learns the distribution $P(m \\odot \\hat{s} \\mid (1-m) \\odot \\hat{s}, \\hat{y})$ — a speech-infilling task. The distribution is modeled with conditional flow matching: a network $v_t(x; \\theta)$ is trained to predict the vector field that transports Gaussian noise along an optimal-transport path into the target mel distribution, minimizing $\\mathcal{L}_{CFM}$. At each training step the model sees $(1-m) \\odot \\hat{s}$, the noisy speech $s_t$, and the character embeddings $\\tilde{y} \\in \\mathbb{R}^{E \\times T}$; the three are stacked into a $(2D + E) \\times T$ tensor, projected to $D \\times T$ by a linear layer, and a flow-step embedding $\\hat{t} \\in \\mathbb{R}^D$ is appended to form a $D \\times (T+1)$ input. Conditioning information is dropped with 20% probability to enable classifier-free guidance. The model is 24 Transformer layers, 16 attention heads, embedding dimension 1024, FFN dimension 4096, a 399-character vocabulary, and 335M parameters in total; training runs 800,000 mini-batch updates at an effective 307,200 audio frames per batch, with linear-decay learning rate peaking at $7.5 \\times 10^{-5}$ after a 20,000-update warm-up, and samples longer than 4,000 frames are discarded.\n\nInference. Given an audio prompt $s_{aud}$ with its transcription $y_{aud}$ and the text $y_{text}$ to speak, the user also sets a target duration $T^{gen}$ — the one knob E2 TTS asks for that competitors hide in a duration model, though Section 3.6 shows the system is robust when it is wrong. The extended sequence $\\hat{y}'$ concatenates $y_{aud}$, $y_{text}$, and $T = T^{aud} + T^{gen} - M_{aud} - M_{text}$ filler tokens (equation (2)), and the to-be-generated region is occupied by an all-zero placeholder $z^{gen}$ of shape $D \\times T^{gen}$ concatenated after $\\hat{s}_{aud}$. The flow-matching Transformer integrates an ODE from noise to mel — the authors use the midpoint solver with 32 function evaluations and classifier-free guidance strength 1.0 — the generated mel frames go to the BigVGAN vocoder, and the prompt frames are discarded. There is no attention over previous output frames, no autoregressive decoding loop, and no length predictor anywhere.\n\nRelationship to Voicebox. E2 TTS reuses the audio model of Voicebox but replaces its frame-wise phoneme sequence with $\\hat{y}$. The paper's matched ablation ((B4) Voicebox vs (P1) E2 TTS, same data and architecture) isolates the consequence: Voicebox converges faster in WER early on because alignment is handed to it for free, but E2 TTS ends up better on both WER and SIM-o, and dramatically better on naturalness. The frame-wise phoneme alignment — and the duration model feeding it — was the bottleneck. Jointly learning grapheme-to-phoneme mapping, duration, and acoustics in one Transformer reaches a CMOS of $-0.05$, judged indistinguishable from the ground truth.\n\nExtensions. X1 removes the need to transcribe the audio prompt: during training, the Montreal Forced Aligner supplies word boundaries so masks never cut a word, and the transcription of the masked region plays the role of $y$; at inference $\\hat{y}'$ simply omits $y_{aud}$ (equation (4)). Quality is nearly unchanged ((P2-X1): WER 2.0, SIM-o 0.705). X2 adds explicit pronunciation control: with 15% probability during training a word in $y$ is replaced by its CMU-pronouncing-dictionary phoneme sequence in parentheses, so at inference any word can be wrapped in phonemes. Even replacing 50% of test words with phonemes moves WER only from 1.9 to 2.1.\n\nScale and results. On LibriSpeech-PC test-clean, E2 TTS trained on 50k hours of Libriheavy reaches WER 2.0 / SIM-o 0.675 from scratch; unsupervised pre-training on 200k unlabeled hours ((P2)) gives the best WER 1.9% and best SIM-o 0.708 — both better than the ground-truth audio itself (2.0 / 0.695) — and 200k hours of proprietary data from scratch ((P3)) matches the best WER at 1.9%. Subjectively, all E2 TTS variants beat Voicebox and NaturalSpeech 3 on CMOS, with (P2) at $-0.05$ effectively tied with ground truth (0.00); every tested system scored higher SMOS than the ground truth, a LibriSpeech-PC artifact where speakers change voice between characters.",
+  "key_equations": [
+    {
+      "latex": "\\hat{y} = (c_1, \\ldots, c_M, \\langle F \\rangle, \\ldots, \\langle F \\rangle)",
+      "explanation": "The training sequence is built from the transcription: the $M$ characters $c_1, \\ldots, c_M$ are followed by $T - M$ filler tokens $\\langle F \\rangle$, where $T$ is the number of mel frames of the utterance. This one-line trick is what replaces the whole phoneme + duration + alignment stack: one token per frame, fillers absorbing all the length.",
+      "intuition": "Padding the text with meaningless fillers to exactly one token per audio frame turns alignment and duration into a learned side-effect of infilling.",
+      "symbols": [
+        {
+          "symbol": "\\hat{y}",
+          "meaning": "extended character sequence, one token per mel frame, length T"
+        },
+        {
+          "symbol": "c_i",
+          "meaning": "the i-th character of the transcription"
+        },
+        {
+          "symbol": "M",
+          "meaning": "number of characters in the transcription"
+        },
+        {
+          "symbol": "\\langle F \\rangle",
+          "meaning": "special filler token carrying no linguistic content"
+        },
+        {
+          "symbol": "T",
+          "meaning": "number of mel spectrogram frames (hop 10.7 ms at 24 kHz)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{CFM}(\\theta) = \\mathbb{E}_{t, q(x_1), p_t(x|x_1)} \\left\\| u_t(x|x_1) - v_t(x; \\theta) \\right\\|^2",
+      "explanation": "The training objective: a conditional flow-matching loss. Ground-truth mel $x_1$ is drawn from the data distribution $q$, an interpolation point $x$ is built from the optimal-transport path, and the network $v_t(x; \\theta)$ is regressed onto the target vector field $u_t$. Because the conditioning inputs are the masked mel, the character sequence, and the flow time, minimizing this loss is exactly the speech-infilling task.",
+      "intuition": "Teach a network the constant-velocity field that carries Gaussian noise straight into the mel spectrogram; inference just walks that field from noise to speech.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "parameters of the flow-matching Transformer"
+        },
+        {
+          "symbol": "x_1",
+          "meaning": "target sample: the ground-truth mel spectrogram"
+        },
+        {
+          "symbol": "q(x_1)",
+          "meaning": "data distribution over mel spectrograms"
+        },
+        {
+          "symbol": "p_t(x|x_1)",
+          "meaning": "optimal-transport interpolation path at flow time t"
+        },
+        {
+          "symbol": "t",
+          "meaning": "flow time, scalar in [0, 1]"
+        },
+        {
+          "symbol": "u_t(x|x_1)",
+          "meaning": "target vector field at x on the path to x₁"
+        },
+        {
+          "symbol": "v_t(x; \\theta)",
+          "meaning": "network-predicted vector field"
+        }
+      ]
+    },
+    {
+      "latex": "p_t(x|x_1) = \\mathcal{N}\\big(x \\mid t x_1, \\; (1 - (1-\\sigma_{min})t)^2 I\\big)",
+      "explanation": "The optimal-transport path used by E2 TTS: at time $t$ the interpolation point is a Gaussian centered on $t x_1$ with variance $(1 - (1-\\sigma_{min})t)^2$. At $t = 1$ it collapses onto the target; its closed-form derivative gives the straight-line vector field $u_t(x|x_1) = \\frac{x_1 - (1-\\sigma_{min})x}{1 - (1-\\sigma_{min})t}$. Straight, near-optimal paths are why a midpoint solver with only 32 steps suffices.",
+      "intuition": "Noise is contracted toward the target along straight rays; the network only has to memorize velocities along those rays.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "interpolation point the vector field is evaluated at (noisy speech)"
+        },
+        {
+          "symbol": "\\sigma_{min}",
+          "meaning": "small residual noise level keeping the path well-defined at t=1"
+        },
+        {
+          "symbol": "I",
+          "meaning": "identity covariance (isotropic Gaussian noise)"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y}' = [\\, y^{aud}; \\; y^{text}; \\; \\underbrace{\\langle F \\rangle, \\ldots, \\langle F \\rangle}_{T \\text{ fillers}} \\,], \\qquad T = T^{aud} + T^{gen} - M^{aud} - M^{text}",
+      "explanation": "The inference-time input sequence: the prompt transcription $y^{aud}$, then the text to speak $y^{text}$, then just enough fillers to reach the total frame budget, with $T^{gen}$ frames requested for generation. The acoustic slot for the generated region is an all-zero tensor $z^{gen} \\in \\mathbb{R}^{D \\times T^{gen}}$ concatenated after the prompt mel $\\hat{s}^{aud}$. Duration is user-controlled, not predicted.",
+      "intuition": "Everything — voice prompt and new sentence — becomes one sequence of character-plus-filler tokens; the model fills the zeroed slots.",
+      "symbols": [
+        {
+          "symbol": "y^{aud}",
+          "meaning": "transcription of the audio prompt (characters)"
+        },
+        {
+          "symbol": "y^{text}",
+          "meaning": "the text to be synthesized"
+        },
+        {
+          "symbol": "T^{aud}",
+          "meaning": "mel frames of the audio prompt"
+        },
+        {
+          "symbol": "T^{gen}",
+          "meaning": "number of mel frames to generate (the duration knob)"
+        },
+        {
+          "symbol": "M^{aud}, M^{text}",
+          "meaning": "character counts of prompt transcription and target text"
+        },
+        {
+          "symbol": "z^{gen}",
+          "meaning": "all-zero placeholder occupying the to-be-generated region"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y}'_{X1} = [\\, y^{text}; \\; \\underbrace{\\langle F \\rangle, \\ldots, \\langle F \\rangle}_{T} \\,]",
+      "explanation": "The X1 variant drops the prompt transcription entirely: because training masks whole words (word boundaries come from the Montreal Forced Aligner, so masks never cut a word mid-phoneme), the network can infer what the prompt says from the audio itself. Inference simply omits $y^{aud}$, which means any voice can be cloned without ever transcribing it. WER and SIM-o barely move: 2.0 / 0.705 versus 1.9 / 0.708 for the version that does use it.",
+      "intuition": "Mask entire words during training and the model learns to read the prompt's words off the audio, removing the transcription step.",
+      "symbols": [
+        {
+          "symbol": "\\hat{y}'_{X1}",
+          "meaning": "inference sequence for the no-prompt-transcription variant"
+        },
+        {
+          "symbol": "y^{text}",
+          "meaning": "the text to be synthesized (the only text input)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Benchmarks run on LibriSpeech-PC test-clean (1,132 utterances, 4-10 s each, 39 speakers), with a 3-second prompt from the same speaker. WER is measured by running HuBERT-large ASR over the synthesized audio; speaker similarity (SIM-o) is the cosine similarity between WavLM-large embeddings of generated and reference speech. Human evaluation uses 39 samples and 12 native-English listeners: CMOS on a 7-point scale (-3 to 3) against the ground truth and other systems, and SMOS on a 1-5 quality scale. Baselines are VALL-E, NaturalSpeech 2/3, and Voicebox (including a re-implementation, marked with dagger). Main table (Table 1): with 50k-hour Libriheavy only, E2 TTS (P1) scores 2.0 WER / 0.675 SIM-o against Voicebox's 2.2 / 0.667 (same data); adding 200k hours of unlabeled pre-training (P2) gives 1.9 / 0.708, beating the ground-truth recording itself (2.0 / 0.695) on both metrics; training from scratch on 200k hours of proprietary data (P3) also reaches 1.9. Table 2 (human eval): CMOS -0.05 for (P2) is statistically indistinguishable from the ground truth's 0.00, and better than NaturalSpeech 3 (-0.98) and Voicebox (-0.78); every system scores a higher SMOS than the ground truth (4.6-4.8 vs 3.91), an artifact of speakers switching voice mid-character in LibriSpeech-PC. Listeners judged E2 TTS better 33% of the time, ground truth better 33%, equal the rest. Ablations: Table 3 shows X1 (no prompt transcription) costs almost nothing (2.0 / 0.705 for P2-X1); Table 4 shows phoneme substitution stays robust — replacing 50% of words with CMU phonemes moves WER only from 1.9 to 2.1. Figure 4 tracks training: Voicebox converges faster on WER early, E2 TTS overtakes on both WER and SIM-o; Figure 5 shows SIM-o rising with prompt length up to 10 s; Figure 6 shows robust WER/SIM-o across speech rates 0.7-1.3.",
+  "limitations": "Duration is an explicit input: the user must supply $T^{gen}$, so getting it badly wrong produces stretched or clipped speech (the paper's own robustness checks cover only modest mismatches). Generation is fully non-streaming — the whole utterance is denoised at once, so there is no low-latency first-audio mode like autoregressive systems offer. The 335M-parameter model still needs 32 ODE steps plus a BigVGAN vocoder at inference, which is not cheap, though it beats autoregressive decoding in robustness. Training data scale matters: the headline numbers that beat ground truth require 200k hours of unlabeled audio for pre-training, and the smallest configuration is still trained on 50k hours. Finally, naturalness claims rest on a benchmark (LibriSpeech-PC) whose speakers change voice mid-character, which inflates everyone's SMOS and complicates interpretation.",
+  "impact": "E2 TTS became the template for the 'simple TTS' wave: F5-TTS (2024) and many follow-ups are direct descendants of its filler-token + flow-matching recipe, and the paper is the standard citation for the claim that phoneme/duration/alignment modules are optional in TTS. Its open test suite anchors zero-shot TTS evaluation alongside NaturalSpeech 3 and Voicebox. The result — a single Transformer judged on par with ground-truth audio — reset expectations for what minimal architectures can do and pushed the field toward non-autoregressive, alignment-free generation.",
+  "reading_guide": "Read Sections 1-2 for the two-module argument and the filler-token trick (equation 1). Section 3 is the core: 3.1-3.3 for the training objective and inference sequence, 3.4 for the architecture, 3.5 for the Voicebox comparison. Tables 1-2 are the headline claims; Table 3-4 plus Figures 4-6 are the robustness story. If you only read one paragraph, read the first paragraph of Section 3.",
+  "discussion_questions": [
+    "Why can a filler token replace a duration model, but not the other way around?",
+    "Why does E2 TTS converge slower on WER early in training than Voicebox, yet end up better?",
+    "Is non-autoregressive generation always preferable for zero-shot TTS?"
+  ],
+  "glossary": [
+    {
+      "term": "Filler token",
+      "explanation": "A special symbol ⟨F⟩ with no linguistic content, appended to the character sequence until its length matches the audio's frame count. It absorbs all duration and alignment information implicitly."
+    },
+    {
+      "term": "Speech infilling",
+      "explanation": "Training objective where a random mask zeroes 70-100% of the mel frames and the model must reconstruct them from the unmasked frames and the filler-extended text. This is the mechanism that makes E2 TTS bidirectional and prompt-conditioned."
+    },
+    {
+      "term": "Conditional flow matching (CFM)",
+      "explanation": "Generative method that trains a network to predict a velocity field transporting noise into data along a prescribed path. E2 TTS uses the optimal-transport variant, which yields straight paths and fast sampling."
+    },
+    {
+      "term": "Classifier-free guidance (CFG)",
+      "explanation": "A conditioning trick: during training, drop the conditioning inputs with some probability (20% for E2 TTS) so the model learns both conditional and unconditional distributions; at inference, amplify the conditional direction. E2 TTS uses strength 1.0."
+    },
+    {
+      "term": "Optimal-transport (OT) path",
+      "explanation": "A straight-line interpolation between noise and target used by flow matching. Straight paths make the ODE easy to integrate, which is why E2 TTS needs only 32 solver steps."
+    },
+    {
+      "term": "Zero-shot TTS",
+      "explanation": "Synthesizing speech in a speaker's voice from a short audio prompt of that speaker, with no speaker-specific fine-tuning. E2 TTS does this with a 3-second prompt and no prompt transcription in the X1 variant."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2406.18009",
+    "https://doi.org/10.1109/slt61566.2024.10832320",
+    "https://github.com/microsoft/e2tts-test-suite"
+  ],
+  "verified": true,
+  "one_liner": "Zero-shot TTS with just a flow-matching Transformer and a vocoder: characters padded with filler tokens replace phonemes, durations, and alignment entirely.",
+  "keywords": [
+    {
+      "term": "Flow matching",
+      "meaning": "Moves noise into mel spectrograms along straight paths — E2 TTS's whole generator.",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "Non-autoregressive",
+      "meaning": "Generates all frames in one pass, avoiding decoding loops and repetition.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "Speech infilling",
+      "meaning": "Mask 70-100% of mel frames, then reconstruct — the training objective.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "Zero-shot cloning",
+      "meaning": "Clone a voice from seconds of audio; 3-second prompt, no fine-tuning.",
+      "foundation": "transfer-learning"
+    },
+    {
+      "term": "Filler tokens",
+      "meaning": "Content-free tokens padded to the frame count, implicitly encoding duration and alignment."
+    },
+    {
+      "term": "Mel spectrogram",
+      "meaning": "Time-frequency image E2 TTS generates before BigVGAN turns it into 24 kHz audio.",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "Classifier-free guidance",
+      "meaning": "Drop conditioning 20% of training time; enables guidance, strength 1.0 here.",
+      "foundation": "classifier-free-guidance"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "glow-tts-neurips2020",
+    "vits-icml2021"
+  ],
+  "read_next": [
+    "naturalspeech2-iclr2024",
+    "styletts2-neurips2023",
+    "yourtts-icml2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Audio prompt s_aud + transcription y_aud] --> C[Concatenate: y_aud, y_text, fillers to length T]\n  B[Text to speak y_text] --> C\n  C --> D[Flow-matching Transformer 24 layers 1024-dim with U-Net skips]\n  E[Gaussian noise on z_gen] --> D\n  F[Flow time t embedding] --> D\n  D --> G[Mel spectrogram of generated region]\n  G --> H[BigVGAN vocoder]\n  H --> I[24 kHz waveform]\n  J[MFA word boundaries: masks never cut words] -.-> D",
+    "caption": "Inference: the prompt mel, the filler-extended sequence, and noise flow through one Transformer; only the generated mel frames go to the vocoder."
+  },
+  "idea_in_5": "Classic zero-shot TTS stacks a phonemizer, a duration model, and an alignment search. E2 TTS throws all of them out. Raw characters are padded with content-free filler tokens to match the audio's frame count while one Transformer learns to infill randomly masked mel spectrograms via flow matching. At inference a 3-second voice prompt plus target text form one token sequence, generated in parallel. It matches or beats ground truth recordings on WER and speaker similarity while sounding natural.",
+  "analogy": "It is a crossword puzzle where the clues (characters) are written across the top and the answers (mel frames) below, with blank squares (fillers) absorbing the slack. You do not need to know which letter lands in which square in advance — the puzzle's constraints do that for you.",
+  "toy_example": "Take the sentence 'hi' (2 characters) and a 1-second audio prompt whose mel has 94 frames at 10.7 ms. Training pads the text to 94 tokens: 'h', 'i', then 92 fillers. A mask zeroes 70-100% of frames; the Transformer sees the surviving frames, the token sequence, and a noise level, and predicts the flow field that turns noise into the missing frames. For inference, request 5 seconds of new speech: the sequence becomes prompt characters + 'hi' + fillers totalling 94 + 468 frames, the prompt's mel is copied in, zeros fill the new region, and 32 ODE steps produce the mel that BigVGAN voices.",
+  "walkthrough": [
+    {
+      "title": "Extract the mel spectrogram",
+      "what": "Convert every training utterance to 100-dim log-mel filterbank features at 10.7 ms hop (24 kHz audio), giving $T$ frames; discard samples longer than 4,000 frames.",
+      "why": "Mel is the target space; all generation happens here, and the fixed hop sets the frame budget $T$ that fillers must match."
+    },
+    {
+      "title": "Pad text to length T with fillers",
+      "what": "Append $T - M$ filler tokens $\\langle F \\rangle$ to the $M$-character transcription so $\\hat{y}$ has exactly one token per frame (equation 1).",
+      "why": "This is the entire replacement for G2P + duration + alignment: no module ever computes phonemes or frame counts explicitly."
+    },
+    {
+      "title": "Sample a temporal mask",
+      "what": "Draw a binary mask $m \\in \\{0,1\\}^{D \\times T}$ that keeps 0-30% of frames (mask rate 70-100%), drawn per frame across all mel dimensions.",
+      "why": "The wide mask range forces the model to generate from nothing (pure text-to-speech) and from almost everything (prompted infilling)."
+    },
+    {
+      "title": "Build the optimal-transport path",
+      "what": "Interpolate noise and target mel as $p_t(x|x_1) = \\mathcal{N}(x \\mid t x_1, (1-(1-\\sigma_{min})t)^2 I)$ at a random flow time $t$.",
+      "why": "Straight OT paths make the target vector field simple and nearly constant, which is why 32 solver steps suffice at inference."
+    },
+    {
+      "title": "Predict the vector field",
+      "what": "Stack masked mel, noisy speech, and filler-extended character embeddings into a $(2D+E) \\times T$ tensor, project to $D \\times T$, append the timestep embedding, and run the 24-layer Transformer with U-Net skips to predict $v_t$.",
+      "why": "This is the whole model: one vanilla Transformer conditioned on everything, trained by the CFM loss regressing $v_t$ onto $u_t$."
+    },
+    {
+      "title": "Drop conditioning for guidance",
+      "what": "With 20% probability, replace conditioning inputs (prompt mel and/or text) with unconditional embeddings.",
+      "why": "Teaches the model both conditional and unconditional flows so classifier-free guidance can sharpen the voice match at inference."
+    },
+    {
+      "title": "Assemble the inference sequence",
+      "what": "Concatenate prompt transcription $y^{aud}$, target text $y^{text}$, and $T = T^{aud} + T^{gen} - M^{aud} - M^{text}$ fillers; put all-zero $z^{gen}$ in the generated region (equation 2).",
+      "why": "Duration becomes an explicit user knob; the sequence layout is identical to training, so nothing new is needed."
+    },
+    {
+      "title": "Integrate the ODE",
+      "what": "Start from Gaussian noise and integrate the learned vector field with the midpoint solver, 32 function evaluations, classifier-free guidance strength 1.0.",
+      "why": "Flow matching turns sampling into a deterministic ODE; straight paths make few-step integration accurate enough for speech."
+    },
+    {
+      "title": "Voice the mel with BigVGAN",
+      "what": "Feed the generated mel region (and only it) to a BigVGAN vocoder.",
+      "why": "The second and last module of the system; prompt frames are discarded, so the output is purely generated speech."
+    },
+    {
+      "title": "Optionally clone without transcription",
+      "what": "Use the X1 recipe: masks respect Montreal Forced Aligner word boundaries in training, so at inference $y^{aud}$ is simply omitted (equation 4).",
+      "why": "Removes the last piece of pipeline machinery — transcribing the voice prompt — at almost no quality cost (2.0 WER / 0.705 SIM-o)."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: mel features, T frames per utterance (discard if T > 4000)\ns_hat = log_mel(audio, dim=100, hop=0.0107)\nT = s_hat.shape[-1]\n\n# Step 2: pad characters with fillers to exactly T tokens\ny_hat = chars(text) + [FILLER] * (T - len(chars(text)))\n\n# Step 3: temporal mask, keep 0-30% of frames\nmask = bernoulli(shape=(D, T), p=0.3)\n\n# Step 4: optimal-transport interpolation\nx1 = s_hat\nx = t * x1 + (1 - (1 - sigma_min) * t) * noise\n\n# Step 5: predict vector field; LCFM loss against u_t\ninp = stack([(1 - mask) * s_hat, x, char_embed(y_hat)])  # (2D+E) x T\nv = transformer(proj(inp), t_embed)\nloss = mse(v, (x1 - (1 - sigma_min) * x) / (1 - (1 - sigma_min) * t))\n\n# Step 6: drop conditioning with prob 0.2 for CFG\nif rand() < 0.2: inp.cond = unconditional\n\n# Step 7: inference sequence - prompt text, new text, fillers to T\ny_prime = concat(y_aud, y_text, [FILLER] * (T_aud + T_gen - M_aud - M_text))\nz_gen = zeros(D, T_gen)  # generated region\n\n# Step 8: integrate ODE from noise, midpoint solver\nmel = midpoint_ode(v_model, noise=z_gen, nfe=32, cfg=1.0)\n\n# Step 9: BigVGAN vocoder on generated mel only\nwave = bigvgan(mel)\n\n# Step 10 (X1): skip y_aud entirely - no prompt transcription needed",
+    "caption": "The complete training and inference loop: filler padding, masking, flow-matching regression, then a 32-step ODE solve and vocoding."
+  },
+  "results_tables": [
+    {
+      "caption": "Main zero-shot evaluation on the test set: character error rate of transcribed speech (WER, lower is better) and speaker similarity to the audio prompt (SIM-o, higher is better), compared with VALL-E, NaturalSpeech 3 and Voicebox variants.",
+      "columns": [
+        "System",
+        "WER (%) ↓",
+        "SIM-o ↑"
+      ],
+      "rows": [
+        [
+          "Ground truth recordings",
+          "2.0",
+          "0.695"
+        ],
+        [
+          "VALL-E (LJ speech)",
+          "4.9",
+          "0.500"
+        ],
+        [
+          "NaturalSpeech 3 (LibriSpeech)",
+          "2.6",
+          "0.632"
+        ],
+        [
+          "Voicebox (LJ, half prompts)",
+          "2.2",
+          "0.667"
+        ],
+        [
+          "Voicebox (LJ, half + pretrain)",
+          "2.2",
+          "0.695"
+        ],
+        [
+          "E2 TTS P1 (LibriSpeech)",
+          "2.0",
+          "0.675"
+        ],
+        [
+          "E2 TTS P2 (LibriSpeech + pretrain)",
+          "1.9",
+          "0.708"
+        ],
+        [
+          "E2 TTS P3 (LibriSpeech + Podcast 200K h)",
+          "1.9",
+          "0.707"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Human evaluation: comparative MOS (CMOS vs ground truth, negative means listeners preferred the synthesis less) and similarity MOS (SMOS). E2 TTS P1-P3 sit within 0.2 points of real recordings.",
+      "columns": [
+        "System",
+        "CMOS vs GT",
+        "SMOS"
+      ],
+      "rows": [
+        [
+          "Ground truth",
+          "0.00",
+          "3.91"
+        ],
+        [
+          "NaturalSpeech 3",
+          "-0.98",
+          "4.76"
+        ],
+        [
+          "Voicebox (LibriSpeech)",
+          "-0.78",
+          "4.73"
+        ],
+        [
+          "E2 TTS P1",
+          "-0.14",
+          "4.66"
+        ],
+        [
+          "E2 TTS P2",
+          "-0.05",
+          "4.65"
+        ],
+        [
+          "E2 TTS P3",
+          "-0.18",
+          "4.64"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "X1 ablation: dropping the audio prompt's transcription at inference. WER barely changes and speaker similarity stays above the Voicebox baselines.",
+      "columns": [
+        "Configuration",
+        "WER (%) ↓",
+        "SIM-o ↑"
+      ],
+      "rows": [
+        [
+          "P1 with transcription",
+          "2.0",
+          "0.675"
+        ],
+        [
+          "P2 with transcription",
+          "1.9",
+          "0.708"
+        ],
+        [
+          "P1-X1 without transcription",
+          "2.0",
+          "0.664"
+        ],
+        [
+          "P2-X1 without transcription",
+          "2.0",
+          "0.705"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "X2 ablation: replacing words with phonemes in the transcription, progressively more often. Quality degrades gracefully, and full phonemization (P2-X2 50%) still beats Voicebox on both metrics.",
+      "columns": [
+        "Configuration",
+        "Phoneme substitution",
+        "WER (%) ↓",
+        "SIM-o ↑"
+      ],
+      "rows": [
+        [
+          "P1",
+          "0%",
+          "2.0",
+          "0.675"
+        ],
+        [
+          "P1-X2",
+          "0%",
+          "2.0",
+          "0.679"
+        ],
+        [
+          "P1-X2",
+          "25%",
+          "2.0",
+          "0.678"
+        ],
+        [
+          "P1-X2",
+          "50%",
+          "2.1",
+          "0.679"
+        ],
+        [
+          "P2",
+          "0%",
+          "1.9",
+          "0.708"
+        ],
+        [
+          "P2-X2",
+          "0%",
+          "1.9",
+          "0.708"
+        ],
+        [
+          "P2-X2",
+          "25%",
+          "2.0",
+          "0.708"
+        ],
+        [
+          "P2-X2",
+          "50%",
+          "2.1",
+          "0.707"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "WER",
+      "meaning": "Word error rate of the transcribed synth",
+      "better": "lower",
+      "context": "P2 config: 1.9% vs 2.0% ground truth (Table 1)"
+    },
+    {
+      "name": "SIM-o",
+      "meaning": "Speaker similarity to the voice prompt",
+      "better": "higher",
+      "context": "P2 config: 0.708 vs 0.695 ground truth (Table 1)"
+    },
+    {
+      "name": "CMOS",
+      "meaning": "Human naturalness preference vs reference",
+      "better": "higher",
+      "context": "vs ground truth: -0.05, near parity (Table 2)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "E2 TTS matches or beats ground-truth recordings on objective metrics with a single non-autoregressive model",
+      "evidence": "P2 reaches 1.9% WER and 0.708 SIM-o vs 2.0% and 0.695 for real recordings, while VALL-E scores 4.9% and 0.500",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Listeners judge the speech essentially as natural as recordings",
+      "evidence": "CMOS of only -0.05 vs ground truth for P2, versus -0.78 for Voicebox and -0.98 for NaturalSpeech 3; 33% of comparisons favor E2 TTS over ground truth",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The transcriptions the pipeline usually needs can be dropped",
+      "evidence": "X1 (no prompt transcription) keeps 2.0% WER and 0.705 SIM-o for P2, and half-phoneme X2 substitutions still beat Voicebox",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Filler tokens make duration modeling unnecessary: pad characters, not frames.",
+    "One masked-infilling Transformer replaces G2P, durations, and alignment.",
+    "Flow matching plus 32 ODE steps generates the whole utterance in parallel."
+  ],
+  "self_check": [
+    {
+      "q": "Why can E2 TTS skip the duration model that almost every other TTS system has?",
+      "a": "Because the text sequence is padded with filler tokens until it has exactly one token per mel frame, so the one-token-per-frame layout of the target is built into the input; the model only ever learns to infill, never to align or stretch."
+    },
+    {
+      "q": "What does flow matching give E2 TTS that diffusion would need more steps for?",
+      "a": "The optimal-transport path is nearly a straight line from noise to the target mel, so the vector field the model learns is simple and smooth; the midpoint ODE solver can therefore take only 32 steps with acceptable quality."
+    },
+    {
+      "q": "How does E2 TTS keep the speaker's voice without any speaker encoder?",
+      "a": "The prompt's mel spectrogram is copied into the conditioning region of the same sequence being generated, and masks that preserve long contiguous stretches force the model to continue that voice; speaker similarity is measured against the prompt (SIM-o) rather than any embedding."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Diffusion & flow matching",
+      "one_line": "Generative models that turn noise into data along a learned transport path; E2 TTS uses the straighter optimal-transport variant.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Transformers",
+      "one_line": "Attention-based sequence models; here a plain 24-layer encoder does all the work.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Mel spectrograms",
+      "one_line": "Time-frequency image of audio at 100 bands per 10.7 ms; E2 TTS generates directly in this space.",
+      "learn": "spectrogram"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/e2tts-slt2024.js",
+    "caption": "6 animated steps: Classical zero-shot TTS stacks G2P, a duration model and an alignment search. E2 TTS deletes all three. ... Result: on the E2 TTS test suite, E2 TTS matches or beats the ground-truth reference — and VALL-E trails badly."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/e2tts-slt2024/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "E2 TTS trains (left) and runs (right) one flow-matching Transformer that turns character tokens into a mel spectrogram. No phonemes, durations, or alignments."
+      },
+      {
+        "caption": "Training data for one utterance: its mel spectrogram plus the transcript 'Hi! How are you?'",
+        "focus": [[0.085, 0.68, 0.47, 0.91]]
+      },
+      {
+        "caption": "Characters are padded with filler tokens to one token per mel frame -- so alignment and duration are never computed explicitly.",
+        "focus": [[0.10, 0.575, 0.46, 0.682]]
+      },
+      {
+        "caption": "The training target mel is randomly masked -- patches marked Masked are exactly what the model must fill in.",
+        "focus": [[0.10, 0.26, 0.46, 0.36]]
+      },
+      {
+        "caption": "One vanilla flow-matching Transformer is the whole generator: tokens plus masked mel go in, full mel comes out.",
+        "focus": [[0.10, 0.37, 0.465, 0.50]]
+      },
+      {
+        "caption": "At inference, an audio prompt ('Hello!') sets the voice; a text prompt ('It's a good day!') says what to speak.",
+        "focus": [[0.565, 0.68, 0.76, 0.905], [0.775, 0.83, 0.865, 0.90]]
+      },
+      {
+        "caption": "Fillers pad the text to 2 seconds of frames; the Transformer generates the mel $z^{gen}$, and the prompt's region is discarded.",
+        "focus": [[0.565, 0.495, 0.925, 0.59], [0.565, 0.275, 0.925, 0.36], [0.545, 0.575, 0.965, 0.665]]
+      },
+      {
+        "caption": "Finally the vocoder turns the generated mel into the waveform: 'It's a good day!'",
+        "focus": [[0.75, 0.07, 0.925, 0.255]]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/e2tts-slt2024/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Training: model sees unmasked spectrogram (1−m)⊙ŝ, predicts masked span m⊙ŝ. Inference: audio prompt plus transcription fill the grid; the flow-matching Transformer generates mel $z^{g}$en for filler tokens; vocoder outputs speech.",
+      "caption": "Fig. 1. An overview of the training (left) and the inference (right) processes of E2 TTS."
+    },
+    {
+      "file": "assets/figs/e2tts-slt2024/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Voicebox vs E2 TTS during training (10–100% of data). E2 TTS starts at WER ~20% at the 10% mark, but converges to comparable WER by 50%, surpassing Voicebox in SIM-o after ~40%.",
+      "caption": "Fig. 4. The training progress of Voicebox and E2TTS models. The top row shows WER and the bottom row shows SIM progressions."
+    },
+    {
+      "file": "assets/figs/e2tts-slt2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Three panels (P1/P2/P3): WER and SIM-o versus audio-prompt length buckets 4–10 s. SIM-o rises with longer prompts; WER stays at 2–3.5%, often lowest for the longest prompts.",
+      "caption": "Fig. 5. The results of WER and SIM, shown in buckets according to the audio prompt length. The left, middle, and right plots show E2 TTS with (P1), (P2), and (P3) configurations, respectively."
+    }
+  ]
+}

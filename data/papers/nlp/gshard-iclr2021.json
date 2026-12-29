@@ -1,0 +1,854 @@
+{
+  "id": "gshard-iclr2021",
+  "title": "GShard: Scaling Giant Models with Conditional Computation and Automatic Sharding",
+  "authors": [
+    "Dmitry Lepikhin",
+    "HyoukJoong Lee",
+    "Yuanzhong Xu",
+    "Dehao Chen",
+    "Orhan Firat",
+    "Yanping Huang",
+    "Maxim Krikun",
+    "Noam Shazeer",
+    "Zhifeng Chen"
+  ],
+  "venue": "ICLR 2021",
+  "conference": "ICLR",
+  "year": 2021,
+  "domain": "nlp",
+  "arxiv_id": "2006.16668",
+  "pdf_url": "https://arxiv.org/pdf/2006.16668",
+  "code_url": null,
+  "award": null,
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2006.16668",
+    "https://arxiv.org/pdf/2006.16668",
+    "https://openreview.net/forum?id=qrwe7XHTmYb"
+  ],
+  "one_liner": "GShard splits one giant neural network across thousands of chips automatically, so a 600-billion-parameter translation model trains in 4 days and beats 100 smaller ones.",
+  "tldr": "Google trains a 600B-parameter multilingual translation model on 2048 TPUs in 4 days: each token uses only 2 of 2048 experts, and a compiler shards experts across chips. It beats 100 bilingual baselines at lower total cost.",
+  "idea_in_5": "Dense scaling cannot compete: the 2.3B dense model needed 235.5 TPU core-years. GShard's fix is sparse experts: every token runs on just 2 of 2048 expert copies of one layer. Authors annotate tensors for replication or splitting, and the compiler auto-shards the rest across 2048 chips. Memory per chip stays roughly constant, and each step grows only 1.7x for a 16x bigger model. Trained in 4 days at 22 core-years, it beats 100 bilingual baselines by +13.5 BLEU on average.",
+  "problem": "By 2020, two scaling walls blocked 'one model for every language'. The dense wall: training cost grows with every parameter, so a 2.3B-parameter dense Transformer already costs 235.5 TPU v3 core-years (six weeks on 2048 cores) while only reaching +6.1 average BLEU over bilingual baselines - and a trillion-parameter dense model is simply out of reach. The systems wall: even when hardware exists, programming a model across thousands of accelerators means hand-writing per-device code, and MPMD-style compilation generates a separate program per device, so compile time explodes with the device count. Massively multilingual translation makes this worse: 100 language pairs to English with a sharp power-law imbalance (billions of examples for rich languages, tens of thousands for poor ones) need a model with enough capacity for the rich languages but enough sharing to help the poor ones. Training 100 separate bilingual baselines would take 29 TPU v3 core-years and still deliver only 30.8 average BLEU.",
+  "why_it_matters": "GShard made trillion-parameter training a practical engineering recipe instead of a research fantasy: 600B parameters, 2048 TPUs, 4 days, 22.4 core-years. Its two ideas - sparsely-gated mixture-of-experts layers and compiler-level automatic sharding with three tiny annotations - were separated from a specific model and reused everywhere. Switch Transformer (2021) simplified the router to top-1 and scaled to trillions of parameters on the same principles; Megatron-LM and modern MoE LLMs (Mixtral, DeepSeek-V2/V3) descend from this line of work. The paper also gave the community a rare, careful systems analysis - per-device memory flat in experts, AllToAll costing O(sqrt(D)), 1.7x step time for 16x scale - that researchers now quote when planning large runs. For NLP it marked the moment conditional computation went from an academic curiosity (Shazeer et al. 2017) to the default way big models are scaled.",
+  "prerequisites": "Familiarity with the Transformer encoder-decoder and its feed-forward sublayer, softmax and cross-entropy training, and basic distributed training (data parallelism, what AllReduce/AllToAll do). The paper defines mixture-of-experts and its gating on its own pages; no prior MoE exposure is needed.",
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer encoder-decoder",
+      "one_line": "Stacked attention + feed-forward layers; GShard swaps half the feed-forward layers for MoE layers.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Mixture-of-experts",
+      "one_line": "Many parallel feed-forward networks with a router that picks a few per token.",
+      "learn": "mixture-of-experts"
+    },
+    {
+      "concept": "Softmax",
+      "one_line": "Turns the router's scores into non-negative expert weights.",
+      "learn": "softmax"
+    },
+    {
+      "concept": "Cross-entropy loss",
+      "one_line": "The translation objective l_nll that the auxiliary loss is added to.",
+      "learn": "cross-entropy"
+    },
+    {
+      "concept": "Residual connection",
+      "one_line": "Skip path that carries overflowed tokens past the MoE layer unchanged.",
+      "learn": "residual-connection"
+    },
+    {
+      "concept": "Distributed training",
+      "one_line": "Splitting computation across devices and the collectives (AllReduce, AllToAll) that move data.",
+      "learn": "distributed-training"
+    }
+  ],
+  "method": "GShard builds on a standard Transformer encoder-decoder and makes exactly one architectural change: every second feed-forward sublayer (in both encoder and decoder) is replaced by a sparsely-gated Mixture-of-Experts (MoE) layer. A dense feed-forward layer computes FFN(x) with one shared weight matrix pair; the MoE layer instead keeps $E$ parallel expert copies with their own projections and computes $y_s = \\sum_{e=1}^{E} G_{s,e} \\cdot \\mathrm{FFN}_e(x_s)$, where each expert is a plain two-layer network $\\mathrm{FFN}_e(x_s) = w_{oe} \\cdot \\mathrm{ReLU}(w_{ie} \\cdot x_s)$ and the gate $G_{s,E} = \\mathrm{GATE}(x_s)$ produces the mixing weights for token $x_s$. GATE is a learnable projection followed by softmax, $g_{S,E} = \\mathrm{softmax}(w_g \\cdot x_S)$, and only the top-2 experts per token are kept; their weights are renormalized to sum to one, so each token executes exactly two expert FFNs no matter how large $E$ is. Because the top-2 selection is a discrete operation that gradient descent cannot optimize directly, the paper designs the gate around two practical goals instead of learning routing end-to-end: keep the load balanced across experts, and keep gating computationally cheap at scale (sequential gating costs at least $O(NE)$ per batch, too slow for 2048 experts). Four mechanisms serve those goals. (a) Expert capacity: each expert declares a token budget of $O(N/E)$ tokens for a batch of $N$ tokens (at most two experts per token), enforced by a counter $c_e$; a token whose experts are full becomes an 'overflowed' token - its gate vector degenerates to zero and its input representation passes through the layer unchanged via the residual connection. (b) Local group dispatching: the $N$ tokens are split into $G$ groups of $S = N/G$ tokens, each expert receives a fractional capacity of $2N/(G \\cdot E)$ per group, and groups are processed independently so gating can be computed group-by-group in parallel. (c) Auxiliary load-balancing loss: the training objective becomes $L = \\ell_{nll} + k \\cdot \\ell_{aux}$ with $\\ell_{aux} = \\frac{1}{E}\\sum_{e=1}^{E} \\frac{c_e}{S} \\cdot m_e$, motivated by minimizing the mean square of the load fraction $c_e/S$; since $c_e$ comes from the non-differentiable top-2 selection, the squared term is replaced by the differentiable surrogate $m_e \\cdot (c_e/S)$, where $m_e$ is the mean gate value of expert $e$ over the batch. (d) Random routing: when an expert has spare capacity, the second-best expert is dispatched with probability proportional to its normalized score, implemented as the check $2 \\cdot g_2 > \\mathrm{rnd}$ with $\\mathrm{rnd} \\sim \\mathrm{uniform}(0,1)$ - a stochastic relaxation that spreads load without extra gating cost. Everything below the layer is compiler work, not model code. GShard adds a tiny sharding API with three annotations - Replicate (copy a tensor to all devices), Split (partition a tensor along a dimension), and Shard (use the existing per-device partitioning) - and the model author writes essentially one annotation per tensor. The XLA compiler then performs SPMD (single-program multi-data) partitioning: it compiles ONE program that is aware of all device partitions, derives per-partition operations from the annotations, and inserts communication collectives automatically. The MoE layer's expert-parallel einsum $\\mathrm{Einsums}(GSEC,GSM \\to EGCM)$ has compute complexity $O(1)$ per device and communication $O(\\sqrt{D})$ via AllToAll; matrix multiplications and reductions stay $O(1)$ communication, attention needs only AllReduce, and uneven partitions (fewer tokens than devices) are handled with Iota-based masking and halo exchange so that padding never inflates compute. The result: per-device memory for experts stays constant as $E$ grows, and step time grows sublinearly in the model size. Experiments run on the web-mined M4 dataset: 100 languages to/from English, 25B sentence pairs total (~13B to-English) with a sharp power-law imbalance from billions of examples down to tens of thousands. Models use hidden dim 1024, FFN/MoE hidden 8192, 16 heads, key/value dim 128, dropout 0.1, a shared 64000-entry SentencePiece source vocabulary (102 languages) and 32000-entry English target vocabulary, Adafactor with $\\beta_2 = 0.99$ and lr 1.0 with sqrt-decay after 10k steps, all trained on 1 trillion tokens with no overfitting observed. Six model variants from 12.5B to 600B parameters are trained; a 1T-parameter variant (MoE(2048E,60L)) was also run but with bfloat16 activations showed numerical instability, so its results are not reported.",
+  "key_equations": [
+    {
+      "name": "MoE layer output (Eq. 3)",
+      "latex": "y_s = \\sum_{e=1}^{E} G_{s,e} \\cdot \\mathrm{FFN}_e(x_s)",
+      "explanation": "The MoE layer's output for token $x_s$ is a gate-weighted sum over ALL $E$ expert outputs. Only the top-2 gate values are non-zero, so in practice the sum has two terms: $y_s = G_{s,e_1}\\mathrm{FFN}_{e_1}(x_s) + G_{s,e_2}\\mathrm{FFN}_{e_2}(x_s)$ with renormalized weights. This is what makes capacity grow to 600B parameters while per-token compute stays at two FFNs.",
+      "intuition": "A panel of experts each propose an answer; the gate decides who speaks and how loudly. Two voices per token, thousands on the roster.",
+      "symbols": [
+        {
+          "symbol": "y_s",
+          "meaning": "MoE layer output for token s"
+        },
+        {
+          "symbol": "E",
+          "meaning": "number of experts per layer (up to 2048)"
+        },
+        {
+          "symbol": "G_{s,e}",
+          "meaning": "gate weight of expert e for token s"
+        },
+        {
+          "symbol": "\\mathrm{FFN}_e",
+          "meaning": "the e-th expert's feed-forward network"
+        },
+        {
+          "symbol": "x_s",
+          "meaning": "input token representation"
+        }
+      ]
+    },
+    {
+      "name": "Expert network (Eq. 2)",
+      "latex": "\\mathrm{FFN}_e(x_s) = w_{oe} \\cdot \\mathrm{ReLU}(w_{ie} \\cdot x_s)",
+      "explanation": "Each expert is an ordinary two-layer feed-forward network with an input projection $w_{ie}$, a ReLU nonlinearity, and an output projection $w_{oe}$. Experts differ only in their learned weights; every expert has the same shape (1024 in, 8192 hidden, 1024 out in the paper's models), which is why they can be batched into a single einsum over all experts at once.",
+      "intuition": "Identical cookie-cutters; the diversity comes from each cutter being trained on different tokens.",
+      "symbols": [
+        {
+          "symbol": "x_s",
+          "meaning": "input token representation (dim 1024)"
+        },
+        {
+          "symbol": "w_{ie}",
+          "meaning": "expert input projection matrix (1024 x 8192)"
+        },
+        {
+          "symbol": "w_{oe}",
+          "meaning": "expert output projection matrix (8192 x 1024)"
+        },
+        {
+          "symbol": "\\mathrm{ReLU}",
+          "meaning": "element-wise max(0, .) nonlinearity"
+        }
+      ]
+    },
+    {
+      "name": "Gate = softmax over experts (Algorithm 1, line 2)",
+      "latex": "g_{S,E} = \\mathrm{softmax}(w_g \\cdot x_S)",
+      "explanation": "The gate scores every expert for every token in group $S$ with one matrix product against learnable projection $w_g$, then softmax turns the scores into weights $g_{S,E}$ summing to one across experts. The gate adds only $O(NE)$ multiply-adds per batch - cheap - but the design around it (capacity, groups, auxiliary loss, random routing) does the heavy lifting of load balancing, because the top-2 selection itself is not differentiable.",
+      "intuition": "One dot product per (token, expert) pair: the cheapest router that still learns where each token belongs.",
+      "symbols": [
+        {
+          "symbol": "x_S",
+          "meaning": "input tokens of group S (shape S x M)"
+        },
+        {
+          "symbol": "w_g",
+          "meaning": "learnable gate projection (M x E)"
+        },
+        {
+          "symbol": "g_{S,E}",
+          "meaning": "gate weight matrix; each row sums to 1 over the E experts"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "exponentials normalized over the E experts"
+        }
+      ]
+    },
+    {
+      "name": "Auxiliary load-balancing loss",
+      "latex": "L = \\ell_{nll} + k \\cdot \\ell_{aux}, \\quad \\ell_{aux} = \\frac{1}{E} \\sum_{e=1}^{E} \\frac{c_e}{S} \\cdot m_e",
+      "explanation": "Training minimizes the usual translation loss plus $k$ times an auxiliary term that rewards spreading tokens evenly: $c_e$ is the fraction of the group's tokens dispatched to expert $e$ (from the counters), $m_e$ is that expert's mean gate value over the batch. The ideal objective would be the mean square $(c_e/S)^2$, but $c_e$ depends on the discrete top-2 choice and has no gradient, so the paper substitutes the differentiable $m_e \\cdot (c_e/S)$: raising an expert's average gate value raises its load, and the product penalizes the mismatch. Without this term the gate collapses onto a few popular experts and the other 2000+ experts die.",
+      "intuition": "A tax on popularity: pay with gradient pressure in proportion to how crowded you already are.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "total training loss"
+        },
+        {
+          "symbol": "\\ell_{nll}",
+          "meaning": "negative log-likelihood (translation) loss"
+        },
+        {
+          "symbol": "k",
+          "meaning": "weight of the auxiliary term"
+        },
+        {
+          "symbol": "\\ell_{aux}",
+          "meaning": "auxiliary load-balancing loss"
+        },
+        {
+          "symbol": "E",
+          "meaning": "number of experts"
+        },
+        {
+          "symbol": "c_e",
+          "meaning": "dispatch counter of expert e in the group"
+        },
+        {
+          "symbol": "S",
+          "meaning": "tokens per group"
+        },
+        {
+          "symbol": "m_e",
+          "meaning": "mean gate value of expert e over the group"
+        }
+      ]
+    },
+    {
+      "name": "Random routing of the second expert (Algorithm 1, line 19)",
+      "latex": "\\text{dispatch } e_2 \\iff c_{e_2} < C \\;\\wedge\\; 2 g_2 > r, \\quad r \\sim \\mathrm{uniform}(0,1)",
+      "explanation": "After the top-2 experts are chosen and the first expert $e_1$ is dispatched (weight $g_1$ renormalized to $g_1/(g_1+g_2)$), the second expert $e_2$ is dispatched only if its counter $c_{e_2}$ still has capacity $C$ AND a uniform random draw $r$ falls below $2 g_2$ (with $g_2 = g_2/(g_1+g_2)$). This dispatches the second expert with probability proportional to its normalized score, filling spare capacity stochastically instead of greedily, which spreads load across experts at zero extra gating cost.",
+      "intuition": "The runner-up only gets in if there is room AND a coin weighted by its score lands right.",
+      "symbols": [
+        {
+          "symbol": "e_1, e_2",
+          "meaning": "top-1 and top-2 expert indices"
+        },
+        {
+          "symbol": "c_e",
+          "meaning": "current dispatch count of expert e"
+        },
+        {
+          "symbol": "C",
+          "meaning": "per-expert token capacity for the group"
+        },
+        {
+          "symbol": "g_2",
+          "meaning": "renormalized second-best gate score"
+        },
+        {
+          "symbol": "r",
+          "meaning": "uniform random number in [0,1]"
+        }
+      ]
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"token x_s enters MoE layer\"] --> B[\"GATE: softmax(w_g · x_S) scores all 2048 experts\"]\n  B --> C[\"pick top-2, renormalize weights to sum 1\"]\n  C --> D{\"capacity left on both experts?\"}\n  D -- \"yes\" --> E[\"AllToAll dispatch: token moves to expert's device\"]\n  D -- \"no (overflow)\" --> F[\"gate = 0; token skips MoE via residual\"]\n  E --> G[\"expert FFN runs on that device (2 of 2048)\"]\n  G --> H[\"AllToAll back: y_s = Σ G_s,e · FFN_e(x_s)\"]\n  H --> I[\"weighted sum + residual → next layer\"]",
+    "caption": "One token's journey through a GShard MoE layer: gate scores all experts, top-2 are dispatched by AllToAll to the devices holding their weights, only two expert FFNs compute, and the weighted sum returns to the token's home device."
+  },
+  "walkthrough": [
+    {
+      "title": "Swap in MoE layers",
+      "what": "Replace every second feed-forward sublayer with an MoE layer of E experts (up to 2048); keep everything else in the Transformer identical.",
+      "why": "Capacity grows 16x while per-token compute grows only by the routing overhead.",
+      "input": "a standard Transformer encoder-decoder",
+      "output": "MoE Transformer: 36 layers, 2048 experts each in the big variant"
+    },
+    {
+      "title": "Gate every token",
+      "what": "One matrix product of the tokens against the gate projection scores all E experts; softmax turns scores into weights summing to 1.",
+      "why": "A single cheap projection learns where each token belongs, no recursive gating.",
+      "input": "group of S tokens plus learnable gate projection",
+      "output": "gate scores over all E experts per token"
+    },
+    {
+      "title": "Pick top-2, renormalize",
+      "what": "Keep only the two highest-scoring experts per token and rescale their weights so they sum to one.",
+      "why": "Two experts per token is the sparsity that makes 600B parameters trainable.",
+      "input": "gate scores over E experts",
+      "output": "expert indices e1, e2 with normalized weights g1, g2"
+    },
+    {
+      "title": "Enforce expert capacity",
+      "what": "Each expert counts dispatches against a token budget; tokens whose experts are full become overflowed: gate zeroed, input passes through via residual.",
+      "why": "Bounding each expert's load keeps memory and compute per device constant.",
+      "input": "top-2 choices for the group",
+      "output": "dispatch table plus overflowed tokens skipped"
+    },
+    {
+      "title": "Add the auxiliary loss",
+      "what": "Train on the translation loss plus an auxiliary term built from each expert's dispatch counter and mean gate value.",
+      "why": "Without it the gate collapses onto a few experts and thousands of experts die.",
+      "input": "per-expert counters and mean gate values",
+      "output": "extra gradient pressure spreading tokens across experts"
+    },
+    {
+      "title": "Random-route the runner-up",
+      "what": "Dispatch the second expert only if it has capacity and a uniform random draw falls below twice its normalized score.",
+      "why": "Fills spare capacity stochastically, spreading load with zero extra gating cost.",
+      "input": "renormalized second score, counter, random draw",
+      "output": "final dispatch decisions for both experts"
+    },
+    {
+      "title": "Annotate tensors",
+      "what": "Mark expert weights Split across devices and everything else Replicate: about one annotation per tensor, no parallel code.",
+      "why": "Authors never touch device logic; annotations are the whole parallel-programming surface.",
+      "input": "the MoE Transformer model code",
+      "output": "annotated model with replicate/split/shard markers"
+    },
+    {
+      "title": "Compile and run",
+      "what": "The XLA compiler does SPMD partitioning: one program for all devices, AllToAll for expert dispatch, AllReduce for attention, halo exchange for uneven partitions.",
+      "why": "Compile time and per-device code stay flat as devices grow to 2048.",
+      "input": "annotated model plus 2048-device mesh",
+      "output": "1T tokens in 250k steps in under 4 days"
+    }
+  ],
+  "pseudocode": "```text\n# GShard MoE layer (Algorithm 1 gating + Algorithm 2 einsum pipeline)\n# Step 2: score every token against every expert (E = 2048, S tokens per group)\ngates = softmax(einsum(\"GSM,ME->GSE\", inputs, wg))\n# Step 3: top-2 selection, renormalized\ng1, e1, g2, e2 = top_2(gates);  g1 = g1 / (g1 + g2);  g2 = g2 / (g1 + g2)\n# Step 4: capacity check with per-expert counters c (fractional C = 2N/(G*E))\nif c[e1] < C:  dispatch[e1, pos] = g1;  c[e1] += 1\nelse:          overflow: gate[e1] = 0        # token passes via residual\n# Step 6: random routing for the runner-up\nif c[e2] < C and 2 * g2 > uniform(0, 1):  dispatch[e2, pos] = g2;  c[e2] += 1\n# Steps 7-8: compiler inserts AllToAll; expert inputs regrouped by device\nexpert_in = einsum(\"GSEC,GSM->EGCM\", dispatch, inputs)   # tokens gathered per expert\n# Step 8: the two experts per token actually run (2 of 2048 per token)\nhidden = relu(einsum(\"EGCM,EMH->EGCH\", expert_in, wi))   # expert FFN, H = 8192\nexpert_out = einsum(\"EGCH,EHM->GECM\", hidden, wo)\n# AllToAll back; combine weighted expert outputs into the token stream\nout = einsum(\"GSEC,GECM->GSM\", dispatch, expert_out)\n# Step 5: auxiliary load-balancing loss added to the translation loss\naux = mean_over_E( (c / S) * mean_over_group(gates) )\nloss = nll_loss + k * aux\n```",
+  "experiments": "Setup. All models are trained on M4, a web-mined corpus of 100 languages to/from English with 25B total training examples (~13B to-English) whose language distribution follows a sharp power law: rich languages have billions of sentence pairs, poor ones only tens of thousands. Every model trains until it has seen 1 trillion $(10^{12})$ tokens - more than twice the bilingual baselines' data - with no overfitting observed, which the authors read as evidence that MoE capacity is not wasted. Architecture: hidden dim 1024, FFN/MoE hidden 8192, 16 attention heads, key/value dim 128, dropout 0.1, shared SentencePiece source vocabulary of 64000 over 102 languages, English target vocabulary 32000, Adafactor optimizer $(\\beta1 = 0.0, \\beta2 = 0.99, 1 - t^{-0.8}$ update, clip 1.0, lr 1.0 with sqrt decay after 10k steps). The model family spans 12.5B to 600B parameters (Table 1): expert counts 128/512/2048 crossed with depths 12/36 layers; a 1T-parameter MoE(2048E,60L) variant also ran but with numerical instability under bfloat16 activations, so no results are reported for it. Comparison baseline: 100 separate bilingual Transformer baselines, each 0.4B parameters, costing 29 TPU v3 core-years in total.\n\nQuality. On the Figure 6 inset table, the 600B MoE(2048E,36L) reaches 44.3 average BLEU and +13.5 average delta-BLEU over the bilingual baselines' 30.8; the 150B MoE(512E,36L) reaches 43.7 / +12.9. Scaling behavior (Section 4.4): going from 12 to 36 layers at fixed expert count adds +2-3 BLEU on average; 128 to 512 experts adds +3.3 BLEU (the capacity bottleneck sits between 128 and 512), while 512 to 2048 adds only +1.3 (diminishing returns); more experts specifically help high-resource languages, and the deep dense Transformer T(96L) transfers better to low-resource languages than comparable shallow MoE models.\n\nSample efficiency. Table 2 counts tokens seen to reach cross-entropy 0.7/0.6/0.5: deeper models are strictly more sample-efficient - reaching loss 0.6 takes 175B tokens for MoE(2048E,36L) versus 484B for the 12-layer MoE(2048E,12L), i.e. 3x depth needs 2-3x fewer tokens.\n\nCost. Table 3 is the headline: the 600B model trains 1T tokens in 250k steps in under 4 days on 2048 cores - 22.4 core-years - versus ~235.5 core-years (~42 days) for the 2.3B dense T(96L) which scores only 36.9 BLEU. Training the 100 bilingual baselines costs 29 core-years and yields 30.8 BLEU. So one sparse model beats 100 dense models on quality at comparable total cost.\n\nSystems. Per-device memory (Figure 7) stays roughly constant as experts grow from 128 to 2048 (weights + activations per device are flat; memory grows only with depth; rematerialization costs 28% extra cycles at 36 layers, 34% at 60, 0% at 12/24). Runtime (Figure 8) achieves over 70% of the hardware roofline at 128 experts; scaling experts 16x (128 to 2048) costs only 1.7x device time (48% of roofline), because AllToAll for dispatch/combine grows 3.75x and rises from 16% to 36% of layer time, while Gate Einsums double. Communication (Figure 9): AllReduce is O(1) in the number of partitions; AllToAll is O(sqrt(D)) - 16 to 2048 partitions is 128x data but only 9x AllToAll time; CollectivePermute for halo exchange is O(1).",
+  "results_tables": [
+    {
+      "caption": "The GShard model family (Table 1): experts per MoE layer, total experts, TPU v3 cores, layers, and total parameter weights. The 1T-parameter MoE(2048E,60L) variant (not shown) exhibited numerical instability and its results are not reported.",
+      "columns": [
+        "Id",
+        "Model",
+        "Experts per layer",
+        "Total experts",
+        "TPU v3 cores",
+        "Layers",
+        "Weights"
+      ],
+      "rows": [
+        [
+          "1",
+          "MoE(2048E,36L)",
+          "2048",
+          "36684",
+          "2048",
+          "36",
+          "600B"
+        ],
+        [
+          "2",
+          "MoE(2048E,12L)",
+          "2048",
+          "12228",
+          "2048",
+          "12",
+          "200B"
+        ],
+        [
+          "3",
+          "MoE(512E,36L)",
+          "512",
+          "9216",
+          "512",
+          "36",
+          "150B"
+        ],
+        [
+          "4",
+          "MoE(512E,12L)",
+          "512",
+          "3072",
+          "512",
+          "12",
+          "50B"
+        ],
+        [
+          "5",
+          "MoE(128E,36L)",
+          "128",
+          "2304",
+          "128",
+          "36",
+          "37B"
+        ],
+        [
+          "6",
+          "MoE(128E,12L)",
+          "128",
+          "768",
+          "128",
+          "12",
+          "12.5B"
+        ]
+      ],
+      "source": "Table 1, arXiv:2006.16668"
+    },
+    {
+      "caption": "Translation quality: average BLEU over 100 languages and average delta-BLEU against bilingual baselines (Figure 6 inset table). Baselines are 100 separate 0.4B bilingual models scoring 30.8 average BLEU.",
+      "columns": [
+        "Model",
+        "Weights",
+        "BLEU avg",
+        "ΔBLEU avg"
+      ],
+      "rows": [
+        [
+          "MoE(2048E,36L)",
+          "600B",
+          "44.3",
+          "13.5"
+        ],
+        [
+          "MoE(512E,36L)",
+          "150B",
+          "43.7",
+          "12.9"
+        ],
+        [
+          "MoE(2048E,12L)",
+          "200B",
+          "41.3",
+          "10.5"
+        ],
+        [
+          "MoE(512E,12L)",
+          "50B",
+          "40.0",
+          "9.2"
+        ],
+        [
+          "MoE(128E,36L)",
+          "37B",
+          "39.0",
+          "8.2"
+        ],
+        [
+          "T(96L) dense",
+          "2.3B",
+          "36.9",
+          "6.1"
+        ]
+      ],
+      "source": "Figure 6 inset table, arXiv:2006.16668"
+    },
+    {
+      "caption": "Sample efficiency (Table 2): tokens (in billions) seen during training to reach three cross-entropy loss levels. Deeper models are more sample efficient: reaching loss 0.6 takes 175B tokens for the 36-layer model vs 484B for the 12-layer model at the same expert count.",
+      "columns": [
+        "Id",
+        "Model",
+        "Tokens to loss 0.7",
+        "Tokens to loss 0.6",
+        "Tokens to loss 0.5"
+      ],
+      "rows": [
+        [
+          "1",
+          "MoE(2048E,36L)",
+          "82",
+          "175",
+          "542"
+        ],
+        [
+          "2",
+          "MoE(2048E,12L)",
+          "176",
+          "484",
+          "1780"
+        ],
+        [
+          "3",
+          "MoE(512E,36L)",
+          "66",
+          "170",
+          "567"
+        ],
+        [
+          "4",
+          "MoE(512E,12L)",
+          "141",
+          "486",
+          "-"
+        ],
+        [
+          "5",
+          "MoE(128E,36L)",
+          "321",
+          "1074",
+          "-"
+        ],
+        [
+          "6",
+          "MoE(128E,12L)",
+          "995",
+          "-",
+          "-"
+        ]
+      ],
+      "source": "Table 2, arXiv:2006.16668"
+    },
+    {
+      "caption": "Performance and cost (Table 3): TPU v3 cores, training steps per second, batch tokens per core, total core-years, wall-clock days, and final BLEU. The 600B sparse model costs 22.4 core-years; the 2.3B dense T(96L) costs ~235.5 core-years for lower quality.",
+      "columns": [
+        "Id",
+        "Model",
+        "Cores",
+        "Steps/sec",
+        "Batch tokens/core",
+        "Core-years",
+        "Days",
+        "BLEU"
+      ],
+      "rows": [
+        [
+          "1",
+          "MoE(2048E,36L)",
+          "2048",
+          "0.72",
+          "4M",
+          "22.4",
+          "4.0",
+          "44.3"
+        ],
+        [
+          "2",
+          "MoE(2048E,12L)",
+          "2048",
+          "2.15",
+          "4M",
+          "7.5",
+          "1.4",
+          "41.3"
+        ],
+        [
+          "3",
+          "MoE(512E,36L)",
+          "512",
+          "1.05",
+          "1M",
+          "15.5",
+          "11.0",
+          "43.7"
+        ],
+        [
+          "5",
+          "MoE(128E,36L)",
+          "128",
+          "0.67",
+          "1M",
+          "6.1",
+          "17.3",
+          "39.0"
+        ],
+        [
+          "6",
+          "MoE(128E,12L)",
+          "128",
+          "2.16",
+          "1M",
+          "1.9",
+          "5.4",
+          "36.7"
+        ],
+        [
+          "-",
+          "T(96L) dense",
+          "2048",
+          "-",
+          "4M",
+          "~235.5",
+          "~42",
+          "36.9"
+        ]
+      ],
+      "source": "Table 3, arXiv:2006.16668"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "600B parameters train in about 4 days at a fraction of dense cost.",
+      "evidence": "22.4 TPU years (the paper's Table 3 unit) vs ~235.5 TPU v3 core-years for the 2.3B dense T(96L), with 44.3 vs 36.9 BLEU.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "One multilingual model beats 100 bilingual baselines on quality at comparable cost.",
+      "evidence": "44.3 average BLEU vs 30.8 for the baselines (29 core-years), average ΔBLEU +13.5.",
+      "source": "Figure 6 inset, Section 4.3"
+    },
+    {
+      "claim": "The capacity bottleneck lives between 128 and 512 experts per layer.",
+      "evidence": "In the 12-layer series, 128→512 experts adds +3.3 average BLEU and 512→2048 adds +1.3; 12→36 layers adds +2.3 to +3.7 BLEU across the expert counts.",
+      "source": "Section 4.4, Figure 6 inset"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BLEU",
+      "meaning": "n-gram overlap translation score",
+      "better": "higher",
+      "context": "bilingual baselines average 30.8; best GShard model 44.3"
+    },
+    {
+      "name": "ΔBLEU (delta-BLEU)",
+      "meaning": "per-language quality gap between the multilingual model and its bilingual baseline",
+      "better": "higher",
+      "context": "+13.5 average for MoE(2048E,36L): a single model beats 100 baselines"
+    },
+    {
+      "name": "TPU v3 core-years",
+      "meaning": "cores multiplied by years of wall-clock time - the paper's cost unit",
+      "better": "lower",
+      "context": "600B model: 22.4; dense T(96L): ~235.5; 100 bilingual baselines: 29"
+    }
+  ],
+  "glossary": [
+    {
+      "term": "expert",
+      "explanation": "one feed-forward network copy inside an MoE layer; each token uses only the top-2 experts routed to it."
+    },
+    {
+      "term": "gating / router",
+      "explanation": "the small learnable softmax scorer that scores all experts for each token and picks the top-2."
+    },
+    {
+      "term": "expert capacity",
+      "explanation": "the per-expert token budget (proportional to N/E); tokens whose experts are full overflow through the residual connection."
+    },
+    {
+      "term": "overflowed token",
+      "explanation": "a token whose chosen experts hit capacity; its gate becomes zero and it skips the MoE layer via the residual path."
+    },
+    {
+      "term": "auxiliary load-balancing loss",
+      "explanation": "an extra training penalty built from each expert's dispatch count and mean gate value, added to the translation loss to spread tokens evenly across experts."
+    },
+    {
+      "term": "conditional computation",
+      "explanation": "activating only part of a network per input, so parameters grow without per-token compute growing proportionally."
+    },
+    {
+      "term": "SPMD partitioning",
+      "explanation": "single-program multi-data: the compiler derives per-device programs from ONE source program plus sharding annotations."
+    },
+    {
+      "term": "AllToAll",
+      "explanation": "collective that moves each token to the device holding its expert's weights (and back); GShard's communication is O(√D) in partition count D."
+    },
+    {
+      "term": "M4 dataset",
+      "explanation": "the web-mined Multilingual Millions corpus: 100 languages to/from English, 25B sentence pairs, sharp power-law language imbalance."
+    },
+    {
+      "term": "ΔBLEU",
+      "explanation": "delta-BLEU: per-language difference between a multilingual model's BLEU and its dedicated bilingual baseline's BLEU."
+    },
+    {
+      "term": "core-year",
+      "explanation": "cost unit used in the paper: number of TPU v3 cores times years of wall-clock training time."
+    },
+    {
+      "term": "halo exchange",
+      "explanation": "compiler-inserted exchange of boundary slices between devices when an operation's partition is uneven (fewer tokens than devices)."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "mixture-of-experts",
+      "meaning": "many parallel FFN networks with a router picking a few per token.",
+      "foundation": "mixture-of-experts",
+      "foundations": [
+        "mixture-of-experts"
+      ]
+    },
+    {
+      "term": "conditional computation",
+      "meaning": "each token activates only 2 of 2048 experts, so capacity grows cheaply.",
+      "foundation": "mixture-of-experts",
+      "foundations": [
+        "mixture-of-experts"
+      ]
+    },
+    {
+      "term": "top-2 gating",
+      "meaning": "router keeps the two highest softmax scores per token, renormalized.",
+      "foundation": "softmax",
+      "foundations": [
+        "softmax"
+      ]
+    },
+    {
+      "term": "expert capacity",
+      "meaning": "token budget per expert; overflowed tokens skip the layer via residual.",
+      "foundation": "residual-connection",
+      "foundations": [
+        "residual-connection"
+      ]
+    },
+    {
+      "term": "auxiliary load-balancing loss",
+      "meaning": "differentiable penalty keeping expert loads even during training.",
+      "foundation": "gradient-descent",
+      "foundations": [
+        "gradient-descent"
+      ]
+    },
+    {
+      "term": "SPMD automatic sharding",
+      "meaning": "one annotated program the compiler splits across 2048 devices.",
+      "foundation": "distributed-training",
+      "foundations": [
+        "distributed-training"
+      ]
+    },
+    {
+      "term": "MoE Transformer",
+      "meaning": "Transformer with every second FFN sublayer replaced by an MoE layer.",
+      "foundation": "transformer",
+      "foundations": [
+        "transformer"
+      ]
+    },
+    {
+      "term": "ΔBLEU",
+      "meaning": "per-language quality gap over the bilingual baseline model.",
+      "foundation": "bleu-rouge",
+      "foundations": [
+        "bleu-rouge"
+      ]
+    }
+  ],
+  "self_check": [
+    {
+      "q": "Why doesn't the 600B model cost 300x the compute of the 2B dense model?",
+      "a": "Top-2 gating: each token runs only 2 of 2048 experts, so per-token FLOPs stay nearly constant. Going from 37.5B-class to 600B (roughly 16x experts) costs 1.7x device time and 22.4 core-years total, versus ~235.5 core-years for the smaller dense T(96L)."
+    },
+    {
+      "q": "What happens to a token when both of its chosen experts are full?",
+      "a": "It becomes an overflowed token: its gate vector degenerates to zero and its input representation passes through the MoE layer unchanged via the residual connection. Expert capacity O(N/E) is what keeps per-device load bounded."
+    },
+    {
+      "q": "Why is the auxiliary load-balancing loss differentiable when top-2 selection is not?",
+      "a": "The load fraction $c_e/S$ depends on the discrete top-2 choice, so it has no useful gradient. The paper replaces the ideal mean-square $(c_e/S)^2$ with the differentiable surrogate $m_e$ · $(c_e/S)$, where $m_e$ is the expert's mean gate value - raising the gate value raises the load, so the product pushes gradients toward balance."
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 15
+  },
+  "difficulty": 4,
+  "analogy": "A hospital with 2048 specialists: a triage desk sends each patient to exactly two, and each specialist has a daily cap so no one waits. Adding specialists stays cheap because each patient occupies only two. It breaks down because attention is shared by everyone, unlike the specialists.",
+  "animation": {
+    "src": "assets/anim/gshard-iclr2021.js",
+    "caption": "6 animated steps: Two walls blocked \\u201cone model for every language\\u201d. ... Headline: 600B parameters trained in 4 days - beating 100 bilingual baselines."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/gshard-iclr2021/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "One picture, three stages: a plain Transformer encoder, the same encoder with a mixture-of-experts layer replacing every second feed-forward layer, and that model sharded across devices.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Left: the baseline. A standard Transformer encoder stacks multi-head attention and feed-forward blocks $N_x$ times on top of input and positional embeddings.",
+        "focus": [
+          [
+            0.0,
+            0.01,
+            0.21,
+            0.76
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Middle: the only architectural change. A sparsely-gated MoE block holds experts $FFN_1$ to $FFN_E$, and a gating network picks which expert processes each token.",
+        "focus": [
+          [
+            0.27,
+            0.57,
+            0.44,
+            0.7
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Right: the experts sit on different chips, linked by two collectives. An All-to-All dispatch sends each token to its expert, and an All-to-All combine sends the results back.",
+        "focus": [
+          [
+            0.51,
+            0.55,
+            0.99,
+            0.71
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The payoff: because each token only visits a couple of experts, the model grows to 600 billion parameters while training stays affordable on thousands of chips.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/gshard-iclr2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Across 37.5B to 600B weights: red Quality gain (ΔBLEU) climbs from about 8 to over 13; blue Training wall time falls from about 9 to about 4 days; dotted line labeled 6, 15, 22 years.",
+      "caption": "Figure 1: Multilingual translation quality (average ∆BLEU comparing to bilingual baselines) improved as MoE model size grows up to 600B, while the end-to-end training cost (in terms of TPU v3 core-year) only increased sublinearly. Increasing the model size from 37.5B to 600B (16x), results in computation cost increase from 6 to 22 years (3.6x). The 600B parameters model that achieved the best translation quality was trained with 2048 TPU v3 cores for 4 days, a total cost of 22 TPU v3 core-years. In contrast, training all 100 bilingual baseline models would have required 29 TPU v3 core-years. Our best quality dense single Transformer model (2.3B parameters) achieving ∆BLEU of 6.1, was trained with GPipe [15] on 2048 TPU v3 cores for 6 weeks or total of 235.5 TPU v3 core-years."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Panel (a) MPMD Partition generates separate operators per device; panel (b) SPMD Partition runs one program on all 4 devices, each computing a slice and combining via AllReduce of the 'dynamic slice'.",
+      "caption": "Figure 2: Comparison between MPMD and our proposed SPMD partitioning of a Dot operator ([M, K] × [K, N] = [M, N]) across 4 devices. In this example, both operands are partitioned along the contracting dimension K, where each device computes the local result and globally combines with an AllReduce. MPMD partitioning generates separate operators for each device, limiting its scalability, whereas SPMD partitioning generates one program to run on all devices. Note that the compilation time with our SPMD partitioning is not-dependent of the number of devices being used."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Three stages: a plain Transformer Encoder; the same encoder with a MoE layer replacing every other feed-forward layer; and device placement sharding the MoE across devices with All-to-All dispatch and combine.",
+      "caption": "Figure 3: Illustration of scaling of Transformer Encoder with MoE Layers. The MoE layer replaces the every other Transformer feed-forward layer. Decoder modification is similar. (a) The encoder of a standard Transformer model is a stack of self-attention and feed forward layers interleaved with residual connections and layer normalization. (b) By replacing every other feed forward layer with a MoE layer, we get the model structure of the MoE Transformer Encoder. (c) When scaling to multiple devices, the MoE layer is sharded across devices, while all other layers are replicated."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Three einsum partitioning recipes: (a) batch-parallel over G, then reshard to E with all-to-all; (b) matmul split on the contracting dimension, partial results combined by All-reduce; (c) collective-permute loop computing one slice at a time.",
+      "caption": "Figure 4: Examples of Einsum partitioning with cross-device communication."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "ΔBLEU over languages from 1B+ to 10k examples per language: bigger MoE models (600B down to 12.5B) stay above the dashed T(96L) line; the table below gives avg. BLEU and ΔBLEU per model.",
+      "caption": "Figure 6: Translation quality comparison of multilingual MoE Transformer models trained with GShard and monolingual baselines. Positions along the x-axis represent languages, raging from high- to low-resource. ∆BLEU represents the quality gain of a single multilingual model compared to a monolingual Transformer model trained and tuned for a specific language. MoE Transformer models trained with GShard are reported with solid trend-lines. Dashed trend-line represents a single 96 layer multilingual Transformer model T(96L) trained with GPipe on same dataset. Each trend-line is smoothed by a sliding window of 10 for clarity. (Best seen in color)"
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Stacked Activation (red) and Weight (blue) bars from MoE(128E,12L) to MoE(2048E,60L): memory stays near 4–5 GB as experts multiply at 12 layers, and grows mainly with layer count.",
+      "caption": "Figure 7: Per-device memory consumption in gigabytes."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig8.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Each pair stacks a Roofline and a Measured bar; the teal 'MoE dispatch and combine' (AllToAll) slice widens from 128 to 2048 experts, so the Measured bar grows well past its Roofline bar.",
+      "caption": "Figure 8: Measured vs roofline execution time breakdown. Only the forward pass is shown, and the backward pass has similar breakdown. “MoE dispatch and combine” represents cross-partition communication with AllToAll."
+    },
+    {
+      "file": "assets/figs/gshard-iclr2021/fig9.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Log-log lines for AllToAll and AllReduce at 8MB and 32MB from 16 to 2048 partitions: AllReduce stays roughly flat while AllToAll climbs toward the dashed O(sqrt{N}) guide.",
+      "caption": "Figure 9: Performance scaling of communication, AllReduce and AllToAll. Log scale on both axes. AllReduce cost is roughly O(1), and AllToAll cost is roughly O(√(D)), where D is the number of partitions. We measure their performance with 8MB and 32MB data. For AllToAll, that means each partition initially has 8MB (or 32MB) data, then divides it to D pieces, and sends each piece to a different receiving partition."
+    }
+  ],
+  "tags": [
+    "mixture-of-experts",
+    "conditional-computation",
+    "distributed-training",
+    "translation",
+    "multilingual",
+    "scaling",
+    "compiler",
+    "TPU"
+  ],
+  "read_first": [
+    "attention-neurips2017",
+    "moe-iclr2017"
+  ],
+  "read_next": [
+    "switch-transformers-jmlr2022",
+    "megatron-lm-arxiv2019",
+    "mixtral-arxiv2024"
+  ],
+  "reading_guide": "Read Section 2.1 for the three MoE equations, then Algorithm 1 (Section 2.1.1) for the four gating mechanisms - capacity, group dispatching, auxiliary loss, random routing. Section 3 and Figure 2 explain the sharding API and SPMD compilation; Table 4 lists each partitioned operator's cost. For results go straight to the Figure 6 inset table, then Table 3 (cost) and Table 2 (sample efficiency). Section 5 (Figures 7-9) is the systems evidence: flat memory, roofline breakdown, communication scaling. Appendices A.1-A.4 hold the einsum partitioning details and hyperparameters.",
+  "toy_example": "Take one token entering an MoE layer with $E=4$ experts (toy numbers). GATE outputs weights $(0.5, 0.3, 0.15, 0.05)$. The top-2 are experts 1 and 2; after renormalization the weights become $0.5/(0.5+0.3) = 0.625$ and $0.375$. Suppose a third token also picked expert 1 first, but expert capacity for this toy batch is 2 tokens: that token finds the counter full, its gate is zeroed, and it passes through the layer unchanged via the residual connection. The first token's output is only $0.625 \\cdot \\mathrm{FFN}_1(x) + 0.375 \\cdot \\mathrm{FFN}_2(x)$: two small matrix products out of four. Scale to 2048 experts and each token still runs exactly 2 - that is why a 600B-parameter model costs about as much per token as a much smaller one.",
+  "remember": [
+    "Each token touches 2 of 2048 experts - compute stays flat while parameters grow 16x.",
+    "A compiler, not hand-written code, shards the model: annotations are per-tensor, not per-device.",
+    "Capacity caps, group dispatch, and an auxiliary loss keep all experts busy."
+  ],
+  "limitations": "The 1T-parameter MoE(2048E,60L) variant exhibited numerical instability with bfloat16 activations and no results are reported for it. AllToAll dispatch/combine communication becomes the growing cost: it rises from 16% to 36% of layer time at 2048 experts, capping efficiency at 48% of roofline (vs >70% at 128 experts). Deep dense Transformers transfer better to low-resource languages than shallow MoE models, so the multilingual gains are not uniform across the 100-language power law. Expert utilization depends on the auxiliary loss and capacity hyperparameters; overflowed tokens silently skip the MoE layer. Results are on translation (M4) at Google-internal scale; no official code was released, and replication requires TPU-scale hardware and the XLA compiler stack.",
+  "impact": "GShard is the paper that made trillion-parameter training an engineering recipe: sparse MoE layers plus compiler-level automatic sharding. Its direct descendant Switch Transformer (Fedus et al. 2021) simplified the router to top-1 and scaled to trillions of parameters; Mixtral, DeepSeek-MoE, and the sparse variants of large LLMs all use the same top-k gating plus expert-parallel sharding pattern. The einsum partitioning analysis (Table 4) and the O(√D) AllToAll scaling result are standard references when planning expert-parallel training. For multilingual NLP it demonstrated at scale that one sparse model can beat 100 dense bilingual models, reframing capacity allocation as the central scaling question.",
+  "discussion_questions": [
+    "The paper finds diminishing returns from 512 → 2048 experts (+1.3 BLEU) while AllToAll grows 3.75x. Where is the sweet spot for a given interconnect, and would a smarter router (top-1, as in Switch Transformer) shift it?",
+    "Overflowed tokens skip the MoE layer via the residual - the model silently loses capacity on them. Is dropping tokens acceptable at inference time too, or should capacity be treated as a hard scheduling constraint?",
+    "GShard shards experts but replicates attention. If sequence length and vocabulary both grow, at what point does replicating attention (AllReduce-only) become the bottleneck, and which hybrid sharding (like Megatron-style tensor parallelism) would replace it?",
+    "The auxiliary loss balances load but adds a hyperparameter k and a differentiable surrogate for a discrete objective. Could a purely combinatorial or learned balancer (e.g. expert choice routing) remove it without hurting quality?"
+  ]
+}

@@ -1,0 +1,745 @@
+{
+  "id": "locateanything-eccv2026",
+  "title": "LocateAnything: Fast and High-Quality Vision-Language Grounding with Parallel Box Decoding",
+  "authors": [
+    "Shihao Wang",
+    "Shilong Liu",
+    "Yuanguo Kuang",
+    "Xinyu Wei",
+    "Yangzhou Liu",
+    "Zhiqi Li",
+    "Yunze Man",
+    "Guo Chen",
+    "Andrew Tao",
+    "Guilin Liu",
+    "Jan Kautz",
+    "Lei Zhang",
+    "Zhiding Yu"
+  ],
+  "year": 2026,
+  "conference": "ECCV",
+  "venue": "ECCV 2026",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "visual grounding",
+    "object detection",
+    "vision-language model",
+    "parallel decoding",
+    "GUI agent"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2605.27365",
+  "pdf_url": "https://arxiv.org/pdf/2605.27365",
+  "code_url": "https://huggingface.co/nvidia/LocateAnything-3B",
+  "tldr": "VLM grounding serializes boxes into coordinate tokens decoded one by one. LocateAnything decodes each box as a single atomic token block, keeping geometry coherent while running over 10x faster than token-by-token decoding.",
+  "one_liner": "Decode each bounding box as one atomic token block instead of a sequence of coordinate tokens, making VLM grounding both coherent and parallel.",
+  "why_it_matters": "Open-vocabulary detection and GUI agents need a VLM that can point at thousands of objects per image, but token-by-token coordinate generation is slow and lets a box's four coordinates drift apart. Parallel Box Decoding turns a box into one indivisible unit, so quality rises while throughput reaches 12.7 boxes per second on one H100.",
+  "problem": "Vision-language models cast grounding as coordinate-token generation: a box becomes several 1D tokens emitted strictly in sequence. The four coordinates of a box are geometrically coupled (they must form a valid rectangle around the same object), yet next-token decoding treats them as independent draws from a vocabulary, breaking intra-box coherence and forcing dozens of forward passes per image.",
+  "verified": true,
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "limitations": "LocateAnything is trained primarily with supervised fine-tuning; reinforcement learning for the block-level decoding policy is left to future work. Inference speed depends on the decode mode, and the very fastest mode trades a small amount of accuracy for throughput.",
+  "impact": "Shows that the autoregressive token bottleneck of VLM grounding is a representation problem, not a law of nature: emitting a box as a fixed-length atomic block with bidirectional internal attention gives both better strict-IoU detection and a large parallel speedup, and transfers across detection, dense counting, GUI grounding, document layout and pointing.",
+  "reading_guide": "Read Sections 3.1-3.3 first (block formulation, joint training, on-demand inference modes), then Table 1 for headline zero-shot results and Table 6 for the ablations that justify every design choice.",
+  "sources": [
+    "https://arxiv.org/abs/2605.27365",
+    "https://doi.org/10.1007/978-3-032-37718-0_20",
+    "https://research.nvidia.com/labs/lpr/locate-anything/"
+  ],
+  "method": "LocateAnything is a 3-billion-parameter vision-language model built for one job: emit grounded boxes for arbitrary language queries, fast enough and accurate enough to be useful on dense images. It keeps the standard VLM skeleton but replaces what happens at the output layer. The architecture has three parts: a Moon-ViT vision encoder that processes the image at its native resolution, an MLP projector that maps visual tokens into the language model's embedding space, and a Qwen2.5 language decoder that turns everything into a block-structured prediction sequence. Given an image I, the encoder produces visual tokens $Z = \\mathrm{Encoder}(I)$; native resolution matters because a 1000-bin coordinate grid only helps if the encoder actually preserved the fine spatial detail that a high-precision box requires.\n\nBlock-based output formulation. The paper's core move is to abandon next-token prediction for coordinates entirely. Continuous box coordinates are normalized to the range $[0, 1000]$, discretized into vocabulary tokens, and then reorganized from a flat token stream into a sequence of blocks $B = (b_1, b_2, \\dots, b_N)$. Conditioned on the visual features $Z$ and a text query $\\mathcal{E}$, the joint distribution factorizes as $P(B \\mid Z, \\mathcal{E}) = \\prod_{i=1}^{N} P(b_i \\mid b_{<i}, Z, \\mathcal{E})$ - autoregressive across blocks, but crucially not within them. Each block $b_i$ is an atomic unit of constant length $L = 6$: four quantized coordinates ($x_1, y_1, x_2, y_2$) plus two structural tokens such as <box> and </box>. Constant length is what enables parallelism, since every block is the same tensor shape; unoccupied positions inside a shorter block are padded with a <null> token that gets discarded at inference. Four block types cover the whole task space: a Semantic Block carries the linguistic identity of the query and spans multiple blocks if the expression is long; a Box Block carries the four quantized coordinates; a Negative Block explicitly marks that the queried object is absent from the image; and an End Block terminates generation. Mixing all four types in one uniform format is how a single model handles detection, referring expression comprehension, pointing, and negative answers without separate heads.\n\nJoint NTP + MTP training. Parallelizing the output directly would destroy the model's causal reasoning ability, so the model is trained on two formulations at once. A single concatenated sequence $x_{all} = x_{vis} \\oplus x_q \\oplus x_{ntp} \\oplus x_{blk}$ carries the same ground-truth answer twice: once as a standard next-token-prediction stream ($x_{ntp}$) and once as the block-level multi-token-prediction stream ($x_{blk}$), both after the shared visual and instruction context. The attention mask has three rules. Tokens in the shared context and the NTP stream attend causally and cannot see $x_{blk}$. Across blocks in $x_{blk}$, attention is block-causal: a block sees the shared context and all previously committed blocks but never future blocks. Within an active block, attention is bidirectional, so the four coordinates and two structural tokens can condition on each other while being predicted simultaneously in one forward pass. The objective is simply the sum $L = L_{ntp} + L_{mtp}$. The design degrades gracefully: if the block size were set to 1, the MTP formulation would be exactly standard NTP, so the block stream is a strict generalization rather than a competing objective.\n\nOn-demand inference. At inference the model exposes three modes over the same weights. Slow Mode decodes purely with NTP and gives the accuracy upper bound. Fast Mode emits every block in parallel with MTP and is the throughput champion. Hybrid Mode defaults to Fast but watches for two failure modes that parallel box emission can produce: Format Irregularity, where structural and coordinate tokens mix at category boundaries and the output stops being a valid box syntax, and Spatial Ambiguity, where a coordinate token's probability is split between two plausible objects in a dense grid. The ambiguity trigger is concrete: the top-1 coordinate token's probability falls below 0.7, and the max-min spread among the top-5 coordinate tokens exceeds 80 in the $[0, 1000]$ space. On any violation, Hybrid reverts to the last verified prefix, re-decodes that block with NTP, and switches back to MTP after the block. The inference-time mask mirrors the training mask, and after each committed MTP step the KV cache is truncated to the committed tokens so speculative positions never leak into later context.\n\nLocateAnything-Data. Training data is distilled from public detection, GUI, OCR, layout, and referring datasets into a unified query-box format: 12M unique images, 138M natural-language queries, and 785M boxes across six task families, with general detection holding 66.9% of queries, UI grounding 16.5%, referring 7.3%, OCR/text 3.6%, layout 3.5%, and pointing 2.2%. Stage 1 trains on the full mixture; Stage 2 cuts the general-detection share to 20% and up-weights dense scenes (MOT20Det, SKU-110K) to strengthen crowded-image localization. All ablations are run on COCO alone for a controlled comparison.",
+  "prerequisites": "Familiarity with how autoregressive transformers generate text token by token, and with object detection basics (bounding boxes, IoU). No prior knowledge of VLM grounding pipelines is needed; Section 2 of the paper reviews the relevant MTP literature.",
+  "prerequisites_v2": [
+    {
+      "concept": "Next-token prediction in transformers",
+      "one_line": "Transformers decode one token at a time from all previous tokens; parallel box decoding restructures exactly this emission pattern.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "DETR set-prediction detection",
+      "one_line": "End-to-end set detection with object queries instead of anchors; LocateAnything is the generative VLM counterpart.",
+      "learn": "object-detection"
+    },
+    {
+      "concept": "Visual grounding as coordinate generation",
+      "one_line": "A discriminative detector grounded by text; contrast it with LocateAnything's token-based coordinate generation.",
+      "learn": "vision-language"
+    }
+  ],
+  "keywords": [
+    {
+      "term": "Parallel Box Decoding",
+      "meaning": "Decode a whole bounding box as one atomic block in a single forward pass"
+    },
+    {
+      "term": "Block formulation",
+      "meaning": "Output reorganized into fixed-length six-token blocks instead of flat token streams"
+    },
+    {
+      "term": "Multi-token prediction",
+      "meaning": "Predict all masked tokens of a block simultaneously, bidirectionally inside it"
+    },
+    {
+      "term": "Quantized coordinates",
+      "meaning": "Box coordinates normalized to [0,1000] and mapped to vocabulary tokens"
+    },
+    {
+      "term": "Block-causal attention",
+      "meaning": "Causal across blocks, bidirectional within the active block"
+    },
+    {
+      "term": "On-demand hybrid decoding",
+      "meaning": "Fast blocks by default, NTP re-decode only when ambiguity triggers fire"
+    },
+    {
+      "term": "Native-resolution vision encoding",
+      "meaning": "Moon-ViT keeps fine spatial detail needed for high-precision boxes"
+    }
+  ],
+  "idea_in_5": "VLM grounding turns boxes into coordinate tokens decoded one at a time, though four coordinates form one rigid shape. LocateAnything groups each box into a fixed six-token block predicted in one forward pass with bidirectional attention inside. Training carries the same answer twice, as ordinary tokens and as blocks, preserving causal reasoning. At inference, hybrid mode falls back to sequential decoding only for ambiguous blocks. It beats larger VLMs on zero-shot LVIS and COCO, reaching 12.7 boxes per second.",
+  "analogy": "Reading a street address digit by digit versus writing the whole postcode in one stroke. The postcode is one object with internal structure; treating its digits as unrelated events wastes time. LocateAnything writes each postcode in a single motion but still reads the street name word by word.",
+  "toy_example": "Suppose a query 'the red car' should return one box. Under NTP the model emits, one forward pass each: <box>, x1=412, y1=208, x2=655, y2=390, </box> - six passes, and each coordinate is sampled without seeing the others yet. Under PBD the same answer is one block of length L=6, and a single pass fills all six positions jointly: the probability of x2=655 conditions on x1=412 already being committed inside the block. Coordinates are quantized to [0,1000]: a box at pixel (412,208)-(655,390) in a 1000x1000 image maps to the tokens 412, 208, 655, 390. If the image holds only 3 detected objects, the remaining block positions hold <null> and are discarded. Sanity check with numbers: quantization error is at most 1000/2 bins wide, so a 1-pixel offset in a 1000-pixel image changes no coordinate token at all.",
+  "walkthrough": [
+    {
+      "title": "Encode at native resolution",
+      "what": "Moon-ViT reads the full-resolution image into visual tokens Z, preserving fine spatial detail for precise boxes.",
+      "why": "High-precision coordinates are meaningless if the encoder already blurred the object away."
+    },
+    {
+      "title": "Project and prompt",
+      "what": "An MLP projector maps Z into Qwen2.5's embedding space; the text query is appended as the instruction.",
+      "why": "Any pretrained VLM can be reused - only the output formulation changes."
+    },
+    {
+      "title": "Quantize coordinates into blocks",
+      "what": "Each box's four coordinates are normalized to [0,1000], tokenized, and packed into length-6 blocks with structural tokens.",
+      "why": "Fixed-length blocks give uniform tensor shapes, the prerequisite for parallel emission."
+    },
+    {
+      "title": "Duplicate the answer in two streams",
+      "what": "Training input concatenates x_vis, x_q, x_ntp, and x_blk, holding the same ground truth in token and block form.",
+      "why": "Learning blocks alone would erode the model's causal language and reasoning ability."
+    },
+    {
+      "title": "Apply the three-rule mask",
+      "what": "NTP tokens attend causally and never see x_blk; blocks are causal across each other; within a block attention is bidirectional.",
+      "why": "Coordinates can condition on each other inside a box while remaining one-step parallel."
+    },
+    {
+      "title": "Minimize the joint loss",
+      "what": "One training step minimizes L = L_ntp + L_mtp over the shared sequence; block size 1 would reduce MTP to NTP.",
+      "why": "The block objective strictly generalizes NTP instead of competing with it."
+    },
+    {
+      "title": "Fast mode: one pass per box",
+      "what": "At inference, MTP fills all six positions of a block simultaneously, then <null> padding is discarded.",
+      "why": "A whole box costs one forward pass instead of six sequential token steps."
+    },
+    {
+      "title": "Watch for ambiguity",
+      "what": "Hybrid mode flags a block when top-1 coordinate probability < 0.7 and top-5 max-min spread > 80, or when syntax breaks.",
+      "why": "Parallel emission can pick between two dense objects; the trigger catches it before the box is wrong."
+    },
+    {
+      "title": "Roll back and re-decode",
+      "what": "On trigger, revert to the last verified prefix, re-emit the block with NTP, then resume MTP after it.",
+      "why": "Sequential repair costs one block, not the whole image, keeping hybrid throughput high."
+    },
+    {
+      "title": "Emit the final boxes",
+      "what": "Semantic blocks name the objects, Box blocks give coordinates, Negative and End blocks close the list.",
+      "why": "Four block types cover detection, referring, pointing, and absent objects in one format."
+    }
+  ],
+  "pseudocode": [
+    "Z = MoonViT_Encoder(image)  # Step 1: native-resolution visual tokens",
+    "H = MLP_Projector(Z); ctx = Embed(query + H)  # Step 2: shared context",
+    "B = pack_blocks(quantize(boxes, 1000), L=6)  # Step 3: length-6 block sequence",
+    "x_all = x_vis ++ x_q ++ x_ntp ++ x_blk  # Step 4: dual-formulation sequence",
+    "mask = causal(ctx) & block_causal(x_blk) & bidir(within_block)  # Step 5",
+    "loss = CE(x_ntp, tokens) + CE(x_blk, blocks)  # Step 6: L_ntp + L_mtp",
+    "for block in blocks:",
+    "    coords = model.predict_block(ctx, committed)  # Step 7: Fast mode, one pass",
+    "    if top1_prob(coords) < 0.7 and spread_top5(coords) > 80:",
+    "        commit = revert_to_last_verified(commit)  # Step 8-9: rollback",
+    "        coords = model.ntp_decode_block(commit)   # Step 9: sequential repair",
+    "    commit = commit ++ drop_null(coords)  # Step 10: keep real tokens"
+  ],
+  "key_equations": [
+    {
+      "latex": "P(B \\mid Z, \\mathcal{E}) = \\prod_{i=1}^{N} P(b_i \\mid b_{<i}, Z, \\mathcal{E})",
+      "intuition": "Boxes are produced one whole block at a time: each block conditions on all previous blocks, but no box is ever split across steps.",
+      "explanation": "In standard autoregressive grounding the model factors the box sequence over all 4N+ tokens, one coordinate token at a time. Parallel box decoding refactors this so the atomic unit is the block b_i (four quantized coordinates plus structure tokens). Inside the product only whole blocks are conditioned on, which is what lets all six tokens of a block be emitted in a single forward pass while the ordering between blocks stays causal.",
+      "symbols": [
+        {
+          "symbol": "B",
+          "meaning": "the full sequence of ground-truth boxes for the query"
+        },
+        {
+          "symbol": "Z",
+          "meaning": "visual tokens produced by the vision encoder"
+        },
+        {
+          "symbol": "\\mathcal{E}",
+          "meaning": "text prompt tokens encoding the query"
+        },
+        {
+          "symbol": "b_i",
+          "meaning": "the i-th box, represented as one token block"
+        },
+        {
+          "symbol": "b_{<i}",
+          "meaning": "all blocks emitted before block i"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of boxes (blocks) in the answer"
+        }
+      ]
+    },
+    {
+      "latex": "x_{all} = x_{vis} \\oplus x_q \\oplus x_{ntp} \\oplus x_{blk}",
+      "intuition": "One training sequence carries the same answers twice: once as ordinary next-token text, once as block units, so both decoding modes stay trained.",
+      "explanation": "The dual-stream layout concatenates vision tokens, query tokens, the next-token prediction (NTP) stream of answers, and the parallel block decoding (MTP) stream of the same answers. A structured attention mask lets the NTP stream see the shared context causally while the block stream is block-causal across blocks and bidirectional within each block, so both objectives train on one forward pass of the shared backbone.",
+      "symbols": [
+        {
+          "symbol": "x_{all}",
+          "meaning": "the single concatenated training sequence"
+        },
+        {
+          "symbol": "x_{vis}",
+          "meaning": "visual tokens from the encoder and projector"
+        },
+        {
+          "symbol": "x_q",
+          "meaning": "tokens of the text query/prompt"
+        },
+        {
+          "symbol": "x_{ntp}",
+          "meaning": "answer tokens in the next-token prediction stream"
+        },
+        {
+          "symbol": "x_{blk}",
+          "meaning": "answers laid out as six-token blocks for MTP"
+        },
+        {
+          "symbol": "\\oplus",
+          "meaning": "sequence concatenation"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\mathcal{L}_{ntp} + \\mathcal{L}_{mtp}",
+      "intuition": "Two cross-entropy terms, one per stream, train the text answer path and the block answer path jointly on the same data.",
+      "explanation": "L_ntp supervises the conventional token-by-token decoding path (the Slow mode) while L_mtp supervises whole-block prediction (the Fast mode). Ablations show the joint loss is what makes both paths work: training with L_ntp alone caps Slow-mode COCO mean F1 at 50.1, while the joint loss lifts it to 52.1, and the block-only loss alone is much weaker at 47.2.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "total training loss"
+        },
+        {
+          "symbol": "\\mathcal{L}_{ntp}",
+          "meaning": "next-token prediction cross-entropy loss"
+        },
+        {
+          "symbol": "\\mathcal{L}_{mtp}",
+          "meaning": "multi-token (block) prediction cross-entropy loss"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{c} = \\operatorname{round}\\!\\left(\\frac{1000 \\cdot c}{W}\\right)",
+      "intuition": "Each pixel coordinate is snapped into one of 1000 bins, turning box geometry into ordinary discrete tokens a language model can emit.",
+      "explanation": "Before a box can enter the token stream, its pixel coordinates c are normalized against the image dimension W and rounded to an integer in [0, 1000]. This quantization is shared by both decoding streams, and the paper's ablation shows quantized coordinates alone (3.9 boxes/s) are already faster and more accurate than textual coordinates (1.3 boxes/s), which motivated building blocks on top of the quantized representation.",
+      "symbols": [
+        {
+          "symbol": "\\tilde{c}",
+          "meaning": "quantized coordinate token value"
+        },
+        {
+          "symbol": "c",
+          "meaning": "original pixel coordinate of a box edge"
+        },
+        {
+          "symbol": "W",
+          "meaning": "image width or height used for normalization"
+        },
+        {
+          "symbol": "1000",
+          "meaning": "number of quantization bins, giving the [0,1000] range"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluation is zero-shot across six task families. General detection uses COCO and LVIS with F1 at IoU 0.5, 0.95 and a mean over thresholds (F1@mIoU); dense/remote-sensing detection uses Dense200 and VisDrone. GUI grounding uses ScreenSpot-Pro (average accuracy), referring expression comprehension uses RefCOCOg and HumanRef, document layout uses DocLayNet and M6Doc, and OCR grounding uses TotalText. Throughput (boxes per second, BPS) is measured on a single H100 GPU at batch size 1 for the Fast (15.3 BPS), Hybrid (12.7 BPS) and Slow (4.3 BPS) inference modes. Point-based tasks (pointing, HumanRef F1@Point) count a prediction correct when the point falls inside the ground-truth mask or box. Ablations isolate representation (textual vs quantized coordinates), parallel-decoding design (PBD vs SDLM vs block diffusion), loss composition (L_ntp vs L_mtp vs joint) and training-data mixture, always on COCO.",
+  "results_tables": [
+    {
+      "caption": "Zero-shot general detection on LVIS and COCO with throughput (Table 1). LocateAnything-3B beats the same-size Rex-Omni-3B by +3.8 mean F1 on LVIS while emitting 2.5x more boxes per second.",
+      "columns": [
+        "Model",
+        "BPS",
+        "LVIS @0.5",
+        "LVIS @0.95",
+        "LVIS mean",
+        "COCO @0.5",
+        "COCO mean"
+      ],
+      "rows": [
+        [
+          "LocateAnything-3B",
+          "12.7",
+          "62.3",
+          "31.1",
+          "50.7",
+          "70.1",
+          "54.7"
+        ],
+        [
+          "Rex-Omni-3B",
+          "5.0",
+          "64.3",
+          "20.7",
+          "46.9",
+          "72.0",
+          "52.9"
+        ],
+        [
+          "SEED1.5-VL",
+          "-",
+          "65.6",
+          "19.5",
+          "46.7",
+          "71.3",
+          "51.4"
+        ],
+        [
+          "Qwen3-VL-8B",
+          "1.0",
+          "61.5",
+          "20.2",
+          "44.8",
+          "62.8",
+          "45.7"
+        ],
+        [
+          "DeepSeek-VL2-Small",
+          "-",
+          "56.2",
+          "21.0",
+          "41.8",
+          "60.9",
+          "45.9"
+        ],
+        [
+          "Grounding DINO-Swin-T",
+          "-",
+          "47.7",
+          "22.7",
+          "38.8",
+          "69.8",
+          "56.6"
+        ]
+      ]
+    },
+    {
+      "caption": "Dense and drone-view detection on Dense200 and VisDrone (Table 2). LocateAnything-3B leads on VisDrone mean F1 (39.9) and nearly doubles Rex-Omni's strict IoU-0.95 score on Dense200 (18.5 vs 10.3).",
+      "columns": [
+        "Model",
+        "Dense200 @0.5",
+        "Dense200 @0.95",
+        "Dense200 mean",
+        "VisDrone @0.5",
+        "VisDrone mean"
+      ],
+      "rows": [
+        [
+          "LocateAnything-3B",
+          "74.0",
+          "18.5",
+          "58.7",
+          "63.0",
+          "39.9"
+        ],
+        [
+          "Rex-Omni-3B",
+          "78.4",
+          "10.3",
+          "58.3",
+          "61.6",
+          "35.8"
+        ],
+        [
+          "SEED1.5-VL",
+          "76.9",
+          "5.3",
+          "53.2",
+          "55.9",
+          "27.4"
+        ],
+        [
+          "Rex-Omni-SFT-3B",
+          "60.2",
+          "10.6",
+          "46.4",
+          "55.6",
+          "32.4"
+        ],
+        [
+          "Grounding DINO-Swin-T",
+          "36.9",
+          "19.7",
+          "33.1",
+          "55.2",
+          "38.5"
+        ],
+        [
+          "Qwen3-VL-8B",
+          "13.5",
+          "1.7",
+          "9.6",
+          "42.8",
+          "25.8"
+        ]
+      ]
+    },
+    {
+      "caption": "Zero-shot GUI grounding on ScreenSpot-Pro, average accuracy (Table 3). The 3B LocateAnything beats much larger GUI-specialized models, e.g. GUI-Owl-32B at 58.0.",
+      "columns": [
+        "Model",
+        "Avg Acc"
+      ],
+      "rows": [
+        [
+          "LocateAnything-3B",
+          "60.3"
+        ],
+        [
+          "GUI-Owl-32B",
+          "58.0"
+        ],
+        [
+          "UI-Venus-1.5-2B",
+          "57.7"
+        ],
+        [
+          "MAI-UI-2B",
+          "57.4"
+        ],
+        [
+          "GUI-Owl-7B",
+          "54.9"
+        ],
+        [
+          "Qwen3-VL-30B-A3B*",
+          "53.7"
+        ],
+        [
+          "GTA1-7B",
+          "50.1"
+        ],
+        [
+          "ScaleCUA-3B",
+          "40.8"
+        ],
+        [
+          "Rex-Omni-3B",
+          "36.8"
+        ]
+      ]
+    },
+    {
+      "caption": "Ablations on COCO (Table 6): representation, parallel-decoding design, and loss composition. Fast mode reaches 16.9 BPS; SDLM-style block parallelism manages only 6.7; joint training lifts Slow 50.1 to 52.1.",
+      "columns": [
+        "Variant",
+        "BPS",
+        "COCO mean F1"
+      ],
+      "rows": [
+        [
+          "Textual coordinates (NTP)",
+          "1.3",
+          "49.1"
+        ],
+        [
+          "Quantized coordinates (NTP)",
+          "3.9",
+          "50.1"
+        ],
+        [
+          "PBD, Slow mode",
+          "3.9",
+          "52.1"
+        ],
+        [
+          "PBD, Fast mode",
+          "16.9",
+          "49.6"
+        ],
+        [
+          "PBD, Hybrid mode",
+          "13.2",
+          "51.6"
+        ],
+        [
+          "SDLM-B8",
+          "6.7",
+          "45.8"
+        ],
+        [
+          "Block Diffusion-B6",
+          "4.7",
+          "44.8"
+        ]
+      ]
+    },
+    {
+      "caption": "Fast / Hybrid / Slow inference trade-off across tasks (Table 12). Hybrid keeps most Slow-mode accuracy at ~3x the throughput.",
+      "columns": [
+        "Mode (BPS)",
+        "COCO F1@mIoU",
+        "LVIS F1@mIoU",
+        "Dense200 F1@mIoU"
+      ],
+      "rows": [
+        [
+          "Fast (15.3)",
+          "52.2",
+          "47.0",
+          "46.8"
+        ],
+        [
+          "Hybrid (12.7)",
+          "54.7",
+          "50.7",
+          "61.3"
+        ],
+        [
+          "Slow (4.3)",
+          "55.1",
+          "52.6",
+          "61.5"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "F1@mIoU",
+      "meaning": "F1 averaged across the full range of IoU thresholds, reported alongside F1 at IoU 0.5 and 0.95",
+      "better": "higher",
+      "context": "LocateAnything-3B scores 50.7 on LVIS and 54.7 on COCO zero-shot"
+    },
+    {
+      "name": "BPS",
+      "meaning": "boxes emitted per second on a single H100 at batch size 1",
+      "better": "higher",
+      "context": "12.7 in Hybrid mode; Fast mode hits 16.9 in the COCO ablation vs 5.0 for Rex-Omni-3B"
+    },
+    {
+      "name": "F1@0.95",
+      "meaning": "F1 at the strict IoU 0.95 threshold, measuring boundary precision",
+      "better": "higher",
+      "context": "31.1 on LVIS vs 20.7 for Rex-Omni-3B - whole-box decoding sharpens boundaries"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Whole-box parallel decoding is both faster and more accurate than token-by-token coordinate generation.",
+      "evidence": "+3.8 mean F1 on LVIS and +1.8 on COCO over same-size Rex-Omni-3B, at 12.7 vs 5.0 boxes per second.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Joint NTP+MTP training is essential; neither objective alone is enough.",
+      "evidence": "Slow-mode COCO mean F1 rises from 50.1 and Fast-mode from 47.2 (both isolated next-token training) to 52.1/49.6 with the joint loss.",
+      "source": "Table 6c"
+    },
+    {
+      "claim": "Block parallelism via PBD beats SDLM-style and diffusion-style alternatives by a wide margin.",
+      "evidence": "Fast mode emits 16.9 BPS at 49.6 mean F1; SDLM-B8 manages 6.7 BPS at 45.8 and block diffusion 4.7 BPS at 44.8.",
+      "source": "Table 6b"
+    }
+  ],
+  "remember": [
+    "A box becomes a six-token block: four quantized coordinates plus structure tokens.",
+    "Attention is causal across blocks but bidirectional within a block.",
+    "Hybrid fallback triggers: top-1 coord prob below 0.7 and top-5 spread above 80."
+  ],
+  "self_check": [
+    {
+      "q": "Why is decoding a box one coordinate token at a time risky?",
+      "a": "Each coordinate is sampled independently, so the four values may not form one coherent rectangle; LocateAnything emits all six tokens of a box in a single pass instead."
+    },
+    {
+      "q": "What keeps parallel block decoding from breaking the language model's reasoning ability?",
+      "a": "Dual-stream training: the same sequence is supervised with both the ordinary next-token loss and the block loss under a structured mask, so causal reasoning and parallel decoding are learned jointly."
+    },
+    {
+      "q": "When does Hybrid mode abandon fast block decoding?",
+      "a": "When the block looks unreliable: a format irregularity, or both a top-1 coordinate probability below 0.7 and a top-5 coordinate spread above 80 in the [0,1000] range; it rolls back to the last verified prefix and re-decodes with NTP."
+    }
+  ],
+  "read_first": [
+    "grounding-dino-eccv2024",
+    "detr-eccv2020",
+    "sam-iclr2021"
+  ],
+  "read_next": [
+    "dino-iccv2021",
+    "deformable-detr-iclr2021",
+    "yolov10-neurips2024"
+  ],
+  "discussion_questions": [
+    "Why does making attention bidirectional inside a box block help coordinate consistency more than increasing the number of autoregressive steps?",
+    "If the ambiguity triggers (0.7 / 80) were tuned more aggressively, how much of the Fast-Hybrid accuracy gap could be recovered - and at what throughput cost?",
+    "Could parallel block decoding extend to multi-object queries where boxes overlap or depend on each other, or does the fixed six-token block bound the representation?",
+    "The dual-stream sequence roughly doubles answer tokens per sample; how does that training cost compare with simply training a faster single-stream detector head?"
+  ],
+  "glossary": [
+    {
+      "term": "Parallel box decoding (PBD)",
+      "explanation": "LocateAnything's decoding scheme that emits each box as a fixed six-token block in one forward pass instead of four separate coordinate tokens."
+    },
+    {
+      "term": "NTP / MTP",
+      "explanation": "Next-token prediction (ordinary one-token-at-a-time decoding) and multi-token prediction (whole-block decoding); both are trained jointly here."
+    },
+    {
+      "term": "Hybrid mode",
+      "explanation": "Default inference mode that decodes blocks in parallel but falls back to token-level decoding when a block looks unreliable."
+    },
+    {
+      "term": "F1@mIoU",
+      "explanation": "F1 averaged over a range of IoU thresholds, the paper's headline detection score."
+    },
+    {
+      "term": "BPS",
+      "explanation": "Boxes per second, throughput measured on one H100 at batch size 1."
+    },
+    {
+      "term": "Dual-stream training",
+      "explanation": "Concatenating visual, query, NTP-answer and block-answer streams into one sequence with a structured attention mask."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    I[Image at native resolution] --> E[Moon-ViT encoder]\n    E --> Z[Visual tokens Z]\n    P[Text query] --> S[Concatenated sequence x_vis + x_q + x_ntp + x_blk]\n    Z --> S\n    S --> M{Attention mask}\n    M -->|causal| N[NTP stream Slow]\n    M -->|bidirectional within block| B[Block stream Fast]\n    N --> L[L_ntp loss]\n    B --> L2[L_mtp loss]\n    B --> H{Ambiguity check 0.7 / 80}\n    H -->|clear| O[Emit box block]\n    H -->|unclear| R[Rollback + NTP re-decode]\n    R --> O"
+  },
+  "animation": {
+    "src": "assets/anim/locateanything-eccv2026.js",
+    "caption": "From textual box tokens to parallel box decoding: six passes collapse into one, a hybrid ambiguity check keeps quality, and the 3B model ends up with better LVIS and GUI grounding at 12.7 boxes/s."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/locateanything-eccv2026/fig1_tasks.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Six grounding tasks in one model, and the decoding-paradigm comparison: 21 steps of digit-by-digit tokens vs 10 quantized-coordinate steps vs 2 steps for Parallel Box Decoding.",
+      "caption": "Figure 1: Versatile tasks of LocateAnything with parallel box decoding. Top: LocateAnything supports diverse localization tasks under a unified vision-language model. Bottom: Textual digit decoding spells coordinates digit by digit, and quantized coordinate decoding predicts coordinate tokens sequentially. In contrast, Parallel Box Decoding predicts each geometric unit (e.g., a bounding box) in a single forward pass."
+    },
+    {
+      "file": "assets/figs/locateanything-eccv2026/fig3_arch.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Moon-ViT (native resolution) plus two-layer MLP projector into Qwen2.5, and the output stream of fixed-length blocks: Semantic, Box, Negative, End, padded to uniform width.",
+      "caption": "Figure 3: Architecture and Block-Based Output Representation. LocateAnything formulates localization as generating a sequence of fixed-length, box-aligned atomic blocks. Four functional block types—Semantic, Box, Negative, and End blocks—are defined to jointly specify predicted entities or termination states."
+    },
+    {
+      "file": "assets/figs/locateanything-eccv2026/fig6_data.png",
+      "label": "Figure 6",
+      "section": "idea",
+      "what_to_see": "Task mix of the 138M-query / 785M-box / 12M-image training set: detection dominates queries (66.9%) and boxes (83.1%), with UI, referring, OCR, layout, and pointing making up the rest.",
+      "caption": "Figure 6: Overview of the LocateAnything-Data dataset. The pie charts illustrate the task distribution across natural language queries, bounding boxes, and unique images. The bottom panel provides a detailed breakdown specifically for the language queries, showing the absolute count and percentage for each task category."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/locateanything-eccv2026/fig3_arch.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "The input pairs a single image with a text query that names the objects to find, here a person and a cat.",
+        "focus": [
+          [
+            0.0119,
+            0.0391,
+            0.2581,
+            0.9441
+          ]
+        ]
+      },
+      {
+        "caption": "Moon-ViT acts as the vision encoder, reading the image at its native resolution rather than a fixed resized grid.",
+        "focus": [
+          [
+            0.2676,
+            0.7011,
+            0.445,
+            0.9134
+          ]
+        ]
+      },
+      {
+        "caption": "A two-layer MLP projector maps the visual features into the language space so the LLM can read them as tokens.",
+        "focus": [
+          [
+            0.2771,
+            0.4581,
+            0.4117,
+            0.6201
+          ]
+        ]
+      },
+      {
+        "caption": "Qwen2.5 with multi-token prediction is the LLM backbone that generates the answer as structured blocks.",
+        "focus": [
+          [
+            0.2676,
+            0.1927,
+            0.445,
+            0.3883
+          ]
+        ]
+      },
+      {
+        "caption": "The Box Block localizes each object: bracket and coordinate tokens spell out one bounding box, repeated for every detection.",
+        "focus": [
+          [
+            0.4711,
+            0.324,
+            0.9422,
+            0.4525
+          ]
+        ]
+      },
+      {
+        "caption": "Semantic blocks echo the query, a negative block marks regions with no object, and the final end block terminates generation.",
+        "focus": [
+          [
+            0.4576,
+            0.1564,
+            0.9422,
+            0.3073
+          ],
+          [
+            0.4576,
+            0.4637,
+            0.9422,
+            0.6145
+          ],
+          [
+            0.4576,
+            0.6173,
+            0.9422,
+            0.7682
+          ],
+          [
+            0.4576,
+            0.7905,
+            0.9422,
+            0.9106
+          ]
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,640 @@
+{
+  "id": "orion-iccv2025",
+  "title": "ORION: A Holistic End-to-End Autonomous Driving Framework by Vision-Language Instructed Action Generation",
+  "authors": [
+    "Haoyu Fu",
+    "Diankun Zhang",
+    "Zongchuang Zhao",
+    "Jianfeng Cui",
+    "Dingkang Liang",
+    "Chong Zhang",
+    "Dingyuan Zhang",
+    "Hongwei Xie",
+    "Bing Wang",
+    "Xiang Bai"
+  ],
+  "year": 2025,
+  "conference": "ICCV",
+  "venue": "ICCV 2025",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "autonomous driving",
+    "vision-language model",
+    "end-to-end planning",
+    "trajectory generation",
+    "VAE",
+    "closed-loop evaluation",
+    "Bench2Drive"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2503.19755",
+  "pdf_url": "https://arxiv.org/pdf/2503.19755",
+  "code_url": "https://xiaomi-mlab.github.io/Orion/",
+  "sources": [
+    "https://arxiv.org/abs/2503.19755",
+    "https://xiaomi-mlab.github.io/Orion/"
+  ],
+  "tldr": "ORION connects a VLM's reasoning to driving trajectories through a generative planner: a planning token conditions a VAE-based trajectory generator, so reasoning and action are trained jointly. On Bench2Drive closed-loop it reaches 77.74 Driving Score and 54.62% Success Rate.",
+  "why_it_matters": "End-to-end driving models trained by imitation score well in open-loop but fall apart when they must actually drive in an interactive simulator. Vision-language models bring causal reasoning, but they speak in text while cars need numbers, and most past designs bolt the two together with hand-made interfaces that block gradients. ORION's core contribution is a differentiable bridge: the VLM emits a single planning token, and a small generative planner converts that token into a distribution over trajectories, so a collision or a wrong turn backpropagates all the way into the language model's reasoning. The result, 77.74 Driving Score and 54.62% Success Rate on the Bench2Drive closed-loop benchmark - 14.28 points and 19.61% above the previous best - is evidence that reasoning and control can be optimized as one system rather than stitched together. The paper also releases Chat-B2D, 2.11M automatically generated VQA pairs for closed-loop driving scenes, and shows the recipe is flexible: swapping the VAE for a diffusion planner still beats the prior state of the art.",
+  "prerequisites": "Comfortable with transformers and cross-attention, and with the basic LLM-VLM recipe (an encoder feeding an LLM). Familiarity with VAD or UniAD-style end-to-end driving and with VAEs will make Sections 3.2-3.3 click immediately; the paper's own related-work section is a fine map of the E2E-driving literature if that world is new to you.",
+  "problem": "Classic end-to-end (E2E) driving methods map raw sensor data to a trajectory by imitating expert demonstrations. They do well in open-loop evaluation, where the future is replayed from recorded data, but they struggle in closed-loop simulators like CARLA's Bench2Drive, where every mistake changes the future. The paper argues the failure is a causal-reasoning failure: these models lack the common sense to understand why other agents behave as they do, so they misjudge interactions. Vision-language models (VLMs) have exactly this world knowledge, but plugging them into driving hits a space mismatch. The VLM lives in a semantic reasoning space; the car needs numerical trajectories in an action space. The paper organizes existing fixes into two failed paradigms. VLM-based methods (e.g., EMMA, OmniDrive) make the VLM output the plan as plain text, which demands numerical reasoning LLMs are weak at and forces a single deterministic answer onto a problem with genuinely multimodal outcomes. VLM-assisted methods (e.g., Senna, DriveVLM) let the VLM emit a coarse meta-action like 'turn left' that a classic E2E model then refines through a hand-designed interface - but that interface severs the gradient path, so trajectory errors never teach the VLM anything. Both paradigms leave the reasoning and the driving optimized separately. ORION's question is whether the two spaces can be aligned inside one generative model so that planning loss directly shapes reasoning.",
+  "method": "## The pipeline at a glance\n\nORION processes multi-view camera images and an instruction, and outputs both text reasoning and a multi-modal trajectory. Three components do the work: a QT-Former that compresses vision features and remembers the past, a large language model (LLM) that reasons about the scene, and a generative planner that turns the LLM's verdict into trajectories. The whole system is trained end-to-end with one loss, and the design principle is that every space - vision, reasoning, action - must be reachable by backpropagation from the planning loss.\n\n## QT-Former: vision compression with long-term memory\n\nMulti-view images pass through a frozen EVA-02-L vision encoder. Feeding raw tokens to the LLM would explode the context length, so a QT-Former compresses them with learned queries. Two families of queries - 512 scene queries and 600 perception queries - attend to the image features with 3D positional encodings through stacked self-attention and cross-attention blocks (six of them). Perception queries hang auxiliary heads off them for object detection, traffic-state recognition, and motion prediction of dynamic agents, giving the vision space explicit supervision. Scene queries become the scene tokens that the LLM will read.\n\nDriving decisions also depend on history: a car braking three frames ago is different from one cruising. ORION keeps a long-term memory bank holding 16 previous frames' query snapshots plus relative timestamp embeddings. A set of 16 history queries first retrieves from the bank via cross-attention with timestamps, then cross-attends into the current scene queries - a second step that past methods skip, and the paper's point being that retrieved history should direct attention to whatever in the current frame relates to it. Updated history queries are pushed into the bank First-In-First-Out. A two-layer MLP maps history and scene queries into LLM token space.\n\n## The LLM: reasoning that ends in a planning token\n\nThe LLM is Vicuna v1.5, tuned with LoRA (rank and alpha 16) while the rest of the network trains fully. It receives instruction tokens, scene tokens, and history tokens, and answers a sequence of tasks: scene description, history review, scene analysis, and action reasoning. The crucial design is a final question in the QA template answered by one special planning token, so that token's embedding summarizes the entire reasoning chain and becomes the condition for trajectory generation. Because closed-loop simulators have no human VQA annotations, the authors auto-label Bench2Drive with Qwen2-VL into Chat-B2D: 2.11M training and 0.12M validation pairs covering scene descriptions, critical-object behavior, meta-decisions with action reasoning, and history recall.\n\n## The generative planner: reasoning space meets action space\n\nThe planner treats the trajectory as a conditional distribution p(a|s) given planning token s. Rather than decoding numbers directly - an MLP cannot represent a multimodal trajectory - the authors project both the planning token and the ground-truth trajectory into Gaussian variables in a shared latent space with two-layer MLPs, and train them to match with a KL-divergence loss. The latent vector is then decoded into 6-mode trajectories (one per navigation command) by a GRU decoder borrowed from GenAD. The trick is that the VLM never sees coordinates: it only has to produce a token whose latent neighborhood contains good trajectories, and the KL loss makes planning error flow back into the LLM. A diffusion planner using K-means trajectory anchors is tested as an alternative and also beats the prior state of the art, evidence the framework - not the VAE - is what matters.\n\n## Training\n\nTraining runs three stages on 32 A800 GPUs, six epochs each at batch size 32 on 640x640 images: first 3D vision-language alignment with the planner frozen, then language-action alignment with the planner unfrozen and VQA tasks off, finally joint VQA-plus-planning fine-tuning. The total loss sums the QT-Former auxiliary losses (detection focal + L1, traffic-state and motion losses), the LLM's cross-entropy, and the planner's KL, MSE, collision, and boundary losses.",
+  "key_equations": [
+    {
+      "name": "History retrieval in QT-Former",
+      "latex": "Q^h = \\\\mathrm{CA}(Q^h,\\\\, M + P^t,\\\\, M + P^t), \\\\qquad \\\\hat{Q}^h = \\\\mathrm{CA}(Q^h,\\\\, Q^s,\\\\, Q^s)",
+      "explanation": "History queries $Q^h$ first cross-attend into the memory bank $M$ (plus relative timestamp embeddings $P^t$) to pull in what mattered in earlier frames, then cross-attend into the current scene queries $Q^s$ so that retrieved history steers attention toward the parts of today's scene it actually relates to. The updated $\\hat{Q}^h$ is stored back into $M$ under a first-in-first-out policy.",
+      "symbols": [
+        {
+          "symbol": "Q^h",
+          "meaning": "history queries retrieving past context"
+        },
+        {
+          "symbol": "M",
+          "meaning": "long-term memory bank of stored queries"
+        },
+        {
+          "symbol": "P^t",
+          "meaning": "relative timestamp embeddings"
+        },
+        {
+          "symbol": "Q^s",
+          "meaning": "current scene queries"
+        },
+        {
+          "symbol": "\\mathrm{CA}",
+          "meaning": "cross-attention block"
+        }
+      ]
+    },
+    {
+      "name": "Planning token",
+      "latex": "s \\\\sim p(s \\\\mid x_s, x_h, x_q, x_a)",
+      "explanation": "A special planning token $s$ is generated as the final answer of the QA template, after scene tokens, history tokens, and instruction tokens have been processed and after the model has produced its textual answers. Its embedding therefore summarizes the whole reasoning chain and is the single condition passed to the generative planner - the entire VLM-to-driving pathway.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "special planning token (condition for planning)"
+        },
+        {
+          "symbol": "x_s",
+          "meaning": "scene tokens from QT-Former"
+        },
+        {
+          "symbol": "x_h",
+          "meaning": "history tokens from memory bank"
+        },
+        {
+          "symbol": "x_q",
+          "meaning": "instruction text tokens"
+        },
+        {
+          "symbol": "x_a",
+          "meaning": "generated textual answers of the LLM"
+        }
+      ]
+    },
+    {
+      "name": "Reasoning-action alignment with a VAE",
+      "latex": "p(z_s|s) \\\\sim \\\\mathcal{N}(\\\\mu_s, \\\\sigma_s^2),\\\\quad p(z_t|t) \\\\sim \\\\mathcal{N}(\\\\mu_t, \\\\sigma_t^2),\\\\quad \\\\mathcal{L}_{vae} = D_{KL}(p(z|s),\\\\, p(z|t))",
+      "explanation": "Two-layer MLPs map the planning token $s$ and the ground-truth trajectory $t$ into Gaussian variables in one latent space. Minimizing the KL divergence between the two distributions forces the token's latent neighborhood to contain the region where good trajectories live, so a GRU decoder sampling from that latent can produce multi-modal trajectories - and planning error backpropagates into the LLM.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "planning token from the LLM"
+        },
+        {
+          "symbol": "t",
+          "meaning": "ground-truth trajectory"
+        },
+        {
+          "symbol": "z_s, z_t",
+          "meaning": "latent Gaussian variables of token and trajectory"
+        },
+        {
+          "symbol": "\\mu, \\sigma^2",
+          "meaning": "mean and variance of each Gaussian"
+        },
+        {
+          "symbol": "D_{KL}",
+          "meaning": "Kullback-Leibler divergence"
+        }
+      ]
+    },
+    {
+      "name": "Total training objective",
+      "latex": "\\\\mathcal{L} = \\\\mathcal{L}_{qt} + \\\\mathcal{L}_{ce} + \\\\mathcal{L}_{gp}",
+      "explanation": "One joint loss covers the whole stack: QT-Former auxiliary losses (detection, traffic state, motion prediction), the LLM's autoregressive cross-entropy over QA answers, and the generative planner's KL, MSE, collision, and boundary losses. This is what separates ORION from interface-based dual systems - the collision and boundary terms shape the VLM's reasoning directly.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}_{qt}",
+          "meaning": "QT-Former perception losses"
+        },
+        {
+          "symbol": "\\mathcal{L}_{ce}",
+          "meaning": "LLM cross-entropy loss"
+        },
+        {
+          "symbol": "\\mathcal{L}_{gp}",
+          "meaning": "generative planner losses"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Closed-loop driving on Bench2Drive\n\nThe headline benchmark is Bench2Drive: 220 short routes across 44 interactive scenarios (5 routes each) in the CARLA simulator, with ORION trained on the official 1000-clip base set (950 train, 50 open-loop validation). ORION is fully HD-map-free, conditioned only on the navigation command, and outputs 6-mode trajectories - the same protocol as classic E2E baselines. It reaches 77.74 Driving Score and 54.62% Success Rate, +14.28 DS and +19.61% SR over DriveTransformer-Large (63.46 / 35.01), and +13.52 DS and +21.54% SR over DriveAdapter even though DriveAdapter uses LiDAR plus distilled expert features. Average L2 open-loop error is 0.68 m, between DriveTransformer (0.62) and UniAD-Base (0.73). On the Multi-Ability suite ORION's mean is 54.72 (+16.12 over DriveTransformer), with its strongest skills Overtaking (71.11%), Emergency Brake (78.33%), and Traffic Sign (69.15%, +17.05 over DriveTransformer). The paper itself flags where it loses: DriveAdapter beats it on Merging and Give Way, and the authors attribute the weakness to lane-changing decisions having more diverse timing, making the right causal relationship harder to pin down.\n\n## How the action interface matters\n\nWith sensors, encoder, QT-Former, and training identical, only the output format changes, the paradigm ablation is unusually clean (Fig. 5). Plain-text trajectory output gets 42.23 DS / 13.14% SR; a meta-action guiding classic VAD gets 44.94 / 15.45 - barely better, which the authors read as the dual-system paradigm being bottlenecked by VAD itself; an MLP decoding the planning token gets 70.73 / 45.12; and ORION's VAE-based generative planner gets 77.74 / 54.62. The MLP-to-VAE gap (+7.01 DS, +9.5% SR) is the paper's argument that representing multi-modal trajectories needs a real generative distribution, not a regression head.\n\n## QT-Former and history\n\nCumulative QT-Former ablations (Table 4, instructed-generator output): the plain baseline gets 56.33 DS / 26.05% SR; adding explicit traffic-state supervision jumps to 74.65 / 49.31 - the paper's reading is that understanding traffic signals directly reduces infractions; adding motion prediction gives 74.07 / 49.77 (slight DS drop the authors attribute to the DS/SR trade-off in CARLA's protocol); adding the memory bank reaches 77.74 / 54.62. The same designs under plain-text output reach only 42.23 / 13.14, so the interface and the memory reinforce each other. History-query count (Table 5, trained without auxiliary VQA tasks): 0 queries gives 65.10 DS, 8 gives 68.09, 16 is the sweet spot at 74.10 / 44.66, and 32 degrades sharply to 62.46 / 37.73 - too much history crowds out the current frame, which matters more.\n\n## What the VQA data buys\n\nVQA-only fine-tuning yields no planning ability, planning-only fine-tuning yields 74.10 DS / 44.66% SR and no language metrics, and joint training gets both: 77.74 / 54.62 plus CIDEr 65.77, BLEU 52.49, ROUGE-L 77.58 - beating VQA-only fine-tuning's CIDEr 65.65 / BLEU 50.82. The two tasks help each other rather than compete, which also validates the auto-generated Chat-B2D labels. A training-stage ablation (Table A2) shows the staged curriculum matters: vision-language alignment alone reaches 57.96 DS, adding language-action alignment 65.10, the full three stages 74.65 (before the joint VQA phase).\n\n## Planner swap and open-loop transfer\n\nReplacing the VAE with a diffusion planner using K-means trajectory anchors and 20 output modes still scores 71.97 DS / 46.54% SR - below the VAE (the authors cite the VAE's more direct latent alignment and steadier training), but +8.51 DS over DriveTransformer, so the framework survives the swap. On nuScenes open-loop planning the paper is candid: with the planner's ego-status input removed and OmniDrive's Q-Former substituted, ORION reaches 0.34 m average L2 and 0.37% collision - comparable to classic non-VLM state of the art (UniAD 1.03, BEV-Planner 0.55) but behind VLM-based specialists like Senna (0.22). The authors argue nuScenes trajectories are nearly unimodal (about 70% straight), a distribution where a plain MLP already excels, so their multimodal design has less to work with.",
+  "limitations": "The authors state one limitation plainly: ORION's scalable VLM is computationally heavy, so real-time driving is out of reach; they propose model compression and pruning as future work. Two more weaknesses are visible in the results. First, lane-change-type skills lag: DriveAdapter beats ORION on Merging (28.82 vs 25.00) and Give Way (50.00 vs 30.00), and the paper attributes this to diverse decision timing for lane changes making causal relationships hard to capture. Second, closed-loop evidence comes only from CARLA simulations built on Bench2Drive; the nuScenes open-loop comparison shows the method is not uniformly dominant - it trails SOTA VLM-based planners there, which the authors explain via nuScenes' unimodal trajectory distribution. Comfortness is also mixed: ORION scores 17.38 against DriveTransformer-Large's 20.78 on the same benchmark. Finally, the VQA supervision itself is synthetic - Chat-B2D labels are generated by Qwen2-VL, so reasoning quality is upper-bounded by that teacher model.",
+  "impact": "ORION moved the closed-loop driving frontier by a margin the paper itself calls large - 14.28 Driving Score and 19.61% Success Rate - and it did so with a structural idea rather than scale: make the reasoning space and the action space share a latent distribution so one loss trains both. That recipe generalizes; the diffusion variant still beating prior state of the art suggests any conditional generator can be plugged in as the planner. The paradigm ablation is a reusable negative result for the field: with everything else held fixed, plain-text driving output scores 42.23 DS while a generative planner scores 77.74, which is direct evidence about where VLM-driving systems should spend their complexity. Chat-B2D (2.11M auto-generated VQA pairs for closed-loop scenes) gives the community training data that simulators previously lacked, and the paper's staged alignment curriculum is a template for any VLM-plus-controller stack. The honest counterweights - weak lane-changing, heavy compute, no real-vehicle deployment - keep this at 'strong research result' rather than 'shipping system', but for benchmark driving it set the bar to beat.",
+  "reading_guide": "Read Sections 3.1-3.3 slowly - QT-Former, the planning token, and the generative planner are the whole contribution - and skip Section 2 on a first pass. Figure 2 is the map; Figure 5 plus Table 1 are the evidence. If you only have 15 minutes, read the abstract, Figure 5, and Table 4, then the Limitation paragraph at the end of Section 5. Come back for Appendix A (Chat-B2D pipeline) if you care about the data, and Appendix C for the nuScenes comparison the authors are candid about.",
+  "discussion_questions": [
+    "The KL alignment makes the planning token's latent neighborhood contain good trajectories. What happens to reasoning quality when many distinct scenes map to similar tokens - does the LLM lose the ability to express uncertainty?",
+    "Traffic-state supervision alone adds 18.32 DS over the baseline in Table 4. How much of ORION's gain is the VLM's reasoning versus the auxiliary perception heads, and would a stronger perception-only baseline close the gap?",
+    "ORION loses on Merging and Give Way, which the authors blame on diverse lane-change timing. Could an explicit preference over decision timing - or more lane-change demonstrations - fix this, or is it inherent to language-mediated reasoning?",
+    "Chat-B2D labels come from Qwen2-VL. If the teacher systematically misunderstands a scenario type, does joint VQA training import that error into planning, and how would you audit synthetic supervision in a safety-critical loop?"
+  ],
+  "glossary": [
+    {
+      "term": "closed-loop evaluation",
+      "explanation": "Driving in an interactive simulator where the ego vehicle's actions change the future; unlike open-loop, a single mistake compounds. Bench2Drive in CARLA is the standard protocol."
+    },
+    {
+      "term": "Driving Score (DS)",
+      "explanation": "CARLA's headline closed-loop metric combining route completion with penalty discounts for infractions; higher is better."
+    },
+    {
+      "term": "Success Rate (SR)",
+      "explanation": "Share of routes completed within the allotted time in closed-loop evaluation."
+    },
+    {
+      "term": "QT-Former",
+      "explanation": "ORION's query-based temporal module: learnable scene, perception, and history queries cross-attend into multi-view image features and a FIFO memory bank to compress vision and aggregate long-term context."
+    },
+    {
+      "term": "planning token",
+      "explanation": "A special token the LLM generates as the final QA answer; its embedding summarizes all reasoning and conditions trajectory generation."
+    },
+    {
+      "term": "generative planner",
+      "explanation": "A conditional generative model (VAE here) that maps the planning token to a distribution over multimodal trajectories, bridging reasoning and action spaces differentiably."
+    },
+    {
+      "term": "navigation command (NC)",
+      "explanation": "A high-level instruction (e.g., turn left, go straight) - ORION's only route condition, replacing HD-map target points; Bench2Drive defines 6."
+    },
+    {
+      "term": "Chat-B2D",
+      "explanation": "The paper's automatic VQA dataset extending Bench2Drive: 2.11M training pairs labeled by Qwen2-VL covering scene description, object behavior, decisions, and history recall."
+    },
+    {
+      "term": "meta-action",
+      "explanation": "A coarse driving verb like 'turn left' that VLM-assisted dual systems pass to a classic E2E planner through a hand-designed, non-differentiable interface."
+    },
+    {
+      "term": "Multi-Ability",
+      "explanation": "Bench2Drive's suite of five advanced urban skills - merging, overtaking, emergency brake, give way, traffic sign - scored independently."
+    }
+  ],
+  "verified": true,
+  "one_liner": "A VLM-instructed end-to-end driving framework whose generative planner turns reasoning-space tokens into multimodal trajectories, topping Bench2Drive closed-loop by a wide margin.",
+  "keywords": [
+    {
+      "term": "end-to-end autonomous driving",
+      "meaning": "raw sensors in, trajectory out - one network, one loss"
+    },
+    {
+      "term": "closed-loop evaluation",
+      "meaning": "driving in an interactive simulator where mistakes compound"
+    },
+    {
+      "term": "QT-Former",
+      "meaning": "query-based module compressing vision and aggregating long-term memory"
+    },
+    {
+      "term": "planning token",
+      "meaning": "the LLM's single output that conditions trajectory generation"
+    },
+    {
+      "term": "generative planner",
+      "meaning": "VAE mapping the planning token to multimodal trajectory distributions"
+    },
+    {
+      "term": "Bench2Drive",
+      "meaning": "CARLA benchmark: 220 routes, 44 interactive scenarios, five metrics"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 14
+  },
+  "read_first": [
+    "vad-iccv2023"
+  ],
+  "read_next": [
+    "drivelm-eccv2023"
+  ],
+  "diagram": {
+    "mermaid": "graph LR\n  IMG[Multi-view images] --> VE[Vision Encoder<br/>EVA-02-L]\n  VE --> QT[QT-Former<br/>scene / perception / history queries]\n  MEM[(Memory bank<br/>16 frames, FIFO)] --> QT\n  QT -->|traffic / motion heads| AUX[Perception supervision]\n  QT -->|scene + history tokens| LLM[LLM Vicuna + LoRA]\n  INST[Instruction] --> LLM\n  LLM -->|scene description, analysis, reasoning| TXT[Text answers]\n  LLM -->|planning token s| GP[Generative planner<br/>VAE + KL alignment]\n  GP --> TRAJ[6-mode trajectories]\n  TRAJ -.->|collision / boundary / KL loss| LLM\n"
+  },
+  "idea_in_5": "End-to-end driving models fail in interactive simulation because they lack causal reasoning. VLMs have that reasoning, but they speak text while a car needs numeric trajectories. ORION bridges the spaces with a generative planner: an LLM reasons, emits one planning token, and a VAE turns that token into multimodal trajectories. A QT-Former with a FIFO memory bank adds long-term visual context, and one joint loss trains everything. Bench2Drive closed-loop: 77.74 Driving Score, 54.62% Success Rate.",
+  "analogy": "A chef (VLM) understands the kitchen but shouts text orders a waiter (planner) misreads, and bad dishes teach nobody. ORION gives the chef one dial - the planning token - that the kitchen tunes until its dishes come out good, so mistakes flow back as heat.",
+  "toy_example": "Toy scenario: the ego car nears a crossing where a pedestrian appears. The LLM's chain ends in a planning token s. A plain MLP regression would average 'stop' and 'turn left' into one blurry diagonal path - all numbers here are toy values. The VAE instead places s in a latent region whose samples are either clean stop trajectories or clean left-turn trajectories; the KL loss is what sculpts that neighborhood, and the GRU decoder then emits whole valid paths from it.",
+  "walkthrough": [
+    {
+      "title": "Encode and compress the scene",
+      "what": "Multi-view images pass through frozen EVA-02-L; 512 scene and 600 perception queries cross-attend into features over six SA/CA blocks.",
+      "why": "Raw vision tokens would swamp the LLM context; queries compress them and carry explicit supervision."
+    },
+    {
+      "title": "Retrieve and update long-term memory",
+      "what": "16 history queries cross-attend into the FIFO memory bank (16 frames, timestamped), then into current scene queries; results are stored back.",
+      "why": "Past frames change what today's scene means - retrieved history steers attention to relevant present details (+3.67 DS in ablation)."
+    },
+    {
+      "title": "Reason in language",
+      "what": "Vicuna v1.5 (LoRA) reads instruction, scene, and history tokens, answering scene description, history review, analysis, and action reasoning.",
+      "why": "The QA chain accumulates the causal understanding of the scene that a plain E2E model lacks."
+    },
+    {
+      "title": "Emit the planning token",
+      "what": "A final QA in the template is answered by one special planning token s - the only output that leaves the reasoning space.",
+      "why": "One token, gradients intact: s is the differentiable valve between language and driving."
+    },
+    {
+      "title": "Generate trajectories from the token",
+      "what": "MLPs map s and the ground-truth trajectory into Gaussians; a KL loss aligns them; a GRU decoder samples 6-mode trajectories.",
+      "why": "An MLP regression averages multimodal futures into nonsense; a generative latent keeps each mode intact."
+    },
+    {
+      "title": "Train everything jointly",
+      "what": "Three stages on 32 A800s sum QT-Former auxiliary losses, LLM cross-entropy, and KL + MSE + collision + boundary losses.",
+      "why": "Closed-loop errors like collisions backpropagate all the way into the LLM's reasoning - the dual-system paradigms cannot do this."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# step 1: compress multi-view images\nf = vision_encoder(images)                      # EVA-02-L, frozen\nQs, Qp = qt_former(f, scene_q=512, perception_q=600)  # SA/CA x6\naux_loss = detect(Qp) + traffic(Qp) + motion(Qp)\n\n# step 2: long-term memory\nQh = cross_attn(Qh, M + timestamps)             # retrieve from FIFO bank\nQh = cross_attn(Qh, Qs)                         # steer by current scene\nM = fifo_push(M, Qh)                            # store, max 16 frames\n\n# step 3: language reasoning\ntokens = [xq, mlp(Qs), mlp(Qh)]\nanswers = llm(tokens)                           # description, review, analysis, reasoning\n\n# step 4: planning token\ns = llm(tokens + [PLANNING_Q])                  # final QA answer\n\n# step 5: generative planner\nz_s ~ N(mlp(s));  z_t ~ N(mlp(traj_gt))\nvae_loss = KL(z_s || z_t)\ntrajs = gru_decoder(z_s)                        # 6 modes, one per NC\n\n# step 6: joint objective\nloss = aux_loss + ce(answers) + vae_loss + mse + collision + boundary\nloss.backward()                                 # gradients reach the LLM"
+  },
+  "results_tables": [
+    {
+      "name": "Bench2Drive base set (Table 1): closed-loop and open-loop; * = expert feature distillation; TP = target point, NC = navigation command; C/L = camera/LiDAR",
+      "headers": [
+        "Method",
+        "Cond.",
+        "Modal.",
+        "DS↑",
+        "SR(%)↑",
+        "Avg. L2↓"
+      ],
+      "rows": [
+        [
+          "UniAD-Base",
+          "NC",
+          "C",
+          "45.81",
+          "16.36",
+          "0.73"
+        ],
+        [
+          "VAD",
+          "NC",
+          "C",
+          "42.35",
+          "15.00",
+          "0.91"
+        ],
+        [
+          "GenAD",
+          "NC",
+          "C",
+          "44.81",
+          "15.90",
+          "-"
+        ],
+        [
+          "ThinkTwice*",
+          "TP",
+          "C",
+          "62.44",
+          "31.23",
+          "0.95"
+        ],
+        [
+          "DriveAdapter*",
+          "TP",
+          "C&L",
+          "64.22",
+          "33.08",
+          "1.01"
+        ],
+        [
+          "DriveTransformer-Large",
+          "NC",
+          "C",
+          "63.46",
+          "35.01",
+          "0.62"
+        ],
+        [
+          "**ORION (Ours)**",
+          "NC",
+          "C",
+          "**77.74**",
+          "**54.62**",
+          "0.68"
+        ]
+      ]
+    },
+    {
+      "name": "Multi-Ability skills (Table 2), percent; * = expert feature distillation",
+      "headers": [
+        "Method",
+        "Merging",
+        "Overtaking",
+        "Emerg. Brake",
+        "Give Way",
+        "Traffic Sign",
+        "Mean"
+      ],
+      "rows": [
+        [
+          "TCP-traj*",
+          "8.89",
+          "24.29",
+          "51.67",
+          "40.00",
+          "46.28",
+          "34.22"
+        ],
+        [
+          "DriveAdapter*",
+          "28.82",
+          "26.38",
+          "48.76",
+          "50.00",
+          "56.43",
+          "42.08"
+        ],
+        [
+          "DriveTransformer-Large",
+          "17.57",
+          "35.00",
+          "48.36",
+          "40.00",
+          "52.10",
+          "38.60"
+        ],
+        [
+          "**ORION (Ours)**",
+          "25.00",
+          "**71.11**",
+          "**78.33**",
+          "30.00",
+          "**69.15**",
+          "**54.72**"
+        ]
+      ]
+    },
+    {
+      "name": "Action-interface ablation (Figure 5): same sensors, encoder, QT-Former, VLM and training - only the VLM output format changes",
+      "headers": [
+        "Output paradigm",
+        "DS↑",
+        "SR(%)↑",
+        "Ability Mean↑"
+      ],
+      "rows": [
+        [
+          "Plain text trajectory",
+          "42.23",
+          "13.14",
+          "15.39"
+        ],
+        [
+          "Meta-action guiding classic VAD",
+          "44.94",
+          "15.45",
+          "20.65"
+        ],
+        [
+          "MLP decodes planning token",
+          "70.73",
+          "45.12",
+          "48.44"
+        ],
+        [
+          "**ORION: VAE generative planner**",
+          "**77.74**",
+          "**54.62**",
+          "**54.72**"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Driving Score (DS)",
+      "meaning": "CARLA closed-loop score: route completion minus infraction penalties",
+      "better": "higher",
+      "context": "ORION 77.74 vs 63.46 for DriveTransformer-Large on Bench2Drive"
+    },
+    {
+      "name": "Success Rate (SR)",
+      "meaning": "fraction of closed-loop routes finished in time",
+      "better": "higher",
+      "context": "54.62% vs 35.01% for the previous best"
+    },
+    {
+      "name": "Average L2 error",
+      "meaning": "mean displacement error of predicted vs expert trajectory over 2s at 2Hz",
+      "better": "lower",
+      "context": "0.68 m closed-loop-adjacent open-loop measure; 0.34 m on nuScenes variant"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The action interface, not the VLM, is the bottleneck",
+      "evidence": "Holding sensors, encoder, QT-Former and training fixed, plain-text output scores 42.23 DS / 13.14% SR while the generative planner scores 77.74 / 54.62; meta-action-guided VAD barely improves on text (44.94 / 15.45).",
+      "source": "Figure 5 + Section 4.5"
+    },
+    {
+      "claim": "Perception supervision and memory each add closed-loop points",
+      "evidence": "Cumulative QT-Former ablation: baseline 56.33 DS; traffic-state supervision 74.65; adding motion prediction 74.07; adding the memory bank 77.74 (+3.67 DS, +4.85% SR).",
+      "source": "Table 4"
+    },
+    {
+      "claim": "ORION wins interaction skills but not lane changes",
+      "evidence": "Mean Multi-Ability 54.72 (+16.12 over DriveTransformer), strongest at Overtaking 71.11%, Emergency Brake 78.33%, Traffic Sign 69.15%; DriveAdapter still leads Merging (28.82 vs 25.00) and Give Way (50.00 vs 30.00).",
+      "source": "Table 2 + Section 4.3"
+    }
+  ],
+  "remember": [
+    "One planning token is the whole VLM-to-driving pipeline - and gradients flow back through it.",
+    "Bench2Drive closed-loop: 77.74 DS, 54.62% SR, +14.28 DS over prior state of the art.",
+    "Plain text driving output: 42.23 DS. Generative planner: 77.74. Interface is everything."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't the VLM just output the trajectory as text?",
+      "a": "LLMs are weak at numerical reasoning, and autoregressive decoding commits to a single deterministic answer while driving futures are genuinely multimodal. Empirically, plain text scores 42.23 DS vs 77.74 for the generative planner under identical everything-else."
+    },
+    {
+      "q": "What makes the generative planner differentiable end-to-end, unlike Senna's meta-action interface?",
+      "a": "The planning token is a token in the LLM's own space; a VAE aligns its latent Gaussian with the ground-truth trajectory's via KL divergence, so collision and boundary losses on decoded trajectories backpropagate into the LLM. A hand-designed interface has no gradient path."
+    },
+    {
+      "q": "Where does ORION still lose, and why?",
+      "a": "Merging (25.00 vs DriveAdapter's 28.82) and Give Way (30.00 vs 50.00) - lane-change decisions have more diverse timing, making the correct causal relationship harder to capture. Also, on nuScenes open-loop it trails SOTA VLM planners (0.34 m L2 vs Senna's 0.22), which the authors attribute to nuScenes' nearly unimodal trajectories."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer attention",
+      "one_line": "Query-key-value mixing; QT-Former is built entirely from cross-attention blocks.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Autoencoders / VAE",
+      "one_line": "Learn a latent distribution for data; here the KL-matched latent bridges token and trajectory.",
+      "learn": "vae-semisup-nips2014"
+    },
+    {
+      "concept": "Vision-language models",
+      "one_line": "An LLM joined to a vision encoder - ORION's reasoning core is a LoRA-tuned Vicuna.",
+      "learn": "blip-icml2022"
+    },
+    {
+      "concept": "End-to-end driving",
+      "one_line": "Sensors-to-trajectory imitation learning; VAD is the classic baseline ORION beats.",
+      "learn": "vad-iccv2023"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/orion-iccv2025/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Four paradigms compared: classic E2E chains perception to planning; VLM-based methods emit text; VLM-assisted systems pass meta-actions through a hindered (non-differentiable) interface marked with a cross; ORION's VLM instructs a generative planner with backpropagation flowing both ways.",
+      "caption": "The comparison of different E2E paradigms. Our ORION framework establishes the differentiable connection between reasoning and action space via the generative planner."
+    },
+    {
+      "file": "assets/figs/orion-iccv2025/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The full pipeline across three labeled spaces: vision (images to encoder to QT-Former with three query families), reasoning (LLM with LoRA answering four QA tasks and emitting the planning token), and action (generative planner producing multi-modal trajectories).",
+      "caption": "The pipeline of our ORION, a holistic E2E framework aligning vision-reasoning-action space. It consists of three key components: a QT-Former to extract long-term context and link the vision space of the vision encoder and the reasoning space of LLM; the LLM for performing reasoning tasks and predicting a planning token; and a generative planner that bridges reasoning and action space for generating a multi-modal trajectory conditioned by the planning token."
+    },
+    {
+      "file": "assets/figs/orion-iccv2025/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "QT-Former internals: perception and scene queries run through self-attention then cross-attention with image features; history queries cross-attend into the timestamped memory bank (addition node) and then into scene queries before FIFO update.",
+      "caption": "The detailed architecture of QT-Former. It accepts diverse queries and image features as inputs to detect traffic elements, predict motion, and aggregate long-term vision context."
+    },
+    {
+      "file": "assets/figs/orion-iccv2025/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Left: four VLM output formats (plain text, meta-action to VAD, MLP token, VAE token). Right: grouped bars over DS, SR, and Ability Mean - every metric climbs from text to the VAE planner.",
+      "caption": "Advantages of the vision-language instructed action generation. DS and SR denote Driving Score and Success Rate separately. VAD [25] is a classic E2E model."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/orion-iccv2025/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "ORION links a vision-language model to driving: camera frames and an instruction flow through vision, reasoning, and action spaces, ending in a generated trajectory.",
+        "focus": null
+      },
+      {
+        "caption": "Camera frames from multiple views are mapped into visual tokens by the vision encoder, marked trainable with a flame.",
+        "focus": [
+          [
+            0.0,
+            0.14,
+            0.275,
+            0.53
+          ]
+        ]
+      },
+      {
+        "caption": "The QT-Former fuses these features with perception, scene, and history queries to detect traffic elements, predict motion, and aggregate long-term context.",
+        "focus": [
+          [
+            0.265,
+            0.04,
+            0.575,
+            0.61
+          ]
+        ]
+      },
+      {
+        "caption": "A text instruction is tokenized and fed to the large language model, which reasons about the scene; the snowflake marks its backbone frozen.",
+        "focus": [
+          [
+            0.02,
+            0.655,
+            0.515,
+            0.94
+          ]
+        ]
+      },
+      {
+        "caption": "Reasoning condenses into a single planning token, the bridge between the language space and the planner.",
+        "focus": [
+          [
+            0.505,
+            0.63,
+            0.67,
+            0.93
+          ]
+        ]
+      },
+      {
+        "caption": "The planning token conditions the generative planner, which decodes it into future trajectories.",
+        "focus": [
+          [
+            0.58,
+            0.26,
+            0.725,
+            0.62
+          ]
+        ]
+      },
+      {
+        "caption": "Decoded trajectories drive on the road in closed loop; ORION reaches $77.74$ Driving Score on Bench2Drive.",
+        "focus": [
+          [
+            0.7,
+            0.05,
+            1.0,
+            0.62
+          ]
+        ]
+      },
+      {
+        "caption": "Vision, reasoning, and action spaces align in one framework, so the model's reasoning directly shapes its driving trajectory.",
+        "focus": [
+          [
+            0.03,
+            0.545,
+            0.165,
+            0.615
+          ],
+          [
+            0.855,
+            0.065,
+            0.985,
+            0.135
+          ],
+          [
+            0.35,
+            0.865,
+            0.51,
+            0.94
+          ]
+        ]
+      }
+    ]
+  }
+}

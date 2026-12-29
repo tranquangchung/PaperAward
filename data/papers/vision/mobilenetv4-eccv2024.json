@@ -1,0 +1,609 @@
+{
+  "id": "mobilenetv4-eccv2024",
+  "title": "MobileNetV4: Universal Models for the Mobile Ecosystem",
+  "authors": [
+    "Danfeng Qin",
+    "Chas Leichner",
+    "Manolis Delakis",
+    "Marco Fornoni",
+    "Shixin Luo",
+    "Fan Yang",
+    "Weijun Wang",
+    "Colby Banbury",
+    "Chengxi Ye",
+    "Berkin Akin",
+    "Vaibhav Aggarwal",
+    "Tenghui Zhu",
+    "Daniele Moro",
+    "Andrew Howard"
+  ],
+  "year": 2024,
+  "conference": "ECCV",
+  "venue": "ECCV 2024",
+  "domain": "vision",
+  "arxiv_id": "2404.10518",
+  "pdf_url": "https://arxiv.org/abs/2404.10518",
+  "code_url": "https://github.com/tensorflow/models/blob/master/official/vision/modeling/backbones/mobilenet.py",
+  "award": null,
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "tags": [
+    "mobile",
+    "efficient-architecture",
+    "NAS",
+    "roofline",
+    "attention",
+    "distillation",
+    "ImageNet"
+  ],
+  "one_liner": "A universally efficient mobile family: a searchable UIB block, multi-query attention tuned for mobile accelerators, roofline-aware design, and a distillation recipe that makes MNv4 mostly Pareto-optimal on every mobile chip.",
+  "tldr": "MobileNetV4: 'fast on mobile' is not one property but five - CPUs, DSPs, GPUs, NPUs and EdgeTPUs bind differently. Universal Inverted Bottleneck blocks, Mobile MQA, TuNAS, patient-teacher distillation - 87% (Hybrid-L) ImageNet top-1 at 3.8 ms on Pixel 8 EdgeTPU.",
+  "idea_in_5": "1) Latency is a per-chip property: under the roofline model each layer pays $\\max$(compute time, memory time), so a good mobile model must balance MACs against bytes moved, not just minimize MACs. 2) UIB is one search block with two optional depthwise slots that nests IB, ConvNext-like, FFN and ExtraDW instantiations. 3) Mobile MQA shares a single K/V head across all query heads (optionally over a stride-2 depthwise-reduced map), buying ~39% speedup on mobile accelerators at no accuracy cost. 4) Two-stage TuNAS search plus a JFT-distilled search reward remove parameter-sharing bias and stabilize reward. 5) Patient-teacher distillation with mixed augmentation datasets pushes MNv4-Conv-L to 85.9% and MNv4-Hybrid-L to 87% ImageNet top-1 at 3.8 ms on Pixel 8 EdgeTPU.",
+  "analogy": "UIB is a power-strip standard: one outlet shape with two optional extra sockets, so a single search can plug in an inverted bottleneck, a ConvNext-style block, or an FFN without changing the wiring. Mobile MQA is a library with many readers but one librarian: instead of a separate key/value shelf per query head, all heads check out from the same shelf, so far less material is hauled per question.",
+  "toy_example": "Take a layer with $50$M MACs that must fetch $100$KB of weights and activations: its operational intensity is $500$ MACs/byte. On a $1$-TOPS chip with $10$ GB/s memory the ridge point is $100$ — this layer is compute-bound ($50\\,\\mu$s vs $10\\,\\mu$s). On a $100$-TOPS EdgeTPU with the same $10$ GB/s the ridge point is $1000$ — the same layer is now memory-bound, and shaving bytes matters more than shaving MACs. MNv4 keeps big initial convs (high intensity, cheap on fast chips) and a same-size final FC (low intensity, expensive there), so the two bottlenecks never hit at once.",
+  "keywords": [
+    {
+      "term": "UIB (Universal Inverted Bottleneck)",
+      "meaning": "search block = IB block plus an optional depthwise conv before expansion and one after; nests IB, ConvNext-like, FFN and ExtraDW instantiations"
+    },
+    {
+      "term": "Mobile MQA",
+      "meaning": "multi-query attention for vision: all query heads share a single key/value head, cutting K/V bandwidth on memory-bound mobile accelerators"
+    },
+    {
+      "term": "SRA (spatial reduction attention)",
+      "meaning": "Mobile MQA variant where K/V are computed from a stride-2 depthwise-conv reduced map instead of an AvgPool"
+    },
+    {
+      "term": "roofline model",
+      "meaning": "analytic latency estimate: per layer, time is max(MAC time, memory time); ModelTime sums the two over layers"
+    },
+    {
+      "term": "ridge point (RP)",
+      "meaning": "PeakMACs / PeakMemBW; the operational intensity at which compute and memory bottlenecks balance"
+    },
+    {
+      "term": "ExtraDW",
+      "meaning": "UIB variant adding a third depthwise conv after projection for depth and receptive field at almost no cost"
+    },
+    {
+      "term": "FusedIB",
+      "meaning": "$k\\times k$ Conv2D fused into a single $1\\times 1$ Conv2D, used in all MNv4 stems for efficiency"
+    },
+    {
+      "term": "patient-teacher distillation",
+      "meaning": "knowledge distillation where the student trains on datasets generated/mixed by the teacher, plus dynamic dataset mixing for augmentation"
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Inverted residual block (IB) / MBConv",
+      "why_it_matters": "UIB is literally an IB block with two optional depthwise slots; you must read a normal IB diagram first",
+      "one_line": "Expand channels, mix spatially with a depthwise conv, project back, add residual"
+    },
+    {
+      "concept": "Roofline model and memory bandwidth",
+      "why_it_matters": "The whole architecture is derived from operational intensity vs ridge point, not from MAC counts alone",
+      "one_line": "A kernel runs at min(compute throughput, bytes moved / bandwidth) per layer"
+    },
+    {
+      "concept": "Multi-head self-attention",
+      "why_it_matters": "Mobile MQA is multi-query attention transplanted to vision; you need to know why K/V traffic matters",
+      "one_line": "Each head projects queries/keys/values, attends, and heads are concatenated"
+    }
+  ],
+  "prerequisites": "Inverted residual blocks (MobileNetV2/V3 style), depthwise/pointwise convolutions, the roofline model at a high level, multi-head attention, and NAS with weight sharing (TuNAS) at a high level.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Roofline: why one model cannot fit all devices",
+      "what": "Compute ModelTime as the sum over layers of $\\max$(MACTime, MemTime); define operational intensity as MACs per byte fetched and the ridge point as PeakMACs/PeakMemBW. Sweep RP from 0 to 500 MACs/byte and plot latency-accuracy per chip class.",
+      "why": "Latency is not a single number: the same model is compute-bound on a CPU and memory-bound on an EdgeTPU, so the target is a model that is Pareto-optimal across the whole ridge-point range."
+    },
+    {
+      "step": 2,
+      "title": "UIB: one block, four instantiations",
+      "what": "Extend the MobileNetV2 IB block with an optional depthwise conv before expansion and one after. NAS picks the variants, yielding IB (mixing after expansion), ConvNext-like (mixing before), FFN (two pointwise), and ExtraDW (extra post-projection DW). Over 95% of SuperNet parameters are shared; FusedIB handles the stems.",
+      "why": "Different chips favor different instantiations at different stages; a single search space that contains all of them lets the model specialize per device without hand-designing families."
+    },
+    {
+      "step": 3,
+      "title": "Mobile MQA: share K/V across heads",
+      "what": "In late stages the token count is small relative to feature dimension at batch 1, so K/V traffic dominates. Give all query heads one shared key/value head (Eq. 2), optionally computed on a stride-2 depthwise-reduced map (SRA). Result: -28.6% MACs, -25.5% params, -84% Pixel 7 EdgeTPU latency for -0.03% accuracy vs MHSA.",
+      "why": "This is the first MQA-style attention designed for mobile vision accelerators, where bandwidth — not FLOPs — is usually the binding constraint."
+    },
+    {
+      "step": 4,
+      "title": "Two-stage search with a stable reward",
+      "what": "Run TuNAS per model size (no scaling rules). Stage one fixes filter sizes; stage two fixes the two DW layers' presence and 3x3/5x5 kernels. Train the search on a JFT-distilled ImageNet replica instead of raw ImageNet.",
+      "why": "One-stage search suffers parameter-sharing bias (+3.6% train accuracy when fixed) and a noisy reward; the JFT-distilled set stabilizes reward and yields +13.9% MAC-efficient models."
+    },
+    {
+      "step": 5,
+      "title": "Design rules: standard components only",
+      "what": "Use only DW/PW convs, ReLU, BatchNorm and the simple attention above; avoid group convs (memory-access complexity) and SE/GELU/LayerNorm (poor DSP/accelerator support). MNv4-Hybrid interlaces UIB blocks with Mobile MQA in the last stages; Conv variants stay DSP-friendly.",
+      "why": "A component that is even 5% slower on one target chip poisons the whole family; universality is bought by boring, well-supported operators."
+    },
+    {
+      "step": 6,
+      "title": "Distillation closes the accuracy gap",
+      "what": "Patient-teacher distillation with dynamic dataset mixing: D1 (ImageNet replicas, strong aug), D2 (extreme Mixup, patient teacher), D3 (JFT-resampled, weak aug). MNv4-Conv-L reaches 85.9% top-1 with 15x fewer params and 48x fewer MACs than its EfficientNet-L2 teacher; Hybrid-L hits 87%.",
+      "why": "The architecture sets the efficiency envelope; the distillation recipe is what lifts the suite onto the Pareto front at every size."
+    }
+  ],
+  "figure_anim": {
+    "source": "Figure 4 of the paper",
+    "steps": [
+      { "focus": [], "caption": "This diagram defines the universal inverted bottleneck building block of MobileNetV4. The left panel shows the generic skeleton with two optional depthwise layers, the middle panel shows four instantiations, and the right panel shows an alternative fused design." },
+      { "focus": [[0.04, 0.05, 0.195, 0.87]], "caption": "The universal block on the left stacks two pointwise trapezoids separated by a middle layer. Gray bars mark the two optional depthwise positions, so the same skeleton can carry zero, one, or two depthwise convolutions." },
+      { "focus": [[0.235, 0.18, 0.535, 0.87]], "caption": "The first two instantiations follow. Extra DW puts an orange depthwise layer before the expansion and again in the middle. The MobileNet inverted bottleneck keeps only the middle depthwise, the classic design this paper revisits." },
+      { "focus": [[0.55, 0.18, 0.82, 0.87]], "caption": "ConvNext-Like moves the depthwise layer to the top, applying it only during expansion. FFN removes depthwise entirely and keeps just the two pointwise layers, showing how far the shared skeleton can be stripped down." },
+      { "focus": [[0.85, 0.05, 1.0, 0.87]], "caption": "The right panel shows the alternative fused block. A purple two dimensional convolution replaces the expansion pointwise layer, and a depthwise follows it. It is offered as a different way to fuse operations." },
+      { "focus": [[0.15, 0.88, 0.90, 0.99]], "caption": "The legend at the bottom decodes the glyphs. Gray means optional depthwise, orange means depthwise, the blue trapezoid means pointwise, and the purple trapezoid means a two dimensional convolution. Every panel is built from these four pieces." }
+    ]
+  },
+  "pseudocode": {
+    "lang": "python",
+    "code": "def uib(x, cfg):                      # cfg chosen by the NAS\n    if cfg.dw_pre: x = dw(x, cfg.k)   # optional DW before expansion\n    x = relu(bn(pw(x, cfg.e * C)))    # expansion, e.g. e=4\n    if cfg.spatial == 'post':         # IB / ExtraDW family\n        x = dw(x, cfg.k); x = relu(bn(pw(x, C)))\n    else:                             # ConvNext-like family\n        x = pw(x, C); x = dw(x, cfg.k)\n    if cfg.extra_dw: x = dw(x, cfg.k) # ExtraDW slot\n    return x + res(x)\n\ndef mobile_mqa(x, sra=True):\n    q = pw(x, H * dk)                 # H query heads\n    kv = sra_dw2(x) if sra else x     # stride-2 DW shortens tokens\n    k, v = pw(kv, dk), pw(kv, dk)     # ONE shared K/V head\n    a = cat([softmax(q_h @ k.T / sqrt(dk)) @ v for h in H])\n    return pw(a, C) + res(x)\n\n# NAS (TuNAS, two-stage, per model size):\n#   stage 1: fix filter sizes (IB with e=4, 3x3 DW)\n#   stage 2: fix presence of the two DWs + 3x3/5x5 kernels\n#   search on JFT-distilled ImageNet replicas -> stable reward\n# stems use FusedIB: k x k Conv2D fused into one 1 x 1 Conv2D"
+  },
+  "key_equations": [
+    {
+      "latex": "T_{\\text{model}} = \\sum_{i} \\max\\!\\big(\\text{MACTime}_i,\\ \\text{MemTime}_i\\big),\\qquad \\text{MACTime}_i = \\frac{\\text{LayerMACs}_i}{\\text{PeakMACs}},\\qquad \\text{MemTime}_i = \\frac{\\text{WeightBytes}_i + \\text{ActivationBytes}_i}{\\text{PeakMemBW}}",
+      "explanation": "The roofline performance model (Eq. 1): every layer $i$ takes the slower of its compute time and its memory-transfer time, and the model latency is the sum over layers. The only hardware knobs are peak MAC rate and peak memory bandwidth.",
+      "intuition": "Each layer runs at the speed of its slower bottleneck; chip time is the sum of those per-layer bottlenecks.",
+      "symbols": [
+        {
+          "symbol": "i",
+          "meaning": "layer index in the model"
+        },
+        {
+          "symbol": "\\text{LayerMACs}_i",
+          "meaning": "multiply-accumulates of layer i"
+        },
+        {
+          "symbol": "\\text{WeightBytes}_i + \\text{ActivationBytes}_i",
+          "meaning": "bytes layer i must read and write"
+        },
+        {
+          "symbol": "\\text{PeakMACs}",
+          "meaning": "chip's peak compute throughput"
+        },
+        {
+          "symbol": "\\text{PeakMemBW}",
+          "meaning": "chip's peak memory bandwidth"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{OI}_i = \\frac{\\text{LayerMACs}_i}{\\text{WeightBytes}_i + \\text{ActivationBytes}_i}, \\qquad \\text{RP} = \\frac{\\text{PeakMACs}}{\\text{PeakMemBW}}",
+      "explanation": "Operational intensity measures how many MACs each fetched byte can feed; the ridge point is the intensity at which compute and memory bottlenecks exactly balance. Layers with $\\text{OI} > \\text{RP}$ are compute-bound; below it, memory-bound.",
+      "intuition": "Compute a layer's MACs per byte and compare with the chip's ridge point: above it, MACs are the limit; below, bytes are.",
+      "symbols": [
+        {
+          "symbol": "\\text{OI}_i",
+          "meaning": "operational intensity of layer i, in MACs/byte"
+        },
+        {
+          "symbol": "\\text{RP}",
+          "meaning": "ridge point of the hardware, MACs/byte (0-500 across MNv4's targets)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{MobileMQA}(X) = \\mathrm{Concat}(\\mathrm{attention}_1, \\dots, \\mathrm{attention}_n)\\, W_O, \\qquad \\mathrm{attention}_j = \\mathrm{softmax}\\!\\left(\\frac{(X W_{Q_j})\\,(SR(X)\\, W_K)^{\\top}}{\\sqrt{d_k}}\\right) SR(X)\\, W_V",
+      "explanation": "Mobile multi-query attention (Eq. 2): $n$ query heads each get their own projection $W_{Q_j}$, but all of them attend against a single shared key/value pair computed from $SR(X)$, the spatially reduced input.",
+      "intuition": "Keep many query heads but serve them all from one key/value pair — bytes move once, accuracy barely drops.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "input feature map, flattened to tokens"
+        },
+        {
+          "symbol": "W_{Q_j}",
+          "meaning": "query projection of head j (H heads total)"
+        },
+        {
+          "symbol": "W_K, W_V",
+          "meaning": "the single shared key and value projections"
+        },
+        {
+          "symbol": "SR",
+          "meaning": "spatial reduction applied before K/V (stride-2 DW conv, or identity)"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "key/query dimension per head"
+        },
+        {
+          "symbol": "W_O",
+          "meaning": "output projection after concatenating heads"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{SRA}(X) = \\mathrm{DWConv}_{3\\times 3,\\, s=2}\\big(\\mathrm{Norm}(X)\\big)",
+      "explanation": "Spatial reduction attention replaces the usual AvgPool on the K/V path with a stride-2 depthwise convolution, halving token count while preserving spatial detail. On MNv4-Hybrid-M at the 16x16 stage it costs +3% MACs and +23% CPU efficiency for -0.06% accuracy.",
+      "intuition": "Keys and values are computed on a half-resolution map made by a stride-2 depthwise conv instead of pooling away detail.",
+      "symbols": [
+        {
+          "symbol": "SR",
+          "meaning": "the reduction operator feeding K/V"
+        },
+        {
+          "symbol": "\\mathrm{DWConv}_{3\\times 3, s=2}",
+          "meaning": "depthwise conv, kernel 3, stride 2"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "ImageNet-1K top-1 accuracy",
+      "meaning": "standard classification accuracy on the 1.28M-image validation set",
+      "better": "higher",
+      "context": "MNv4-Conv-S 73.8%, MNv4-Hybrid-L 83.4% (87% with distillation and JFT pretraining)"
+    },
+    {
+      "name": "MACs per image (G)",
+      "meaning": "multiply-accumulate count at 224x224; the compute side of the roofline model",
+      "better": "lower",
+      "context": "MNv4-Conv-S runs at 0.2G; Hybrid-L at 7.2G"
+    },
+    {
+      "name": "Params (M)",
+      "meaning": "model size; drives weight bytes, the memory side of the roofline",
+      "better": "lower",
+      "context": "MNv4-Conv-S: 3.8M; Hybrid-L: 35.9M"
+    },
+    {
+      "name": "Inference latency (ms)",
+      "meaning": "measured on each target: Pixel 6 CPU, Pixel 4 DSP, S23 GPU, Pixel 7/8 EdgeTPU",
+      "better": "lower",
+      "context": "Hybrid-L: 3.8 ms on Pixel 8 EdgeTPU; Conv-S: 2.4 ms Pixel 6 CPU"
+    },
+    {
+      "name": "Operational intensity (MACs/byte)",
+      "meaning": "MACs divided by bytes fetched per layer, compared against the device ridge point",
+      "better": "near the device's ridge point",
+      "context": "MNv4 spans the 0-500 MACs/byte range where all mobile chips live"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1: UIB block ablation (same budget, ImageNet-1K).",
+      "columns": [
+        "Block",
+        "Top-1 (%)",
+        "MACs (G)",
+        "Params (M)",
+        "Pixel 8 EdgeTPU (ms)"
+      ],
+      "rows": [
+        [
+          "UIB",
+          "83.3",
+          "6.2",
+          "33.0",
+          "2.68"
+        ],
+        [
+          "ConvNext-like",
+          "83.2",
+          "6.9",
+          "35.1",
+          "2.69"
+        ],
+        [
+          "IB",
+          "82.3",
+          "6.1",
+          "32.4",
+          "2.61"
+        ]
+      ],
+      "takeaway": "UIB matches or beats both parent instantiations at the same latency, so the extra optional DWs pay for themselves."
+    },
+    {
+      "caption": "Table 2: attention ablation on MNv4-Conv-L (+3 blocks in the last stage, Pixel 7 EdgeTPU).",
+      "columns": [
+        "Variant",
+        "Top-1 (%)",
+        "MACs (G)",
+        "Params (M)",
+        "Pixel 7 EdgeTPU (ms)"
+      ],
+      "rows": [
+        [
+          "base (no attention)",
+          "84.88",
+          "6.0",
+          "30.9",
+          "-"
+        ],
+        [
+          "+3 MHSA",
+          "85.27",
+          "6.7",
+          "36.0",
+          "9.69"
+        ],
+        [
+          "+3 Mobile MQA",
+          "85.24",
+          "6.5",
+          "34.7",
+          "5.16"
+        ]
+      ],
+      "takeaway": "Mobile MQA recovers MHSA's +0.4% accuracy at -28.6% MACs and -84% EdgeTPU latency; vs base it is -39% on Pixel 8 EdgeTPU and -41% on S23 GPU."
+    },
+    {
+      "caption": "Table 4: one-stage vs two-stage NAS search.",
+      "columns": [
+        "Search",
+        "Val (%)",
+        "Train (%)",
+        "Pixel 6 CPU (ms)"
+      ],
+      "rows": [
+        [
+          "one-stage",
+          "81.26",
+          "74.64",
+          "3.85"
+        ],
+        [
+          "two-stage",
+          "81.48",
+          "78.24",
+          "3.67"
+        ]
+      ],
+      "takeaway": "Splitting the search removes parameter-sharing bias: +0.22% val, +3.60% train, and -4.7% latency."
+    },
+    {
+      "caption": "Table 5: search reward dataset (JFT-distilled vs ImageNet-trained).",
+      "columns": [
+        "Search train set",
+        "Val (%)",
+        "Train (%)",
+        "MACs (G)",
+        "Params (M)"
+      ],
+      "rows": [
+        [
+          "ImageNet-trained",
+          "82.4",
+          "72.9",
+          "7.2",
+          "43.5"
+        ],
+        [
+          "JFT-distilled",
+          "82.3",
+          "74.0",
+          "6.2",
+          "34.4"
+        ]
+      ],
+      "takeaway": "Same validation accuracy, but the JFT-distilled reward selects models with +13.9% MAC efficiency."
+    },
+    {
+      "caption": "Table 6 (subset): the MNv4 suite on ImageNet-1K, trained from scratch.",
+      "columns": [
+        "Model",
+        "Top-1 (%)",
+        "Params (M)",
+        "MACs (G)",
+        "Pixel 6 CPU (ms)",
+        "Pixel 8 EdgeTPU (ms)"
+      ],
+      "rows": [
+        [
+          "MNv4-Conv-S",
+          "73.8",
+          "3.8",
+          "0.2",
+          "2.4",
+          "0.7"
+        ],
+        [
+          "MNv4-Conv-M",
+          "79.9",
+          "9.2",
+          "1.0",
+          "11.4",
+          "-"
+        ],
+        [
+          "MNv4-Hybrid-M",
+          "80.7",
+          "10.5",
+          "1.2",
+          "14.3",
+          "-"
+        ],
+        [
+          "MNv4-Conv-L",
+          "82.9",
+          "31.0",
+          "5.9",
+          "59.9",
+          "2.4"
+        ],
+        [
+          "MNv4-Hybrid-L",
+          "83.4",
+          "35.9",
+          "7.2",
+          "87.6",
+          "3.8"
+        ]
+      ],
+      "takeaway": "The suite is mostly Pareto-optimal across CPU/DSP/GPU/EdgeTPU: Conv wins on DSP, Hybrid tops accuracy where an NPU exists."
+    },
+    {
+      "caption": "Table 7: COCO object detection, RetinaNet FPN 256-d, P3-P7, 384px, 600 epochs.",
+      "columns": [
+        "Backbone",
+        "AP",
+        "GMACs",
+        "Params (M)",
+        "Pixel 6 CPU (ms)"
+      ],
+      "rows": [
+        [
+          "EfficientFormer L1",
+          "29.5",
+          "6.54",
+          "12.77",
+          "84.3"
+        ],
+        [
+          "MNv4-Conv-M",
+          "32.6",
+          "5.06",
+          "9.79",
+          "51.3"
+        ],
+        [
+          "MobileNet v2 @2.0",
+          "32.9",
+          "5.81",
+          "10.15",
+          "66.4"
+        ],
+        [
+          "MNv4-Hybrid-M",
+          "34.0",
+          "5.62",
+          "11.15",
+          "60.5"
+        ]
+      ],
+      "takeaway": "The design transfers to detection: +4.5 AP over EfficientFormer L1 at lower cost, +1.1 over MobileNet v2 @2.0."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The suite resets the mobile Pareto front",
+      "evidence": "MNv4-Conv-S: 73.8% top-1 at 0.2G MACs, 2.4 ms Pixel 6 CPU; MNv4-Hybrid-L: 83.4% from scratch, 87% with distillation and JFT pretraining, within 3.8 ms on Pixel 8 EdgeTPU",
+      "source": "Table 6, Fig. 1"
+    },
+    {
+      "claim": "Mobile MQA buys speed without accuracy",
+      "evidence": "3 Mobile MQA blocks vs 3 MHSA on MNv4-Conv-L: 85.24 vs 85.27 top-1 at -28.6% MACs; Pixel 7 EdgeTPU latency 5.16 vs 9.69 ms (-47%), and -39% end-to-end on Pixel 8 EdgeTPU",
+      "source": "Tables 2-3"
+    },
+    {
+      "claim": "The recipe matters as much as the blocks",
+      "evidence": "Retrained MobileNetV1-V3 gain +3.4/+1.4/+0.3 top-1 yet still trail; two-stage search adds +3.60 train accuracy, JFT-distilled reward adds +13.9% MAC efficiency",
+      "source": "Tables 4-5, Fig. 1"
+    }
+  ],
+  "remember": [
+    "Design for the roofline: compare operational intensity to the ridge point; MACs alone tell you nothing about which chip a model is fast on.",
+    "UIB = IB block + two optional depthwise slots; one search space nests IB, ConvNext-like, FFN and ExtraDW.",
+    "Mobile MQA = many query heads, one shared K/V head, optionally on a stride-2 depthwise-reduced map (SRA).",
+    "Two-stage TuNAS fixes parameter-sharing bias; a JFT-distilled search reward stabilizes the signal.",
+    "Patient-teacher distillation with mixed datasets is what puts the suite on the Pareto front (85.9% Conv-L, 87% Hybrid-L)."
+  ],
+  "self_check": [
+    {
+      "q": "Why can the same UIB instantiation be compute-bound on one chip and memory-bound on another?",
+      "a": "Operational intensity is fixed by the layer, but the ridge point $\\text{RP} = \\text{PeakMACs}/\\text{PeakMemBW}$ differs per chip: an EdgeTPU with huge PeakMACs and modest bandwidth has a much higher RP, so a layer with $\\mathrm{OI} < \\mathrm{RP}$ there is memory-bound even when it is compute-bound on a CPU."
+    },
+    {
+      "q": "In Mobile MQA, what exactly is shared, and why is that the right thing to share at batch 1?",
+      "a": "All query heads share one key/value head computed from $SR(X)$. At batch 1 the late-stage token count is small relative to feature dimension, so K/V traffic - not query FLOPs - dominates bandwidth; sharing K/V cuts those bytes by a factor of $n$ (number of heads)."
+    },
+    {
+      "q": "What bias does the two-stage search remove, and how do you see it in Table 4?",
+      "a": "With weight sharing, a block searched jointly with filter sizes lets wide-filter candidates hoard shared parameters and win unfairly. Fixing filter sizes in stage one and searching the DW placement/kernels in stage two lifts train accuracy by $3.6\\%$ at equal-or-better latency."
+    },
+    {
+      "q": "Why do the Hybrid models disappear from the DSP column of Figure 1?",
+      "a": "Attention blocks need operators (softmax, matmul) that mobile DSPs support poorly; the paper simply excludes Hybrid models from CoreML/DSP evaluation. The Conv family keeps every operator DSP-friendly, which is why both families ship."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "UIB (Universal Inverted Bottleneck)",
+      "explanation": "The paper's search block: MobileNetV2's IB block with an optional depthwise conv before expansion and one after; instantiates IB, ConvNext-like, FFN, ExtraDW"
+    },
+    {
+      "term": "Mobile MQA",
+      "explanation": "Multi-query attention adapted to vision: $H$ query heads, one shared K/V head; the first MQA variant aimed at mobile accelerators"
+    },
+    {
+      "term": "SRA",
+      "explanation": "Spatial reduction attention: K/V computed on a stride-2 depthwise-conv reduced map instead of an AvgPool, preserving spatial detail"
+    },
+    {
+      "term": "roofline model",
+      "explanation": "Analytic latency estimate per layer as $\\max$(compute time, memory time), summed over layers; hardware summarized by PeakMACs and PeakMemBW"
+    },
+    {
+      "term": "ridge point",
+      "explanation": "PeakMACs / PeakMemBW; the operational intensity where compute and memory bottlenecks balance"
+    },
+    {
+      "term": "TuNAS",
+      "explanation": "Weight-sharing NAS via trainable embeddings over a supernet; MNv4 modifies it with per-size searches, two stages, and a JFT-distilled reward"
+    },
+    {
+      "term": "patient-teacher distillation",
+      "explanation": "Distillation where the teacher generates training data (or dataset mixtures) for the student; here combined with dynamic augmentation mixing"
+    }
+  ],
+  "discussion_questions": [
+    "The ridge point sweep covers 0-500 MACs/byte. If an accelerator's bandwidth grows faster than its MAC rate, where does that move MNv4's optimal design?",
+    "Mobile MQA shares K/V across heads. What would multi-group-query (2-4 K/V heads) cost on the S23 GPU, where attention is less bandwidth-starved than on EdgeTPU?",
+    "UIB nests FFN instantiations, but the paper's final models are mostly IB-like. Does the search pick FFN anywhere that matters, and would pruning the space speed up search?",
+    "The JFT-distilled reward picks more efficient models. How much of that is distribution match between reward data and deployment data rather than reward stability per se?"
+  ],
+  "sources": [
+    "arXiv:2404.10518 — Qin, Leichner, Delakis, Fornoni, Luo, Yang, Wang, Banbury, Ye, Akin, Aggarwal, Zhu, Moro, Howard, 'MobileNetV4: Universal Models for the Mobile Ecosystem', ECCV 2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"input 224x224x3\"] --> S[\"stem: FusedIB (k x k conv fused into 1 x 1)\"]\n  S --> B1[\"stage 1-3: UIB blocks (search picks IB / ConvNext / FFN / ExtraDW)\"]\n  B1 --> B2[\"stage 4: UIB + Mobile MQA interlaced (last stages)\"]\n  B2 --> MQA[\"Mobile MQA: H query heads, 1 shared K/V head on SRA-reduced map\"]\n  MQA --> C[\"same-size final FC (low operational intensity, cheap on low-RP chips)\"]\n  C --> D[\"MNv4-Conv (DSP-friendly) or MNv4-Hybrid (NPU/GPU) suite\"]"
+  },
+  "animation": {
+    "src": "assets/anim/mobilenetv4-eccv2024.js",
+    "caption": "Follow the roofline argument end to end: how operational intensity meets the ridge point to decide what a layer is bound by, how the UIB block's two optional depthwise slots spawn four instantiations, and how Mobile MQA's single shared K/V head cuts attention bandwidth on mobile accelerators."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/mobilenetv4-eccv2024/fig1-pareto.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Six latency-accuracy charts (Pixel 6/S23 CPU, Pixel 4 DSP, EdgeTPU, EdgeTPU Float, GPU) where MNv4 curves sit on or above the frontier for every chip class.",
+      "caption": "MNv4 Models are Universally Mostly Pareto Optimal: MNv4 performs strongly compared to leading efficient models across diverse hardware. All models were trained on ImageNet-1k solely. MobileNetV1-V3 were retrained with updated recipes."
+    },
+    {
+      "file": "assets/figs/mobilenetv4-eccv2024/fig2-roofline.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "The same trade-off predicted analytically at ridge points 0, 5, 50 and 500 MACs/byte: each chip class ranks models differently, and MNv4 stays near-optimal across the sweep.",
+      "caption": "Ridge Points and Latency/Accuracy Trade-Offs: In the roofline performance model, the ridge point summarizes the relationship between memory bandwidth and MACs. If memory bandwidth is constant, high-compute hardware (accelerators) have a higher ridge point than low-compute hardware (CPUs). MobileNetV4 is mostly Pareto-optimal from a ridge point of 0 to 500 MACs/byte. These analytically-derived (Eq. 1) charts reflect the real hardware measurements in Fig. 1. Appendix F contains further analysis of this relationship."
+    },
+    {
+      "file": "assets/figs/mobilenetv4-eccv2024/fig3-uib.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "The UIB block with two optional depthwise layers (left), its four instantiations — Extra DW, MobileNet IB, ConvNext-Like, FFN — and the alternative Fused IB used in stems.",
+      "caption": "Universal Inverted Bottleneck (UIB) blocks."
+    }
+  ],
+  "problem": "Mobile deployment is not one target: CPUs, DSPs, GPUs, NPUs and EdgeTPUs bound models differently, so a network tuned for MACs can be memory-bound on the very accelerator it ships to. MobileNetV4 asks for one family that is Pareto-optimal across all of them, trained on ImageNet-1K only.",
+  "why_it_matters": "MobileNetV4 is the reference point for 'efficient vision model' in 2024+: MNv4-Conv-S resets the sub-0.2G-MACs regime at 73.8%, and Hybrid-L shows 87% ImageNet top-1 within 3.8 ms on a phone NPU. The roofline-first methodology, Mobile MQA and the two-stage search recipe are reusable ideas for anyone deploying on constrained hardware.",
+  "method": "MobileNetV4 is derived from an analysis of where mobile latency actually comes from. Section 3 adopts the roofline performance model: model time is the sum over layers of the maximum of compute time (layer MACs divided by peak MAC rate) and memory time (weight plus activation bytes divided by peak memory bandwidth). Each layer is characterized by its operational intensity — MACs per byte fetched — and each chip by its ridge point, peak MACs divided by peak bandwidth. Because ridge points across mobile hardware span roughly 0 to 500 MACs/byte, the design goal becomes: be Pareto-optimal across that whole sweep, on real measurements as well as the analytic model. Two structural choices follow. First, keep the initial convolution layers large (they are MAC-heavy but cheap on high-ridge-point chips) and the final fully-connected layer the same size in MACs as in earlier generations (it is memory-heavy and expensive precisely on those chips) — the two bottlenecks then never hit simultaneously. Second, refuse exotic components: the family uses only depthwise and pointwise convolutions, ReLU, BatchNorm, and one simple attention block. Group convolutions are rejected for memory-access complexity, and SE blocks, GELU and LayerNorm are dropped because of poor DSP support and slow accelerator execution.\n\nThe architectural primitive is the Universal Inverted Bottleneck (UIB) block. It starts from MobileNetV2's inverted bottleneck — expand, mix spatially, project — and adds two optional depthwise convolutions: one before the expansion and one after the projection. Depending on which optional layers the search enables and where spatial mixing happens, the same block instantiates four known designs: the classic IB block (spatial mixing after expansion, carrying capacity and cost), a ConvNext-like variant (mixing before expansion, cheaper but allowing larger kernels), an FFN (two pointwise layers with activation and normalization, no spatial mixing), and a novel ExtraDW variant (an extra depthwise after projection, adding depth and receptive field almost for free). The NAS supernet shares over 95% of parameters across these instantiations — pointwise layers are shared, depthwise layers are searchable — so searching the space is cheap. A FusedIB variant, where a k x k convolution is fused into a single 1 x 1 convolution, is used in all stems.\n\nAttention enters through Mobile MQA. In the late stages of a mobile backbone at batch 1, the token count is small relative to the feature dimension, so standard multi-head attention is dominated by key/value traffic rather than query computation. Mobile MQA therefore keeps H query heads but shares a single key/value head across all of them. An optional spatial reduction (SRA) computes K and V from a stride-2 depthwise-conv reduced map instead of an AvgPool, halving sequence length while preserving detail; on MNv4-Hybrid-M this trades -0.06% accuracy for +23% CPU and +25% GPU efficiency. Adding three Mobile MQA blocks to MNv4-Conv-L recovers MHSA's accuracy gain (+0.39%) with 28.6% fewer MACs and cuts Pixel 7 EdgeTPU attention-block latency by 84% relative to MHSA — a >39% attention-block speedup on EdgeTPUs and the Samsung S23 GPU, and the first MQA-style attention designed for mobile vision.\n\nTraining is a modified TuNAS pipeline. Each model size is searched independently — no scaling rules — because the roofline analysis says shape, not size, is what varies per chip. The search runs in two stages to remove a parameter-sharing bias: stage one fixes filter sizes (searching block types with a fixed IB configuration), stage two fixes the presence of the two depthwise layers and their 3x3/5x5 kernels. This lifts train accuracy by 3.6 points at equal latency. The search reward is computed on a JFT-distilled ImageNet replica rather than raw ImageNet, which stabilizes the reward and selects models with 13.9% better MAC efficiency at equal validation accuracy. Discovered models train for 750 epochs, scaling depth more than width.\n\nFinally, Section 8 closes the accuracy gap with knowledge distillation. A patient-teacher setup mixes datasets dynamically: ImageNet replicas with strong augmentation, extreme-Mixup replicas distilled by the patient teacher, and a JFT-resampled set with weaker augmentation. The recipe adds over 0.8% top-1 beyond prior state of the art: MNv4-Conv-L reaches 85.9% with 15x fewer parameters and 48x fewer MACs than its EfficientNet-L2 teacher at only -1.6% accuracy, and MNv4-Hybrid-L reaches 87% with JFT pretraining and distillation.",
+  "experiments": "ImageNet-1K classification from scratch anchors the suite (Table 6): MNv4-Conv-S at 73.8%/0.2G/2.4 ms, Conv-M 79.9%, Hybrid-M 80.7% (no DSP support), Conv-L 82.9%, Hybrid-L 83.4% at 3.8 ms Pixel 8 EdgeTPU. Retrained baselines improve but stay behind: MobileNetV1 74.0 (+3.4), V2 73.4, V3 75.5, while Conv-M beats MobileOne-S4 and FastViT-S12 by >50% CPU speed at higher accuracy. Ablations isolate each idea: UIB beats plain IB and ConvNext-like instantiations at equal latency (Table 1); Mobile MQA matches MHSA accuracy at a fraction of the accelerator cost (Table 2, Table 3); two-stage search and the JFT-distilled reward each contribute measurable gains (Tables 4-5). COCO detection with RetinaNet (Table 7) transfers the design: Hybrid-M scores 34.0 AP vs 32.9 for MobileNet v2 @2.0 at lower latency. Distillation ablations (Section 8) show each dataset component contributes, and long-training results push Conv-L to 85.9% and Hybrid-L to 87%.",
+  "limitations": "Hybrid models are incompatible with mobile DSPs and were excluded from CoreML evaluation, so the 'universal' claim covers CPU/GPU/EdgeTPU/NPU but not DSP for that half of the family. Search is per model size — five sizes means five supernet runs — and relies on TuNAS infrastructure and JFT-derived data for the best results, which is not reproducible outside Google-scale pipelines. Latency numbers are device-specific measurements on 2023-era phones, and the roofline model ignores real scheduling and quantization effects; the paper's own Fig. 1 shows measured rankings deviating from the analytic RP sweep. Attention gains are confined to the last stages; early-stage attention was not shown to pay off.",
+  "impact": "MobileNetV4 became the de facto default mobile backbone generation after ECCV 2024: the official TF/TFLite models ship the MNv4 suite, and the UIB + Mobile MQA pair is reused in subsequent Google vision work. Methodologically it popularized roofline-first architecture design — choosing operators by operational intensity vs ridge point rather than by FLOPs — and brought multi-query attention, an LLM trick, into mobile vision. The two-stage-search and distilled-reward recipes are now standard practice in Google's NAS pipelines.",
+  "reading_guide": "Read Section 3 (roofline, Eq. 1) first — everything else is a consequence of it. Then Figure 4 with Section 4 for the UIB block, and Section 5 with Eq. 2 for Mobile MQA; Tables 2-3 are the evidence. Section 6 is the engineering philosophy (what was banned and why) plus the search recipe with Tables 4-5. Skim Section 7's tables for the suite, and read Section 8 only if you care about the 85.9%/87% headline numbers. Appendix F (roofline details) and G (Einsum optimization) are for replication.",
+  "verified": true
+}

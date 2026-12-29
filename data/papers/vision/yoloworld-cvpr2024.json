@@ -1,0 +1,979 @@
+{
+  "id": "yoloworld-cvpr2024",
+  "title": "YOLO-World: Real-Time Open-Vocabulary Object Detection",
+  "authors": [
+    "Tianheng Cheng",
+    "Lin Song",
+    "Yixiao Ge",
+    "Wenyu Liu",
+    "Xinggang Wang",
+    "Ying Shan"
+  ],
+  "year": 2024,
+  "conference": "CVPR",
+  "venue": "CVPR 2024",
+  "domain": "vision",
+  "tags": [
+    "open-vocabulary detection",
+    "YOLO",
+    "vision-language",
+    "real-time",
+    "pre-training",
+    "re-parameterization"
+  ],
+  "award": null,
+  "difficulty": 2,
+  "arxiv_id": "2401.17270",
+  "pdf_url": "https://arxiv.org/pdf/2401.17270",
+  "code_url": "https://github.com/linkedlist/YOLO-World",
+  "tldr": "YOLO-World turns the fast YOLOv8 detector into an open-vocabulary one: a frozen CLIP text encoder plus a re-parameterizable vision-language PAN, pre-trained on detection, grounding, and pseudo-labeled image-text data. It reaches 35.4 AP on LVIS zero-shot at 52.0 FPS on V100.",
+  "one_liner": "Real-time open-vocabulary detection: YOLO plus CLIP text, pre-trained at region-text scale.",
+  "why_it_matters": "Open-vocabulary detectors like GLIP or Grounding DINO needed heavy Swin-L backbones and online text encoding per image, which made them impractical on the edge. YOLO-World shows a 13M-48M parameter YOLO, pre-trained with region-text contrastive learning, matches or beats much larger models zero-shot - and at deployment time the text encoder disappears entirely because vocabulary embeddings fold into conv weights. That is 20x faster than DetCLIP-T at comparable accuracy, with an easy prompt-then-detect workflow.",
+  "problem": "Classic detectors like YOLO only know the fixed categories they were trained on - 80 in COCO - so they cannot detect a novel category without retraining. Open-vocabulary detection (OVD) fixes this by matching regions against text, but prior solutions have two weaknesses. Distillation-based OVD methods are limited by scarce training vocabularies (OV-COCO has only 48 base categories). Grounded pre-training methods (GLIP, GLIPv2, Grounding DINO, DetCLIP) train large transformers with heavy backbones, encode text online for every image, and are slow and hard to deploy. Nobody had shown that small YOLO-style detectors could be pre-trained for open vocabulary at scale.",
+  "method": "YOLO-World keeps the standard YOLOv8 detector intact and adds a language pathway around it, then pre-trains the whole thing on region-text pairs at scale. Three pieces make it work: a reformulation of training data, the RepVL-PAN architecture, and a pseudo-labeling recipe for image-text data.\n\nRegion-text pairs. A conventional detector learns from instance annotations $\\Omega = \\{B_i, c_i\\}$ - boxes plus category indices from a fixed list. YOLO-World replaces category labels with free text: $\\Omega = \\{B_i, t_i\\}$, where $t_i$ can be a category name, a noun phrase, or an object description. The model takes an image and a set of nouns as input and outputs predicted boxes $\\{\\hat{B}_k\\}$ plus object embeddings $\\{e_k\\}$ with $e_k \\in \\mathbb{R}^D$. This single change turns detection into region-text matching, so detection data, grounding data, and image-text data all become the same training currency. For captions or referring expressions, a simple n-gram algorithm first extracts the noun phrases.\n\nArchitecture. The detector is YOLOv8: a Darknet backbone for multi-scale image features, a PAN that fuses them into pyramid levels $\\{P_3, P_4, P_5\\}$ from $\\{C_3, C_4, C_5\\}$, and a decoupled head with two $3\\times3$ convs that regresses boxes and produces object embeddings. The text side is a frozen CLIP transformer encoder: $W = \\text{TextEncoder}(T) \\in \\mathbb{R}^{C \\times D}$, where $C$ is the noun count and $D$ the embedding dimension. CLIP beats text-only encoders like BERT because it was trained on image-text pairs, so its embeddings already live in a vision-aligned space. The two modalities meet in RepVL-PAN, which extends the PAN with two new blocks. The Text-guided CSPLayer (T-CSPLayer) injects language into image features: after the last dark bottleneck of the C2f block, a max-sigmoid attention scores each image location against all text embeddings and rescales the features - $X'_l = X_l \\cdot \\delta(\\max_{j \\in \\{1..C\\}}(X_l W_j^\\top))^\\top$ - and the result is concatenated with the cross-stage features. The Image-Pooling Attention (I-Pooling) goes the other way: instead of expensive cross-attention over all feature pixels, it max-pools each pyramid level to $3\\times3$ regions, giving 27 patch tokens $\\tilde{X} \\in \\mathbb{R}^{27 \\times D}$, and updates the text embeddings with one multi-head attention layer, $W' = W + \\text{MultiHeadAttention}(W, \\tilde{X}, \\tilde{X})$. Matching is a contrastive head: $s_{k,j} = \\alpha \\cdot \\text{L2Norm}(e_k) \\cdot \\text{L2Norm}(w_j)^\\top + \\beta$, with learnable $\\alpha$ (scaling) and $\\beta$ (shifting) that stabilize training.\n\nTraining. During training the vocabulary is online: for each 4-image mosaic sample, all positive nouns in the images are taken and negatives are sampled randomly, up to $M = 80$ nouns. Predictions are matched to annotations with task-aligned label assignment (from TOOD), and the loss is a region-text contrastive cross-entropy plus regression terms: $L(I) = L_{con} + \\lambda_I \\cdot (L_{iou} + L_{dfl})$, where $\\lambda_I$ is 1 for detection/grounding data and 0 for image-text data, since caption-derived boxes are noisy. Pre-training uses AdamW (learning rate 0.002, weight decay 0.05) for 100 epochs on 32 V100 GPUs with total batch 512; the text encoder stays frozen. Data is Objects365V1 (609k images, 9,621k annotations), GoldG grounding (GQA 621k, Flickr30k 149k, COCO images excluded), and pseudo-labeled CC3M.\n\nPseudo-labeling image-text data. Raw captions have no boxes, so the paper auto-labels 246k CC3M images into 821k region-text pairs: (1) extract noun phrases with n-grams; (2) run a pre-trained open-vocabulary detector (GLIP) to get pseudo boxes for each phrase; (3) filter with CLIP relevance scores plus NMS at threshold 0.5, drop boxes below confidence 0.3, keep images whose combined score $s = \\sqrt{s_{img} \\cdot s_{region}}$ exceeds 0.3. No human verification.\n\nDeployment trick. At inference the user's prompts are encoded once into an offline vocabulary - this is the prompt-then-detect paradigm - and those embeddings can be re-parameterized into the weights of convolutional or linear layers in RepVL-PAN. The text encoder is then removed from the deployed model entirely: the vocabulary is baked into the network, which is why the re-parameterized YOLO-World-L runs at 52.0 FPS on a V100 without TensorRT.\n\nWhy it stays fast. Unlike previous open-vocabulary detectors that encode image and text together at inference time, YOLO-World encodes text once per vocabulary and never touches the encoder per frame. The re-parameterizable design means the deployed network is just a YOLOv8 with slightly richer PAN blocks: YOLO-World-L runs at 52.0 FPS on a V100 without TensorRT, and the small YOLO-World-S variant with 13M parameters reaches 74.1 FPS while approaching the accuracy of grounding models with more than ten times its parameters.",
+  "experiments": "Zero-shot LVIS (the headline): the model never sees LVIS during training - it has 1203 categories vs 365 in Objects365 - and is evaluated with Fixed AP on LVIS minival, max 1000 predictions. YOLO-World-L reaches 35.0 AP (35.4 with pseudo-labeled CC3M added) at 52.0 FPS, vs DetCLIP-T 34.4 AP at 2.3 FPS (20x slower) and Grounding DINO-T 27.4 AP at 1.5 FPS, with fewer parameters (48M vs 155M/172M). Even YOLO-World-S (13M params) gets 26.2 AP at 74.1 FPS. Ablations: adding GQA grounding data gives +8.4 AP over Objects365 alone (23.5 to 31.9); the RepVL-PAN blocks add +1.1 AP over the plain YOLOv8 PAN and help rare categories most (APr); the frozen CLIP encoder beats frozen BERT by 10.1 APr, and fine-tuning CLIP actually hurts (22.4 drops to 19.3) while fine-tuning BERT helps. COCO fine-tuning: zero-shot transfer already gives 44.4-45.1 AP; fine-tuned w/o RepVL-PAN, YOLO-World-L hits 53.3 AP at 156 FPS (TensorRT), beating YOLOv8-L trained from scratch (52.9). LVIS fine-tuning: YOLO-World-L gets 34.1 AP / 20.4 APr vs YOLOv8-L's 26.9 / 10.2 (+7.2 AP, +10.2 APr) and beats two-stage open-vocabulary methods like BARON (29.5). Open-vocabulary instance segmentation: fine-tuning only the segmentation head on COCO or LVIS-base keeps zero-shot ability (337 unseen rare categories); fine-tuning everything adds +9.6 AP on LVIS but costs 0.6 box APr. Appendix: for YOLO-World-S, more pseudo-labeled CC3M helps overall AP but can hurt small models, while high-quality GoldG annotations help them a lot.",
+  "key_equations": [
+    {
+      "name": "Object-text similarity (contrastive head)",
+      "latex": "s_{k,j} = \\alpha \\cdot \\text{L2Norm}(e_k) \\cdot \\text{L2Norm}(w_j)^{\\top} + \\beta",
+      "symbols": [
+        {
+          "symbol": "s_{k,j}",
+          "meaning": "similarity between prediction $k$ and text embedding $j$"
+        },
+        {
+          "symbol": "e_k",
+          "meaning": "object embedding of the $k$-th predicted box, in $\\mathbb{R}^D$"
+        },
+        {
+          "symbol": "w_j",
+          "meaning": "$j$-th text embedding from the CLIP encoder"
+        },
+        {
+          "symbol": "\\text{L2Norm}(\\cdot)",
+          "meaning": "normalize a vector to unit length"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "learnable scaling factor for stability"
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "learnable shifting factor for stability"
+        },
+        {
+          "symbol": "D",
+          "meaning": "embedding dimension shared by image and text"
+        }
+      ],
+      "explanation": "Every predicted box gets an embedding; every vocabulary word gets an embedding. Score for box $k$ against word $j$ is their normalized dot product - a cosine-style match - rescaled by learned $\\alpha$ and shifted by $\\beta$. The highest-scoring word becomes the box's label, so detection becomes retrieval over an arbitrary vocabulary."
+    },
+    {
+      "name": "Total training loss",
+      "latex": "L(I) = L_{con} + \\lambda_I \\cdot (L_{iou} + L_{dfl})",
+      "symbols": [
+        {
+          "symbol": "L(I)",
+          "meaning": "total loss for image $I$"
+        },
+        {
+          "symbol": "L_{con}",
+          "meaning": "region-text contrastive (classification) loss"
+        },
+        {
+          "symbol": "\\lambda_I",
+          "meaning": "indicator: 1 for detection/grounding data, 0 for image-text data"
+        },
+        {
+          "symbol": "L_{iou}",
+          "meaning": "IoU box regression loss"
+        },
+        {
+          "symbol": "L_{dfl}",
+          "meaning": "distributed focal loss for box distribution"
+        }
+      ],
+      "explanation": "Classification is a region-text contrastive cross-entropy: after task-aligned assignment, each positive prediction should score highest on its assigned text. Regression uses IoU loss plus distributed focal loss, but only when the boxes are trustworthy - image-text data gets $\\lambda_I = 0$ because caption-derived pseudo boxes are noisy."
+    },
+    {
+      "name": "Text embeddings from CLIP",
+      "latex": "W = \\text{TextEncoder}(T) \\in \\mathbb{R}^{C \\times D}",
+      "symbols": [
+        {
+          "symbol": "W",
+          "meaning": "matrix of text embeddings, one row per noun"
+        },
+        {
+          "symbol": "T",
+          "meaning": "input text: nouns, noun phrases, or extracted caption nouns"
+        },
+        {
+          "symbol": "C",
+          "meaning": "number of nouns in the vocabulary (at most $M = 80$ per mosaic in training)"
+        },
+        {
+          "symbol": "D",
+          "meaning": "embedding dimension"
+        }
+      ],
+      "explanation": "The frozen CLIP transformer maps the $C$ input nouns into $C$ dense vectors. CLIP's joint image-text training means these vectors already sit in a space aligned with visual features, which is why CLIP beats BERT here by a wide margin on rare categories."
+    },
+    {
+      "name": "T-CSPLayer text guidance",
+      "latex": "X'_l = X_l \\cdot \\delta\\big(\\max_{j \\in \\{1..C\\}}(X_l W_j^{\\top})\\big)^{\\top}",
+      "symbols": [
+        {
+          "symbol": "X_l",
+          "meaning": "image features at pyramid level $l \\in \\{3,4,5\\}$, shape $H \\times W \\times D$"
+        },
+        {
+          "symbol": "X'_l",
+          "meaning": "text-guided features, concatenated with cross-stage features as output"
+        },
+        {
+          "symbol": "W_j",
+          "meaning": "$j$-th text embedding row"
+        },
+        {
+          "symbol": "\\delta",
+          "meaning": "sigmoid function"
+        },
+        {
+          "symbol": "\\max_{j}",
+          "meaning": "take the strongest response over all $C$ vocabulary words"
+        },
+        {
+          "symbol": "^{\\top}",
+          "meaning": "transpose to align shapes for the product"
+        }
+      ],
+      "explanation": "Each image location is compared against every text embedding; the max over $j$ keeps only the best-matching word's response per location, sigmoid compresses it, and the result re-weights image features. Locations that look like vocabulary words get amplified - language steers the image features before they reach the head."
+    },
+    {
+      "name": "Image-Pooling Attention",
+      "latex": "W' = W + \\text{MultiHeadAttention}(W, \\tilde{X}, \\tilde{X}), \\quad \\tilde{X} \\in \\mathbb{R}^{27 \\times D}",
+      "symbols": [
+        {
+          "symbol": "W",
+          "meaning": "text embeddings being updated"
+        },
+        {
+          "symbol": "W'",
+          "meaning": "image-aware text embeddings (residual update)"
+        },
+        {
+          "symbol": "\\tilde{X}",
+          "meaning": "27 pooled patch tokens: $3\\times3$ regions at each of 3 pyramid levels"
+        },
+        {
+          "symbol": "D",
+          "meaning": "embedding dimension shared across modalities"
+        }
+      ],
+      "explanation": "To make text embeddings image-aware without costly cross-attention over every pixel, each pyramid level is max-pooled to $3\\times3$ regions - three levels give 27 tokens. One residual MHA layer lets words pick up evidence from the image, so 'dog' learns whether a dog is actually there."
+    },
+    {
+      "name": "Region-text reformulation",
+      "latex": "\\Omega = \\{B_i, t_i\\}_{i=1}^{N}",
+      "symbols": [
+        {
+          "symbol": "\\Omega",
+          "meaning": "the reformulated annotation set for an image"
+        },
+        {
+          "symbol": "B_i",
+          "meaning": "$i$-th bounding box"
+        },
+        {
+          "symbol": "t_i",
+          "meaning": "free text for region $i$: category name, noun phrase, or description"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of annotated regions"
+        }
+      ],
+      "explanation": "The one-line change that unlocks everything: annotations stop being (box, category index) and become (box, text). Category names, noun phrases, and descriptions all train the same head, so detection, grounding, and image-text corpora merge into one dataset format."
+    },
+    {
+      "name": "Pseudo-label image filtering score",
+      "latex": "s = \\sqrt{s_{img} \\cdot s_{region}}, \\quad \\text{keep if } s > 0.3",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "combined image-level confidence score"
+        },
+        {
+          "symbol": "s_{img}",
+          "meaning": "CLIP image-text relevance of the image and its caption"
+        },
+        {
+          "symbol": "s_{region}",
+          "meaning": "average of kept region-text scores in the image"
+        },
+        {
+          "symbol": "0.3",
+          "meaning": "empirical keep threshold (NMS 0.5, box confidence 0.3 applied earlier)"
+        }
+      ],
+      "explanation": "After GLIP proposes boxes for caption nouns and CLIP scores them, an image survives only if both its overall image-text relevance and its average region-text score are decent - the geometric mean punishes images that are good for one reason only."
+    }
+  ],
+  "limitations": "Pre-training depends on the quality and diversity of existing detection/grounding corpora - Objects365 covers only 365 categories, and categories far from that distribution are never directly trained on. The pseudo-labeling pipeline inherits GLIP's box errors and CLIP's relevance judgments; the filtering thresholds (0.5 NMS, 0.3 confidence, 0.3 image score) are set empirically, and for small models excessive pseudo-labels can hurt overall AP. Fine-tuning CLIP degrades zero-shot performance, so the frozen-encoder choice, while effective, forgoes possible gains. RepVL-PAN adds latency when used online (17.6 vs 52.0 FPS for YOLO-World-L), and the re-parameterization trick requires a fixed vocabulary per deployment - dynamic per-image vocabularies still need the text encoder in the loop.",
+  "impact": "YOLO-World made open-vocabulary detection cheap enough for real systems: a 13M-parameter variant runs at 74 FPS and the re-parameterization trick showed that language conditioning can be compiled away at deployment. It became a common baseline and ingredient in robotics, remote sensing, and open-vocabulary segmentation work, and its pseudo-labeling recipe (821k pairs from CC3M) is reused to bootstrap other detectors. The CVPR 2024 paper also anchored the 'prompt-then-detect' paradigm against the heavier online-vocabulary designs.",
+  "reading_guide": "Read Section 3.1-3.2 first to see how little changed in the YOLOv8 recipe: annotations become region-text pairs and a CLIP encoder is bolted on. Then Section 3.3 for the two new blocks (T-CSPLayer and I-Pooling Attention) - Figure 4 plus equations 2-3 is the core technical content. Skip the related-work taxonomy unless you care about the OVD literature. Table 2 is the paper's argument; Tables 3-5 tell you why each ingredient is there. The appendix pseudo-labeling recipe matters if you plan to reuse the CC3M data or replicate the pipeline.",
+  "discussion_questions": [
+    "Why does freezing the CLIP text encoder beat fine-tuning it here, when fine-tuning BERT helps - what does that say about where the visual-semantic knowledge lives?",
+    "The re-parameterization folds an offline vocabulary into conv weights. What breaks if the user's vocabulary changes per image, and how would you amortize that?",
+    "Region-text contrastive learning uses task-aligned assignment for label assignment. Would a different assignment strategy change the rare-category gains from RepVL-PAN?",
+    "YOLO-World-S with 13M params gets hurt by too much pseudo-labeled data but helped a lot by GoldG. What is the capacity threshold where noisy labels become harmful?"
+  ],
+  "glossary": [
+    {
+      "term": "Open-vocabulary detection",
+      "explanation": "Detecting objects whose categories were never listed at training time, by matching image regions against arbitrary text instead of fixed class indices."
+    },
+    {
+      "term": "Region-text pair",
+      "explanation": "A bounding box tied to free-form text (category name, noun phrase, or description) instead of a class label - the universal training unit in YOLO-World."
+    },
+    {
+      "term": "Prompt-then-detect",
+      "explanation": "Deployment pattern where the user's vocabulary is encoded once into an offline set of embeddings, then a single pass detects all those objects; enables baking the vocabulary into weights."
+    },
+    {
+      "term": "Re-parameterization",
+      "explanation": "Folding pre-computed text embeddings into the weights of conv/linear layers so the text encoder can be deleted from the deployed model, restoring real-time speed."
+    },
+    {
+      "term": "T-CSPLayer",
+      "explanation": "Text-guided CSP layer: after C2f's last block, image features are re-weighted by their best match against any vocabulary word, injecting language into the visual pathway."
+    },
+    {
+      "term": "I-Pooling Attention",
+      "explanation": "Cheap image-to-text attention: each pyramid level is max-pooled to 3x3 (27 tokens total) and one MHA layer updates the text embeddings, avoiding full cross-attention."
+    },
+    {
+      "term": "CLIP text encoder",
+      "explanation": "Frozen transformer that maps nouns to embeddings already aligned with visual features, because CLIP was trained on image-text pairs; beats BERT by 10.1 APr here."
+    },
+    {
+      "term": "LVIS",
+      "explanation": "Long-tailed instance segmentation benchmark with 1203 categories and rare classes; its minival split is the standard zero-shot detection testbed."
+    },
+    {
+      "term": "Task-aligned assignment",
+      "explanation": "Label-assignment rule from TOOD that matches predictions to targets using both classification and localization quality, reused here to pair regions with text."
+    },
+    {
+      "term": "Pseudo-labeling",
+      "explanation": "Auto-generating box-text annotations for caption-only images using GLIP boxes plus CLIP relevance filtering; produced 821k pairs from 246k CC3M images with no humans."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2401.17270",
+    "https://openaccess.thecvf.com/content/CVPR2024/html/Cheng_YOLO-World_Real-Time_Open-Vocabulary_Object_Detection_CVPR_2024_paper.html",
+    "https://github.com/linkedlist/YOLO-World"
+  ],
+  "verified": true,
+  "keywords": [
+    {
+      "term": "open-vocabulary detection",
+      "foundation": "classification-metrics",
+      "meaning": "Detect any noun the user names, not just fixed training classes."
+    },
+    {
+      "term": "contrastive alignment",
+      "foundation": "embeddings",
+      "meaning": "Boxes and words score by normalized-embedding similarity in shared space."
+    },
+    {
+      "term": "frozen CLIP encoder",
+      "foundation": "transfer-learning",
+      "meaning": "Reuse image-text pretraining as-is; unfreezing it hurt here."
+    },
+    {
+      "term": "real-time detector",
+      "foundation": "convolution",
+      "meaning": "YOLOv8 backbone/PAN/head keeps inference at 52 FPS on V100."
+    },
+    {
+      "term": "pseudo-labeling",
+      "foundation": "fine-tuning",
+      "meaning": "GLIP + CLIP filter auto-annotate caption images for extra training data."
+    },
+    {
+      "term": "fine-tuning transfer",
+      "foundation": "fine-tuning",
+      "meaning": "Pretrained YOLO-World beats training YOLOv8 from scratch on COCO."
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart LR\n  IMG[Image] --> BB[Darknet backbone]\n  TXT[Nouns / prompts] --> CLIP[Frozen CLIP text encoder]\n  CLIP --> W[Text embeddings W]\n  BB --> PAN[RepVL-PAN]\n  W --> PAN\n  PAN --> HEAD[Decoupled head]\n  HEAD --> E[Box embeddings]\n  E --> MATCH{Contrastive match}\n  W --> MATCH\n  MATCH --> OUT[Boxes + predicted words]"
+  },
+  "idea_in_5": "YOLO-World drops fixed class labels and trains detectors on region-text pairs instead. A frozen CLIP encoder turns any nouns into vision-aligned embeddings. Two new PAN blocks push text into image features and image evidence back into text. GLIP plus CLIP filtering pseudo-labels 246k caption images into extra training data. Result: 35.4 AP zero-shot on LVIS at 52 FPS, twenty times faster than DetCLIP.",
+  "analogy": "Traditional detectors memorize a fixed list of names, like a child reciting flashcards. YOLO-World hands the child a dictionary: give it any word, and it finds whatever that word names anywhere in the image - fast enough to track it in real time.",
+  "toy_example": "Vocabulary: ['cat', 'skateboard', 'red traffic light']. Encode the three words once with the frozen CLIP encoder. The image passes through YOLOv8 once; every predicted box gets an embedding, and the contrastive head picks the highest-scoring word per box. A box on a cat scores best against 'cat', another against 'red traffic light', and those labels pop out. After deployment re-parameterization, the encoder is gone and the three embeddings live in the conv weights, so each new frame costs one pass.",
+  "results_tables": [
+    {
+      "title": "Zero-shot LVIS detection (Table 2)",
+      "columns": [
+        "Model",
+        "Params",
+        "FPS (V100)",
+        "AP",
+        "APr"
+      ],
+      "rows": [
+        [
+          "MDETR R-101",
+          "169M",
+          "-",
+          "24.2",
+          "20.9"
+        ],
+        [
+          "GLIP-T Swin-T",
+          "232M",
+          "0.12",
+          "26.0",
+          "20.8"
+        ],
+        [
+          "Grounding DINO-T",
+          "172M",
+          "1.5",
+          "27.4",
+          "18.1"
+        ],
+        [
+          "DetCLIP-T",
+          "155M",
+          "2.3",
+          "34.4",
+          "26.9"
+        ],
+        [
+          "YOLO-World-S",
+          "13M (77M)",
+          "74.1 (19.9)",
+          "26.2",
+          "19.1"
+        ],
+        [
+          "YOLO-World-M",
+          "29M (92M)",
+          "58.1 (18.5)",
+          "31.0",
+          "23.8"
+        ],
+        [
+          "YOLO-World-L",
+          "48M (110M)",
+          "52.0 (17.6)",
+          "35.0",
+          "27.1"
+        ],
+        [
+          "YOLO-World-L +CC3M†",
+          "48M (110M)",
+          "52.0 (17.6)",
+          "35.4",
+          "27.6"
+        ]
+      ],
+      "note": "LVIS minival, Fixed AP, zero-shot. GLIP-T / Grounding DINO-T rows use Cap4M-augmented pre-training. FPS without TensorRT; re-parameterized FPS outside brackets."
+    },
+    {
+      "title": "Pre-training data ablation (Table 3)",
+      "columns": [
+        "Pre-training data",
+        "AP",
+        "APr",
+        "APc",
+        "APf"
+      ],
+      "rows": [
+        [
+          "Objects365",
+          "23.5",
+          "16.2",
+          "21.1",
+          "27.0"
+        ],
+        [
+          "+GQA",
+          "31.9",
+          "22.5",
+          "29.9",
+          "35.4"
+        ],
+        [
+          "+GoldG",
+          "32.5",
+          "22.3",
+          "30.6",
+          "36.0"
+        ],
+        [
+          "+CC3M†",
+          "33.0",
+          "23.6",
+          "32.0",
+          "35.5"
+        ]
+      ],
+      "note": "Zero-shot LVIS evaluation; † = 246k pseudo-labeled images."
+    },
+    {
+      "title": "RepVL-PAN block ablation (Table 4)",
+      "columns": [
+        "GQA data",
+        "T→I (T-CSPLayer)",
+        "I→T (I-Pooling)",
+        "AP",
+        "APr"
+      ],
+      "rows": [
+        [
+          "✗",
+          "✗",
+          "✗",
+          "22.4",
+          "14.5"
+        ],
+        [
+          "✗",
+          "✓",
+          "✗",
+          "23.2",
+          "15.2"
+        ],
+        [
+          "✗",
+          "✓",
+          "✓",
+          "23.5",
+          "16.2"
+        ],
+        [
+          "✓",
+          "✗",
+          "✗",
+          "29.7",
+          "21.0"
+        ],
+        [
+          "✓",
+          "✓",
+          "✓",
+          "31.9",
+          "22.5"
+        ]
+      ],
+      "note": "Both text-to-image and image-to-text blocks are needed; grounding data matters most."
+    },
+    {
+      "title": "Text encoder ablation (Table 5)",
+      "columns": [
+        "Encoder",
+        "Frozen?",
+        "AP",
+        "APr",
+        "APc",
+        "APf"
+      ],
+      "rows": [
+        [
+          "BERT-base",
+          "Frozen",
+          "14.6",
+          "3.4",
+          "10.7",
+          "20.0"
+        ],
+        [
+          "BERT-base",
+          "Fine-tune",
+          "18.3",
+          "6.6",
+          "14.6",
+          "23.6"
+        ],
+        [
+          "CLIP-base",
+          "Frozen",
+          "22.4",
+          "14.5",
+          "20.1",
+          "26.0"
+        ],
+        [
+          "CLIP-base",
+          "Fine-tune",
+          "19.3",
+          "8.6",
+          "15.7",
+          "24.8"
+        ]
+      ],
+      "note": "Zero-shot LVIS. Fine-tuning CLIP hurts; the 365-category O365 data degrades CLIP's alignment."
+    },
+    {
+      "title": "COCO fine-tuning (Table 6)",
+      "columns": [
+        "Model",
+        "Pre-train",
+        "AP",
+        "AP50",
+        "AP75",
+        "FPS (TRT)"
+      ],
+      "rows": [
+        [
+          "YOLOv8-L from scratch",
+          "✗",
+          "52.9",
+          "69.9",
+          "57.7",
+          "159"
+        ],
+        [
+          "YOLO-World-L zero-shot",
+          "O+G",
+          "44.4",
+          "59.8",
+          "48.3",
+          "-"
+        ],
+        [
+          "YOLO-World-L zero-shot",
+          "O+G+C",
+          "45.1",
+          "60.7",
+          "48.9",
+          "-"
+        ],
+        [
+          "YOLO-World-S FT w/o RepVL-PAN",
+          "O+G",
+          "45.7",
+          "62.3",
+          "49.9",
+          "373"
+        ],
+        [
+          "YOLO-World-M FT w/o RepVL-PAN",
+          "O+G",
+          "50.7",
+          "67.2",
+          "55.1",
+          "231"
+        ],
+        [
+          "YOLO-World-L FT w/o RepVL-PAN",
+          "O+G+C",
+          "53.3",
+          "70.3",
+          "58.1",
+          "156"
+        ],
+        [
+          "YOLO-World-S FT w/ RepVL-PAN",
+          "O+G",
+          "45.9",
+          "62.3",
+          "50.1",
+          "-"
+        ]
+      ],
+      "note": "COCO train2017/val2017; FPS on V100 with TensorRT; O/G/C = Objects365/GoldG/CC3M†."
+    },
+    {
+      "title": "LVIS fine-tuning (Table 7)",
+      "columns": [
+        "Method",
+        "AP",
+        "APr",
+        "APc",
+        "APf"
+      ],
+      "rows": [
+        [
+          "ViLD",
+          "27.8",
+          "16.7",
+          "26.5",
+          "34.2"
+        ],
+        [
+          "DetPro",
+          "28.4",
+          "20.8",
+          "27.8",
+          "32.4"
+        ],
+        [
+          "BARON",
+          "29.5",
+          "23.2",
+          "29.3",
+          "32.5"
+        ],
+        [
+          "YOLOv8-L (full LVIS)",
+          "26.9",
+          "10.2",
+          "25.4",
+          "35.8"
+        ],
+        [
+          "YOLO-World-M",
+          "28.8",
+          "15.9",
+          "24.6",
+          "39.0"
+        ],
+        [
+          "YOLO-World-L",
+          "34.1",
+          "20.4",
+          "31.1",
+          "43.5"
+        ]
+      ],
+      "note": "Train on LVIS-base, evaluate bbox AP; YOLOv8 trained on full LVIS with class-balanced sampling."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "LVIS zero-shot AP",
+      "meaning": "Fixed AP on LVIS minival without ever training on LVIS categories",
+      "better": "higher",
+      "context": "35.4 for YOLO-World-L with pseudo-labeled CC3M vs 34.4 DetCLIP-T"
+    },
+    {
+      "name": "Inference speed",
+      "meaning": "Frames per second on one V100 without TensorRT",
+      "better": "higher",
+      "context": "52.0 FPS re-parameterized; 17.6 FPS keeping the online text encoder"
+    },
+    {
+      "name": "Model size",
+      "meaning": "Detector parameters, re-parameterized version first",
+      "better": "lower",
+      "context": "48M re-parameterized vs 110M with CLIP encoder; DetCLIP-T is 155M"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "YOLO-World matches DetCLIP zero-shot accuracy at twenty times the speed.",
+      "evidence": "35.4 AP at 52.0 FPS vs DetCLIP-T 34.4 AP at 2.3 FPS on LVIS minival.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Grounding data drives the biggest zero-shot gain; pseudo-labels add a little more.",
+      "evidence": "Adding GQA lifts AP from 23.5 to 31.9; CC3M pseudo-labels add another 0.5 to 33.0.",
+      "source": "Tables 3 and 4"
+    },
+    {
+      "claim": "Frozen CLIP beats both BERT and fine-tuned CLIP.",
+      "evidence": "CLIP frozen 22.4 AP vs BERT frozen 14.6; fine-tuning CLIP drops it to 19.3.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Detection becomes retrieval: train on region-text pairs, not class labels.",
+    "Frozen CLIP words plus re-parameterized embeddings give LVIS accuracy at 52 FPS.",
+    "GLIP plus CLIP filtering turns 246k caption images into 821k training pairs."
+  ],
+  "self_check": [
+    {
+      "q": "Why freeze the CLIP text encoder instead of fine-tuning it?",
+      "a": "Pre-training data covers only 365 categories, so fine-tuning erodes CLIP's broad image-text alignment: AP drops from 22.4 to 19.3, while fine-tuning the weaker BERT actually helps."
+    },
+    {
+      "q": "What does re-parameterization do at deployment time?",
+      "a": "It bakes the offline vocabulary's text embeddings into conv/linear weights, deletes the text encoder from the model, and restores full real-time speed (52.0 FPS)."
+    },
+    {
+      "q": "How does pseudo-labeling find boxes in caption-only images?",
+      "a": "N-grams extract nouns, GLIP proposes boxes for them, and CLIP relevance scores plus NMS and confidence thresholds keep only trustworthy region-text pairs."
+    }
+  ],
+  "prerequisites": "Familiarity with YOLO-style one-stage detection (multi-scale feature pyramids, box regression, NMS) and the idea of word/image embeddings from contrastive training; CLIP and grounding datasets are helpful context but explained here.",
+  "prerequisites_v2": [
+    {
+      "concept": "One-stage object detection",
+      "learn": "convolution",
+      "one_line": "A single CNN pass predicts boxes and scores at multiple feature scales."
+    },
+    {
+      "concept": "Embeddings",
+      "learn": "embeddings",
+      "one_line": "Words and image regions become vectors you can compare with dot products."
+    },
+    {
+      "concept": "Contrastive learning",
+      "learn": "embeddings",
+      "one_line": "Train matched pairs close together and mismatched pairs apart."
+    },
+    {
+      "concept": "Transfer learning",
+      "learn": "transfer-learning",
+      "one_line": "Reuse a model pretrained on other data instead of training from scratch."
+    },
+    {
+      "concept": "Fine-tuning",
+      "learn": "fine-tuning",
+      "one_line": "Continue training a pretrained model on the target task at a low rate."
+    },
+    {
+      "concept": "Detection metrics",
+      "learn": "classification-metrics",
+      "one_line": "AP averages precision across recall levels; APr/APc/APf split rare/common/frequent."
+    }
+  ],
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Collect the user's vocabulary",
+      "detail": "The user supplies whatever nouns or noun phrases they care about - 'cat', 'skateboard', 'red traffic light', even descriptive phrases. No category list is fixed by a dataset; the vocabulary is defined per deployment or per query batch.",
+      "io": "user needs -> list of nouns/phrases",
+      "what": "an arbitrary text vocabulary $T$ instead of fixed class indices",
+      "why": "This is the whole point: detection targets come from language, so any object name works without retraining."
+    },
+    {
+      "step": 2,
+      "title": "Encode text once (offline)",
+      "detail": "The frozen CLIP text encoder maps all $C$ nouns into embeddings $W \\in \\mathbb{R}^{C \\times D}$. This happens once per vocabulary, not per image - the 'prompt-then-detect' split that keeps inference cheap.",
+      "io": "text vocabulary -> $W \\in \\mathbb{R}^{C \\times D}$",
+      "what": "vision-aligned word vectors, frozen CLIP weights",
+      "why": "CLIP's image-text pretraining already aligns words with visuals, so no adaptation is needed and the encoder can be dropped later."
+    },
+    {
+      "step": 3,
+      "title": "Extract multi-scale image features",
+      "detail": "The image passes through the YOLOv8 Darknet backbone, producing $C_3, C_4, C_5$ at three strides. This is exactly the standard detector pipeline - nothing about openness changes the image side.",
+      "io": "image -> $C_3, C_4, C_5$",
+      "what": "multi-scale convolutional features",
+      "why": "Keeping the proven YOLO backbone is why the detector stays real-time."
+    },
+    {
+      "step": 4,
+      "title": "Fuse scales with RepVL-PAN",
+      "detail": "The Path Aggregation Network merges the three levels into pyramid features $P_3, P_4, P_5$, but now each fusion point can also exchange information with the text embeddings through two new blocks.",
+      "io": "$C_3..C_5$ -> $P_3..P_5$",
+      "what": "fused image pyramid",
+      "why": "Small objects need deep levels, large ones shallow; fusion is standard, the language exchange is new."
+    },
+    {
+      "step": 5,
+      "title": "Push text into image features (T→I)",
+      "detail": "The Text-guided CSPLayer scores every image location against every text embedding, keeps the best-matching word per location via max-sigmoid, and re-weights the features. Locations resembling vocabulary words get amplified before reaching the head.",
+      "io": "$P_l, W$ -> text-guided $P'_l$",
+      "what": "language-conditioned image features",
+      "why": "Steering features early means the head only has to decide, not discover, which words are present."
+    },
+    {
+      "step": 6,
+      "title": "Push image evidence into text (I→T)",
+      "detail": "I-Pooling Attention max-pools each pyramid level to $3\\times3$ regions - 27 tokens total - and runs one multi-head attention layer so word embeddings pick up evidence from the image: 'dog' now knows whether a dog is actually in the frame.",
+      "io": "$P_3..P_5, W$ -> $W'$",
+      "what": "image-aware text embeddings, cheaply (27 tokens vs full attention)",
+      "why": "Full cross-attention over all pixels is too slow; pooling to 27 tokens captures scene evidence at a fraction of the cost."
+    },
+    {
+      "step": 7,
+      "title": "Predict boxes and object embeddings",
+      "detail": "The decoupled head (two $3\\times3$ convs per task) regresses candidate boxes and produces an object embedding per prediction. No softmax over classes - predictions stay as vectors waiting to be matched.",
+      "io": "$P'_3..P'_5$ -> boxes $\\{\\hat{B}_k\\}$, embeddings $\\{e_k\\}$",
+      "what": "class-agnostic detections",
+      "why": "Class-free embeddings are what let any vocabulary be attached at match time."
+    },
+    {
+      "step": 8,
+      "title": "Match boxes to words",
+      "detail": "The contrastive head computes $s_{k,j} = \\alpha \\cdot \\text{L2Norm}(e_k) \\cdot \\text{L2Norm}(w_j)^{\\top} + \\beta$; each box takes its highest-scoring word, then NMS at threshold 0.5 removes duplicates. At training time, task-aligned assignment pairs positives before the contrastive loss.",
+      "io": "boxes, $W'$ -> labeled boxes",
+      "what": "final detections with free-text labels",
+      "why": "Detection reduces to retrieval over the vocabulary, so adding a word costs nothing but encoding it."
+    },
+    {
+      "step": 9,
+      "title": "Re-parameterize for deployment",
+      "detail": "The offline vocabulary embeddings $W$ are folded into the weights of convolutional and linear layers inside RepVL-PAN. The text encoder is deleted from the exported model, so inference is pure vision: 52.0 FPS for YOLO-World-L on a V100.",
+      "io": "$W$ + network -> fixed deployed model",
+      "what": "vocabulary baked into weights",
+      "why": "This is the trick that turns 'open-vocabulary' from a latency tax into a one-time offline cost."
+    }
+  ],
+  "pseudocode": "def deploy(detector, prompts):\n    W = TextEncoder(prompts)              # frozen CLIP, offline, once\n    return reparameterize(detector, W)    # fold W into conv/linear weights\n\ndef train(image, regions_texts):\n    F = backbone(image)                   # C3, C4, C5\n    W = TextEncoder(nouns(regions_texts)) # frozen CLIP\n    P = repvl_pan(F, W)                   # T-CSPLayer (T->I), I-Pooling (I->T)\n    boxes, E = head(P)                    # class-agnostic\n    a = task_aligned_assign(E, W, regions_texts)\n    return L_con(E, W, a) + (L_iou + L_dfl) * lambda_I   # lambda_I = 0 for captions\n\ndef detect(image, W):\n    P = repvl_pan(backbone(image), W)\n    boxes, E = head(P)\n    labels = [argmax_j s(k, j) for k in range(len(boxes))]  # contrastive match\n    return nms(boxes, labels, thr=0.5, conf=0.3)",
+  "animation": {
+    "src": "assets/anim/yoloworld-cvpr2024.js",
+    "caption": "From words to boxes: encode a vocabulary with frozen CLIP, fuse language into YOLOv8 features through RepVL-PAN, match every box to its best word, then bake the words into the weights."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/yoloworld-cvpr2024/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "YOLO-World's architecture: a standard YOLO detector plus one new text pathway. Nouns enter at the top, the image enters at the bottom left, and matched words are painted on boxes at the bottom right.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Two ways words enter. In training, nouns ('man', 'woman', 'dog') are extracted from region-text captions; at deployment, the user's own vocabulary plays the same role. Both feed the text encoder.",
+        "focus": [
+          [
+            0.02,
+            0.09,
+            0.335,
+            0.365
+          ],
+          [
+            0.02,
+            0.375,
+            0.335,
+            0.62
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The frozen text encoder (snowflake: never updated) maps each noun to a vocabulary embedding - one vector per word for 'man', 'woman' and 'dog'.",
+        "focus": [
+          [
+            0.175,
+            0.075,
+            0.32,
+            0.32
+          ],
+          [
+            0.35,
+            0.06,
+            0.49,
+            0.33
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "In parallel, the image passes through an ordinary YOLO backbone; its multi-scale image features feed the fusion network exactly as in a traditional detector.",
+        "focus": [
+          [
+            0.005,
+            0.63,
+            0.47,
+            0.995
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The Vision-Language PAN (RepVL-PAN) injects the word embeddings into image features via T-CSPLayer; the Text Contrastive Head then emits image-aware embeddings and the Box Head class-agnostic boxes.",
+        "focus": [
+          [
+            0.48,
+            0.06,
+            0.545,
+            0.97
+          ],
+          [
+            0.56,
+            0.62,
+            0.72,
+            0.96
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Finally, Region-Text Matching scores each box's object embedding against the word embeddings and assigns the best word - the bottom-right image shows an arbitrary user vocabulary detected.",
+        "focus": [
+          [
+            0.55,
+            0.075,
+            0.68,
+            0.33
+          ],
+          [
+            0.72,
+            0.075,
+            0.88,
+            0.33
+          ],
+          [
+            0.72,
+            0.39,
+            0.88,
+            0.57
+          ],
+          [
+            0.72,
+            0.66,
+            0.88,
+            0.93
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "caption": "Figure 1: Speed-and-Accuracy Curve. We compare YOLO-World with recent open-vocabulary methods in terms of speed and accuracy. All models are evaluated on the LVIS minival and inference speeds are measured on one NVIDIA V100 w/o TensorRT. The size of the circle represents the model's size.",
+      "what_to_see": "YOLO-World sits far right (fast) and high (accurate); every slower competitor is a heavy two-stage or transformer detector.",
+      "section": "results",
+      "file": "assets/figs/yoloworld-cvpr2024/fig1.png",
+      "label": "Figure 1"
+    },
+    {
+      "caption": "Figure 2: Comparison with Detection Paradigms. (a) Traditional Object Detector: These object detectors can only detect objects within the fixed vocabulary pre-defined by the training datasets, e.g., 80 categories of COCO dataset. The fixed vocabulary limits the extension for open scenes. (b) Previous Open-Vocabulary Detectors: Previous methods tend to develop large and heavy detectors for open-vocabulary detection which intuitively have strong capacity. In addition, these detectors simultaneously encode images and texts as input for prediction, which is time-consuming for practical applications. (c) YOLO-World: We demonstrate the strong open-vocabulary performance of lightweight detectors, e.g., YOLO detectors, which is of great significance for real-world applications. Rather than using online vocabulary, we present a prompt-then-detect paradigm for efficient inference, in which the user generates a series of prompts according to the need and the prompts will be encoded into an offline vocabulary. Then it can be re-parameterized as the model weights for deployment and further acceleration.",
+      "what_to_see": "Three paradigms side by side: fixed classes, heavy online encoders, and YOLO-World's offline vocabulary baked into weights.",
+      "section": "idea",
+      "file": "assets/figs/yoloworld-cvpr2024/fig2.png",
+      "label": "Figure 2"
+    },
+    {
+      "caption": "Figure 3: Overall Architecture of YOLO-World. Compared to traditional YOLO detectors, YOLO-World as an open-vocabulary detector adopts text as input. The Text Encoder first encodes the input text input text embeddings. Then the Image Encoder encodes the input image into multi-scale image features and the proposed RepVL-PAN exploits the multi-level cross-modality fusion for both image and text features. Finally, YOLO-World predicts the regressed bounding boxes and the object embeddings for matching the categories or nouns that appeared in the input text.",
+      "what_to_see": "Two input streams (image, text) meeting inside the PAN; outputs are boxes plus object embeddings matched against nouns.",
+      "section": "method",
+      "file": "assets/figs/yoloworld-cvpr2024/fig3.png",
+      "label": "Figure 3"
+    },
+    {
+      "caption": "Figure 4: Illustration of the RepVL-PAN. The proposed RepVL-PAN adopts the Text-guided CSPLayer (T-CSPLayer) for injecting language information into image features and the Image Pooling Attention (I-Pooling Attention) for enhancing image-aware text embeddings.",
+      "what_to_see": "The two new blocks: arrows pushing text into image features (T→I) and pooled image evidence back into text (I→T).",
+      "section": "method",
+      "file": "assets/figs/yoloworld-cvpr2024/fig4.png",
+      "label": "Figure 4"
+    },
+    {
+      "caption": "Figure 6: Visualization Results on User's Vocabulary. We define the custom vocabulary for each input image and YOLO-World can detect the accurate regions according to the vocabulary. Images are obtained from COCO val2017.",
+      "what_to_see": "Each image gets a different vocabulary (elephant parts, zebra scene elements) and the boxes follow the words exactly.",
+      "section": "results",
+      "file": "assets/figs/yoloworld-cvpr2024/fig5.png",
+      "label": "Figure 6"
+    },
+    {
+      "caption": "Figure 7: Visualization Results on Referring Object Detection. We explore the capability of the pre-trained YOLO-World to detect objects with descriptive noun phrases. Images are obtained from COCO val2017.",
+      "what_to_see": "Descriptive phrases like 'the person in red' or 'person holding a baseball bat' localize the right region without any grounding fine-tuning.",
+      "section": "results",
+      "file": "assets/figs/yoloworld-cvpr2024/fig6.png",
+      "label": "Figure 7"
+    }
+  ]
+}

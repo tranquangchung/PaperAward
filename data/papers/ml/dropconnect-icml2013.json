@@ -1,0 +1,939 @@
+{
+  "id": "dropconnect-icml2013",
+  "title": "Regularization of Neural Networks using DropConnect",
+  "authors": [
+    "Li Wan",
+    "Matthew Zeiler",
+    "Sixin Zhang",
+    "Yann LeCun",
+    "Rob Fergus"
+  ],
+  "year": 2013,
+  "conference": "ICML",
+  "venue": "ICML 2013",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "regularization",
+    "dropout",
+    "sparsity",
+    "ensembling",
+    "gpu",
+    "image-classification"
+  ],
+  "difficulty": 2,
+  "arxiv_id": null,
+  "pdf_url": "https://proceedings.mlr.press/v28/wan13.pdf",
+  "code_url": "http://cs.nyu.edu/~wanli/dropc",
+  "tldr": "DropConnect generalizes dropout: instead of zeroing activations, each training example zeroes a random subset of the weights in a fully-connected layer. Fresh connectivity per example acts as an enormous ensemble — 0.21% on MNIST, 9.32% on CIFAR-10, 1.94% on SVHN.",
+  "why_it_matters": "Large fully-connected layers are where deep networks of 2013 overfit most, and dropout — the regularizer of choice — only removes activations, leaving a rigid mask pattern over the weight matrix. DropConnect moves the randomness one level deeper: the *connections* themselves are dropped, freshly for every example, so the network is effectively a mixture of millions of sparsely-connected sub-networks that must share statistical strength. That single change beat dropout on most benchmarks of the day, set state of the art on MNIST (0.21%), CIFAR-10 (9.32% with 12-model voting), SVHN (1.94%) and NORB, and came with (a) a Rademacher-complexity bound showing complexity grows linearly with the keep probability $p$, (b) a principled sampling-based inference that replaces dropout's unjustified 'average before the activation' trick, and (c) a GPU kernel — bit-packed masks plus 2D texture memory — making per-example masks 415x faster than a naive CPU version. It is the canonical reference for weight-space stochastic regularization and the ancestor of variational dropout, dropout-as-Bayesian-averaging, and modern stochastic-depth methods.",
+  "problem": "A fully-connected layer with $n$ inputs and $d$ outputs has $d \\times n$ weights, and on big networks these parameters memorize the training set even with $\\ell_2$ penalties or early stopping. Dropout attacks this by zeroing half of each layer's *outputs* per example, which prevents weights from co-adapting to memorize examples. But dropout's mask is structured: applied to a layer's inputs and outputs it removes whole rows and columns of $W$, so many connections are always trained together. The paper asks whether dropping the *connections* themselves — unstructured, per-example, at the same keep rate — regularizes better, and whether the resulting mixture-of-sub-networks model can be trained and run at GPU speed despite needing a different mask per example.",
+  "one_liner": "Drop dropout's activation mask and drop the weights themselves instead: every example sees a fresh random connectivity, and one network averages over millions of sub-networks.",
+  "analogy": "Instead of turning off half the lights in a room (dropout), DropConnect removes random wires between the switchboard and the lights, rebuilding the circuit from scratch for every question. Countless broken circuits are averaged, so no single wire can memorize.",
+  "idea_in_5": "DropConnect masks a layer's weights, not its activations: every training example draws a fresh Bernoulli($p$) mask, training a different sparse sub-network. The model is therefore a mixture over $2^{|M|}$ networks, so exact inference is infeasible. Moment matching turns each unit's random weighted sum into a Gaussian, making sampling inference cheap and correct even for ReLU. A Rademacher bound shows complexity scales linearly with keep probability $p$. At $p = 0.5$ with 5-model voting it set state of the art on four benchmarks.",
+  "keywords": [
+    {
+      "term": "DropConnect",
+      "meaning": "regularizer that zeroes a random subset of a layer's weights, freshly per training example"
+    },
+    {
+      "term": "Dropout",
+      "meaning": "predecessor: zeroes random activations, giving structured row/column masks on weights",
+      "foundation": "regularization-dropout"
+    },
+    {
+      "term": "Bernoulli mask",
+      "meaning": "per-weight keep/drop indicator Mᵢⱼ∼Bernoulli(p), drawn independently",
+      "foundation": "regularization-dropout"
+    },
+    {
+      "term": "dynamic sparsity",
+      "meaning": "connectivity changes every example; not a fixed sparse weight matrix"
+    },
+    {
+      "term": "mixture of sub-networks",
+      "meaning": "model equals expectation over 2^|M| masked networks weighted by p(M)"
+    },
+    {
+      "term": "moment matching",
+      "meaning": "approximate each unit's Bernoulli weighted sum by a Gaussian for sampling"
+    },
+    {
+      "term": "Rademacher complexity",
+      "meaning": "capacity measure; the paper's bound makes it linear in keep rate p"
+    },
+    {
+      "term": "network voting",
+      "meaning": "average softmax outputs of independently trained nets; big state-of-the-art gains"
+    }
+  ],
+  "prerequisites": "A fully-connected layer and backpropagation; SGD with momentum; basic probability (Bernoulli and Gaussian random variables, expectation and variance); the dropout paper (Hinton et al., 2012) helps but is not required — this paper re-derives everything it needs.",
+  "method": "## The layer, the mask, and what actually gets dropped\n\nConsider one fully-connected layer: an input feature vector $v$ of size $n$ (the output of a CNN feature extractor), a weight matrix $W$ of size $d \\times n$ with biases folded in as a fixed input of 1, an activation function $a$, and output $r = a(u) = a(Wv)$ (Eqn. 1). Dropout writes this as $r = m \\star a(Wv)$ (Eqn. 2), where $m$ is a Bernoulli($p$) vector over the $d$ outputs; because common activations satisfy $a(0) = 0$, that is the same as masking the inputs to the activation. The dropout mask is *structured*: dropping output unit $j$ kills row $j$ of $W$ for that example, and dropping a unit upstream kills a whole column of connections.\n\nDropConnect (Eqn. 3) replaces the vector mask with a matrix mask: $r = a((M \\star W)v)$ with $M_{ij} \\sim \\text{Bernoulli}(p)$ drawn independently for every entry. Each training example instantiates a different sparse connectivity; biases are masked too. The sparsity is dynamic — $W$ is not a fixed sparse matrix — and unstructured: no row or column is systematically removed, and every connection is kept with probability $p$ independently of all others. For activations with $a(0)=0$ (tanh, ReLU), dropout is exactly the special case where the mask has row/column structure.\n\n## Mixture interpretation and training\n\nMarginalizing over masks gives the true model output $o = \\mathbb{E}_M[f(x;\\theta,M)] = \\sum_M p(M) f(x;\\theta,M)$ (Eqn. 4): a mixture of $2^{|M|}$ sub-networks weighted by $p(M)$. At $p = 0.5$ all mixture weights are equal and the output is a plain average over sub-networks. Training (Algorithm 1) is ordinary mini-batch SGD with momentum 0.9 and batches of 128: extract features $v = g(x; W_g)$, draw a fresh mask *for each example* — the paper is emphatic that one mask shared across a mini-batch regularizes too little — compute $r = a((M \\star W)v)$, softmax $o = s(r; W_s)$, and cross-entropy $A(y,o) = -\\sum_{i=1}^{k} y_i \\log o_i$. Gradients respect the mask: the weight update is $W = W - \\eta (M \\star A'_W)$, so only connections active in the forward pass receive updates, and gradients passed to the feature extractor use the masked matrix $M \\star W$.\n\n## The inference problem and moment matching\n\nExactly averaging $2^{|M|}$ masks is infeasible. Dropout's trick — pull the average inside the activation, $\\sum_M a((M \\star W)v) \\approx a(\\sum_M (M \\star W)v)$ — is mathematically unjustified for ReLU: with $u \\sim \\mathcal{N}(0,1)$ and $a(u) = \\max(u,0)$, $a(\\mathbb{E}[u]) = 0$ but $\\mathbb{E}[a(u)] = 1/\\sqrt{2\\pi} \\approx 0.4$ (footnote 2). DropConnect instead moment-matches each pre-activation unit $u_i = \\sum_j M_{ij} W_{ij} v_j$, a weighted sum of Bernoulli variables, to a Gaussian with mean $\\mathbb{E}_M[u] = pWv$ and variance $V_M[u] = p(1-p)(W \\star W)(v \\star v)$ (element-wise products). Algorithm 2: draw $Z$ samples per unit from that Gaussian, pass them through $a$, and average — $\\hat{r} = \\sum_z r_z / Z$. Units and examples are independent, so the sampling parallelizes perfectly; the paper uses $Z = 1000$. For multi-layer networks this is still an approximation (later layers see Gaussian, not exact mixture, inputs) but works well in practice.\n\n## Why it should generalize: a Rademacher bound\n\nEqn. 5 bounds the empirical Rademacher complexity of the whole network, $\\hat{R}_\\ell(F)$, by $p \\frac{2\\sqrt{k d B_s n}}{\\sqrt{d B_h}} \\hat{R}_\\ell(G)$, where $G$ is the feature extractor's function class. The keep probability enters *linearly*: at $p = 0$ the layer passes nothing and complexity vanishes; at $p = 1$ the bound returns to the unregularized model. The appendix derivation chains a Ledoux–Talagrand contraction lemma, a per-layer $\\sqrt{d}B$ complexity bound for linear maps, the factor-2 complexity cost of sigmoid/tanh/ReLU activations, and Jensen's inequality for the mask expectation.\n\n## Making per-example masks fast\n\nA mask tensor for a $4096 \\times 4096$ layer at batch size 128 has $d \\times n \\times b$ entries — 8 GB stored as floats, too big for GPU memory. Two fixes: store each mask element as a single *bit* (32x less memory and bandwidth; 256 MB for the example), and read masks through 2D texture-aligned memory so the matrix multiply gets coalesced accesses. On a GTX 580 (Table 1) the DropConnect layer for a 128-example batch goes from 3401.6 ms (CPU, float masks) to 8.2 ms (GPU, bit masks) — a 414.8x speedup, within about 10x of a plain cuBLAS multiply (0.8 ms lower bound). Since the feature extractor dominates training time in large models, the extra cost is negligible end-to-end.\n\n## Experimental protocol\n\nAll experiments use mini-batch SGD with momentum 0.9 on batches of 128; augmentation with random crops, horizontal flips, and 15% scaling/rotation where enabled; five independently trained networks with permuted training sequences; manual learning-rate decay at validation plateaus (epoch triples like 600-400-200 with multipliers 1, 0.5, 0.1, then 0.05, 0.01, 0.005, 0.001); bias learning rates 2x the weight rate; and at inference $Z = 1000$ moment-matched samples. Two numbers are reported: per-network mean $\\pm$ standard deviation, and the error after averaging the five networks' softmax outputs before predicting — the voting scheme that produces most state-of-the-art rows.",
+  "key_equations": [
+    {
+      "name": "DropConnect layer output",
+      "latex": "r = a(u) = a((M \\star W)v)",
+      "intuition": "The layer's weights are multiplied by a random 0/1 mask before the matmul, so each example flows through a different sparse connectivity of the same W.",
+      "symbols": [
+        {
+          "symbol": "r",
+          "meaning": "layer output vector of size d, input to the activation"
+        },
+        {
+          "symbol": "a",
+          "meaning": "element-wise non-linearity (tanh, sigmoid, or ReLU) with a(0)=0"
+        },
+        {
+          "symbol": "u",
+          "meaning": "pre-activation weighted sums (M ∗ W)v, size d"
+        },
+        {
+          "symbol": "M",
+          "meaning": "binary mask matrix of size d × n, one entry per weight and bias"
+        },
+        {
+          "symbol": "W",
+          "meaning": "dense weight matrix (d × n); biases folded in as a constant input"
+        },
+        {
+          "symbol": "v",
+          "meaning": "input feature vector of size n from the feature extractor g(x; W_g)"
+        },
+        {
+          "symbol": "\\star",
+          "meaning": "element-wise (Hadamard) product"
+        }
+      ],
+      "explanation": "Equation 3 of the paper. Unlike dropout, the mask sits on $W$ itself, so the kept connections form an unstructured random subgraph that changes every example."
+    },
+    {
+      "name": "Dropout as a structured special case",
+      "latex": "r = m \\star a(Wv), \\quad m_j \\sim \\text{Bernoulli}(p)",
+      "intuition": "Dropout keeps each output with probability p; since a(0)=0 this equals masking inputs, and it removes whole rows or columns of W — structure DropConnect avoids.",
+      "symbols": [
+        {
+          "symbol": "m",
+          "meaning": "binary mask vector of size d over the layer's outputs"
+        },
+        {
+          "symbol": "p",
+          "meaning": "keep probability; 0.5 is optimal in the paper's sweeps"
+        },
+        {
+          "symbol": "j",
+          "meaning": "index over output units"
+        },
+        {
+          "symbol": "\\star",
+          "meaning": "element-wise product"
+        }
+      ],
+      "explanation": "Equation 2. Comparing it with the DropConnect equation shows the generalization: a vector mask over outputs versus a full matrix mask over connections."
+    },
+    {
+      "name": "Mask distribution, per example",
+      "latex": "M_{ij} \\sim \\text{Bernoulli}(p) \\ \\text{i.i.d.}, \\ \\text{redrawn for every training example}",
+      "intuition": "Independence plus per-example redraws is what makes the model an enormous mixture; a mask shared by a mini-batch of 128 regularizes measurably less.",
+      "symbols": [
+        {
+          "symbol": "M_{ij}",
+          "meaning": "entry (i,j) of the mask: 1 keeps weight Wᵢⱼ, 0 drops it"
+        },
+        {
+          "symbol": "p",
+          "meaning": "probability that a connection survives; swept in Figure 2b, optimum near 0.5"
+        },
+        {
+          "symbol": "i, j",
+          "meaning": "output-unit and input-unit indices of the d × n layer"
+        }
+      ],
+      "explanation": "Section 3.1. The mask also covers the biases, and a fresh draw per example is called 'a key component to successfully training with DropConnect'."
+    },
+    {
+      "name": "Mixture-of-sub-networks output",
+      "latex": "o = \\mathbb{E}_M[f(x; \\theta, M)] = \\sum_M p(M)\\, f(x; \\theta, M)",
+      "intuition": "The deployable model is not one net but the average of all 2^|M| masked sub-networks, each weighted by its draw probability p(M).",
+      "symbols": [
+        {
+          "symbol": "o",
+          "meaning": "final class-probability output after the softmax layer s(r; Wₛ)"
+        },
+        {
+          "symbol": "f(x; \\theta, M)",
+          "meaning": "the network on input x with parameters θ = ⦃W_g, W, Wₛ⦄ under mask M"
+        },
+        {
+          "symbol": "p(M)",
+          "meaning": "probability of mask M; equals p^|M|(1−p)^|M|-|M|-style product of Bernoulli terms"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "all trainable parameters: feature extractor, DropConnect layer, softmax"
+        }
+      ],
+      "explanation": "Equation 4 and Definition 1. This identity is the conceptual core: training one weight vector is simultaneously training an exponential ensemble."
+    },
+    {
+      "name": "Equal-weight average at p = 0.5",
+      "latex": "o = \\frac{1}{|M|} \\sum_M s\\big(a((M \\star W)v);\\, W_s\\big)",
+      "intuition": "With p = 0.5 every sub-network has equal weight, so the true output is a uniform average — the quantity inference must approximate.",
+      "symbols": [
+        {
+          "symbol": "|M|",
+          "meaning": "number of distinct mask instantiations (exponential in the layer size)"
+        },
+        {
+          "symbol": "s(\\cdot; W_s)",
+          "meaning": "softmax classification layer mapping r to k class scores"
+        },
+        {
+          "symbol": "M",
+          "meaning": "summation runs over all binary masks of the d × n layer"
+        }
+      ],
+      "explanation": "Section 3. The sum is infeasible exactly, which motivates the Gaussian sampling inference of Algorithm 2."
+    },
+    {
+      "name": "Cross-entropy loss",
+      "latex": "A(y, o) = -\\sum_{i=1}^{k} y_i \\log o_i",
+      "intuition": "Standard classification loss over the k softmax probabilities; the appendix rewrites it as a logistic loss to run the Rademacher analysis.",
+      "symbols": [
+        {
+          "symbol": "y",
+          "meaning": "one-hot ground-truth label vector"
+        },
+        {
+          "symbol": "o",
+          "meaning": "predicted class probabilities from the softmax"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of classes (10 on MNIST/CIFAR-10/SVHN, 6 on NORB)"
+        }
+      ],
+      "explanation": "Section 3, component 4. Its gradient $A'_\\theta$ drives every parameter update in Algorithm 1."
+    },
+    {
+      "name": "Masked weight update",
+      "latex": "W = W - \\eta (M \\star A'_W)",
+      "intuition": "Only connections that survived the forward mask receive gradient; the mask is re-applied to the update so dropped weights stay untouched this step.",
+      "symbols": [
+        {
+          "symbol": "\\eta",
+          "meaning": "learning rate (e.g. 0.1 on plain MNIST, 0.001 with CNN features)"
+        },
+        {
+          "symbol": "A'_W",
+          "meaning": "gradient of the loss with respect to W"
+        },
+        {
+          "symbol": "M",
+          "meaning": "the same forward-pass mask, gating which entries move"
+        }
+      ],
+      "explanation": "Algorithm 1. Gradients flowing further back to the feature extractor also use $M \\star W$, keeping the sparse subgraph consistent within the step."
+    },
+    {
+      "name": "Moment matching for inference",
+      "latex": "\\mathbb{E}_M[u] = pWv, \\quad V_M[u] = p(1-p)(W \\star W)(v \\star v)",
+      "intuition": "Each unit is a sum of Bernoulli terms; its mean and variance over masks give a Gaussian to sample from, replacing the intractable mask sum.",
+      "symbols": [
+        {
+          "symbol": "u",
+          "meaning": "pre-activation unit uᵢ = Σⱼ Mᵢⱼ Wᵢⱼ vⱼ, a weighted sum of Bernoullis"
+        },
+        {
+          "symbol": "p",
+          "meaning": "keep probability setting both the Gaussian's mean scale and variance"
+        },
+        {
+          "symbol": "W \\star W",
+          "meaning": "element-wise squared weights; with v ∗ v gives per-unit variance"
+        },
+        {
+          "symbol": "\\mathbb{E}_M, V_M",
+          "meaning": "expectation and variance over the mask distribution"
+        }
+      ],
+      "explanation": "Algorithm 2. Samples are drawn in parallel for every unit and example, pushed through $a$, then averaged into $\\hat r$ passed to the next layer."
+    },
+    {
+      "name": "Why averaging before ReLU fails",
+      "latex": "u \\sim \\mathcal{N}(0,1): \\quad a(\\mathbb{E}[u]) = 0 \\neq \\mathbb{E}[a(u)] = \\frac{1}{\\sqrt{2\\pi}} \\approx 0.4",
+      "intuition": "Dropout's 'average weights, then activate' shortcut erases half of a ReLU's input mass; moment matching keeps the nonlinearity outside the average.",
+      "symbols": [
+        {
+          "symbol": "a(u) = \\max(u, 0)",
+          "meaning": "ReLU activation"
+        },
+        {
+          "symbol": "\\mathbb{E}[a(u)]",
+          "meaning": "true expected post-activation value, 1/√(2π) ≈ 0.4"
+        },
+        {
+          "symbol": "a(\\mathbb{E}[u])",
+          "meaning": "what the shortcut computes: activation of the mean, here 0"
+        }
+      ],
+      "explanation": "Footnote 2. A one-line counterexample showing the paper's sampling inference is not a cosmetic change — the dropout approximation is provably wrong for ReLU."
+    },
+    {
+      "name": "Rademacher complexity bound",
+      "latex": "\\hat{R}_\\ell(F) \\le p\\, \\frac{2\\sqrt{k\\, d\\, B_s\\, n}}{\\sqrt{d\\, B_h}}\\; \\hat{R}_\\ell(G)",
+      "intuition": "Generalization capacity grows linearly in the keep rate: p=0 means zero complexity, p=1 the unregularized bound; masking directly shrinks the hypothesis class.",
+      "symbols": [
+        {
+          "symbol": "\\hat{R}_\\ell(F)",
+          "meaning": "empirical Rademacher complexity of the full network on ℓ examples"
+        },
+        {
+          "symbol": "\\hat{R}_\\ell(G)",
+          "meaning": "same quantity for the feature extractor alone"
+        },
+        {
+          "symbol": "p",
+          "meaning": "keep probability; the linear factor is the paper's main theoretical claim"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of classes"
+        },
+        {
+          "symbol": "d, n",
+          "meaning": "output and input dimensions of the DropConnect layer"
+        },
+        {
+          "symbol": "B_s",
+          "meaning": "bound on softmax weights |Wₛ| (L2 norm ≤ √(dk)Bₛ)"
+        },
+        {
+          "symbol": "B_h",
+          "meaning": "bound on DropConnect-layer weights |W|"
+        }
+      ],
+      "explanation": "Equation 5, proved in the appendix from Lemmas 2-6 (contraction, layer bound, activation factor 2, mask-expectation Jensen). It covers Dropout and DropConnect alike."
+    }
+  ],
+  "experiments": "Four image-classification benchmarks, each comparing No-Drop, Dropout, and DropConnect on the fully-connected layer(s): MNIST (plain 800-800 FC nets to compare against the dropout paper, plus a CNN feature extractor with crop/rotation augmentation), CIFAR-10 (a fast 3-layer extractor and a larger conv+locally-connected extractor), SVHN (larger extractor, contrast-normalized inputs), and NORB jittered-cluttered (stereo 3D-model images, 2 training folds). Every configuration reports per-network error (mean $\\pm$ std over 5 nets) and 5-network voting error; CIFAR-10 additionally reports a 12-network DropConnect vote. A GPU-timing study (Table 1) measures the DropConnect layer kernel against CPU float, CPU bit, GPU float (global and texture memory), and GPU bit implementations.",
+  "limitations": "DropConnect applies only to fully-connected layers — convolutional weights are shared across positions and cannot be masked per example without breaking weight sharing. Per-example masks multiply memory by the batch size (mitigated to 256 MB by bit-packing, but a 4096x4096 layer at batch 128 is still near GPU limits). Training converges more slowly than No-Drop (Figure 2c: DropConnect is even slower than Dropout, ending lower), and on MNIST with sigmoid activations DropConnect (1.55%) is worse than Dropout (1.38%). Inference is approximate for multi-layer networks: moment matching treats each layer's input as exactly Gaussian. On the largest datasets (SVHN, NORB) the gap between methods nearly vanishes — with enough data, No-Drop catches up — so the regularizer's value is biggest on small-data, big-layer regimes. Finally, the headline numbers rely on 5- or 12-model voting, so single-model comparisons overstate or understate the gap depending on the table.",
+  "impact": "DropConnect became the standard counterpoint to dropout and the reference point for weight-space stochastic regularization. Its mixture-of-sub-networks view fed directly into the Bayesian reading of dropout (variational dropout, MC-dropout, dropout as approximate model averaging) and into later unstructured-sparsity work. Practically, it showed that per-example dynamic connectivity is affordable on GPUs — the bit-mask + texture-memory kernel is an early example of making a 'theoretically expensive' regularizer run at near-cuBLAS speed — and its voting protocol (average softmax outputs of independently trained nets) is now routine. Benchmarks it set or tied in 2013 (MNIST 0.21%, CIFAR-10 9.32%, SVHN 1.94%, NORB 3.03-3.23%) stood as state of the art until deeper nets and better augmentation arrived. The paper is also a template: one mechanism, a theory bound, an implementation study, and four benchmarks with ablations of width, keep-rate, and convergence.",
+  "reading_guide": "Read Sections 2-3 first (the two mask equations and the mixture identity are the whole idea), then Algorithm 2 with footnote 2 (the inference fix is the most reusable piece), then Eqn. 5 for the theory, and finally Tables 2-7 for where it wins and where it merely ties. Skip the appendix lemmas unless you want the Rademacher derivation; Remark 1 and Theorem 1 summarize it.",
+  "discussion_questions": [
+    "Dropout's mask has row/column structure; DropConnect's does not. Which property matters more for regularization — the number of dropped connections, or their arrangement?",
+    "Moment matching replaces the mask distribution with a Gaussian per unit. When would that approximation fail badly (e.g. very sparse $p$, heavy-tailed weights, or correlations between units)?",
+    "The paper's bound is linear in $p$, but experiments prefer $p \\approx 0.5$. What does the bound say (or not say) about the optimal keep rate?"
+  ],
+  "glossary": [
+    {
+      "term": "DropConnect",
+      "explanation": "regularization scheme where a Bernoulli mask zeroes a random subset of a fully-connected layer's weights and biases, redrawn for every training example"
+    },
+    {
+      "term": "Dropout",
+      "explanation": "Hinton et al. 2012's predecessor: randomly zero a layer's activations during training; equivalent to a structured mask on the weight matrix"
+    },
+    {
+      "term": "keep probability p",
+      "explanation": "probability that a weight (or activation) survives the mask; 0.5 is near-optimal in the paper's sweeps and makes the sub-network mixture uniform"
+    },
+    {
+      "term": "dynamic sparsity",
+      "explanation": "connectivity that changes every example; distinct from training a fixed sparse weight matrix"
+    },
+    {
+      "term": "mixture model",
+      "explanation": "view of the DropConnect network as the expectation over $2^{|M|}$ masked sub-networks, each weighted by its mask probability"
+    },
+    {
+      "term": "moment matching",
+      "explanation": "approximating a sum of Bernoulli variables by a Gaussian with the same mean and variance, used to sample pre-activations at inference"
+    },
+    {
+      "term": "Rademacher complexity",
+      "explanation": "measure of how well a function class fits random noise; smaller means better generalization, and the paper's bound scales it linearly with $p$"
+    },
+    {
+      "term": "voting",
+      "explanation": "averaging the softmax outputs of several independently trained networks before predicting; yields the state-of-the-art numbers"
+    },
+    {
+      "term": "feature extractor",
+      "explanation": "the convolutional part $g(x; W_g)$ upstream of the masked fully-connected layer; not regularized by DropConnect"
+    }
+  ],
+  "sources": [
+    "https://proceedings.mlr.press/v28/wan13.pdf",
+    "http://cs.nyu.edu/~wanli/dropc"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 6,
+    "full": 40
+  },
+  "read_first": [
+    "dropout-jmlr2014"
+  ],
+  "read_next": [
+    "sgd-nonsmooth-icml2013",
+    "dropedge-iclr2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"input x\"] --> G[\"feature extractor g(x;Wg) -> v\"]\n  G --> M[\"draw fresh mask M ~ Bernoulli(p) per example\"]\n  M --> MW[\"masked weights M*W (biases masked too)\"]\n  MW --> U[\"u = (M*W)v, per-unit Gaussian: mean pWv, var p(1-p)(W*W)(v*v)\"]\n  U --> A[\"activation a -> r\"]\n  A --> S[\"softmax s(r;Ws) -> o\"]\n  S --> L[\"cross-entropy A(y,o)\"]\n  L --> UPD[\"SGD: W = W - eta (M * A'_W)\"]\n  U -.-> INF[\"inference: sample Z=1000 Gaussians, activate, average\"]",
+    "caption": "One DropConnect layer: features in, a fresh per-example Bernoulli mask on the weights, masked matmul, activation, softmax; at test time the mask sum is replaced by Gaussian sampling and averaging."
+  },
+  "animation": {
+    "src": "assets/anim/dropconnect-icml2013.js",
+    "caption": "6 animated steps: Dropout masks whole rows and columns; DropConnect scatters zeros ... DropConnect voting error beats the 2013 state of the art on all four."
+  },
+  "toy_example": "Take a tiny layer with $n = 3$ inputs and $d = 2$ outputs, $W = \\begin{bmatrix} 1 & 2 & 3 \\\\ 4 & 5 & 6 \\end{bmatrix}$, input $v = (1, 1, 1)^T$, and $p = 0.5$. Example 1 draws $M_1 = \\begin{bmatrix} 1 & 0 & 1 \\\\ 0 & 1 & 1 \\end{bmatrix}$, giving $u = (1+3,\\, 5+6) = (4, 11)$. Example 2 draws $M_2 = \\begin{bmatrix} 0 & 1 & 1 \\\\ 1 & 1 & 0 \\end{bmatrix}$, giving $u = (2+3,\\, 4+5) = (5, 9)$. Two examples, two different 2-input sub-networks sharing one $W$. At inference the first unit's pre-activation is modeled as Gaussian with mean $pWv = 0.5 \\times (6, 15) = (3, 7.5)$ and variance $p(1-p)(W\\star W)(v\\star v) = 0.25 \\times (14, 77) = (3.5, 19.25)$; drawing 1000 samples, activating, and averaging reproduces the mask-averaged output without enumerating masks.",
+  "walkthrough": [
+    {
+      "title": "Extract features",
+      "what": "Run the CNN feature extractor to get $v = g(x; W_g)$ for the example.",
+      "why": "DropConnect only regularizes the fully-connected layer on top."
+    },
+    {
+      "title": "Draw a fresh mask",
+      "what": "Sample $M_{ij} \\sim \\text{Bernoulli}(0.5)$ independently for every weight and bias of this example.",
+      "why": "Per-example masks are what make the model a huge mixture; batch-shared masks under-regularize."
+    },
+    {
+      "title": "Masked matmul",
+      "what": "Compute $u = (M \\star W)v$ with the sparsely-connected layer; dropped connections contribute nothing.",
+      "why": "Each example now trains a different subgraph of the same weights."
+    },
+    {
+      "title": "Activate and classify",
+      "what": "Apply $a$ to get $r$, then softmax $o = s(r; W_s)$.",
+      "why": "Standard head; the randomness lives entirely in the masked layer."
+    },
+    {
+      "title": "Loss and masked update",
+      "what": "Backprop cross-entropy; update $W = W - \\eta (M \\star A'_W)$ and pass $M \\star W$ gradients to the extractor.",
+      "why": "Only active connections move, keeping the subgraph consistent within the step."
+    },
+    {
+      "title": "Repeat over millions of examples",
+      "what": "SGD with momentum 0.9, batch 128, manual learning-rate decay at validation plateaus.",
+      "why": "Slow convergence is the price of the extra stochasticity; final test error is lower."
+    },
+    {
+      "title": "Moment-match at test time",
+      "what": "Model each unit as $\\mathcal{N}(pWv_i,\\, p(1-p)(W\\star W)(v\\star v)_i)$.",
+      "why": "Replaces the infeasible $2^{|M|}$-mask average with two closed-form numbers."
+    },
+    {
+      "title": "Sample, activate, average",
+      "what": "Draw $Z = 1000$ Gaussian samples per unit, pass through $a$, average into $\\hat r$.",
+      "why": "Averaging after the activation is correct even for ReLU, unlike dropout's shortcut."
+    },
+    {
+      "title": "Vote over five nets",
+      "what": "Train 5 independent networks; average their softmax outputs before predicting.",
+      "why": "The ensemble the masks already imply, made explicit; produces the state-of-the-art rows."
+    }
+  ],
+  "pseudocode": [
+    "# Step 1: extract features with the CNN extractor",
+    "v <- g(x; Wg)",
+    "# Step 2: draw a fresh Bernoulli mask for this example (weights and biases)",
+    "Mij ~ Bernoulli(p)  for all i,j",
+    "# Step 3: masked matmul gives pre-activations of the sparse sub-network",
+    "u <- (M * W) v",
+    "# Step 4: activation and softmax head",
+    "r <- a(u);  o <- s(r; Ws)",
+    "# Step 5: cross-entropy loss and backpropagation",
+    "A <- -sum_i y_i log(o_i);  dA <- dA/dtheta",
+    "# Step 6: masked SGD update; extractor receives M*W gradients",
+    "W <- W - eta (M * dA_W);  Wg <- Wg - eta dA_Wg;  Ws <- Ws - eta dA_Ws",
+    "# Step 7: at test time, moment-match each unit to a Gaussian",
+    "mu <- p W v;  var <- p (1-p) (W*W) (v*v)",
+    "# Step 8: sample Z=1000 per unit, activate, average",
+    "for z in 1..Z:  rz <- a(sample N(mu, var));  rhat <- sum_z rz / Z",
+    "# Step 9: average softmax outputs of 5 independently trained networks",
+    "o_final <- mean_k s(rhat_k; Ws_k)"
+  ],
+  "results_tables": [
+    {
+      "caption": "MNIST error (%) with two 800-unit fully-connected layers, no data augmentation; 5-network voting averages softmax outputs",
+      "columns": [
+        "Activation",
+        "Method",
+        "Error % (5 nets)",
+        "Voting error %"
+      ],
+      "rows": [
+        [
+          "relu",
+          "No-Drop",
+          "1.62 ± 0.037",
+          "1.40"
+        ],
+        [
+          "relu",
+          "Dropout",
+          "1.28 ± 0.040",
+          "1.20"
+        ],
+        [
+          "relu",
+          "DropConnect",
+          "1.20 ± 0.034",
+          "1.12"
+        ],
+        [
+          "sigmoid",
+          "No-Drop",
+          "1.78 ± 0.037",
+          "1.74"
+        ],
+        [
+          "sigmoid",
+          "Dropout",
+          "1.38 ± 0.039",
+          "1.36"
+        ],
+        [
+          "sigmoid",
+          "DropConnect",
+          "1.55 ± 0.046",
+          "1.48"
+        ],
+        [
+          "tanh",
+          "No-Drop",
+          "1.65 ± 0.026",
+          "1.49"
+        ],
+        [
+          "tanh",
+          "Dropout",
+          "1.58 ± 0.053",
+          "1.55"
+        ],
+        [
+          "tanh",
+          "DropConnect",
+          "1.36 ± 0.054",
+          "1.35"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "MNIST error (%) with a 2-layer CNN (32-64 maps) + 150-unit fully-connected layer; crop = random 24x24 crops, rotation = rotated+scaled crops",
+      "columns": [
+        "Crop",
+        "Rotation",
+        "Method",
+        "Error % (5 nets)",
+        "Voting error %"
+      ],
+      "rows": [
+        [
+          "no",
+          "no",
+          "No-Drop",
+          "0.77 ± 0.051",
+          "0.67"
+        ],
+        [
+          "no",
+          "no",
+          "Dropout",
+          "0.59 ± 0.039",
+          "0.52"
+        ],
+        [
+          "no",
+          "no",
+          "DropConnect",
+          "0.63 ± 0.035",
+          "0.57"
+        ],
+        [
+          "yes",
+          "no",
+          "No-Drop",
+          "0.50 ± 0.098",
+          "0.38"
+        ],
+        [
+          "yes",
+          "no",
+          "Dropout",
+          "0.39 ± 0.039",
+          "0.35"
+        ],
+        [
+          "yes",
+          "no",
+          "DropConnect",
+          "0.39 ± 0.047",
+          "0.32"
+        ],
+        [
+          "yes",
+          "yes",
+          "No-Drop",
+          "0.30 ± 0.035",
+          "0.21"
+        ],
+        [
+          "yes",
+          "yes",
+          "Dropout",
+          "0.28 ± 0.016",
+          "0.27"
+        ],
+        [
+          "yes",
+          "yes",
+          "DropConnect",
+          "0.28 ± 0.032",
+          "0.21"
+        ]
+      ],
+      "source": "Table 3 (previous state of the art 0.47% single-model, 0.23% with elastic distortions and voting)"
+    },
+    {
+      "caption": "CIFAR-10 error (%) with the fast 3-layer feature extractor and a 64-unit fully-connected layer, no augmentation, single model",
+      "columns": [
+        "Method",
+        "Error %"
+      ],
+      "rows": [
+        [
+          "No-Drop",
+          "23.5"
+        ],
+        [
+          "Dropout",
+          "19.7"
+        ],
+        [
+          "DropConnect",
+          "18.7"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "CIFAR-10 error (%) with the larger conv+locally-connected extractor and a 128-unit fully-connected layer",
+      "columns": [
+        "Method",
+        "Error % (5 nets)",
+        "Voting error %"
+      ],
+      "rows": [
+        [
+          "No-Drop",
+          "11.18 ± 0.13",
+          "10.22"
+        ],
+        [
+          "Dropout",
+          "11.52 ± 0.18",
+          "9.83"
+        ],
+        [
+          "DropConnect",
+          "11.10 ± 0.13",
+          "9.41"
+        ]
+      ],
+      "source": "Table 5 (previous state of the art 9.5%; 12 DropConnect networks voting reach 9.32%)"
+    },
+    {
+      "caption": "SVHN error (%) with contrast-normalized inputs and a 512-unit fully-connected layer",
+      "columns": [
+        "Method",
+        "Error % (5 nets)",
+        "Voting error %"
+      ],
+      "rows": [
+        [
+          "No-Drop",
+          "2.26 ± 0.072",
+          "1.94"
+        ],
+        [
+          "Dropout",
+          "2.25 ± 0.034",
+          "1.96"
+        ],
+        [
+          "DropConnect",
+          "2.23 ± 0.039",
+          "1.94"
+        ]
+      ],
+      "source": "Table 6 (previous state of the art 2.8%)"
+    },
+    {
+      "caption": "NORB jittered-cluttered error (%) with 2 training folds of 29,160 images",
+      "columns": [
+        "Method",
+        "Error % (5 nets)",
+        "Voting error %"
+      ],
+      "rows": [
+        [
+          "No-Drop",
+          "4.48 ± 0.78",
+          "3.36"
+        ],
+        [
+          "Dropout",
+          "3.96 ± 0.16",
+          "3.03"
+        ],
+        [
+          "DropConnect",
+          "4.14 ± 0.06",
+          "3.23"
+        ]
+      ],
+      "source": "Table 7 (previous state of the art 3.57%)"
+    },
+    {
+      "caption": "DropConnect-layer timing on a GTX 580 vs a 2.67 GHz Xeon; 1024-dim input, batch 128; masks stored as floats or bits",
+      "columns": [
+        "Implementation",
+        "fprop ms",
+        "bprop acts ms",
+        "bprop weights ms",
+        "total ms",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "CPU float",
+          "480.2",
+          "1228.6",
+          "1692.8",
+          "3401.6",
+          "1.0x"
+        ],
+        [
+          "CPU bit",
+          "392.3",
+          "679.1",
+          "759.7",
+          "1831.1",
+          "1.9x"
+        ],
+        [
+          "GPU float (global memory)",
+          "21.6",
+          "6.2",
+          "7.2",
+          "35.0",
+          "97.2x"
+        ],
+        [
+          "GPU float (tex1D memory)",
+          "15.1",
+          "6.1",
+          "6.0",
+          "27.2",
+          "126.0x"
+        ],
+        [
+          "GPU bit (tex2D aligned memory)",
+          "2.4",
+          "2.7",
+          "3.1",
+          "8.2",
+          "414.8x"
+        ],
+        [
+          "GPU lower bound (cuBLAS + read mask)",
+          "0.3",
+          "0.3",
+          "0.2",
+          "0.8",
+          "-"
+        ]
+      ],
+      "source": "Table 1"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MNIST error",
+      "meaning": "test error of 5-network voting with crop+rotation augmentation",
+      "better": "lower",
+      "context": "0.21% — beats the 0.23% prior state of the art without elastic distortions"
+    },
+    {
+      "name": "CIFAR-10 error",
+      "meaning": "test error with 12 DropConnect networks voting",
+      "better": "lower",
+      "context": "9.32% vs 9.5% prior state of the art; 9.41% with 5 nets"
+    },
+    {
+      "name": "SVHN error",
+      "meaning": "test error of 5-network voting on contrast-normalized street-view digits",
+      "better": "lower",
+      "context": "1.94% — cuts the 2.8% prior state of the art by 30% relatively"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Dropping weights beats dropping activations in most small-data, big-layer regimes.",
+      "evidence": "MNIST relu voting 1.12 vs 1.20; CIFAR-10 single model 18.7 vs 19.7 and voting 9.41 vs 9.83; tanh MNIST 1.35 vs 1.55",
+      "source": "Tables 2, 4, 5"
+    },
+    {
+      "claim": "Per-example masks and a keep rate near 0.5 are load-bearing.",
+      "evidence": "batch-shared masks 'do not regularize enough'; Figure 2b optimum at p ≈ 0.5; sampling inference beats mean inference for DropConnect but not Dropout",
+      "source": "Section 3.1, Figure 2b"
+    },
+    {
+      "claim": "Per-example masks are affordable on GPUs.",
+      "evidence": "bit-packed masks + tex2D memory: 8.2 ms vs 3401.6 ms on CPU, 414.8x, near the 0.8 ms cuBLAS lower bound",
+      "source": "Table 1, Section 5"
+    }
+  ],
+  "remember": [
+    "DropConnect zeroes random weights per example, not activations.",
+    "One weight vector defines a mixture over $2^|M|$ sub-networks.",
+    "Moment matching makes the mask average samplable, even for ReLU."
+  ],
+  "self_check": [
+    {
+      "q": "Why is a mask shared by a mini-batch worse than one drawn per example?",
+      "a": "A shared mask turns the layer into one fixed sparse sub-network for the whole batch, so the mixture-of-sub-networks averaging that prevents co-adaptation never happens; the paper reports it 'does not regularize the model enough in practice'."
+    },
+    {
+      "q": "What exactly is moment matching doing at inference?",
+      "a": "Each pre-activation unit is a weighted sum of Bernoulli mask variables; replacing it with a Gaussian of the same mean pWv and variance p(1-p)(W*W)(v*v) lets you sample, activate, and average — approximating the $2^|M|$ mask average without enumerating masks."
+    },
+    {
+      "q": "Where does the Rademacher bound say regularization comes from?",
+      "a": "The whole-network complexity is the feature extractor's complexity times a factor linear in the keep probability p (plus layer-size and weight-norm terms): dropping connections literally shrinks the hypothesis class, and p = 0 makes it empty."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Dropout",
+      "one_line": "The activation-masking regularizer DropConnect generalizes; this paper re-derives and extends it.",
+      "learn": null
+    },
+    {
+      "concept": "SGD with momentum",
+      "one_line": "The optimizer every experiment uses (momentum 0.9, batch 128, manual rate decay).",
+      "learn": null
+    },
+    {
+      "concept": "Cross-entropy and softmax",
+      "one_line": "The loss and head on top of the masked layer; the appendix recasts it as a logistic loss.",
+      "learn": null
+    },
+    {
+      "concept": "Overfitting and generalization",
+      "one_line": "The problem being solved: big fully-connected layers memorize; Rademacher complexity measures capacity.",
+      "learn": null
+    },
+    {
+      "concept": "Activation functions and a(0) = 0",
+      "one_line": "tanh/ReLU vanishing at zero is what lets dropout be written as input masking — and what breaks its inference shortcut.",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/dropconnect-icml2013/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: one DropConnect layer inside the model (features, masked weights, activation, softmax). Middle: a DropConnect mask is unstructured noise. Right: dropout's effective mask is structured red columns and green rows. Same density, far less structure.",
+      "caption": "Figure 1. (a): An example model layout for a single DropConnect layer. After running feature extractor g() on input x, a random instantiation of the mask M (e.g. (b)), masks out the weight matrix W. The masked weights are multiplied with this feature vector to produce u which is the input to an activation function a and a softmax layer s. For comparison, (c) shows an effective weight mask for elements that Dropout uses when applied to the previous layer's output (red columns) and this layer's output (green rows). Note the lack of structure in (b) compared to (c)."
+    },
+    {
+      "file": "assets/figs/dropconnect-icml2013/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "(a) No-Drop error rises with width while DropConnect stays lowest; (b) curves bottom near 0.5 kept, sampling helps only DropConnect; (c) masked training pushes test cross-entropy far below the flat No-Drop curve.",
+      "caption": "Figure 2. Using the MNIST dataset, in a) we analyze the ability of Dropout and DropConnect to prevent overfitting as the size of the 2 fully connected layers increase. b) Varying the drop-rate in a 400-400 network shows near optimal performance around the p = 0.5 proposed by (Hinton et al., 2012). c) we show the convergence properties of the train/test sets. See text for discussion."
+    }
+  ]
+,
+  "figure_anim": {
+    "figure": "assets/figs/dropconnect-icml2013/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Overview: one DropConnect layer - input features pass through a weight matrix that a random mask zeroes out, then through an activation and softmax to predictions.",
+        "focus": []
+      },
+      {
+        "caption": "The full model layout: input x enters the feature extractor, masked weights multiply the features, and the activation plus softmax produce the predictions on the left.",
+        "focus": [
+          [
+            0.0,
+            0.02,
+            0.585,
+            0.97
+          ]
+        ]
+      },
+      {
+        "caption": "Input x first passes through the feature extractor g with its own weights, producing the feature vector v that this layer works on.",
+        "focus": [
+          [
+            0.435,
+            0.06,
+            0.59,
+            0.77
+          ]
+        ]
+      },
+      {
+        "caption": "DropConnect weights: every entry of the d x n matrix is multiplied by 0 or 1 from the mask, so random weights are silenced during training.",
+        "focus": [
+          [
+            0.275,
+            0.04,
+            0.45,
+            0.87
+          ]
+        ]
+      },
+      {
+        "caption": "Mask M is unstructured noise: each weight is dropped independently, shown as the black and white pattern of panel b.",
+        "focus": [
+          [
+            0.598,
+            0.088,
+            0.778,
+            0.99
+          ]
+        ]
+      },
+      {
+        "caption": "By contrast, panel c shows Dropout's effective mask: whole columns and rows of weights drop out, giving the red and green stripe structure.",
+        "focus": [
+          [
+            0.797,
+            0.015,
+            0.99,
+            0.99
+          ]
+        ]
+      },
+      {
+        "caption": "Key idea: removing weights instead of activations breaks Dropout's column and row structure, which is why DropConnect regularizes deep networks better.",
+        "focus": [
+          [
+            0.598,
+            0.015,
+            0.99,
+            0.99
+          ]
+        ]
+      }
+    ]
+  }
+}

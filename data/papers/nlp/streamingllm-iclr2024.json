@@ -1,0 +1,682 @@
+{
+  "id": "streamingllm-iclr2024",
+  "title": "Efficient Streaming Language Models with Attention Sinks",
+  "authors": [
+    "Guangxuan Xiao",
+    "Yuandong Tian",
+    "Beidi Chen",
+    "Song Han",
+    "Mike Lewis"
+  ],
+  "year": 2024,
+  "conference": "ICLR",
+  "venue": "ICLR 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "attention",
+    "KV cache",
+    "streaming inference",
+    "long context",
+    "position encoding",
+    "LLM deployment"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2309.17453",
+  "pdf_url": "https://arxiv.org/pdf/2309.17453",
+  "code_url": "https://github.com/mit-han-lab/streaming-llm",
+  "tldr": "LLMs dump wasted attention onto initial 'sink' tokens; evicting them collapses window attention. Keeping 4 sinks plus a rolling window lets Llama-2 model 4M tokens stably, up to 22.2x faster than sliding-window recomputation.",
+  "why_it_matters": "Streaming is how assistants actually run: day-long conversations, continuous documents, live code editors. This paper turns a deployment workaround into a mechanism-level explanation - attention sinks - and gives two fixes: a zero-fine-tuning cache policy (keep four initial tokens plus a rolling window) and a training-time recipe (prepend one learnable sink token). It decouples the pre-training window size from the usable stream length and cuts per-token decoding latency by up to 22.2x versus sliding-window recomputation, the only quality-preserving baseline.",
+  "prerequisites": "Transformer self-attention and the softmax normalization of Eq. 1; autoregressive decoding with a key/value cache; one relative position scheme such as RoPE or ALiBi. Otherwise self-contained.",
+  "problem": "An LLM pre-trained on a finite attention window (4K tokens for Llama-2) must serve unbounded input streams such as multi-round dialogue. Caching every token's key and value states grows without bound in memory and latency, while naive window attention - keeping only the most recent L tokens' KV - collapses the moment the stream passes the cache size and initial tokens are evicted: on Llama-2-13B, perplexity jumps from 5.40 to 5158.07 on the PG19 test set. The only quality-preserving alternative, sliding window with recomputation, rebuilds the window's KV states for every new token at O($TL^{2}$) cost because attention inside the re-computed window is quadratic, making it up to 22.2x slower per token and impractical for real streaming.",
+  "method": "StreamingLLM repairs window attention by keeping a small fixed set of 'attention sink' tokens in the KV cache next to the rolling window of recent tokens. The argument runs in five moves: locate where perplexity explodes, find the culprit inside the attention weights, show that position rather than meaning is what matters, rebuild the cache and the position indexing so the kept tokens can anchor softmax, and finally train models that need only one sink.\n\nDiagnosis and culprit. On concatenated PG19 books, plain window attention runs fine until the stream passes the cache size, after which perplexity spikes: 5158.07 for Llama-2-13B at cache config 0+1024 versus 5.40 when the first four tokens are kept (Table 1). The spike coincides exactly with the eviction of the initial tokens. Averaging attention logits over 256 sentences of length 16 in Llama-2-7B (Figure 2) shows layers 0 and 1 attending locally, while every deeper layer and head pours most of its mass onto the first few tokens. Softmax explains the habit: scores $\\mathrm{SoftMax}(x)_i = \\frac{e^{x_i}}{e^{x_1} + \\sum_{j=2}^{N} e^{x_j}}$ must sum to one over all context tokens, so a query with no strong match must still spend its mass somewhere, and the initial tokens - visible to every later token under autoregressive masking - are the cheapest place to dump it. These tokens are the attention sinks.\n\nPosition, not meaning. Replacing the first four tokens with linebreak tokens and re-adding them at the front restores perplexity to nearly the original level (5.60 versus 5.40 for 4+1020, Table 1), so the model relies on absolute position, not semantics. Counting sinks (Table 2) shows one or two initial tokens do not recover perplexity - Llama-2-7B sits at 11.88 with one sink versus 9.59 with four on 400K tokens - while four suffice and eight add almost nothing. Hence the default choice of four sinks.\n\nThe rolling cache. The cache now has two parts (Figure 4): frozen sink KVs for the first tokens and a rolling window of the most recent tokens, with everything between evicted. The crucial detail is positional re-indexing: when the cache holds original tokens [0, 1, 2, 3, 6, 7, 8] while decoding token 9, the positions assigned are [0, 1, 2, 3, 4, 5, 6, 7] - the layout inside the cache, not positions in the original text. For RoPE, keys are cached before the rotary transformation and rotated with cache positions at each decoding phase; for ALiBi, a contiguous linear bias replaces the jumping one. No fine-tuning of the pre-trained model is required.\n\nTraining with a sink token. Because sinks only exist to absorb surplus softmax mass, a model can be trained with one. Two 160M-parameter models were pre-trained from scratch on the deduplicated Pile for 143,000 steps under the Pythia recipe: vanilla softmax versus prepending a learnable placeholder token to every sample (the 'Zero Sink' variant replaces softmax with $\\mathrm{SoftMax1}(x)_i = \\frac{e^{x_i}}{1 + \\sum_{j=1}^{N} e^{x_j}}$, equivalent to prepending an all-zero key/value). In streaming perplexity the learnable-sink model is stable with its single token (18.01 at 1+1023, Table 3), while zero sink still leans on other initial tokens and vanilla needs four; seven zero-shot benchmarks are unharmed (Table 4).\n\nEvaluation and cost. StreamingLLM is tested on Llama-2-[7,13,70]B (RoPE), MPT-[7,30]B (ALiBi), Falcon-[7,40]B and Pythia-[2.8,6.9,12]B with caches of 2048 or 1024 tokens on concatenated PG19, reaching stable perplexity beyond 4 million tokens (Figure 5). On streamed ARC question answering it matches one-shot accuracy (71.34 versus 71.25 Arc-E for Llama-2-7B, Table 5) where window attention scores 3.58 and dense attention runs out of memory, and on the StreamEval needle task it stays accurate near 120K tokens. Memory stays at the rolling window's footprint and per-token decoding grows linearly in cache size, up to 22.2x faster than recomputation, whose latency rises quadratically (Figure 10).",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{SoftMax}(x)_i = \\frac{e^{x_i}}{e^{x_1} + \\sum_{j=2}^{N} e^{x_j}}",
+      "explanation": "Equation 1 of the paper: ordinary softmax over the N context tokens, written so that the first token's logit $x_1$ sits apart in the denominator. When the model has learned a large logit for the initial tokens $(x_1$ much greater than every other $x_j)$, they capture most of the probability mass of every query. Deleting their keys and values removes that term from the denominator and shifts the whole attention distribution away from anything the model saw during pre-training, which is why window attention's perplexity explodes at the eviction point.",
+      "intuition": "Softmax must spend all attention mass; a query with no good match dumps its mass on the earliest, most visible tokens, making them load-bearing sinks.",
+      "symbols": [
+        {
+          "symbol": "x_i",
+          "meaning": "attention logit of context token i before softmax"
+        },
+        {
+          "symbol": "x_1",
+          "meaning": "logit of the first (sink) token, learned to be dominant"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of context tokens the query attends to"
+        },
+        {
+          "symbol": "j",
+          "meaning": "index running over the remaining context tokens in the sum"
+        },
+        {
+          "symbol": "e^{x_j}",
+          "meaning": "unnormalized attention weight of token j"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{SoftMax1}(x)_i = \\frac{e^{x_i}}{1 + \\sum_{j=1}^{N} e^{x_j}}",
+      "explanation": "Equation 2: the off-by-one softmax used for the 'Zero Sink' variant. The constant 1 in the denominator acts as an extra sink token whose key and value are all zeros, so scores no longer have to sum to one and a query may leave mass unspent. In attention terms SoftMax1 is exactly equivalent to prepending one token with all-zero key and value features to the cache, which is why the paper can discuss it inside the sink-token framework. Pre-training with it helps only partly: the model still recruits other initial tokens as sinks (Table 3).",
+      "intuition": "Adding a constant 1 to the softmax denominator is a free, zero-information sink token that soaks up attention mass nothing wants.",
+      "symbols": [
+        {
+          "symbol": "x_i",
+          "meaning": "attention logit of context token i"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of real context tokens"
+        },
+        {
+          "symbol": "1",
+          "meaning": "constant denominator term standing for the zero key/value sink token"
+        }
+      ]
+    }
+  ],
+  "experiments": "Four experiment families. (1) Streaming perplexity on concatenated PG19 books (up to 4M tokens): Tables 1-2 establish the 4-sink rolling cache on Llama-2, Falcon, MPT and Pythia; Figure 5 shows log-PPL staying in a narrow band for Llama-2-13B, Pythia-12B, Falcon-40B and MPT-30B across the whole stream, wobbling only where a new book starts. (2) Sink design and pre-training: Table 3 compares vanilla attention, Zero Sink (SoftMax1, all-zero key/value) and a learnable sink token, each streaming the first PG19 sample with caches from 1+1023 to 4+1020; Table 4 checks seven zero-shot benchmarks (ARC-C, ARC-E, HellaSwag, LAMBADA, OpenbookQA, PIQA, Winogrande) to confirm a sink token does not hurt one-shot quality. The pre-training run uses the Pythia recipe: 160M parameters, deduplicated Pile, 8 A6000 GPUs, batch size 256, 143,000 steps. (3) Task-level streaming: Table 5 answers ARC-Easy/Challenge questions in a streamed, one-shot-pipeline style at cache 1024 for Llama-2-7B/13B/70B against dense and window attention (dense runs out of memory); the StreamEval needle test queries a fact every 10 lines and demands it 20 lines later, where StreamingLLM stays stable to roughly 120K tokens. (4) Efficiency: Hugging Face Transformers on a single A6000 with Llama-2-7B/13B; Figure 10 reports per-token decoding latency and memory for recomputation versus StreamingLLM at caches 256 to 4096, showing linear versus quadratic latency growth and up to 22.2x speedup with similar memory (roughly 13-21 GB for 7B, 25-36 GB for 13B).",
+  "limitations": "The fix stabilizes streaming but does not recover full context: everything between the sinks and the recent window is discarded, so tasks needing mid-stream facts fail unless the information is re-stated (the needle must appear in the last 20 lines for StreamEval). Larger caches do not monotonically help - Table 6 shows perplexity plateauing or even rising (Llama-2-7B at 9.59 with cache 4096 versus 9.08 at 2044) - so the model does not exploit longer windows. Sink counts were tuned per model family rather than derived from theory, and one to two sinks work for some models (MPT-7B). Learnable-sink pre-training is validated only at 160M parameters. Efficiency numbers use stock Hugging Face Transformers on one A6000, not optimized inference kernels, and the analysis covers RoPE and ALiBi only.",
+  "impact": "The paper converted a folklore deployment trick into a cited mechanism and a one-line cache policy. 'Keep the first few tokens, evict the middle, roll the recent window' became the default streaming eviction heuristic in open-source LLM serving stacks, and the sink-token idea fed directly into models trained for infinite-length streaming. It also reframed long-context research: perplexity spikes at the pre-training window edge are a softmax artifact, not evidence that the model 'forgets' the beginning of the stream. For practitioners it decouples usable stream length from pre-training length at zero fine-tuning cost.",
+  "reading_guide": "Read Figure 1 first for the four-way cost/quality comparison, then Section 3.1 with Figures 2 and 3 to see the softmax-dump mechanism and the perplexity spike at the cache boundary. Tables 1 and 2 are the two ablations to internalize: position versus meaning, and how many sinks. Section 3.2's rolling cache with positional re-indexing is the implementable core - Figure 4 is worth re-drawing by hand. Tables 3-4 cover the optional sink-token pre-training; Figure 10 closes with the efficiency payoff. Skim the related work for the recomputation baseline.",
+  "discussion_questions": [
+    "Why does the sum-to-one constraint of softmax make sink tokens necessary, and when would an off-by-one softmax like SoftMax1 be preferable at pre-training time?",
+    "If sinks matter because of absolute position rather than semantics, how should they be handled when a model uses no position encoding, or one that is permutation-invariant?",
+    "StreamingLLM discards the middle of the stream entirely; what applications tolerate that, and what would a compressed or summarized middle region look like instead?",
+    "Table 6 shows bigger caches not helping - is the plateau evidence about the models, the task, or the evaluation protocol?"
+  ],
+  "glossary": [
+    {
+      "term": "attention sink",
+      "explanation": "An early token that receives disproportionate attention mass from later queries because softmax must spend its total mass somewhere; evicting it breaks window attention."
+    },
+    {
+      "term": "KV cache",
+      "explanation": "The stored key and value tensors of past tokens reused at every decoding step; its memory grows linearly with stream length unless tokens are evicted."
+    },
+    {
+      "term": "window attention",
+      "explanation": "Attending only to the most recent L tokens' KV states; cheap and O(TL), but collapses once the first tokens are evicted from the cache."
+    },
+    {
+      "term": "sliding window with recomputation",
+      "explanation": "Re-running attention over the whole recent window at every step to preserve quality; O($TL^{2}$) per step and up to 22.2x slower than StreamingLLM."
+    },
+    {
+      "term": "sink token (learnable)",
+      "explanation": "A placeholder token prepended to every pre-training sample whose KV absorbs surplus attention mass, making a single sink sufficient for stable streaming."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2309.17453",
+    "https://github.com/mit-han-lab/streaming-llm"
+  ],
+  "verified": true,
+  "one_liner": "Keep four initial 'sink' tokens in the KV cache and window attention becomes a stable infinite-stream model, up to 22.2x faster than recomputation.",
+  "keywords": [
+    {
+      "term": "attention sink",
+      "meaning": "Early token that absorbs softmax's surplus attention mass; evicting it collapses the model."
+    },
+    {
+      "term": "rolling KV cache",
+      "meaning": "Fixed-size cache: frozen sink keys/values plus the most recent tokens' keys/values.",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "window attention",
+      "meaning": "Attention restricted to the last L cached tokens; cheap but fragile without sinks.",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "positional re-indexing",
+      "meaning": "Assigning positions by cache layout, not original stream position, after middle tokens are evicted."
+    },
+    {
+      "term": "sink token pre-training",
+      "meaning": "Training with a prepended learnable placeholder so one sink suffices for streaming."
+    },
+    {
+      "term": "streaming perplexity",
+      "meaning": "Perplexity measured while feeding an ever-growing stream, e.g. concatenated PG19 books.",
+      "foundation": "perplexity"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "alibi-iclr2022",
+    "llama2-arxiv2023"
+  ],
+  "read_next": [
+    "flashattention2-arxiv2023",
+    "nsa-acl2025"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[sink KV tokens 0-3 frozen] --> ATT[softmax attention]\n  B[rolling recent KV] --> ATT\n  Q[current query] --> ATT\n  P[positions re-indexed 0..L-1] --> ATT\n  ATT --> OUT[next token]\n  E[middle tokens evicted] -.gone.-> ATT",
+    "caption": "The streaming cache: frozen sinks plus a rolling recent window feed attention, with positions re-indexed to the cache layout."
+  },
+  "idea_in_5": "Window attention fails past the cache because evicting the first tokens removes softmax's dump target. Those initial tokens are attention sinks: load-bearing for numerical behavior, empty of meaning. Keeping four sinks plus a rolling window stabilizes Llama-2 at perplexity 5.40 on 20K-token PG19. Re-indexing positions inside the cache makes the fix work with RoPE and ALiBi alike. Training with one learnable sink token makes streaming the default instead of a patch.",
+  "analogy": "A news ticker plus a pinned headline: readers keep glancing at the pinned line out of habit even when it says nothing new. StreamingLLM pins the first four tokens so attention never runs out of places to look, while the ticker - the recent window - rolls freely.",
+  "toy_example": "Cache L = 8, four sinks. The stream has produced tokens 0..9 and token 9 is being decoded. Naive window attention keeps tokens 2..9 - token 0 is gone, and its softmax share must be spent elsewhere, so the next-token distribution is garbage. StreamingLLM instead keeps $[0,1,2,3,6,7,8,9]$: the four sinks plus the four most recent. Positions are re-indexed to the cache layout, so token 9 receives position 7, not 9. If token 0's logit is 8.0 while all others are at most 1.0, its softmax share is about $e^{8}/(e^{8}+7e) \\approx 0.99$ - the query was always spending nearly all its mass there, which is exactly the budget the sink token absorbs.",
+  "walkthrough": [
+    {
+      "title": "Watch perplexity explode",
+      "what": "Feed concatenated PG19 books through window attention; PPL holds until the stream passes the cache, then jumps from 5.40 to 5158.07.",
+      "why": "The spike pins the failure to token eviction, not gradual context loss."
+    },
+    {
+      "title": "Visualize attention logits",
+      "what": "Average attention logits of Llama-2-7B over 256 sentences: deep layers and heads dump mass onto the first few tokens.",
+      "why": "Shows sinks are a property of the softmax and training, visible per head."
+    },
+    {
+      "title": "Test position versus meaning",
+      "what": "Swap the first four tokens for linebreaks, keep them at the front: PPL recovers to 5.60 versus 5.40 original.",
+      "why": "Proves sinks are positional anchors, not semantic content."
+    },
+    {
+      "title": "Count the sinks",
+      "what": "Sweep 0/1/2/4/8 initial tokens on 400K tokens: recovery needs about four; eight adds nothing.",
+      "why": "Fixes the default cache split at 4 sinks plus recent window."
+    },
+    {
+      "title": "Build the rolling cache",
+      "what": "Keep sink KVs frozen, roll the recent window, evict everything between; memory stays constant.",
+      "why": "This is the deployable policy - no fine-tuning required."
+    },
+    {
+      "title": "Re-index positions inside the cache",
+      "what": "Cache [0,1,2,3,6,7,8] decoding token 9 gets positions [0,1,2,3,4,5,6,7], not original indices.",
+      "why": "RoPE and ALiBi expect contiguous positions; without this the fix breaks."
+    },
+    {
+      "title": "Handle rotary and linear encodings",
+      "what": "Cache RoPE keys before rotation and re-rotate per step; give ALiBi a contiguous linear bias.",
+      "why": "Makes the cache work across Llama-2 (RoPE), MPT/Falcon (ALiBi) alike."
+    },
+    {
+      "title": "Optionally pre-train a sink token",
+      "what": "Train 160M models with a learnable prepended token; one sink now streams stably (18.01 PPL).",
+      "why": "Turns the patch into a default: future models stream with a single sink."
+    }
+  ],
+  "pseudocode": "# Step 1: stream tokens t=0,1,2,... through window attention; log PPL\n# Step 2: average attention logits per head; observe mass on tokens 0-3\n# Step 3: replace initial tokens with '\\n' at same positions; re-measure PPL\n# Step 4: sweep k in {0,1,2,4,8} initial tokens; pick k=4\n# Step 5: cache = [sink KV for tokens 0..3] + [KV of last L-4 tokens]; evict middle\n# Step 6: positions := 0..L-1 assigned by cache layout, not stream index\n# Step 7: if RoPE: store pre-rotation keys, rotate by cache position each step; if ALiBi: contiguous bias\n# Step 8: (pre-training variant) prepend learnable sink token to every sample; softmax over N+1 entries",
+  "results_tables": [
+    {
+      "caption": "Table 1: Window attention has poor performance on long text. The perplexity is restored when we reintroduce the initial four tokens alongside the recent 1020 tokens (4+1020). Substituting the original four initial tokens with linebreak tokens “\\n\" (4\"\\n\"+1020) achieves comparable perplexity restoration. Cache config x+y denotes adding x initial tokens with y recent tokens. Perplexities are measured on the first book (65K tokens) in the PG19 test set.",
+      "columns": [
+        "Cache config (Llama-2-13B)",
+        "PPL (lower better)"
+      ],
+      "rows": [
+        [
+          "0 + 1024 (Window)",
+          "5158.07"
+        ],
+        [
+          "4 + 1020",
+          "5.40"
+        ],
+        [
+          "4\"\\n\" + 1020",
+          "5.60"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 2: Effects of reintroduced initial token numbers on StreamingLLM. (1) Window attention (0+y) has a drastic increase in perplexity. (2) Introducing one or two initial tokens doesn’t fully restore model perplexity, showing that the model doesn’t solely use the first token as the attention sink. (3) Introducing four initial tokens generally suffices; further additions have diminishing returns. Cache config x+y denotes adding x initial tokens to y recent tokens. Perplexities are evaluated on 400K tokens in the concatenated PG19 test set.",
+      "columns": [
+        "Model",
+        "0+2048",
+        "1+2047",
+        "2+2046",
+        "4+2044",
+        "8+2040",
+        "0+4096",
+        "1+4095",
+        "2+4094",
+        "4+4092",
+        "8+4088"
+      ],
+      "rows": [
+        [
+          "Falcon-7B",
+          "17.90",
+          "12.12",
+          "12.12",
+          "12.12",
+          "12.12",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "MPT-7B",
+          "460.29",
+          "14.99",
+          "15.00",
+          "14.99",
+          "14.98",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Pythia-12B",
+          "21.62",
+          "11.95",
+          "12.09",
+          "12.09",
+          "12.02",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Llama-2-7B",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "3359.95",
+          "11.88",
+          "10.51",
+          "9.59",
+          "9.54"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Table 3: Comparison of vanilla attention with prepending a zero token and a learnable sink token during pre-training. To ensure stable streaming perplexity, the vanilla model requires several initial tokens. While Zero Sink shows a slight improvement, it still needs other initial tokens. Conversely, the model trained with a learnable Sink Token shows stable streaming perplexity with only the sink token added. Cache config x+y denotes adding x initial tokens with y recent tokens. Perplexity is evaluated on the first sample in the PG19 test set.",
+      "columns": [
+        "Method",
+        "0+1024",
+        "1+1023",
+        "2+1022",
+        "4+1020"
+      ],
+      "rows": [
+        [
+          "Vanilla",
+          "27.87",
+          "18.49",
+          "18.05",
+          "18.05"
+        ],
+        [
+          "Zero Sink",
+          "29214",
+          "19.90",
+          "18.27",
+          "18.01"
+        ],
+        [
+          "Learnable Sink",
+          "1235",
+          "18.01",
+          "18.01",
+          "18.02"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Table 4: Zero-shot accuracy (in %) across 7 NLP benchmarks, including ARC-[Challenge, Easy], HellaSwag, LAMBADA, OpenbookQA, PIQA, and Winogrande. The inclusion of a sink token during pre-training doesn’t harm the model performance.",
+      "columns": [
+        "Method",
+        "ARC-c",
+        "ARC-e",
+        "HS",
+        "LBD",
+        "OBQA",
+        "PIQA",
+        "WG"
+      ],
+      "rows": [
+        [
+          "Vanilla",
+          "18.6",
+          "45.2",
+          "29.4",
+          "39.6",
+          "16.0",
+          "62.2",
+          "50.1"
+        ],
+        [
+          "+ Sink",
+          "19.6",
+          "45.6",
+          "29.8",
+          "39.9",
+          "16.6",
+          "62.6",
+          "50.8"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Table 5: Accuracy (in %) on the ARC-[Easy, Challenge] datasets. Questions were concatenated and answered in a streaming manner to mimic a real-world chat setting. The dense baseline fails due to Out-of-Memory (OOM) errors. Window attention has poor accuracy. StreamingLLM has comparable results with the one-shot sample-by-sample baseline. Window attention and StreamingLLM use cache sizes of 1024.",
+      "columns": [
+        "Method (Llama-2-7B)",
+        "Arc-E (streaming)",
+        "Arc-C (streaming)",
+        "Llama-2-13B Arc-E",
+        "Llama-2-13B Arc-C",
+        "Llama-2-70B Arc-E",
+        "Llama-2-70B Arc-C"
+      ],
+      "rows": [
+        [
+          "One-shot (7B)",
+          "71.25",
+          "53.16",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "One-shot (13B)",
+          "-",
+          "-",
+          "78.16",
+          "63.31",
+          "-",
+          "-"
+        ],
+        [
+          "One-shot (70B)",
+          "-",
+          "-",
+          "-",
+          "-",
+          "91.29",
+          "78.50"
+        ],
+        [
+          "Dense",
+          "OOM",
+          "OOM",
+          "OOM",
+          "OOM",
+          "OOM",
+          "OOM"
+        ],
+        [
+          "Window",
+          "3.58",
+          "1.39",
+          "0.25",
+          "0.34",
+          "0.12",
+          "0.32"
+        ],
+        [
+          "StreamingLLM",
+          "71.34",
+          "55.03",
+          "80.89",
+          "65.61",
+          "91.37",
+          "80.20"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Table 6: Effects of cache size on StreamingLLM’s performance. Increasing the cache size in StreamingLLM doesn’t consistently yield a decrease in perplexity, showing these models may not fully utilize the provided context. Cache config x+y denotes adding x initial tokens with y recent tokens. Perplexity is evaluated on 400K tokens in the concatenated PG19 test set.",
+      "columns": [
+        "Model",
+        "4+252",
+        "4+508",
+        "4+1020",
+        "4+2044",
+        "4+4092"
+      ],
+      "rows": [
+        [
+          "Falcon-7B",
+          "13.61",
+          "12.84",
+          "12.34",
+          "12.84",
+          "-"
+        ],
+        [
+          "MPT-7B",
+          "14.12",
+          "14.25",
+          "14.33",
+          "14.99",
+          "-"
+        ],
+        [
+          "Pythia-12B",
+          "13.17",
+          "12.52",
+          "12.08",
+          "12.09",
+          "-"
+        ],
+        [
+          "Llama-2-7B",
+          "-",
+          "9.73",
+          "9.32",
+          "9.08",
+          "9.59"
+        ]
+      ],
+      "source": "Table 6"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Streaming perplexity (PPL)",
+      "meaning": "Perplexity while feeding an ever-growing token stream, e.g. concatenated PG19 books.",
+      "better": "lower",
+      "context": "Up to 4M tokens; caches 1024-4096; Llama-2, MPT, Falcon, Pythia families."
+    },
+    {
+      "name": "Per-token decoding speedup",
+      "meaning": "Latency of sliding-window recomputation divided by StreamingLLM per generated token.",
+      "better": "higher",
+      "context": "Up to 22.2x at cache 4096, single A6000, Hugging Face Transformers, Llama-2-7B/13B."
+    },
+    {
+      "name": "Streaming task accuracy",
+      "meaning": "Answer accuracy when questions are concatenated and answered in stream order.",
+      "better": "higher",
+      "context": "ARC-Easy/Challenge at cache 1024 for Llama-2-7B/13B/70B chat models."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Window attention collapses the moment sink tokens are evicted, and four sinks restore it exactly.",
+      "evidence": "Llama-2-13B on 65K-token PG19: 5158.07 PPL for 0+1024 versus 5.40 for 4+1020; linebreak tokens work too (5.60), proving position matters, not meaning.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Four initial tokens is the sweet spot; one or two are not enough and eight add nothing.",
+      "evidence": "On 400K concatenated PG19 tokens, Llama-2-7B goes 3359.95 (0 sinks) -> 11.88 (1) -> 9.59 (4) -> 9.54 (8).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Streaming matches one-shot quality while dense attention cannot even run.",
+      "evidence": "Llama-2-7B streamed ARC: StreamingLLM 71.34/55.03 vs one-shot 71.25/53.16; window attention 3.58/1.39; dense OOM.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Initial tokens are attention sinks: softmax's dump target for unmatched queries.",
+    "Window attention breaks by evicting sinks; keep 4 plus a rolling window.",
+    "Re-index positions to the cache layout so RoPE and ALiBi keep working."
+  ],
+  "self_check": [
+    {
+      "q": "Why does window attention's perplexity explode exactly when the stream exceeds the cache size?",
+      "a": "Evicting the first tokens removes the softmax dump target (attention sinks), shifting attention far from training-time behavior. Table 1: 5.40 becomes 5158.07 for Llama-2-13B at 0+1024."
+    },
+    {
+      "q": "How many initial tokens does StreamingLLM keep by default, and which result justifies it?",
+      "a": "Four. Table 2 on 400K tokens: Llama-2-7B sits at 11.88 PPL with one sink but 9.59 with four; eight adds almost nothing (9.54), so four is the threshold."
+    },
+    {
+      "q": "What must change about positional encodings once the cache is no longer contiguous?",
+      "a": "Positions are re-indexed to the cache layout: [0,1,2,3,6,7,8] becomes [0..7]. RoPE keys are cached before rotation and re-rotated per cache position; ALiBi uses a contiguous linear bias."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "self-attention and softmax",
+      "one_line": "Queries score keys and normalize to weights summing to one.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "KV cache decoding",
+      "one_line": "Past keys/values are cached and reused each generation step.",
+      "learn": null
+    },
+    {
+      "concept": "RoPE and ALiBi positions",
+      "one_line": "Two common ways to encode token position relative to queries.",
+      "learn": "alibi-iclr2022"
+    },
+    {
+      "concept": "perplexity on PG19",
+      "one_line": "Standard long-text language-modeling benchmark and metric.",
+      "learn": null
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/streamingllm-iclr2024.js",
+    "caption": "Five scenes: the four cache strategies and their perplexities; why softmax creates sinks; the rolling cache with positional re-indexing; the sink-count ablation on Llama-2-7B; streamed ARC accuracy and the 22.2x speedup."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Four panels of cached-token grids: Dense O(T²) PPL 5641, Window O(TL) PPL 5158, Recomputation O(TL²) PPL 5.43, StreamingLLM O(TL) PPL 5.40; only StreamingLLM keeps a yellow Attention Sink column.",
+      "caption": "Figure 1: Illustration of StreamingLLM vs. existing methods. The language model, pre-trained on texts of length L, predicts the Tth token (T ≫L). (a) Dense Attention has O(T 2) time complexity and an increasing cache size. Its performance decreases when the text length exceeds the pre-training text length. (b) Window Attention caches the most recent L tokens’ KV. While efficient in inference, performance declines sharply once the starting tokens’ keys and values are evicted. (c) Sliding Window with Re-computation rebuilds the KV states from the L recent tokens for each new token. While it performs well on long texts, its O(TL2) complexity, stemming from quadratic attention in context re-computation, makes it considerably slow. (d) StreamingLLM keeps the attention sink (several initial tokens) for stable attention computation, combined with the recent tokens. It’s efficient and offers stable performance on extended texts. Perplexities are measured using the Llama-2-13B model on the first book (65K tokens) in the PG-19 test set."
+    },
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Three decoding steps: yellow sink tokens 0-3 stay pinned, dashed grey tokens are evicted, and the blue/red rolling window slides right as new tokens arrive.",
+      "caption": "Figure 4: The KV cache of StreamingLLM. To enable LLM streaming in already trained LLMs, we propose a straightforward method that can recover window attention’s perplexity without any model finetuning. Alongside the current sliding window tokens, we reintroduce a few starting tokens’ KV in the attention computation. The KV cache in StreamingLLM can be conceptually divided into two parts, as illustrated in Figure 4: (1) Attention sinks (four initial tokens) stabilize the attention computation; 2) Rolling KV Cache retains the most recent tokens, crucial for language modeling. StreamingLLM’ design is versatile and can be seamlessly incorporated into any autoregressive language model that employs relative positional encoding, such as RoPE (Su et al., 2021) and ALiBi (Press et al., 2022)."
+    },
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Average attention-logit maps of Llama-2-7B: layers 0-1 attend locally, while every deeper layer and head shows a bright column on the first tokens.",
+      "caption": "Figure 2: Visualization of the average attention logits in Llama-2-7B over 256 sentences, each with a length of 16. Observations include: (1) The attention maps in the first two layers (layers 0 and 1) exhibit the \"local\" pattern, with recent tokens receiving more attention. (2) Beyond the bottom two layers, the model heavily attends to the initial token across all layers and heads."
+    },
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Log-PPL to 20K tokens for four models: dense spikes past the pre-training window, window spikes past the cache, StreamingLLM matches recomputation and stays flat.",
+      "caption": "Figure 3: Language modeling perplexity on texts with 20K tokens across various LLM. Observations reveal consistent trends: (1) Dense attention fails once the input length surpasses the pre-training attention window size. (2) Window attention collapses once the input length exceeds the cache size, i.e., the initial tokens are evicted. (3) StreamingLLM demonstrates stable performance, with its perplexity nearly matching that of the sliding window with re-computation baseline."
+    },
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Four panels (Llama-2, Pythia, Falcon, MPT): log-PPL stays in a narrow band across 4 million tokens, wobbling only where a new PG19 book begins.",
+      "caption": "Figure 5: Language modeling perplexity of StreamingLLM on super long texts with 4 million tokens across various LLM families and scales. The perplexity remains stable throughout. We use the concatenated test set of PG19 (100 books) to perform language modeling, with perplexity fluctuations due to book transitions."
+    },
+    {
+      "file": "assets/figs/streamingllm-iclr2024/fig10.png",
+      "label": "Figure 10",
+      "section": "results",
+      "what_to_see": "Bar pairs per cache size: recomputation latency grows quadratically while StreamingLLM stays nearly flat (up to 22.2x faster); memory bars are similar.",
+      "caption": "Figure 10: Comparison of per-token decoding latency and memory usage between the sliding window approach with re-computation baseline and StreamingLLM, plotted against the cache size (attention window size) on the X-axis. StreamingLLM delivers a remarkable speedup of up to 22.2× per token and retains a memory footprint similar to the re-computation baseline."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/streamingllm-iclr2024/fig4.png",
+    "source": "Figure 4 of the paper",
+    "steps": [
+      {
+        "caption": "StreamingLLM's KV cache: four yellow 'attention sink' tokens stay at the front while a rolling window of recent tokens slides over an endless stream."
+      },
+      {
+        "caption": "Initial cache: sinks 0-3 in yellow, then blue window tokens 4-6, and a new red token 7 arrives at the right.",
+        "focus": [
+          [
+            0.02,
+            0.09,
+            0.78,
+            0.3
+          ]
+        ]
+      },
+      {
+        "caption": "Next step: token 4 is evicted (grey, dashed) and new token 8 enters - the window slides right while the sinks stay pinned.",
+        "focus": [
+          [
+            0.02,
+            0.36,
+            0.88,
+            0.57
+          ]
+        ]
+      },
+      {
+        "caption": "Another step: tokens 4 and 5 are evicted, window size stays constant, and token 9 arrives. Only recent tokens plus the sinks are kept.",
+        "focus": [
+          [
+            0.02,
+            0.63,
+            0.98,
+            0.84
+          ]
+        ]
+      },
+      {
+        "caption": "Takeaway: the four sink tokens are kept while the window rolls, letting window attention run over millions of tokens up to 22.2x faster than recomputation.",
+        "focus": [
+          [
+            0.02,
+            0.09,
+            0.41,
+            0.3
+          ],
+          [
+            0.02,
+            0.36,
+            0.41,
+            0.57
+          ],
+          [
+            0.02,
+            0.63,
+            0.41,
+            0.84
+          ]
+        ]
+      }
+    ]
+  }
+}

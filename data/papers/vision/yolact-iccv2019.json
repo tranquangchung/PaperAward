@@ -1,0 +1,813 @@
+{
+  "id": "yolact-iccv2019",
+  "title": "YOLACT: Real-time Instance Segmentation",
+  "authors": [
+    "Daniel Bolya",
+    "Chong Zhou",
+    "Fanyi Xiao",
+    "Yong Jae Lee"
+  ],
+  "year": 2019,
+  "conference": "ICCV",
+  "venue": "ICCV 2019",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "instance-segmentation",
+    "real-time",
+    "object-detection",
+    "one-stage",
+    "speed"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "1904.02689",
+  "pdf_url": "https://arxiv.org/pdf/1904.02689",
+  "code_url": "https://github.com/dbolya/yolact",
+  "tldr": "YOLACT predicts k global prototype masks once per image, then assembles every instance mask by multiplying per-detection coefficients against them, one matrix product, giving instance segmentation at 33.5 FPS with 29.8 COCO mAP.",
+  "why_it_matters": "Before YOLACT, instance segmentation meant a second network pass over every detected region: Mask R-CNN crawled at 8.6 FPS. YOLACT showed that if masks are built as blends of a fixed set of whole-image prototypes, all instances can be produced by one matrix multiply inside the detector, opening the door to real-time mask prediction and spawning the whole family of parallel/blend-based segmenters (YOLACT++, BlendMask, and beyond).",
+  "prerequisites": "## Background needed\n\n- **Object detection with anchors**: you should know how one-stage detectors (SSD, YOLOv3, RetinaNet) predict class scores and box offsets over a grid of anchors, and why NMS is needed afterwards. See `ssd-eccv2016`.\n- **Feature Pyramid Networks**: YOLACT's protonet consumes the P3 level of an FPN. See `fpn-cvpr2017`.\n- **Two-stage instance segmentation**: understanding Mask R-CNN's RoIAlign + per-region mask head makes the speed/accuracy tradeoff concrete. See `mask-rcnn-iccv2017`.\n\n## Nice to have\n\n- RoIAlign and box encoding/decoding (SSD-style).\n- Binary cross-entropy and smooth-L1 losses.",
+  "problem": "Instance segmentation asks for a mask per object instance, and in 2019 the standard recipe (Mask R-CNN, FCIS) ran a mask head over every detected region *after* detection. That second, sequential stage is the bottleneck: regions cannot be processed in parallel with detection, each region pays for a full convolutional head, and frame rates collapse to single digits (Mask R-CNN: 8.6 FPS on a Titan Xp). The question YOLACT asks: can every instance mask be produced by cheap, *fully parallel* computation shared across the whole image, so the entire pipeline stays inside a one-stage detector's forward pass?",
+  "method": "### One network, two branches\n\nYOLACT (You Only Look At CoefficienTs) turns instance segmentation into a single feed-forward pass with two branches sharing one backbone. The first branch is a standard one-stage object detector: a ResNet-101 + FPN backbone with a shared $3\\times3$ convolution followed by a classification head and a box-regression head. It predicts class scores and refined boxes over anchors at multiple scales; after NMS, $n$ boxes survive. The second branch produces *all* instance masks in parallel, in one shot for the whole image, rather than per detected region.\n\n### Protonet: $k$ global prototypes\n\nThe mask branch starts with a small fully convolutional \"protonet\". It takes the P3 feature map from the FPN, upsampled to one quarter of the input resolution, and applies a $3\\times3$ convolution followed by ReLU to produce $k$ **prototype masks** of shape $h \\times w \\times k$ (height, width, count). These prototypes are image-sized basis masks: they contain no instance-specific information and involve no per-detection computation. The authors use $k = 32$; their ablation shows accuracy barely moves between $k = 8$ and $k = 256$, so the choice trades a little accuracy for speed. The ReLU matters, and notably there is **no explicit loss on the prototypes**: they emerge organized purely from the mask loss, which the authors visualize as prototypes specializing into object-parts and whole-object detectors.\n\n### Mask coefficients\n\nA third head, attached to the detection branch's RoI-aligned features, predicts for each surviving detection $k$ **mask coefficients** (along with 4 box-refinement values and $c+1$ class channels). It is a shared $3\\times3$ convolution followed by a per-branch $3\\times3$ convolution, with a $\\tanh$ nonlinearity on the coefficients. The $\\tanh$ is required: coefficients must be able to *subtract* prototype activations, which a plain sigmoid cannot express.\n\n### Assembly by one matrix multiply\n\nMasks are produced by a single matrix product: $M = \\sigma(PC^{\\top})$. Prototypes $P$ are reshaped to $hw \\times k$ and the coefficient matrix $C$ is $n \\times k$, so the product is $hw \\times n$, one column per instance, and the sigmoid maps entries to $(0,1)$. All $n$ instance masks for the entire image are computed simultaneously; the per-instance cost is $k$ multiply-adds per pixel, versus Mask R-CNN running a full convolutional head per detected region. For speed, masks are cropped at prototype resolution (one quarter of image size) with 1px of padding around the predicted box; training crops with the ground-truth box while inference crops with the predicted box.\n\n### Losses\n\nThe total loss is $\\mathcal{L} = \\mathcal{L}_{\\mathrm{cls}} + 1.5\\,\\mathcal{L}_{\\mathrm{box}} + 6.125\\,\\mathcal{L}_{\\mathrm{mask}}$. Classification uses softmax cross-entropy with online hard example mining (3:1 negative-to-positive ratio); boxes use smooth-L1 on SSD-style encodings; masks use per-region binary cross-entropy between the assembled mask and the ground-truth mask. Notably, YOLACT does *not* use focal loss. An auxiliary semantic-segmentation loss, a $1\\times1$ convolution producing $c$ channels passed through a sigmoid, adds about 0.4 mAP and encourages prototypes to cover the image.\n\n### Fast NMS\n\nStandard NMS processes boxes sequentially, which cannot vectorize. **Fast NMS** computes the pairwise IoU tensor $X$ of shape $c \\times n \\times n$ (one $n \\times n$ IoU matrix per class) in a single batched operation, zeroes the lower triangle and diagonal with a triangular mask, takes the per-box maximum across higher-scoring boxes with $K_{kj} = \\max_i(X_{kij})$, and keeps box $j$ only if $K_{kj} < t$ for every class $k$. This replaces a Python loop with pure tensor operations: it saves 11.8 ms versus Cython NMS at a cost of 0.1 mAP, and 15.0 ms versus CUDA NMS inside Mask R-CNN at a cost of 0.3 mAP.\n\n### Detector and training\n\nInput resolution is 550x550; the FPN drops P2 and adds stride-2 convolutions from P5 to form P6/P7. Anchor aspect ratios are $[1, 1/2, 2]$ with scales $[24, 48, 96, 192, 384]$. Training uses batch size 8, SGD for 800k iterations on COCO (learning rate $10^{-3}$, divided by 10 at 280k/600k/700k/750k), weight decay $5\\times10^{-4}$, momentum 0.9, and SSD-style augmentations. Everything trains on one GPU: 4-6 days for COCO, under a day for Pascal VOC. Nothing is precomputed or staged: gradients flow from both branches into the shared backbone, so the detector, the protonet, and the coefficient head are optimized jointly, and the mask quality improves alongside box quality rather than after it.",
+  "key_equations": [
+    {
+      "latex": "M = \\sigma(P\\,C^{\\top})",
+      "explanation": "The mask-assembly step, and the heart of the paper. The protonet output $P$ (reshaped to $hw \\times k$) holds $k$ whole-image prototype masks; each detected instance contributes one row of coefficients $C$ ($n \\times k$). The single matrix product $PC^{\\top}$ is $hw \\times n$, i.e. every pixel of every instance mask at once, and the sigmoid squashes entries into $(0,1)$. Cost per instance is $k$ multiply-adds per pixel instead of a full convolutional head.",
+      "intuition": "Every mask is a recipe that blends the same k base masks; detecting an instance reduces to writing down its recipe.",
+      "symbols": [
+        {
+          "symbol": "M \\in \\mathbb{R}^{hw \\times n}",
+          "meaning": "assembled instance masks, one column per surviving detection"
+        },
+        {
+          "symbol": "P \\in \\mathbb{R}^{hw \\times k}",
+          "meaning": "protonet prototypes (whole-image basis masks), ReLU applied"
+        },
+        {
+          "symbol": "C \\in \\mathbb{R}^{n \\times k}",
+          "meaning": "per-instance mask coefficients, tanh applied"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid, maps assembly output to (0,1)"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of prototypes (32 in the paper)"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of detections surviving NMS"
+        },
+        {
+          "symbol": "h, w",
+          "meaning": "prototype height and width (quarter of input resolution)"
+        }
+      ]
+    },
+    {
+      "latex": "K_{kj} = \\max_i \\, X_{kij} \\;\\Rightarrow\\; \\mathrm{keep}\\ j \\ \\mathrm{if}\\ K_{kj} < t \\ \\forall k",
+      "explanation": "Fast NMS, a fully vectorized replacement for sequential NMS. $X \\in \\mathbb{R}^{c \\times n \\times n}$ is the pairwise IoU tensor computed for all $n$ candidate boxes at once, per class ($c$ classes); a triangular mask zeroes the lower triangle and diagonal so each box is only compared against *higher-scoring* boxes. $K_{kj}$ is the worst overlap of box $j$ with any higher-scoring box in class $k$; box $j$ survives iff that worst overlap stays below threshold $t$ in every class.",
+      "intuition": "NMS is usually a sequential loop; taking a max over a masked IoU tensor turns 'no overlap with a better box' into one parallel comparison.",
+      "symbols": [
+        {
+          "symbol": "X \\in \\mathbb{R}^{c \\times n \\times n}",
+          "meaning": "pairwise IoU between candidate boxes, one matrix per class"
+        },
+        {
+          "symbol": "K \\in \\mathbb{R}^{c \\times n \\times n}",
+          "meaning": "per-box max IoU against higher-scoring boxes (lower triangle zeroed)"
+        },
+        {
+          "symbol": "i",
+          "meaning": "index over higher-scoring boxes"
+        },
+        {
+          "symbol": "k",
+          "meaning": "class index"
+        },
+        {
+          "symbol": "j",
+          "meaning": "index of the candidate box being decided on"
+        },
+        {
+          "symbol": "t",
+          "meaning": "IoU threshold for suppression"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of candidate boxes"
+        },
+        {
+          "symbol": "c",
+          "meaning": "number of object classes"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\mathcal{L}_{\\mathrm{cls}} + 1.5\\,\\mathcal{L}_{\\mathrm{box}} + 6.125\\,\\mathcal{L}_{\\mathrm{mask}}, \\qquad \\mathcal{L}_{\\mathrm{mask}} = \\mathrm{BCE}(M, M_{\\mathrm{gt}})",
+      "explanation": "The end-to-end training objective. Classification loss is softmax cross-entropy with OHEM (3:1), box loss is smooth-L1 on SSD encodings, and the mask loss is binary cross-entropy between the assembled masks $M$ (cropped at the ground-truth box during training, divided by box area) and ground-truth masks $M_{\\mathrm{gt}}$. Prototypes receive no loss of their own: they organize themselves through $\\mathcal{L}_{\\mathrm{mask}}$ alone.",
+      "intuition": "Masks are trained only through the assembled output, yet k clean basis masks emerge, proof that the bottleneck is the assembly, not supervision.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "total training loss"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{cls}}",
+          "meaning": "classification loss (softmax CE + OHEM 3:1)"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{box}}",
+          "meaning": "box regression loss (smooth-L1), weight 1.5"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{mask}}",
+          "meaning": "mask loss, weight 6.125"
+        },
+        {
+          "symbol": "M",
+          "meaning": "assembled mask, cropped at GT box during training"
+        },
+        {
+          "symbol": "M_{\\mathrm{gt}}",
+          "meaning": "ground-truth instance mask"
+        },
+        {
+          "symbol": "\\mathrm{BCE}",
+          "meaning": "binary cross-entropy"
+        }
+      ]
+    }
+  ],
+  "experiments": "**Main benchmark (COCO test-dev, Table 1).** YOLACT-550 with ResNet-101-FPN reaches 29.8 mask mAP at 33.5 FPS (29.8 ms) on a single Titan Xp: 3.9x faster than Mask R-CNN (8.6 FPS) with competitive accuracy, and 2.5x faster than Mask R-CNN resized to 550x550 (13.5 FPS). Scaling knobs work as expected: input 400 gives 45.3 FPS at 24.9 mAP, input 700 gives 23.4 FPS at 31.2 mAP; a ResNet-50 backbone reaches 45.0 FPS at 28.2 mAP, and a DarkNet-53 backbone 40.7 FPS at 28.7 mAP.\n\n**Ablations (COCO val2017, Table 2).** (a) Fast NMS: YOLACT drops from 30.0 to 29.9 AP while going from 24.0 to 33.5 FPS (41.6 to 29.8 ms); Mask R-CNN gains the same trick (36.1 to 35.8 AP, 116.0 to 101.0 ms). (b) Prototype count: $k=8$ gives 26.8 AP, $k=32$ gives 27.7 AP, $k=256$ gives 27.7 AP, so 32 is chosen for speed. (c) Accelerated baselines: an fc-layer mask variant (\"fc-mask\") reaches 25.7 FPS but only 20.7 AP, vs YOLACT-550's 29.9 AP at 33.0 FPS and 30.3 ms; Mask R-CNN resized to 550x550 gets 32.2 AP at 13.5 FPS.\n\n**Pascal VOC 2012 SBD (Table 3).** With a ResNet-50 backbone YOLACT-550 hits 72.3 mAPr50 at 47.6 FPS, beating FCIS (65.7 at 9.6 FPS) and MNC (63.5 at 2.8 FPS) by a wide margin on this easier, fewer-class dataset.\n\n**Boxes only (COCO test-dev, Table 4).** Run without evaluating the mask branch, YOLACT-550 R-101-FPN gets 32.3 AP at 41.1 FPS versus YOLOv3-608's 33.0 AP at 30.5 FPS; the mask branch costs only about 6 ms in total. The mask-vs-box mAP gap is 2.5 for YOLACT (29.8 mask, 32.3 box) and also 2.5 for Mask R-CNN (35.7 mask, 38.2 box), showing the accuracy gap to two-stage methods lies in the detector, not the mask approach.",
+  "limitations": "- **Gap to two-stage methods**: YOLACT-550 sits ~6 mAP below Mask R-CNN on COCO (29.8 vs 35.7), mostly because its one-stage detector is weaker; the paper shows the mask-vs-box gap is identical (2.5) for both methods, so better masks alone would not close it.\n- **Localization failure**: when many objects cluster in one spot, the network can output a foreground-ish mask instead of localizing each object into its own prototype (e.g., overlapping vehicles).\n- **Leakage**: masks are cropped after assembly with no suppression outside the crop, so an oversized predicted box lets neighboring instances' masks bleed in.\n- **Localizes implicitly, not explicitly**: there is no per-instance segmentation head, so edge quality (AP75: 31.2 vs Mask R-CNN's 37.8) and small objects (APS: 9.9 vs 15.5) lag; the authors note AP95 is actually close (1.6 vs 1.3).\n- Trained and timed on a single Titan Xp; numbers assume the 550x550 input and COCO-specific anchor tuning.",
+  "impact": "YOLACT established 'parallel/blend-based' instance segmentation as a viable design: masks as linear blends of learned global prototypes, produced inside a one-stage detector. It was the first instance segmentator above 30 FPS, its follow-up YOLACT++ (2020) added blend masks and faster NMS, and the prototype-blending idea influenced BlendMask, SOLO/SOLOv2 (which segment by position instead), and real-time systems in robotics, autonomous driving, and video analytics that need masks at frame rate rather than accuracy at any cost.",
+  "reading_guide": "Read Section 3 (method) alongside Figure 2: trace one detection through detector branch, protonet, coefficients, and the $M = \\sigma(PC^{\\top})$ assembly. Then read the Fast NMS paragraph with Equation 2, and skim Section 4.2's failure analysis (localization failure, leakage, the AP-gap discussion) which is honest and instructive. Tables 2a-2c are the most informative five minutes in the paper.",
+  "discussion_questions": [
+    "Why does the mask-coefficient head need tanh while the protonet uses ReLU? What would break if both used sigmoid?",
+    "The mask-vs-box mAP gap is 2.5 for both YOLACT and Mask R-CNN. What does that imply about where a 6 mAP gap to Mask R-CNN actually lives?",
+    "Fast NMS trades 0.1-0.3 mAP for ~12-15 ms. When is that trade worth it, and why does it vectorize when standard NMS cannot?",
+    "Why do prototypes emerge organized (parts and whole objects) without any prototype-specific loss?",
+    "If you swapped the detector for a stronger one (e.g., a better one-stage detector), how much of the 6 mAP gap would close, based on the box results in Table 4?"
+  ],
+  "glossary": [
+    {
+      "term": "Prototype mask",
+      "explanation": "One of the k image-sized basis masks produced by the protonet; instance masks are blends of these."
+    },
+    {
+      "term": "Protonet",
+      "explanation": "The small fully convolutional network (3x3 conv + ReLU on upsampled P3) that outputs the k prototypes."
+    },
+    {
+      "term": "Mask coefficients",
+      "explanation": "The k per-detection weights (tanh-activated) that say how much of each prototype to use."
+    },
+    {
+      "term": "Mask assembly",
+      "explanation": "The matrix multiply M = sigma(P $C^{T}$) that turns prototypes and coefficients into all instance masks at once."
+    },
+    {
+      "term": "Fast NMS",
+      "explanation": "Vectorized NMS: batched pairwise IoU tensor, triangular masking, per-box max, threshold compare; no sequential loop."
+    },
+    {
+      "term": "OHEM",
+      "explanation": "Online hard example mining; YOLACT keeps negatives at a 3:1 ratio to positives for the classification loss."
+    },
+    {
+      "term": "FCN backbone levels (P3...P7)",
+      "explanation": "FPN feature-map levels at different strides; P3 feeds the protonet, P6/P7 are added by stride-2 convs for anchors."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/1904.02689",
+    "https://doi.org/10.1109/ICCV.2019.00925",
+    "https://github.com/dbolya/yolact"
+  ],
+  "one_liner": "Global prototype masks blended by per-detection coefficients let one matrix multiply produce all instance masks in real time.",
+  "keywords": [
+    {
+      "term": "instance segmentation",
+      "meaning": "per-pixel labels plus per-instance masks for every object",
+      "foundation": "segmentation"
+    },
+    {
+      "term": "prototype masks",
+      "meaning": "k learned whole-image basis masks blended into instance masks"
+    },
+    {
+      "term": "mask assembly",
+      "meaning": "single matrix multiply producing all masks in parallel"
+    },
+    {
+      "term": "Fast NMS",
+      "meaning": "vectorized non-max suppression via batched IoU and max",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "one-stage detector",
+      "meaning": "dense anchor predictions, no region proposals",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "real-time",
+      "meaning": "33.5 FPS on a single Titan Xp"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "mask-rcnn-iccv2017",
+    "fpn-cvpr2017"
+  ],
+  "read_next": [
+    "ssd-eccv2016",
+    "yolo9000-cvpr2016"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    IMG[Image 550x550] --> BB[ResNet-101 + FPN backbone]\n    BB --> DET[Detection head: classes + boxes]\n    BB --> P3[P3 upsampled to 1/4 res]\n    P3 --> PRO[Protonet 3x3 conv + ReLU]\n    PRO --> P[k prototypes h x w x k]\n    DET --> NMS[NMS: n boxes survive]\n    NMS --> COEF[Mask head: k coefficients per box, tanh]\n    P --> MUL[Assembly: M = sigma(P C^T)]\n    COEF --> MUL\n    MUL --> CROP[Crop at box, 1/4 res + 1px]\n    CROP --> OUT[n instance masks]\n    NMS -.-> FN[Fast NMS: batched IoU + max]"
+  },
+  "idea_in_5": "Instance masks used to cost one cropped network per detection. YOLACT computes k small prototype masks for the whole image once. Each detection just predicts k coefficients that blend those prototypes. A single matrix multiply then assembles every instance mask in parallel. The result: the first instance segmentator above 30 FPS with competitive accuracy.",
+  "analogy": "Think of a paint kit: the protonet is a small set of pre-mixed colors painted across the whole canvas, and each object gets a recipe card saying how much of each color to mix. Assembling masks is just blending colors per recipe, not painting every object from scratch.",
+  "toy_example": "Take a 4x4 image with $k = 2$ prototypes. Prototype 1 (ReLU'd) lights up on the left half, prototype 2 on the right half:\n\n$$P = \\begin{bmatrix} 1 & 0 \\\\ 1 & 0 \\\\ 0 & 1 \\\\ 0 & 1 \\end{bmatrix}$$\n\nA \"left object\" detection predicts coefficients $(0.9, -0.4)$; a \"right object\" predicts $(-0.3, 0.8)$. Assembly $M = \\sigma(PC^{\\top})$ gives column 1: $\\sigma(0.9) \\approx 0.71$ on left pixels, $\\sigma(-0.4) \\approx 0.40$ suppressed by the negative weight; column 2 lights the right side. Two instances, one matrix multiply, and the negative coefficient is exactly why $\\tanh$ (not sigmoid) is used on coefficients: it can subtract a prototype the instance does not want.",
+  "walkthrough": [
+    {
+      "title": "Detect boxes on the feature pyramid",
+      "what": "A ResNet-101 + FPN backbone feeds a shallow RetinaNet-style head; anchors at P3-P7 predict class scores and boxes on 550x550 images.",
+      "why": "Detection stays standard one-stage; YOLACT only adds a mask pathway on top."
+    },
+    {
+      "title": "Fast NMS selects the final boxes",
+      "what": "Instead of sequential suppression, YOLACT computes IoU of every box against the highest-scoring ones in one batched pass, keeping boxes whose max IoU stays under t.",
+      "why": "Parallel decisions cut NMS cost sharply, trading only 0.1 mAP (30.0 to 29.9 on val2017)."
+    },
+    {
+      "title": "Protonet paints k prototype masks",
+      "what": "A small fully convolutional net turns P3 into k=32 prototype masks per image, upsampled to one fourth the dimensions of the input image; the protonet output is kept unbounded, using ReLU for more interpretable prototypes.",
+      "why": "Prototypes are computed once for the whole image, independent of how many objects are detected."
+    },
+    {
+      "title": "Head predicts k coefficients per detection",
+      "what": "The prediction head adds a linear branch emitting k coefficients per box, blending the k prototypes into that detection's mask.",
+      "why": "Each detection costs only 32 numbers instead of a full-resolution mask."
+    },
+    {
+      "title": "Assemble, crop, and threshold",
+      "what": "One matrix multiply builds every instance mask as $M = \\sigma(PC^{T})$, cropped to each box at 1/4 resolution and thresholded.",
+      "why": "Global assembly happens before cropping, which is why oversized boxes can leak neighboring pixels."
+    },
+    {
+      "title": "Train end-to-end",
+      "what": "All branches train jointly with $L = L_{cls} + 1.5 L_{box} + 6.125 L_{mask}$, binary cross-entropy on masks, SGD, 800k iterations on one GPU.",
+      "why": "No prototype-level loss is needed; the assembly loss shapes prototypes implicitly."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: detect boxes with a one-stage head on the FPN\nfeats = fpn(backbone(image))               # P3..P7 pyramid\nboxes, scores = head(feats)                # shallow head, anchors at P3-P7\n# Step 2: parallel (fast) NMS\nkeep = fast_nms(boxes, scores, thr=0.6)    # batched IoU, one round\n# Step 3: paint k prototype masks once per image\nP = tanh(protonet(feats[0]))               # k=32 masks, half resolution\n# Step 4: predict k blend coefficients per detection\nC = coef_branch(feats)                     # n x k matrix\n# Step 5: assemble, crop, threshold\nM = sigmoid(C @ P.T)                       # n masks over the full image\nmasks = [threshold(crop(M[i], box[i])) for i in keep]\n# Step 6: train everything jointly\nloss = cls_loss + 1.5*box_loss + 6.125*bce(M, M_gt)\nloss.backward()                            # SGD, 800k iterations\n"
+  },
+  "results_tables": [
+    {
+      "caption": "COCO test-dev: mask mAP and inference speed. YOLACT-550 (R-101-FPN) runs 3.9x faster than the previous fastest segmentator at 33.5 FPS and 29.8 AP.",
+      "columns": [
+        "Method",
+        "Backbone",
+        "FPS",
+        "Time",
+        "AP",
+        "AP50",
+        "AP75",
+        "APS",
+        "APM",
+        "APL"
+      ],
+      "rows": [
+        [
+          "PA-Net",
+          "R-50-FPN",
+          "4.7",
+          "212.8",
+          "36.6",
+          "58.0",
+          "39.3",
+          "16.3",
+          "38.1",
+          "53.1"
+        ],
+        [
+          "RetinaMask",
+          "R-101-FPN",
+          "6.0",
+          "166.7",
+          "34.7",
+          "55.4",
+          "36.9",
+          "14.3",
+          "36.7",
+          "50.5"
+        ],
+        [
+          "FCIS",
+          "R-101-C5",
+          "6.6",
+          "151.5",
+          "29.5",
+          "51.5",
+          "30.2",
+          "8.0",
+          "31.0",
+          "49.7"
+        ],
+        [
+          "Mask R-CNN",
+          "R-101-FPN",
+          "8.6",
+          "116.3",
+          "35.7",
+          "58.0",
+          "37.8",
+          "15.5",
+          "38.1",
+          "52.4"
+        ],
+        [
+          "MS R-CNN",
+          "R-101-FPN",
+          "8.6",
+          "116.3",
+          "38.3",
+          "58.8",
+          "41.5",
+          "17.8",
+          "40.4",
+          "54.4"
+        ],
+        [
+          "YOLACT-550",
+          "R-101-FPN",
+          "33.5",
+          "29.8",
+          "29.8",
+          "48.5",
+          "31.2",
+          "9.9",
+          "31.3",
+          "47.7"
+        ],
+        [
+          "YOLACT-400",
+          "R-101-FPN",
+          "45.3",
+          "22.1",
+          "24.9",
+          "42.0",
+          "25.4",
+          "5.0",
+          "25.3",
+          "45.0"
+        ],
+        [
+          "YOLACT-550",
+          "R-50-FPN",
+          "45.0",
+          "22.2",
+          "28.2",
+          "46.6",
+          "29.2",
+          "9.2",
+          "29.3",
+          "44.8"
+        ],
+        [
+          "YOLACT-550",
+          "D-53-FPN",
+          "40.7",
+          "24.6",
+          "28.7",
+          "46.8",
+          "30.0",
+          "9.5",
+          "29.6",
+          "45.5"
+        ],
+        [
+          "YOLACT-700",
+          "R-101-FPN",
+          "23.4",
+          "42.7",
+          "31.2",
+          "50.6",
+          "32.8",
+          "12.1",
+          "33.3",
+          "47.1"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Fast NMS ablation on COCO val2017: batched IoU trades a fraction of a point of AP for large speedups.",
+      "columns": [
+        "Method",
+        "NMS",
+        "AP",
+        "FPS",
+        "Time"
+      ],
+      "rows": [
+        [
+          "YOLACT",
+          "Standard",
+          "30.0",
+          "24.0",
+          "41.6"
+        ],
+        [
+          "YOLACT",
+          "Fast",
+          "29.9",
+          "33.5",
+          "29.8"
+        ],
+        [
+          "Mask R-CNN",
+          "Standard",
+          "36.1",
+          "8.6",
+          "116.0"
+        ],
+        [
+          "Mask R-CNN",
+          "Fast",
+          "35.8",
+          "9.9",
+          "101.0"
+        ]
+      ],
+      "source": "Table 2a"
+    },
+    {
+      "caption": "Prototype count k ablation (COCO val2017, trained 400k iterations instead of 800k); k=32 chosen as the sweet spot. Asterisk marks the selected value.",
+      "columns": [
+        "k",
+        "AP",
+        "FPS",
+        "Time"
+      ],
+      "rows": [
+        [
+          "8",
+          "26.8",
+          "33.0",
+          "30.4"
+        ],
+        [
+          "16",
+          "27.1",
+          "32.8",
+          "30.5"
+        ],
+        [
+          "*32",
+          "27.7",
+          "32.4",
+          "30.9"
+        ],
+        [
+          "64",
+          "27.8",
+          "31.7",
+          "31.5"
+        ],
+        [
+          "128",
+          "27.6",
+          "31.5",
+          "31.8"
+        ],
+        [
+          "256",
+          "27.7",
+          "29.8",
+          "33.6"
+        ]
+      ],
+      "source": "Table 2b"
+    },
+    {
+      "caption": "Sped-up baselines on COCO val2017: even with competitive input sizes, YOLACT-550 stays the fastest while keeping 29.9 AP.",
+      "columns": [
+        "Method",
+        "AP",
+        "FPS",
+        "Time"
+      ],
+      "rows": [
+        [
+          "FCIS w/o Mask Voting",
+          "27.8",
+          "9.5",
+          "105.3"
+        ],
+        [
+          "Mask R-CNN (550x550)",
+          "32.2",
+          "13.5",
+          "73.9"
+        ],
+        [
+          "fc-mask",
+          "20.7",
+          "25.7",
+          "38.9"
+        ],
+        [
+          "YOLACT-550",
+          "29.9",
+          "33.0",
+          "30.3"
+        ]
+      ],
+      "source": "Table 2c"
+    },
+    {
+      "caption": "Pascal VOC 2012 SBD: YOLACT-550 with a ResNet-50 backbone beats two-stage FCIS by 6.6 mAPr50 at 5x its speed.",
+      "columns": [
+        "Method",
+        "Backbone",
+        "FPS",
+        "Time",
+        "mAPr50",
+        "mAPr70"
+      ],
+      "rows": [
+        [
+          "MNC",
+          "VGG-16",
+          "2.8",
+          "360",
+          "63.5",
+          "41.5"
+        ],
+        [
+          "FCIS",
+          "R-101-C5",
+          "9.6",
+          "104",
+          "65.7",
+          "52.1"
+        ],
+        [
+          "YOLACT-550",
+          "R-50-FPN",
+          "47.6",
+          "21.0",
+          "72.3",
+          "56.2"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Box-only AP (mask branch removed), COCO test-dev: YOLACT's detector is competitive with YOLOv3 across speeds, confirming most accuracy loss is detector-side. Dots in the paper mark unreported cells.",
+      "columns": [
+        "Method",
+        "Backbone",
+        "FPS",
+        "Time",
+        "AP",
+        "AP50",
+        "AP75",
+        "APS",
+        "APM",
+        "APL"
+      ],
+      "rows": [
+        [
+          "YOLOv3-320",
+          "D-53",
+          "71.17",
+          "14.05",
+          "28.2",
+          "51.5",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "YOLACT-400",
+          "R-101-FPN",
+          "55.43",
+          "18.04",
+          "28.4",
+          "48.6",
+          "29.5",
+          "10.7",
+          "28.9",
+          "43.1"
+        ],
+        [
+          "YOLACT-550",
+          "R-50-FPN",
+          "59.30",
+          "16.86",
+          "30.3",
+          "50.8",
+          "31.9",
+          "14.0",
+          "31.2",
+          "43.0"
+        ],
+        [
+          "YOLOv3-416",
+          "D-53",
+          "54.47",
+          "18.36",
+          "31.0",
+          "55.3",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "YOLACT-550",
+          "D-53-FPN",
+          "52.99",
+          "18.87",
+          "31.0",
+          "51.1",
+          "32.9",
+          "14.4",
+          "31.8",
+          "43.7"
+        ],
+        [
+          "YOLACT-550",
+          "R-101-FPN",
+          "41.14",
+          "24.31",
+          "32.3",
+          "53.0",
+          "34.3",
+          "14.9",
+          "33.8",
+          "45.6"
+        ],
+        [
+          "YOLOv3-608",
+          "D-53",
+          "30.54",
+          "32.74",
+          "33.0",
+          "57.9",
+          "34.4",
+          "18.3",
+          "35.4",
+          "41.9"
+        ],
+        [
+          "YOLACT-700",
+          "R-101-FPN",
+          "29.61",
+          "33.77",
+          "33.7",
+          "54.3",
+          "35.9",
+          "16.8",
+          "35.6",
+          "45.7"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Mask AP (COCO)",
+      "meaning": "Average precision of instance masks over IoU 0.5:0.95.",
+      "better": "higher",
+      "context": "YOLACT-550 reaches 29.8 vs Mask R-CNN's 35.7 on test-dev."
+    },
+    {
+      "name": "FPS",
+      "meaning": "Frames per second end-to-end on a single GPU.",
+      "better": "higher",
+      "context": "33.5 FPS for YOLACT-550 vs 8.6 for Mask R-CNN, a 3.9x speedup."
+    },
+    {
+      "name": "mAPr50 / mAPr70",
+      "meaning": "VOC 2012 SBD detection+segmentation mAP at fixed IoU 0.5 / 0.7.",
+      "better": "higher",
+      "context": "YOLACT-550 scores 72.3 / 56.2 with a ResNet-50 backbone."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "YOLACT-550 hits 29.8 AP at 33.5 FPS, 3.9x faster than the previous fastest segmentator.",
+      "evidence": "On COCO test-dev with R-101-FPN it runs 33.5 FPS vs 8.6 for Mask R-CNN at 29.8 vs 35.7 AP.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Fast NMS costs almost nothing: 29.9 vs 30.0 AP while lifting YOLACT from 24.0 to 33.5 FPS.",
+      "evidence": "Batched IoU suppresses duplicates in one parallel round, saving about 12 ms per image.",
+      "source": "Table 2a"
+    },
+    {
+      "claim": "On Pascal VOC 2012 SBD, YOLACT-550 reaches 72.3 mAPr50 at 47.6 FPS.",
+      "evidence": "A ResNet-50 YOLACT beats FCIS (65.7 mAPr50, 9.6 FPS) by 6.6 points at roughly 5x the speed.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Global prototype masks plus per-detection coefficients make assembly one matrix multiply.",
+    "Fast NMS parallelizes suppression, saving about 12 ms for 0.1 mAP.",
+    "The AP gap vs Mask R-CNN is detector-side, not mask-side: same 2.5-point mask penalty."
+  ],
+  "self_check": [
+    {
+      "q": "Why can YOLACT assemble all instance masks with a single matrix multiply?",
+      "a": "Because k prototype masks are shared across the whole image; each detection only supplies k coefficients, so assembly is $CP^{T}$ followed by a sigmoid."
+    },
+    {
+      "q": "What does Fast NMS change relative to standard NMS?",
+      "a": "It computes IoU of every candidate against the highest-scoring boxes in one batched pass and keeps boxes whose maximum IoU stays below t, trading 0.1 mAP for about 12 ms."
+    },
+    {
+      "q": "Where does YOLACT lose most accuracy versus Mask R-CNN?",
+      "a": "In detection: box-only AP is already below Mask R-CNN, and the mask branch adds a similar 2.5-point gap to both models, so the detector is the bottleneck."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Feature Pyramids",
+      "one_line": "Multi-scale features that one-stage detectors predict on.",
+      "learn": "fpn-cvpr2017"
+    },
+    {
+      "concept": "One-stage detection (SSD)",
+      "one_line": "Dense anchor prediction without a proposal stage.",
+      "learn": "ssd-eccv2016"
+    },
+    {
+      "concept": "Mask R-CNN",
+      "one_line": "Two-stage baseline with per-region mask heads.",
+      "learn": "mask-rcnn-iccv2017"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/yolact-iccv2019.js",
+    "caption": "From prototypes to parallel assembly: two branches, one matrix multiply, and 33.5 FPS on COCO."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/yolact-iccv2019/fig2.png",
+      "label": "fig2",
+      "section": "method",
+      "what_to_see": "Backbone and FPN feed the prediction head and the protonet in parallel. Detection coefficients blend prototypes into masks that are cropped and thresholded per detection.",
+      "caption": "Figure 2: YOLACT Architecture Blue/yellow indicates low/high values in the prototypes, gray nodes indicate functions that are not trained, and k = 4 in this example. We base this architecture off of RetinaNet [27] using ResNet-101 + FPN."
+    },
+    {
+      "file": "assets/figs/yolact-iccv2019/fig3.png",
+      "label": "fig3",
+      "section": "method",
+      "what_to_see": "The protonet is tiny: three 3x3 convs on P3, an upsample, then a final 1x1 conv to k channels, each squashed by tanh.",
+      "caption": "Figure 3: Protonet Architecture The labels denote feature size and channels for an image size of 550 x 550. Arrows indicate 3 x 3 conv layers, except for the final conv which is 1 x 1. The increase in size is an upsample followed by a conv. Inspired by the mask branch in [18]."
+    },
+    {
+      "file": "assets/figs/yolact-iccv2019/fig5.png",
+      "label": "fig5",
+      "section": "story",
+      "what_to_see": "Prototype activations reveal learned parts with no supervision: sides of objects, bottom-left corners, edges and background, and the ground plane.",
+      "caption": "Figure 5: Prototype Behavior The activations of the same six prototypes (y axis) across different images (x axis). Prototypes 1-3 respond to objects to one side of a soft, implicit boundary (marked with a dotted line). Prototype 4 activates on the bottom-left of objects (for instance, the bottom left of the umbrellas in image d); prototype 5 activates on the background and on the edges between objects; and prototype 6 segments what the network perceives to be the ground in the image. These last 3 patterns are most clear in images d-f."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/yolact-iccv2019/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {"caption": "YOLACT in one picture: a shared backbone and feature pyramid feed two parallel heads - one predicts boxes and mask coefficients, the other generates a fixed set of prototypes - and the final masks are assembled at full resolution in a few milliseconds.",
+       "focus": [[0.0, 0.05, 1.0, 0.9]]},
+      {"caption": "Left: the feature backbone turns the input image into a stack of feature maps, and the feature pyramid builds them from coarse to fine. These features are shared by both heads downstream.",
+       "focus": [[0.03, 0.02, 0.44, 0.98]],
+       "arrows": [[0.21, 0.34, 0.30, 0.34], [0.21, 0.53, 0.30, 0.53]]},
+      {"caption": "The prediction head predicts, per box, a set of mask coefficients - the blue-and-yellow bars for the person and racket detections at top. Those coefficients flow through non-maximum suppression with the boxes.",
+       "focus": [[0.42, 0.02, 0.68, 0.52]],
+       "arrows": [[0.44, 0.40, 0.47, 0.30]]},
+      {"caption": "In parallel, the protonet generates a fixed number of full-image prototype masks. Together the prototypes and per-box coefficients span all the masks the image needs, like basis vectors.",
+       "focus": [[0.38, 0.50, 0.62, 0.98]],
+       "arrows": [[0.49, 0.77, 0.49, 0.72]]},
+      {"caption": "Combining step: each prototype is cropped to its box and thresholded by a scalar - the soft mask becomes a hard one for that detection only.",
+       "focus": [[0.60, 0.34, 0.83, 0.96]],
+       "arrows": [[0.68, 0.58, 0.68, 0.63], [0.74, 0.58, 0.74, 0.63]]},
+      {"caption": "Assembly: the clipped prototype masks are linearly combined with the box coefficients to produce each detection's final mask, giving the finished segmentation on the tennis image at right.",
+       "focus": [[0.62, 0.02, 1.0, 0.75]],
+       "arrows": [[0.79, 0.60, 0.83, 0.55]]}
+    ]
+  }
+}

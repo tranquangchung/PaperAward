@@ -1,0 +1,187 @@
+{
+  "id": "quantization",
+  "title": "Model quantization (int8, int4)",
+  "group": "Efficiency",
+  "one_liner": "Represent weights and activations with fewer bits — int8, int4 — trading tiny rounding error for large savings in memory and bandwidth.",
+  "keywords": [
+    {
+      "term": "quantization",
+      "meaning": "Map floats to the nearest point on a coarse integer grid"
+    },
+    {
+      "term": "scale and zero-point",
+      "meaning": "The two numbers that map a float range onto integer codes"
+    },
+    {
+      "term": "int8 quantization",
+      "meaning": "256 levels per weight; one byte instead of four"
+    },
+    {
+      "term": "int4 quantization",
+      "meaning": "16 levels per weight, usually per group of 128"
+    },
+    {
+      "term": "post-training quantization",
+      "meaning": "Quantize a finished model using a small calibration set"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"fp32 weights W\"] --> B[\"per-channel max |W|\"]\n  B --> C[\"scale s = max / 127\"]\n  C --> D[\"q = round(W / s), clip\"]\n  D --> E[\"int8 weights: 1 byte each\"]\n  E --> F[\"integer GEMM, then rescale\"]\n  D --> G[\"rounding error ≤ s²/12\"]",
+    "caption": "One scale per channel turns floats into integer codes; the integer matrix product is then rescaled back to float."
+  },
+  "key_idea": "A neural net is mostly matrices, and inference is mostly memory traffic. Quantization snaps every float to the nearest coarse grid point — 256 levels for int8, 16 for int4 — storing a small index instead of a 32-bit float. Dequantization multiplies back by a scale, so each weight errs by at most half a grid step. Smaller weights mean less memory and faster movement; the art is choosing grids (per channel, per group) that keep error harmless.",
+  "toy_example": "(toy numbers) One weight row W = [1.2, −0.5, 0.8, −1.9]. Symmetric int8: $s = 1.9/127 = 0.01496$, so $q = [80, -33, 53, -127]$ dequantized $[1.197, -0.494, 0.793, -1.9]$ — max error $0.007$. Symmetric int4: $s = 1.9/7 = 0.2714$, $q = [4, -2, 3, -7]$, dequantized $[1.086, -0.543, 0.814, -1.9]$ — max error $0.114$, MSE $0.0038$ vs int8's $0.000025$: 151× gap. For a 7B model: $28$ GB fp32, $7$ GB int8, $3.5$ GB int4 — why int4 fits one GPU.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: symmetric int8 post-training quantization, per channel\nm = max(abs(W), axis=1)                  # per output channel\ns = m / 127.0                            # one scale per channel\nWq = clip(round(W / s[:, None]), -128, 127)\n# Step 2: inference in integer arithmetic\nacc = Wq @ Xq                            # int8 x int8 -> int32\ny = acc * (s[:, None] * sx)              # rescale to float once\n# Step 3: optional quantization-aware fine-tuning\nfor batch in loader:\n    Wq = fake_quant(W)                   # STE: round fwd, identity bwd\n    loss = cross_entropy(model(Wq, batch), batch.y)\n    loss.backward(); opt.step()",
+    "caption": "Calibration picks the scales; integer GEMM does the math; a short quantization-aware pass can recover most of the lost accuracy."
+  },
+  "key_equations": [
+    {
+      "latex": "q = \\mathrm{round}\\big(x / s\\big) + z",
+      "intuition": "Affine quantization: divide by grid spacing s, snap to the nearest integer, shift by zero-point z so the float range lands on the code range.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "the original float value (weight or activation)"
+        },
+        {
+          "symbol": "q",
+          "meaning": "the integer code stored instead of x"
+        },
+        {
+          "symbol": "s",
+          "meaning": "scale — the width of one grid step"
+        },
+        {
+          "symbol": "z",
+          "meaning": "zero-point — the code that represents float 0.0"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{x} = s\\,(q - z)",
+      "intuition": "Dequantization: multiply the code by the scale and undo the zero-point shift, recovering x within half a step.",
+      "symbols": [
+        {
+          "symbol": "\\hat{x}",
+          "meaning": "the recovered float actually used in computation"
+        },
+        {
+          "symbol": "q",
+          "meaning": "the stored integer code"
+        },
+        {
+          "symbol": "s, z",
+          "meaning": "the same scale and zero-point used at quantization time"
+        }
+      ]
+    },
+    {
+      "latex": "s_{8} = \\frac{\\max_i |w_i|}{127}, \\qquad q_i \\in [-128, 127]",
+      "intuition": "Symmetric int8: the grid spans the largest absolute weight, giving 255 steps and max relative error about 0.4% of the channel range.",
+      "symbols": [
+        {
+          "symbol": "s_{8}",
+          "meaning": "int8 grid spacing for this channel or tensor"
+        },
+        {
+          "symbol": "w_i",
+          "meaning": "the i-th float weight in the channel"
+        },
+        {
+          "symbol": "127",
+          "meaning": "the positive end of the int8 code range"
+        }
+      ]
+    },
+    {
+      "latex": "s_{4} = \\frac{\\max_{i \\in g} |w_i|}{7}, \\qquad q_i \\in [-8, 7]",
+      "intuition": "int4 keeps only 15 levels, so scales use a small group g (e.g. 128 weights) to limit how far one outlier stretches the grid.",
+      "symbols": [
+        {
+          "symbol": "s_{4}",
+          "meaning": "int4 grid spacing for group g"
+        },
+        {
+          "symbol": "g",
+          "meaning": "a group of consecutive weights sharing one scale"
+        },
+        {
+          "symbol": "7",
+          "meaning": "the positive end of the int4 code range"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathbb{E}\\big[(x - \\hat{x})^2\\big] \\le \\frac{s^2}{12}",
+      "intuition": "Rounding error acts like uniform noise on half a step: the coarser the grid, the quadratically worse the damage — int4's s is 18× int8's.",
+      "symbols": [
+        {
+          "symbol": "x - \\hat{x}",
+          "meaning": "the rounding error of one value"
+        },
+        {
+          "symbol": "s",
+          "meaning": "grid spacing; error variance scales with s squared"
+        },
+        {
+          "symbol": "12",
+          "meaning": "variance denominator of a uniform distribution of width s"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{W} = \\arg\\min_{W} \\big\\| (W - \\hat{W})\\, X \\big\\|_F^2",
+      "intuition": "GPTQ's layer-wise objective: quantize weights one column at a time but compensate the error against real calibration inputs X..",
+      "symbols": [
+        {
+          "symbol": "W",
+          "meaning": "the original float weight matrix of one layer"
+        },
+        {
+          "symbol": "\\hat{W}",
+          "meaning": "the quantized-then-compensated weight matrix"
+        },
+        {
+          "symbol": "X",
+          "meaning": "calibration activations the layer really sees"
+        },
+        {
+          "symbol": "\\| \\cdot \\|_F",
+          "meaning": "Frobenius norm — total output error over the calibration set"
+        }
+      ]
+    }
+  ],
+  "remember": [
+    "Quantization snaps floats to a grid; scale and zero-point map back.",
+    "Halving bits halves memory; error grows with the square of the step s.",
+    "Per-channel or per-group scales tame int4; outliers need special care."
+  ],
+  "pitfalls": [
+    "Outlier activations blow up per-tensor scales — isolate them (LLM.int8) or use per-channel scales.",
+    "Activation ranges are unknown until runtime; calibrate on real data or the grid misses.",
+    "Naive int4 below ~3 bits collapses without group-wise scales and error compensation."
+  ],
+  "origin": {
+    "paper": "Hubara et al., 2016 — Quantized Neural Networks: Training Neural Networks with Low Precision Weights and Activations (arXiv): early systematic study of low-bit weights and activations for inference",
+    "url": "https://arxiv.org/abs/1602.02830"
+  },
+  "learn_more": [
+    {
+      "title": "LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale (Dettmers et al., 2022)",
+      "url": "https://arxiv.org/abs/2108.06098",
+      "type": "article"
+    },
+    {
+      "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers (Frantar et al., 2022)",
+      "url": "https://arxiv.org/abs/2210.17323",
+      "type": "article"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/f-quantization.js",
+    "caption": "Quantization in four scenes: int8 snap-and-code on a toy weight row, the 15-level int4 grid and its 151x MSE penalty, the memory win for 7B models, and how outliers stretch a shared scale."
+  }
+}

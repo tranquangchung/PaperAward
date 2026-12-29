@@ -1,0 +1,797 @@
+{
+  "id": "bigvgan-iclr2023",
+  "title": "BigVGAN: A Universal Neural Vocoder with Large-Scale Training",
+  "authors": [
+    "Sang-gil Lee",
+    "Wei Ping",
+    "Boris Ginsburg",
+    "Bryan Catanzaro",
+    "Sungroh Yoon"
+  ],
+  "year": 2023,
+  "conference": "ICLR",
+  "venue": "ICLR 2023",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "vocoder",
+    "gan",
+    "speech-synthesis",
+    "waveform-generation",
+    "anti-aliasing",
+    "scaling"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2206.04658",
+  "pdf_url": "https://arxiv.org/pdf/2206.04658",
+  "code_url": "https://github.com/NVIDIA/BigVGAN",
+  "tldr": "BigVGAN makes HiFi-GAN's generator periodic and anti-aliased with the Snake activation wrapped in an up-sample-filter-down-sample AMP module, then scales the GAN vocoder to 112M parameters. Trained on clean speech, it generalizes zero-shot to unseen speakers, languages, environments, singing, and music.",
+  "why_it_matters": "Before BigVGAN, GAN vocoders sounded great on clean read speech but fell apart out-of-distribution: Leaky ReLU cannot extrapolate periodic structure, so singing voices, noisy microphones, and instrumental audio came out distorted. BigVGAN fixed this with a periodicity inductive bias (Snake activations) and an anti-aliased representation (AMP module), then proved the recipe scales: 112M parameters trained stably after three practical fixes (halved learning rate, doubled batch, global gradient-norm clipping). Trained only on clean LibriTTS speech, it became the default zero-shot vocoder for the whole speech-audio generation stack — it powers voice conversion, TTS backends, and audio codecs, and its Snake activation is now standard in audio GANs. The training-failure analysis (discriminator collapse, AMP-amplified MPD gradients) is the practical playbook for anyone scaling audio GANs.",
+  "prerequisites": "You should know the mel-vocoder pipeline and the HiFi-GAN generator/discriminator design (`hifigan-neurips2020`), plus GAN training basics (`glow-tts-neurips2020` helps for the STFT/mel view of audio). Sampling-theorem intuition (Nyquist rate, aliasing) helps the AMP module land, but the paper explains it. Diffusion vocoders (`diffwave-iclr2021`) are a useful contrast: BigVGAN keeps the adversarial recipe and fixes its extrapolation.",
+  "problem": "A universal vocoder must turn a mel-spectrogram into raw waveform for ANY audio: unseen speakers, unseen languages, unseen recording environments, singing voices, even instrumental music — yet it can only be trained on one dataset (clean speech). HiFi-GAN (Kong et al., 2020) set the bar: one non-autoregressive conv generator, multi-period + multi-scale discriminators, real-time-plus speed. But it had two failure modes. First, Leaky ReLU activations carry no periodic inductive bias, so the generator memorizes the frequency content of its training data; fed out-of-distribution signals with energy beyond that range (singing, noise, reverb), it produces aliasing artifacts and distortion instead of extrapolating. Second, nobody knew how far a GAN vocoder could scale: BigVGAN's authors found the default HiFi-GAN recipe collapses early when the model grows large — discriminator losses hit zero within thousands of iterations. The question: can one architecture + one training recipe vocode everything, at scale?",
+  "method": "BigVGAN starts from the HiFi-GAN recipe and changes exactly two things about the generator, then changes three things about training. The generator maps a 100-band log-mel spectrogram to a 24 kHz waveform through transposed 1-D convolutions that upsample 256x, interleaved with residual dilated-convolution blocks; the discriminators are HiFi-GAN's multi-period discriminator (MPD, reshaping the 1-D signal into 2-D with varied periods) plus a multi-resolution discriminator (MRD, replacing HiFi-GAN's multi-scale MSD — the authors found MRD reduces pitch and periodicity artifacts). Training minimizes the weighted sum of a least-squares adversarial loss, a feature-matching loss $\\mathcal{L}_{fm}$ with weight $\\lambda_{fm}=2$, and a mel-spectrogram $\\ell_1$ loss with weight $\\lambda_{mel}=45$, exactly as in HiFi-GAN. On top of this unchanged adversarial scaffolding sit the two architectural ideas.\n\nThe first is a periodic inductive bias. A waveform is, to first approximation, a superposition of periodic components, but Leaky ReLU offers the network no periodicity to lean on — only nonlinearities. BigVGAN swaps the activation for the Snake function $f_\\alpha(x) = x + \\frac{1}{\\alpha}\\sin^2(\\alpha x)$, where $\\alpha$ is a trainable per-channel parameter that sets the frequency of the periodic part (larger $\\alpha$, higher frequency). Using $\\sin^2$ rather than $\\sin$ keeps the activation strictly monotonic, so the network stays easy to optimize while each 1-D convolution channel can 'choose' its own oscillation period. The convolutional stack can then fit multi-periodic waveform structure directly instead of approximating it, which is also what lets the model extrapolate: the periodic basis is baked into the function class.\n\nThe second idea fixes Snake's side effect: a periodic activation can express arbitrarily high-frequency detail that a discrete-time signal cannot represent, and that detail folds back as aliasing. The anti-aliased multi-periodicity composition (AMP) module applies the Nyquist-Shannon trick inside every residual dilated-conv layer: upsample the signal 2x along time, apply Snake at the higher rate, then low-pass filter and downsample 2x. Upsampling and downsampling each carry a windowed-sinc low-pass filter with a Kaiser window (cutoff at half the sampling rate, window length $n=6m$ for ratio $m=2$, designed StyleGAN3-style). The result is a Snake nonlinearity whose spurious high-frequency content is removed before it can alias. The authors also tried anti-aliased UPSAMPLING layers, but that destabilized training and collapsed large models early — keeping AMP inside residual blocks only is what works.\n\nTwo model sizes follow. BigVGAN-base keeps a HiFi-GAN V1-comparable footprint (14M parameters) with 4 upsampling blocks of ratio $[8,8,2,2]$ (product 256x). BigVGAN scales to 112M parameters with 6 finer blocks $[4,4,2,2,2,2]$ and AMP channels grown from 512 to 1536, for more fine-grained refinement of the waveform.\n\nThe third change is data: BigVGAN is the first vocoder trained on the FULL LibriTTS training set (train-clean-100 + train-clean-360 + train-other-500, ~978 hours) at 24 kHz, with a 1024-point Hann-window STFT (256 hop) and 100-band log-mel covering $[0,12]$ kHz. The authors frame data diversity — not just size — as the lever for a universal vocoder, and their ablation (train-full vs train-clean-360 vs VCTK at 112M) confirms diversity wins.\n\nThe fourth change is a set of hard-won stability fixes for scaling the GAN. At the default HiFi-GAN learning rate $2\\times10^{-4}$, the discriminator submodules' losses collapsed to zero within a few thousand iterations; halving to $1\\times10^{-4}$ cured it. Doubling the batch from 16 to 32 reduced mode collapse (vocoding needs far less than image GANs' batches of 2048 because the mel condition is strong). Even then, gradient tracking showed the AMP module amplified the MPD's gradient norm, feeding the generator a diverging gradient early in training; clipping the GLOBAL gradient norm to $10^3$ — close to the 112M generator's average gradient norm — prevented collapse, even though gradient clipping had been reported ineffective for image GANs. Things that did NOT help: spectral normalization and data augmentation both degraded perceptual quality. Final recipe: 1M steps, batch 32, 8192-sample segments, LR $1\\times10^{-4}$, on 8 V100 GPUs.\n\nEvaluation is deliberately adversarial-to-the-model: LibriTTS dev/test for in-distribution scores (M-STFT, PESQ, MCD, periodicity error, V/UV F1, MOS), then zero-shot SMOS (similarity MOS, side-by-side against ground truth) on unseen languages in unseen environments (clean, simulated-noise, real smartphone recordings), and on MUSDB18-HQ music tracks (vocal, drums, bass, other, mixture) — none of which appear in training.",
+  "key_equations": [
+    {
+      "latex": "f_\\alpha(x) = x + \\frac{1}{\\alpha}\\sin^2(\\alpha x)",
+      "explanation": "The Snake activation replaces Leaky ReLU in every residual block. The input $x$ (a pre-activation feature value) passes through unchanged plus a sinusoidal bump $\\frac{1}{\\alpha}\\sin^2(\\alpha x)$. The trainable per-channel parameter $\\alpha$ sets the period $1/\\alpha$ of the bump: a larger $\\alpha$ means a faster oscillation. Because $\\sin^2$ never decreases, the whole function is strictly monotonic — the network gets a periodic basis without losing the clean optimization behavior of a monotone activation. Each of the $h$ convolution channels learns its own $\\alpha$ (vector $\\boldsymbol{\\alpha}\\in\\mathbb{R}^h$), so different channels can oscillate at different frequencies.",
+      "intuition": "Let the network choose its own oscillation period per channel: identity + a learned-frequency sine bump, kept monotonic so training stays easy.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input value to the activation (a feature in a convolution channel)"
+        },
+        {
+          "symbol": "f_\\alpha(x)",
+          "meaning": "activation output: identity plus one period-shaped bump"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "trainable frequency parameter per channel; the bump has period 1/α"
+        },
+        {
+          "symbol": "\\sin^2(\\alpha x)",
+          "meaning": "squared sine — periodic but non-negative, which keeps f_α monotonic"
+        },
+        {
+          "symbol": "\\boldsymbol{\\alpha}\\in\\mathbb{R}^h",
+          "meaning": "vector of channel-wise frequencies, h = number of 1-D convolution channels"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{G}=\\sum_{k=1}^{K}\\big[\\mathcal{L}_{adv}(G;D_{k})+\\lambda_{fm}\\mathcal{L}_{fm}(G;D_{k})\\big]+\\lambda_{mel}\\mathcal{L}_{mel}(G),\\quad \\mathcal{L}_{D}=\\sum_{k=1}^{K}\\big[\\mathcal{L}_{adv}(D_{k};G)\\big]",
+      "explanation": "The full training objective (Appendix B, Eq. 1). The generator $G$ minimizes, over $K$ discriminator submodules $D_k$ (the MPD and MRD sub-discriminators), a least-squares adversarial term $\\mathcal{L}_{adv}$ plus a feature-matching term weighted $\\lambda_{fm}=2$, and separately a mel $\\ell_1$ term weighted $\\lambda_{mel}=45$. The discriminators minimize only their adversarial terms. This is exactly HiFi-GAN's objective — BigVGAN changes the generator's activations, not the loss.",
+      "intuition": "Same adversarial recipe as HiFi-GAN: fight K critics, match their intermediate features, and stay close to the target mel-spectrogram.",
+      "symbols": [
+        {
+          "symbol": "G",
+          "meaning": "the BigVGAN generator: mel-spectrogram s in, waveform G(s) out"
+        },
+        {
+          "symbol": "D_k",
+          "meaning": "the k-th discriminator submodule (MPD or MRD sub-discriminator), k=1..K"
+        },
+        {
+          "symbol": "\\mathcal{L}_{adv}",
+          "meaning": "least-squares adversarial loss (Eq. 2 below)"
+        },
+        {
+          "symbol": "\\mathcal{L}_{fm}",
+          "meaning": "feature-matching loss (Eq. 3 below), weight λ_fm=2"
+        },
+        {
+          "symbol": "\\mathcal{L}_{mel}",
+          "meaning": "mel-spectrogram ℓ₁ regression loss (Eq. 4 below), weight λₘₑₗ=45"
+        },
+        {
+          "symbol": "s, x",
+          "meaning": "input mel-spectrogram and ground-truth waveform"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{adv}(G;D_{k})=\\mathbb{E}_{s}\\big[(D_{k}(G(s))-1)^{2}\\big],\\quad \\mathcal{L}_{adv}(D_{k};G)=\\mathbb{E}_{(x,s)}\\big[(D_{k}(x)-1)^{2}+(D_{k}(G(s)))^{2}\\big]",
+      "explanation": "The least-squares GAN loss (Eq. 2). The generator wants each discriminator to output 1 on its synthesized waveform $G(s)$ (conditioned on mel $s$); the discriminators want 1 on the real waveform $x$ and 0 on the fake. Squared-error targets instead of the classic log-loss give smoother gradients — one reason the adversarial training survives 1M steps at 112M parameters.",
+      "intuition": "Each critic is asked to regress real audio to 1 and fake audio to 0; the generator does the reverse.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "ground-truth waveform sampled from the training data"
+        },
+        {
+          "symbol": "s",
+          "meaning": "the mel-spectrogram conditioning input"
+        },
+        {
+          "symbol": "D_k(G(s))",
+          "meaning": "discriminator score on synthesized waveform; generator pushes it toward 1"
+        },
+        {
+          "symbol": "D_k(x)",
+          "meaning": "discriminator score on real waveform; pushed toward 1 by the discriminator, 0 by generator"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{fm}(G;D_{k})=\\mathbb{E}_{(x,s)}\\bigg[\\sum_{i=1}^{T}\\frac{1}{N}\\|D_{k}^{i}(x)-D_{k}^{i}(G(s))\\|_{1}\\bigg]",
+      "explanation": "The feature-matching loss (Eq. 3). Instead of only matching the discriminator's final verdict, the generator minimizes the $\\ell_1$ distance between real and synthesized waveforms at EVERY intermediate layer $D_k^i$ of each sub-discriminator ($T$ layers, $N$ activations per layer). Matching internal statistics is a much denser training signal than a single scalar, and it suppresses the buzzy artifacts that a pure adversarial signal misses.",
+      "intuition": "Don't just fool the critic's output — reproduce the intermediate features it extracts from real audio, layer by layer.",
+      "symbols": [
+        {
+          "symbol": "D_k^i",
+          "meaning": "the i-th intermediate layer (1..T) of sub-discriminator Dₖ"
+        },
+        {
+          "symbol": "\\|\\cdot\\|_1",
+          "meaning": "ℓ₁ (absolute) distance between feature maps"
+        },
+        {
+          "symbol": "T, N",
+          "meaning": "number of layers in the sub-discriminator and activations per layer"
+        },
+        {
+          "symbol": "x, s",
+          "meaning": "ground-truth waveform and conditioning mel-spectrogram"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{mel}(G)=\\mathbb{E}_{(x,s)}\\big[\\|\\phi(x)-\\phi(G(s))\\|_{1}\\big]",
+      "explanation": "The mel-spectrogram regression loss (Eq. 4). $\\phi$ is the STFT-to-mel transform (here 1024-point FFT, 1024-point Hann window, 256-sample hop, 100 log-mel bands covering $[0,12]$ kHz at 24 kHz); the generator is penalized for the $\\ell_1$ gap between the target mel $s$ and the mel of its own output $\\phi(G(s))$. This anchors waveform synthesis to the conditioning input — the vocoder cannot be creative, only faithful.",
+      "intuition": "A direct 're-draw the mel from your own waveform' check: whatever you synthesize must re-analyze back to the input spectrogram.",
+      "symbols": [
+        {
+          "symbol": "\\phi",
+          "meaning": "waveform-to-mel-spectrogram transform (STFT + log-mel filterbank)"
+        },
+        {
+          "symbol": "x, s",
+          "meaning": "ground-truth waveform; input mel-spectrogram (with s=φ(x) up to the mel config)"
+        },
+        {
+          "symbol": "G(s)",
+          "meaning": "the waveform synthesized from the mel input"
+        },
+        {
+          "symbol": "\\|\\cdot\\|_1",
+          "meaning": "ℓ₁ distance in the mel-spectrogram domain"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{AMP}(x):\\quad y = \\Downarrow_{2}\\big(\\mathrm{LP}(\\mathrm{Snake}(\\Uparrow_{2}(x)))\\big)",
+      "explanation": "The anti-aliased multi-periodicity composition, applied inside every residual dilated-conv layer. $\\Uparrow_2$ upsamples the discrete-time signal 2x along time; Snake runs at the doubled rate so its periodic bumps have twice the frequency resolution; LP is a windowed-sinc low-pass filter (Kaiser window) with cutoff at half the local sampling rate — window length $n=6m$ and transition-band half-width $f_h=0.6/m$ for up/down ratio $m=2$; $\\Downarrow_2$ then downsamples 2x. By construction (Nyquist-Shannon), any frequency content Snake created above the new Nyquist limit has been removed before it can alias back into the band. The paper's Eq. 1 is only Snake; AMP is described in Sec. 3.3 and Appendix A.",
+      "intuition": "Oscillate at double speed, then band-limit and return to normal speed — the periodicity never gets the chance to alias.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input feature sequence (discrete-time signal) in a residual block"
+        },
+        {
+          "symbol": "\\Uparrow_{2}, \\Downarrow_{2}",
+          "meaning": "2x upsampling / downsampling along the time axis"
+        },
+        {
+          "symbol": "\\mathrm{Snake}",
+          "meaning": "the periodic activation of Eq. 1, evaluated at the doubled sampling rate"
+        },
+        {
+          "symbol": "\\mathrm{LP}",
+          "meaning": "windowed-sinc low-pass filter (Kaiser window, cutoff s/2m) that removes aliasing-prone high frequencies"
+        },
+        {
+          "symbol": "m",
+          "meaning": "up-/down-sampling ratio, fixed at 2; sets filter length n=6m and cutoff s/2m"
+        },
+        {
+          "symbol": "s",
+          "meaning": "sampling rate of the signal at each stage (doubles after Uparrow₂)"
+        }
+      ]
+    }
+  ],
+  "experiments": "In-distribution (Table 2, LibriTTS dev + test, 24 kHz): BigVGAN (112M) beats every baseline on all five objective metrics — M-STFT 0.7997 (HiFi-GAN V1: 1.0017; BigVGAN-base: 0.8788), PESQ 4.027 (vs 2.947 / 3.519), MCD 0.3745 dB (vs 0.6603 / 0.4564), periodicity error 0.1018 (vs 0.1565 / 0.1287), V/UV F1 0.9598 (vs 0.9300 / 0.9459); MOS is a flat 4.08-4.11 for all three GAN models (GT: 4.40), but side-by-side SMOS separates them: BigVGAN 4.26 vs BigVGAN-base 4.20 vs HiFi-GAN V1 4.15 (GT 4.44) — +0.11 SMOS over HiFi-GAN at 8x the parameters. Non-GAN baselines (WaveGlow-256 MOS 3.84, WaveFlow-128 3.85, SC-WaveRNN 3.20) trail clearly, re-confirming GAN vocoders as the SOTA family. Zero-shot robustness (Tables 3-4, SMOS): on unseen languages in unseen environments BigVGAN wins everywhere — noisy-simulated (Es/Fr/It/Pt + MS-SNSD noise) 4.26 vs HiFi-GAN 4.13; real smartphone recordings of Korean 4.38 vs 4.21; clean under-resourced languages (Javanese/Khmer/Nepali/Sundanese) 4.41 vs 4.39, i.e. already saturated on clean studio audio. On MUSDB18-HQ music (never seen in training): average SMOS BigVGAN 4.26 > BigVGAN-base 4.20 > HiFi-GAN V1 4.08 > UnivNet-c32 3.99 (GT 4.57), with the largest gains on vocal (4.37), other instruments (4.25), and full mixture (4.26) where baselines distort badly outside their learned frequency range. Ablations: (1) anti-aliasing — removing the filter drops average MUSDB SMOS 4.20->4.15, removing filter AND Snake (vanilla HiFi-GAN with MRD) drops to 4.12, both worse than BigVGAN-base with p << 0.01 (Wilcoxon); (2) scale — a pairwise test on the MUSDB mixture had 58% of listeners prefer 112M BigVGAN over a 112M HiFi-GAN trained identically (p << 0.01), isolating the architecture from the parameter count; (3) training data — at 112M, train-full beats train-clean-360 and VCTK on everything (M-STFT 0.8197 vs 0.8429 vs 0.8747; SMOS 4.38 vs 4.31 vs 4.27), showing diversity, not just size, drives universality. Cost (Table 1, RTX 8000 @ 24 kHz): BigVGAN synthesizes 44.72x real-time (HiFi-GAN V1: 93.75x; WaveGlow: 31.87x; WaveFlow: 19.59x) — the 112M model is still ~45x faster than playback. Training: 1M steps, batch 32, 8192-sample segments, LR 1e-4, 8x V100.",
+  "limitations": "Speed: 44.72x real-time keeps BigVGAN usable, but the 112M model is ~2x slower than HiFi-GAN V1 (93.75x), and even the 14M BigVGAN-base pays for the AMP module — 70.18x with the filter vs 75.83x without it. Quality on clean in-distribution speech is saturated: MOS 4.11 vs HiFi-GAN's 4.08 — the wins live in SMOS and OOD scenarios, so for clean-studio TTS vocoding the extra ~100M parameters buy little. Training is still a fragile GAN: the authors needed three separate fixes (halved LR, doubled batch, global gradient-norm clip at $10^3$) just to keep the 112M model alive, and two standard stabilizers (spectral normalization, data augmentation) made perceptual quality WORSE — the recipe is empirical, not yet principled. Everything is trained on clean speech only; singing and music are extrapolation, not supervised targets. Finally, all comparisons are vocoder-vs-vocoder: the mel-spectrogram quality of the upstream TTS model still bounds the whole pipeline.",
+  "impact": "BigVGAN became the default zero-shot vocoder for the speech-audio generation boom: its Snake activation and AMP module are standard components in waveform GANs, and the 112M model is the go-to vocoder for voice conversion (e.g., in the Amphi/DiffSinger ecosystem), TTS backends, and neural audio codecs, precisely because it was trained on nothing but clean speech yet generalizes to singing, noise, and music. The stability playbook — discriminator-loss collapse at high LR, AMP amplifying MPD gradient norms, global gradient clipping as the cure — is cited practical folklore for anyone scaling audio GANs, and the 'train on the most diverse data you have' result reframed vocoder scaling as a data-diversity problem. It is also the natural counterpoint to diffusion vocoders (DiffWave, Grad-TTS): adversarial + periodic + anti-aliased remains competitive at a fraction of the sampling cost.",
+  "reading_guide": "Read Sec. 3.2 (Snake) and 3.3 (AMP) first — they are two pages and the whole idea. Then Sec. 3.4 for the scaling failures and fixes (the gradient-norm story is the most reusable part). Skim Table 2 for in-distribution scores, then spend real time on Tables 3-4 (the OOD SMOS results are the paper's actual claim) and Table 5 (data diversity). Appendix A has the exact filter parameters; Appendix B has the loss equations; Appendix C documents what did NOT work (spectral normalization, augmentation, anti-aliased upsampling). Figure 2 is the money picture: the same OOD singing-voice spectrogram from HiFi-GAN (messy high-frequency aliasing) vs BigVGAN (clean harmonics).",
+  "discussion_questions": [
+    "Snake gives each channel a learned oscillation period. What happens if you let $\\alpha$ be unconstrained during training — can a channel learn a degenerate frequency, and should it be regularized?",
+    "AMP fixes aliasing inside residual blocks, but anti-aliased upsampling layers collapsed training. Is the instability from the transposed-convolution filter, the doubled compute, or something about GAN gradients?",
+    "The 112M model beats 14M mainly on OOD data, not on clean-speech MOS. If your deployment is clean-studio TTS, what is the actual cost-benefit of scaling the vocoder?",
+    "Global gradient-norm clipping at $10^3$ saved the 112M training run. Can this threshold be derived (the paper says it is 'close to the average gradient norm'), or is it another hyperparameter that only works because it was tuned here?",
+    "Training on full LibriTTS (diverse) beat train-clean-360 (bigger per-speaker) at 112M. How much of BigVGAN's universality is architecture and how much is just 'more diverse mel-spectrograms'?"
+  ],
+  "glossary": [
+    {
+      "term": "vocoder",
+      "explanation": "A model that converts a mel-spectrogram (compact acoustic features) into a raw time-domain waveform at 16-48 kHz — the last stage of any TTS pipeline."
+    },
+    {
+      "term": "Snake activation",
+      "explanation": "$f_\\alpha(x)=x+\\frac{1}{\\alpha}\\sin^2(\\alpha x)$: a monotonic, periodic-biased activation with a per-channel learnable frequency, introduced to audio GANs by BigVGAN (from Liu et al., 2020)."
+    },
+    {
+      "term": "AMP module",
+      "explanation": "Anti-aliased multi-periodicity composition: upsample 2x, apply Snake, low-pass filter, downsample 2x — lets a periodic activation run without aliasing artifacts."
+    },
+    {
+      "term": "aliasing",
+      "explanation": "Folding of frequency content above the Nyquist limit back into the audible band as spurious low frequencies; the main artifact Leaky-ReLU vocoders produce on out-of-distribution audio."
+    },
+    {
+      "term": "MPD / MRD",
+      "explanation": "Multi-period discriminator (reshapes 1-D audio into 2-D at several periods) and multi-resolution discriminator (runs on STFT spectrograms at several resolutions); BigVGAN uses MPD + MRD, replacing HiFi-GAN's MSD."
+    },
+    {
+      "term": "SMOS",
+      "explanation": "Similarity MOS: listeners rate quality while comparing the sample side-by-side with the ground-truth recording; far more sensitive to small quality differences than plain MOS."
+    },
+    {
+      "term": "M-STFT / MCD / PESQ",
+      "explanation": "Objective metrics: multi-scale STFT distance, mel cepstral distortion, and perceptual evaluation of speech quality — all better when lower except PESQ, which is better when higher."
+    },
+    {
+      "term": "windowed-sinc filter",
+      "explanation": "An FIR low-pass filter built by truncating a sinc function with a window (here Kaiser); the ideal band-limiting kernel used inside AMP."
+    },
+    {
+      "term": "mode collapse",
+      "explanation": "GAN failure where the generator produces limited, repetitive outputs; here visible as discriminator losses dropping to zero early in training."
+    },
+    {
+      "term": "zero-shot vocoding",
+      "explanation": "Applying a vocoder trained on clean speech to audio it never saw — unseen speakers, languages, environments, singing, music — without fine-tuning."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2206.04658",
+    "https://github.com/NVIDIA/BigVGAN",
+    "https://bigvgan-demo.github.io/"
+  ],
+  "verified": true,
+  "one_liner": "Snake activations plus an anti-aliasing wrapper, scaled to a 112M-parameter GAN vocoder that generalizes zero-shot to any audio.",
+  "keywords": [
+    {
+      "term": "Snake activation",
+      "meaning": "Monotonic periodic activation with a per-channel learnable frequency.",
+      "foundation": "activation-functions"
+    },
+    {
+      "term": "AMP module",
+      "meaning": "Up-sample, Snake, low-pass, down-sample: periodicity that cannot alias."
+    },
+    {
+      "term": "aliasing",
+      "meaning": "Frequencies above Nyquist fold back into the band as artifacts."
+    },
+    {
+      "term": "GAN vocoder",
+      "meaning": "Adversarially trained mel-to-waveform generator with multi-critic discriminators.",
+      "foundation": "gan"
+    },
+    {
+      "term": "multi-period discriminator",
+      "meaning": "Critic that reshapes 1-D audio into 2-D at several periods.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "zero-shot vocoding",
+      "meaning": "Clean-speech-trained model surviving unseen languages, noise, singing, music."
+    },
+    {
+      "term": "large-scale GAN training",
+      "meaning": "Stability fixes: halved LR, doubled batch, global gradient-norm clipping.",
+      "foundation": "gan"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 15
+  },
+  "read_first": [
+    "hifigan-neurips2020",
+    "glow-tts-neurips2020"
+  ],
+  "read_next": [
+    "diffwave-iclr2021",
+    "encodec-arxiv2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    M[\"Mel-spectrogram<br/>100 bands, 24 kHz\"] --> U[\"Upsampling blocks<br/>[4,4,2,2,2,2] = 256x\"]\n    U --> R[\"Residual dilated-conv layers<br/>(AMP inside every layer)\"]\n    R --> A[\"AMP: up 2x -> Snake -><br/>windowed-sinc LP -> down 2x\"]\n    A --> W[\"Waveform 24 kHz\"]\n    W --> D1[\"MPD\"]\n    W --> D2[\"MRD\"]\n    D1 --> L[\"least-squares adv<br/>+ feature matching (x2)\"]\n    D2 --> L\n    M --> L2[\"mel L1 (x45)\"]\n    L --> G[\"Generator loss\"]\n    L2 --> G",
+    "caption": "The BigVGAN pipeline: HiFi-GAN's generator shape, but every residual layer's activation is a band-limited Snake, and the critics are MPD + MRD."
+  },
+  "animation": {
+    "src": "assets/anim/bigvgan-iclr2023.js",
+    "caption": "From Leaky ReLU to Snake to AMP to 112M: how one activation fix made a vocoder universal."
+  },
+  "idea_in_5": "Speech waveforms are periodic, but standard activations give the network no periodicity to lean on. BigVGAN swaps Leaky ReLU for Snake, a monotonic activation with a learnable frequency per channel. An AMP wrapper band-limits Snake's output so its oscillations cannot alias back. The recipe scales to 112M parameters with three training fixes. Trained only on clean speech, it vocodes unseen speakers, languages, noise, and music.",
+  "analogy": "A Leaky-ReLU vocoder is a piano tuned to one room: perfect there, out of tune anywhere else. Snake gives every channel its own tuning fork — a real oscillator the network can pick — and AMP mutes the overtones that would otherwise distort the sound on the way out.",
+  "toy_example": "Take one channel and let it learn $\\alpha$. With $\\alpha=\\pi/8$, the activation $f(x)=x+\\frac{1}{\\alpha}\\sin^2(\\alpha x)$ adds a bump repeating every $\\pi/\\alpha = 8$ samples — a $3$ kHz periodic pattern at $24$ kHz. A residual stack of such channels can now represent a voiced-speech harmonic directly instead of approximating it with stacked nonlinearity. Now feed it something richer than training: a soprano note whose harmonics exceed anything in clean LibriTTS. Plain Leaky ReLU extrapolates poorly and emits aliasing — energy folding back as buzzy low frequencies. AMP avoids this: up-sample $2\\times$, apply Snake, low-pass with a Kaiser-windowed sinc at the new Nyquist rate, down-sample $2\\times$. The oscillation still happens; anything above the representable band is filtered before it can fold back.",
+  "walkthrough": [
+    {
+      "title": "Condition on full-diversity mel",
+      "what": "Train on ALL of LibriTTS (~978 h, 24 kHz): 100-band log-mel from a 1024-point Hann STFT, 256 hop, covering [0, 12] kHz.",
+      "why": "Data diversity — not size — is what makes the vocoder universal (Table 5 ablation)."
+    },
+    {
+      "title": "Upsample 256x",
+      "what": "Transposed 1-D convolutions in 6 blocks of ratio [4,4,2,2,2,2] grow the mel grid to waveform resolution.",
+      "why": "Finer block ratios give more refinement stages than HiFi-GAN's [8,8,2,2]."
+    },
+    {
+      "title": "Snake instead of Leaky ReLU",
+      "what": "Every activation becomes $f_\\alpha(x)=x+\\frac{1}{\\alpha}\\sin^2(\\alpha x)$ with a trainable $\\alpha$ per channel.",
+      "why": "Bakes periodicity into the function class so the network extrapolates instead of memorizing."
+    },
+    {
+      "title": "Wrap Snake in AMP",
+      "what": "Inside every residual dilated-conv layer: up-sample 2x, Snake, windowed-sinc low-pass (Kaiser), down-sample 2x.",
+      "why": "Stops Snake's out-of-band oscillations from aliasing into the audible band."
+    },
+    {
+      "title": "Regress the mel",
+      "what": "Add a mel-spectrogram $\\ell_1$ loss (weight 45) between input and re-analyzed output.",
+      "why": "Anchors synthesis to the conditioning — faithfulness, not creativity."
+    },
+    {
+      "title": "Fight MPD + MRD critics",
+      "what": "Least-squares adversarial losses plus feature-matching (weight 2) against multi-period and multi-resolution discriminators.",
+      "why": "MRD replaces HiFi-GAN's MSD and cuts pitch/periodicity artifacts."
+    },
+    {
+      "title": "Apply the stability guards",
+      "what": "LR 1e-4 (halved), batch 32 (doubled), global gradient-norm clip at $10^3$ every step.",
+      "why": "Three fixes the 112M GAN needs to survive: discriminator collapse, mode collapse, AMP-amplified MPD gradients."
+    },
+    {
+      "title": "Train 1M steps, then generalize",
+      "what": "8x V100, segment 8192, 1M steps; at inference one forward pass synthesizes 44.72x real-time.",
+      "why": "Non-autoregressive speed makes the universal vocoder practical."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# BigVGAN training, one step (schematic — see Appendix A/B for exact config)\n\n# Step 1: conditioning from full-diversity data (LibriTTS train-full, 24 kHz)\nmel = logmel(stft(wav, n_fft=1024, hop=256, window='hann'), bands=100, fmax=12000)\n\n# Step 2: upsample mel -> waveform resolution (6 blocks, 256x total)\nh = conv1d(mel)\nfor r in [4, 4, 2, 2, 2, 2]:\n    h = upsample_block(h, ratio=r)      # transposed convolutions\n\n# Steps 3-4: residual dilated convs with anti-aliased Snake (AMP)\nfor layer in residual_blocks:           # AMP inside EVERY layer\n    h = layer(h)\n    up   = upsample2x(h)                # 2x along time\n    act  = snake(up, alpha)             # x + sin^2(alpha*x)/alpha, alpha per channel\n    filt = windowed_sinc_lp(act, beta)  # Kaiser window, cutoff = s/2m\n    h    = downsample2x(filt)\nout = conv_out(h)\n\n# Step 5: mel regression loss (weight 45)\nloss += 45 * l1(mel, logmel(stft(out)))\n\n# Step 6: adversarial + feature matching vs MPD and MRD sub-discriminators\nfor D in mpd_subdiscims + mrd_subdiscims:\n    loss += lsgan_adv(out, mel, D) + 2 * feature_matching(out, D)\n\n# Step 7: stability guards (every step)\nloss.backward()\nclip_global_grad_norm(params, 10**3)    # LR 1e-4, batch 32\n\n# Step 8: repeat 1M steps on 8x V100; inference = single pass @ 44.72x real-time",
+    "caption": "One training step: the HiFi-GAN skeleton, AMP inside every residual layer, and the three stability guards."
+  },
+  "results_tables": [
+    {
+      "caption": "Model footprint and synthesis speed for 24 kHz audio on an NVIDIA RTX 8000. BigVGAN pays for AMP (70.18x vs 75.83x without the filter) but 112M parameters still run 44.72x real-time.",
+      "columns": [
+        "Method",
+        "Params (M)",
+        "Synthesis speed (x real-time)"
+      ],
+      "rows": [
+        [
+          "WaveGlow",
+          "99.43",
+          "31.87"
+        ],
+        [
+          "WaveFlow",
+          "22.58",
+          "19.59"
+        ],
+        [
+          "HiFi-GAN (V1)",
+          "14.01",
+          "93.75"
+        ],
+        [
+          "BigVGAN-base",
+          "14.01",
+          "70.18"
+        ],
+        [
+          "BigVGAN-base w/o filter",
+          "14.01",
+          "75.83"
+        ],
+        [
+          "BigVGAN",
+          "112.4",
+          "44.72"
+        ]
+      ],
+      "source": "Table 1 (RTX 8000, 24 kHz)"
+    },
+    {
+      "caption": "In-distribution results on LibriTTS (objective on dev-clean+dev-other; MOS/SMOS on test-clean+test-other). BigVGAN wins every objective metric; plain MOS ties between GAN models, but side-by-side SMOS separates them.",
+      "columns": [
+        "Model",
+        "M-STFT (lower)",
+        "PESQ",
+        "MCD",
+        "Periodicity",
+        "V/UV F1",
+        "MOS",
+        "SMOS"
+      ],
+      "rows": [
+        [
+          "Ground Truth",
+          "—",
+          "—",
+          "—",
+          "—",
+          "—",
+          "4.40±0.06",
+          "4.44±0.06"
+        ],
+        [
+          "SC-WaveRNN",
+          "2.2358",
+          "1.701",
+          "1.8854",
+          "0.3044",
+          "0.8144",
+          "3.20±0.11",
+          "3.29±0.10"
+        ],
+        [
+          "WaveGlow-256",
+          "1.3099",
+          "3.138",
+          "2.3591",
+          "0.1485",
+          "0.9378",
+          "3.84±0.10",
+          "3.87±0.10"
+        ],
+        [
+          "WaveFlow-128",
+          "1.1120",
+          "3.027",
+          "1.2455",
+          "0.1416",
+          "0.9410",
+          "3.85±0.10",
+          "3.89±0.10"
+        ],
+        [
+          "HiFi-GAN (V1)",
+          "1.0017",
+          "2.947",
+          "0.6603",
+          "0.1565",
+          "0.9300",
+          "4.08±0.09",
+          "4.15±0.09"
+        ],
+        [
+          "BigVGAN-base",
+          "0.8788",
+          "3.519",
+          "0.4564",
+          "0.1287",
+          "0.9459",
+          "4.10±0.09",
+          "4.20±0.08"
+        ],
+        [
+          "BigVGAN",
+          "0.7997",
+          "4.027",
+          "0.3745",
+          "0.1018",
+          "0.9598",
+          "4.11±0.09",
+          "4.26±0.08"
+        ]
+      ],
+      "source": "Table 2 (LibriTTS, 24 kHz)"
+    },
+    {
+      "caption": "Zero-shot SMOS (5-scale, 95% CI) on unseen languages in unseen recording environments. Gaps are small on clean studio audio but large for noisy and real-world recordings.",
+      "columns": [
+        "Setting",
+        "Clean (Jv,Km,Ne,Su)",
+        "Noisy sim (Es,Fr,It,Pt)",
+        "Noisy real (Ko)"
+      ],
+      "rows": [
+        [
+          "Ground Truth",
+          "4.58±0.05",
+          "4.36±0.05",
+          "4.56±0.05"
+        ],
+        [
+          "UnivNet-c32 (pretrained)",
+          "4.35±0.07",
+          "3.95±0.09",
+          "4.18±0.08"
+        ],
+        [
+          "HiFi-GAN (V1)",
+          "4.39±0.07",
+          "4.13±0.08",
+          "4.21±0.08"
+        ],
+        [
+          "BigVGAN-base",
+          "4.38±0.07",
+          "4.21±0.07",
+          "4.36±0.07"
+        ],
+        [
+          "BigVGAN",
+          "4.41±0.07",
+          "4.26±0.07",
+          "4.38±0.07"
+        ]
+      ],
+      "source": "Table 3 (unseen languages, SMOS with 95% CI)"
+    },
+    {
+      "caption": "Out-of-distribution SMOS on MUSDB18-HQ music tracks (never in training). Baselines distort outside their learned frequency range; ablations show both the filter and Snake matter.",
+      "columns": [
+        "Method",
+        "Vocal",
+        "Drums",
+        "Bass",
+        "Others",
+        "Mixture",
+        "Average"
+      ],
+      "rows": [
+        [
+          "Ground Truth",
+          "4.58±0.05",
+          "4.57±0.05",
+          "4.52±0.05",
+          "4.61±0.05",
+          "4.56±0.05",
+          "4.57±0.02"
+        ],
+        [
+          "UnivNet-c32 (pretrained)",
+          "4.22±0.09",
+          "4.23±0.09",
+          "3.90±0.11",
+          "3.80±0.13",
+          "3.80±0.12",
+          "3.99±0.05"
+        ],
+        [
+          "HiFi-GAN (V1)",
+          "4.26±0.08",
+          "4.37±0.08",
+          "3.95±0.11",
+          "3.92±0.12",
+          "3.91±0.11",
+          "4.08±0.05"
+        ],
+        [
+          "BigVGAN-base",
+          "4.36±0.08",
+          "4.39±0.07",
+          "4.00±0.11",
+          "4.14±0.09",
+          "4.11±0.10",
+          "4.20±0.04"
+        ],
+        [
+          "BigVGAN-base w/o filter",
+          "4.30±0.08",
+          "4.32±0.07",
+          "3.95±0.11",
+          "4.05±0.10",
+          "4.11±0.10",
+          "4.15±0.04"
+        ],
+        [
+          "BigVGAN-base w/o filter & Snake",
+          "4.31±0.08",
+          "4.32±0.07",
+          "3.94±0.11",
+          "4.01±0.11",
+          "4.02±0.10",
+          "4.12±0.04"
+        ],
+        [
+          "BigVGAN",
+          "4.37±0.08",
+          "4.41±0.07",
+          "4.00±0.10",
+          "4.25±0.09",
+          "4.26±0.08",
+          "4.26±0.04"
+        ]
+      ],
+      "source": "Table 4 (MUSDB18-HQ, SMOS with 95% CI)"
+    },
+    {
+      "caption": "Training-data diversity ablation at 112M parameters (objective on LibriTTS dev-other, SMOS on test-other). More diverse data wins on every metric — VCTK (single-speaker-pool English) is worst.",
+      "columns": [
+        "Training data",
+        "M-STFT",
+        "PESQ",
+        "MCD",
+        "Periodicity",
+        "V/UV F1",
+        "SMOS"
+      ],
+      "rows": [
+        [
+          "Ground Truth",
+          "—",
+          "—",
+          "—",
+          "—",
+          "—",
+          "4.55±0.05"
+        ],
+        [
+          "train-full (LibriTTS)",
+          "0.8197",
+          "4.001",
+          "0.4097",
+          "0.1023",
+          "0.9586",
+          "4.38±0.07"
+        ],
+        [
+          "train-clean-360",
+          "0.8429",
+          "3.847",
+          "0.4232",
+          "0.1149",
+          "0.9521",
+          "4.31±0.08"
+        ],
+        [
+          "VCTK",
+          "0.8747",
+          "3.818",
+          "0.5921",
+          "0.1215",
+          "0.9490",
+          "4.27±0.08"
+        ]
+      ],
+      "source": "Table 5 (112M BigVGAN, LibriTTS)"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "SMOS",
+      "meaning": "Similarity MOS: 1-5 quality rating while hearing the sample side-by-side with ground truth.",
+      "better": "higher",
+      "context": "The discriminating metric: BigVGAN 4.26 vs BigVGAN-base 4.20 vs HiFi-GAN 4.15 on LibriTTS (Table 2); GT 4.44."
+    },
+    {
+      "name": "M-STFT",
+      "meaning": "Multi-scale STFT distance between synthesized and true spectrograms.",
+      "better": "lower",
+      "context": "BigVGAN 0.7997 vs HiFi-GAN V1 1.0017 and BigVGAN-base 0.8788 on LibriTTS (Table 2)."
+    },
+    {
+      "name": "Synthesis speed",
+      "meaning": "Multiple of real-time audio generation on one GPU.",
+      "better": "higher",
+      "context": "BigVGAN 112M: 44.72x; BigVGAN-base: 70.18x; HiFi-GAN V1: 93.75x on RTX 8000 at 24 kHz (Table 1)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Periodic + anti-aliased activations are what fix out-of-distribution vocoding.",
+      "evidence": "On MUSDB18-HQ, average SMOS drops from 4.20 (BigVGAN-base) to 4.15 without the filter and 4.12 without filter and Snake — vs 4.08 for HiFi-GAN (p << 0.01, Wilcoxon).",
+      "source": "Table 4"
+    },
+    {
+      "claim": "At equal scale, the architecture beats the parameter count.",
+      "evidence": "Pairwise listening on the MUSDB mixture: 58% preferred 112M BigVGAN over a 112M HiFi-GAN trained with the identical recipe (p << 0.01).",
+      "source": "Sec. 4.7 (Big model ablation)"
+    },
+    {
+      "claim": "Training-data diversity, not dataset size, drives universality.",
+      "evidence": "At 112M: train-full SMOS 4.38 > train-clean-360 4.31 > VCTK 4.27, with worse M-STFT/PESQ/MCD on every step down in diversity.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Snake: $x+\\sin^2(\\alpha x)/\\alpha$ — a learnable-frequency periodic activation, per channel.",
+    "AMP: up-sample, Snake, low-pass, down-sample — periodicity that cannot alias.",
+    "Scaling the GAN: halve the LR, double the batch, clip the global gradient norm."
+  ],
+  "self_check": [
+    {
+      "q": "Why does using $\\sin^2$ (not $\\sin$) matter for the Snake activation?",
+      "a": "$\\sin^2$ is non-negative and periodic, so $f_\\alpha(x)=x+\\frac{1}{\\alpha}\\sin^2(\\alpha x)$ stays strictly increasing — the network gets a periodic basis without sacrificing the clean optimization of a monotone activation."
+    },
+    {
+      "q": "What exactly does AMP's low-pass filter remove?",
+      "a": "Frequency content that Snake generates above the down-sampled Nyquist rate. Left in, it would fold back into the audible band as aliasing — the artifacts that made Leaky-ReLU vocoders fail out-of-distribution."
+    },
+    {
+      "q": "Which three changes kept the 112M GAN from collapsing early in training?",
+      "a": "Halving the learning rate to $1\\times10^{-4}$ (discriminator losses were hitting zero), doubling the batch to 32 (mode collapse), and clipping the global gradient norm to $10^3$ (the AMP module amplified MPD gradients, diverging the generator)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "GAN training",
+      "one_line": "A generator and critics play a minimax game; least-squares makes the targets smooth.",
+      "learn": "gan"
+    },
+    {
+      "concept": "Sampling theorem",
+      "one_line": "Band-limit a signal below the Nyquist rate or its frequencies fold back.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "Mel-spectrograms",
+      "one_line": "Log-frequency, log-amplitude summary of audio that vocoders expand back.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "Transposed convolution",
+      "one_line": "Learnable up-sampling convolution — the generator's resolution grower.",
+      "learn": "convolution"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/bigvgan-iclr2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "BigVGAN turns a mel spectrogram into a waveform: stacked TransposedConv1d layers upsample the signal while AMP blocks add anti-aliased periodicity at every layer."
+      },
+      {
+        "caption": "Repeated ×N: each TransposedConv1d layer upsamples the signal, then an AMP block refines it before the next layer.",
+        "focus": [[0.0221, 0.3448, 0.3084, 0.6753]]
+      },
+      {
+        "caption": "Inside AMP: dilated 1-D convolutions, Downsample and Upsample layers, and a Snake activation work together to add multi-periodicity with anti-aliasing.",
+        "focus": [[0.3514, 0.181, 0.6364, 0.8649]]
+      },
+      {
+        "caption": "The Snake activation is $x + \\frac{1}{\\alpha}\\sin^2(\\alpha x)$ - a sine-squared term added to the identity gives the activation a built-in periodicity.",
+        "focus": [[0.6843, 0.1954, 0.9644, 0.8621]]
+      },
+      {
+        "caption": "The cyan Downsample1d and Upsample1d layers resample the feature map; low-pass filtering both resampling steps is the anti-aliasing the AMP module is built around.",
+        "focus": [[0.3612, 0.4052, 0.6081, 0.5287], [0.3612, 0.704, 0.6081, 0.8247]]
+      },
+      {
+        "caption": "The ⊕ node sums the residual branches, so features with different channel-wise periodicities are combined before the low-pass filter and Snake activation.",
+        "focus": [[0.4644, 0.0833, 0.5025, 0.1695]]
+      },
+      {
+        "caption": "With Snake and anti-aliasing built in, one 112M-parameter GAN vocoder generalizes zero-shot to any audio."
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/bigvgan-iclr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Each AMP block sums residual branches with different channel-wise periodicities, applies a low-pass filter, then Snake activation — periodicity and anti-aliasing built into the generator.",
+      "caption": "Figure 1: Schematic diagram of BigVGAN generator. The generator is composed of multiple blocks of transposed 1-D convolution followed by the proposed anti-aliased multi-periodicity composition (AMP) module. The AMP module adds features from multiple residual blocks with different channel-wise periodicities before dilated 1-D convolutions. It uses Snake function for providing periodic inductive bias, and low-pass ﬁlter for anti-aliasing purpose."
+    },
+    {
+      "file": "assets/figs/bigvgan-iclr2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Full generator (left) and discriminator pair (right): MPD reshapes 1-D audio into 2-D patches, MRD runs multi-scale STFT resolutions; parentheses give channels, kernels, strides.",
+      "caption": "Figure 3: Detailed diagram of BigVGAN generator and discriminator architectures. Left: generator architecture, where values in parentheses denote (output channel, kernel width, dilation rate) respectively. Right: discriminator architectures (MRD in orange and MPD in yellow), where values in parentheses denote (output channel, [kernel width, kernel height], [stride width, stride height]) respectively."
+    },
+    {
+      "file": "assets/figs/bigvgan-iclr2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Generator gradient norm spikes above 2000 early unless clipped; with the full recipe (filter + Snake) the blue curves stay flat and low — the practical fix behind stable BigVGAN training.",
+      "caption": "Figure 4: Visualization of gradient norm for different modules from BigVGAN training. Left: Gradient norm from the generator. Mid: Gradient from the MPD module. Right: Gradient norm from the MRD module. For BigVGAN-base, the gradient norm signiﬁcantly increases at early training without clipping. For BigVGAN, the gradient will explode without clipping."
+    },
+    {
+      "file": "assets/figs/bigvgan-iclr2023/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Out-of-distribution singing and instrumental audio: HiFi-GAN breaks into aliasing artifacts, BigVGAN keeps clean harmonic stacks — the payoff of anti-aliasing in the generator.",
+      "caption": "Figure 5: Spectrogram visualization of out-of-distribution samples from HiFi-GAN and BigVGAN models trained on LibriTTS, with a zoomed in view of harmonic components. Top: a singing voice. Bottom: an instrumental audio."
+    }
+  ]
+}

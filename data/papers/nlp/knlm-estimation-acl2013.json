@@ -1,0 +1,544 @@
+{
+  "id": "knlm-estimation-acl2013",
+  "title": "Scalable Modified Kneser-Ney Language Model Estimation",
+  "authors": [
+    "Kenneth Heafield",
+    "Ivan Pouzyrevsky",
+    "Jonathan H. Clark",
+    "Philipp Koehn"
+  ],
+  "year": 2013,
+  "conference": "ACL",
+  "venue": "ACL 2013",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "language-modeling",
+    "kn-smoothing",
+    "n-grams",
+    "kenlm",
+    "efficiency"
+  ],
+  "difficulty": 2,
+  "arxiv_id": null,
+  "pdf_url": "https://aclanthology.org/P13-2121.pdf",
+  "code_url": "https://github.com/kpu/kenlm",
+  "tldr": "A streaming, disk-based algorithm that estimates unpruned modified Kneser-Ney language models with fixed RAM plus variable disk, enabling a 126-billion-token model on one machine and +0.8 BLEU in WMT13 translation.",
+  "why_it_matters": "Before KenLM, high-quality KN-smoothed models needed either huge RAM (SRILM) or 400-machine MapReduce pipelines (Brants et al. 2007), so practitioners settled for less data or weaker smoothing. This paper made the gold-standard n-gram smoother cheap: one commodity machine, 140 GB RAM, under 3 days for 126B tokens. It powered the dominant statistical MT systems and remained the reference LM estimator for years; KenLM is still widely used today.",
+  "prerequisites": "Familiarity with n-gram language models, counts, and the idea of smoothing; basic knowledge of external-memory sorting and map-reduce.",
+  "problem": "Modified Kneser-Ney smoothing gives state-of-the-art perplexity but is expensive to estimate. SRILM keeps all n-grams in RAM, so unpruned estimation of web-scale corpora is impossible on one machine; Brants et al. (2007) estimated KN models on 31B words with 400 machines for two days via five chained MapReduce jobs, and their pipeline copies data over the network three times per job when one copy would do. The result: practitioners traded smoothing quality for tractability, using less data or simpler schemes like Stupid Backoff that store only raw counts.",
+  "method": "The core insight is that modified Kneser-Ney estimation decomposes into a sequence of streaming passes over sorted data, and sorted streams can be produced by disk-based merge sort with a fixed RAM budget. Estimation therefore becomes four streaming passes - counting, adjusting counts, normalization, and interpolation - with three sorts in between (into suffix order for adjusting, context order for normalization, and suffix lexicographic order for interpolation). Each pass reads its input sequentially, does exact integer arithmetic, and writes its output to disk, so memory usage never grows with corpus size except for the vocabulary hash table.\n\nCounting streams through the corpus and counts all N-grams (exactly length $N$, since lower orders are recoverable from smoothing statistics). Word strings are mapped to 64-bit MurmurHash2 identifiers kept in RAM; token strings go to disk. Counts are combined in a hash table and spilled to disk when memory fills, then merge sort combines identical N-grams. No count pruning happens at any point, which is exactly what unpruned KN needs and what forced IRSTLM to split and approximate.\n\nAdjusting counts converts raw counts $c$ into continuation counts $a$: an N-gram keeps its raw count, but a shorter context takes the number of distinct word types that continue it. This requires N-grams sorted in suffix order, where the last word is primary, so a running total per context can be maintained by comparing consecutive records. The same pass collects, for each length $n$, the counts $t_{n,k}$ of N-grams whose adjusted count is $k$ for $k$ in 1 to 4. These sufficient statistics feed the closed-form Chen-Goodman discount estimates $D_n(k)$, one discount per count level 1 through 3, with $D_n(0) = 0$ and $D_n(k) = D_n(3)$ beyond.\n\nNormalization turns adjusted counts into a pseudo probability $u$ and a backoff weight $b$ per n-gram. The hard part is the denominator $\\sum_x a(w_1^{n-1} x)$, which is only known after seeing all continuations but is needed immediately for every record. Buffering would cost $O(N |\\mathrm{vocabulary}|)$ memory; instead the algorithm runs two threads per order: a sum thread that reads ahead, computes the denominator and the backoff terms, and pushes them to a small secondary stream; and a divide thread that reads the input plus the secondary stream and emits records $(w_1^n, u, b)$. The secondary stream is short enough to stay in cache. To have the data in the right orders, normalization runs over N-grams sorted in context order, so all continuations of a context are consecutive. Because this pass visits contexts in the wrong order for later use, backoffs are also written to bare keyless secondary files, one per order, in suffix order.\n\nInterpolation combines orders with the recursive KN recursion $p = u + b \\cdot p_{\\mathrm{lower}}$, terminating at the uniform distribution over the vocabulary for unknown words. Streaming in suffix lexicographic order guarantees a word appears before its extensions, so the lower-order probability is always already computed when needed; $N$ streams are jointly iterated, one per order. During the same streaming pass as interpolation, the two suffix-ordered streams are merged into the model, and the reverse trie can be built in that pass too (with quantization, the quantizer needs a first training pass and the trie a second).\n\nSorting is engineered aggressively because it dominates cost. Following Abello and Vitter, arity equals the number of 64 MB read buffers that fit in RAM; multiple blocks share files to dodge file-handle limits. A pipelined lazy merge sort lets input, computation, block sorting, and output run as threads on producer-consumer queues, overlapping computation with disk I/O and cutting up to two disk copies. Records are compact: $n$ vocabulary identifiers (4 bytes each) plus one 8-byte count or probability-backoff pair, and backoff records are just 4 bytes each; at peak, records are stored twice on disk, which is still far cheaper than the network traffic of the map-reduce alternative it replaces.",
+  "key_equations": [
+    {
+      "latex": "p(w_n \\mid w_1^{n-1}) = \\begin{cases} p(w_n \\mid w_1^{n-1}) & \\text{if } w_1^n \\text{ was seen} \\\\ b(w_1^{n-1})\\, p(w_n \\mid w_2^{n-1}) & \\text{otherwise} \\end{cases}",
+      "explanation": "Backoff smoothing (Katz 1987): use the full-context estimate when the n-gram was seen in training, otherwise fall back to a shorter context, scaled by the backoff weight.",
+      "intuition": "Trust long contexts when you have data; shrink toward shorter contexts when you do not.",
+      "symbols": [
+        {
+          "symbol": "w_1^n",
+          "meaning": "word sequence of length n (context plus word)"
+        },
+        {
+          "symbol": "w_1^{n-1}",
+          "meaning": "the context (preceding words)"
+        },
+        {
+          "symbol": "p(w_n \\mid w_1^{n-1})",
+          "meaning": "final interpolated probability of the word given its context"
+        },
+        {
+          "symbol": "b(w_1^{n-1})",
+          "meaning": "backoff weight of the context, from discounted mass"
+        }
+      ]
+    },
+    {
+      "latex": "a(w_1^n) = \\begin{cases} c(w_1^n) & \\text{if } n = N \\text{ or } w_1 = \\langle s \\rangle \\\\ |\\{v : c(v w_1^n) > 0\\}| & \\text{otherwise} \\end{cases}",
+      "explanation": "Adjusted counts: only the highest order (and sentence-start contexts) keep raw counts; every shorter context instead counts how many distinct word types continue it - the continuation count that drives KN's preference for under-used contexts.",
+      "intuition": "KN smooths by popularity of contexts, not just frequency of n-grams.",
+      "symbols": [
+        {
+          "symbol": "c(w_1^n)",
+          "meaning": "raw corpus count of the n-gram"
+        },
+        {
+          "symbol": "a(w_1^n)",
+          "meaning": "adjusted count used for smoothing"
+        },
+        {
+          "symbol": "v",
+          "meaning": "a word type that precedes the context"
+        },
+        {
+          "symbol": "\\langle s \\rangle",
+          "meaning": "sentence-start marker"
+        }
+      ]
+    },
+    {
+      "latex": "t_{n,k} = |\\{w_1^n : a(w_1^n) = k\\}|",
+      "explanation": "Sufficient statistics for the closed-form discount: how many length-n n-grams have adjusted count exactly k, for k = 1, 2, 3, 4. Counted during the suffix-order pass.",
+      "intuition": "Everything needed to set the discounts can be collected in one streaming pass.",
+      "symbols": [
+        {
+          "symbol": "t_{n,k}",
+          "meaning": "number of length-n n-grams with adjusted count k"
+        },
+        {
+          "symbol": "a(w_1^n)",
+          "meaning": "adjusted (continuation) count"
+        }
+      ]
+    },
+    {
+      "latex": "D_n(k) = k - \\frac{(k+1)\\, t_{n,1}\\, t_{n,k+1}}{(t_{n,1} + 2 t_{n,2})\\, t_{n,k}} \\quad \\text{for } k \\in \\{1,2,3\\}",
+      "explanation": "Chen-Goodman closed-form modified KN discounts, computed from the t statistics: each seen count level keeps k minus a data-driven discount. Also D_n(0) = 0 and D_n(k) = D_n(3) for k >= 3.",
+      "intuition": "Subtract less probability mass from more frequent counts; the formula adapts the subtraction to the corpus.",
+      "symbols": [
+        {
+          "symbol": "D_n(k)",
+          "meaning": "discount subtracted from an adjusted count of k at order n"
+        },
+        {
+          "symbol": "t_{n,k}",
+          "meaning": "count of n-grams with adjusted count k"
+        },
+        {
+          "symbol": "k",
+          "meaning": "adjusted count level, 1 to 3 get special discounts"
+        }
+      ]
+    },
+    {
+      "latex": "u(w_n \\mid w_1^{n-1}) = \\frac{a(w_1^n) - D_n(a(w_1^n))}{\\sum_x a(w_1^{n-1} x)}",
+      "explanation": "Pseudo probability: the discounted adjusted count divided by the total adjusted mass of all continuations of the context. Not a normalized probability - the leftover mass becomes the backoff.",
+      "intuition": "Seen n-grams get what is left after discounting; everything discounted flows into b.",
+      "symbols": [
+        {
+          "symbol": "u(w_n \\mid w_1^{n-1})",
+          "meaning": "pseudo probability of the word given context"
+        },
+        {
+          "symbol": "a(w_1^n)",
+          "meaning": "adjusted count of the full n-gram"
+        },
+        {
+          "symbol": "D_n(a(w_1^n))",
+          "meaning": "discount for that adjusted count level"
+        },
+        {
+          "symbol": "\\sum_x a(w_1^{n-1} x)",
+          "meaning": "total adjusted mass of all continuations of the context"
+        }
+      ]
+    },
+    {
+      "latex": "b(w_1^{n-1}) = \\frac{\\sum_{i=1}^{3} D_n(i)\\, |\\{x : a(w_1^{n-1} x) = i\\}|}{\\sum_x a(w_1^{n-1} x)}",
+      "explanation": "Backoff weight: discounted mass diverted from low-count continuations, divided by the same context total. One streaming pass in context order computes the denominator and these three class sizes together.",
+      "intuition": "The more probability mass a context gives away to rare continuations, the more it backs off.",
+      "symbols": [
+        {
+          "symbol": "b(w_1^{n-1})",
+          "meaning": "backoff weight of the context"
+        },
+        {
+          "symbol": "D_n(i)",
+          "meaning": "discount at count level i (i = 1, 2, 3)"
+        },
+        {
+          "symbol": "|\\{x : a(w_1^{n-1} x) = i\\}|",
+          "meaning": "number of continuations with adjusted count i"
+        }
+      ]
+    },
+    {
+      "latex": "p(w_n \\mid w_1^{n-1}) = u(w_n \\mid w_1^{n-1}) + b(w_1^{n-1})\\, p(w_n \\mid w_2^{n-1})",
+      "explanation": "Interpolation recursion: final probability = own pseudo probability plus backoff times the lower-order probability. Streaming in suffix lexicographic order computes the lower-order term before it is needed. At the bottom, $p(w_n) = u(w_n) + b(\\epsilon)/|\\mathrm{vocabulary}|$, the uniform distribution for unknown words.",
+      "intuition": "Mix every order of the model, weighted by how much mass each context backs off.",
+      "symbols": [
+        {
+          "symbol": "p(w_n \\mid w_1^{n-1})",
+          "meaning": "final interpolated probability"
+        },
+        {
+          "symbol": "p(w_n \\mid w_2^{n-1})",
+          "meaning": "lower-order (one word shorter) probability"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "empty string; b(\\epsilon) is the unigram backoff"
+        },
+        {
+          "symbol": "|\\mathrm{vocabulary}|",
+          "meaning": "vocabulary size; unknown words get uniform mass"
+        }
+      ]
+    }
+  ],
+  "experiments": "Two regimes. (1) Small-data comparison on 302M tokens of sampled ClueWeb09: SRILM and IRSTLM ran until the 64 GB test machine ran out of RAM; KenLM was capped at 3.5 GB (larger limits did not help). KenLM used 25.4% of SRILM's CPU time, 14.0% of wall time, and 7.7% of RAM; versus IRSTLM, 16.4% CPU, 9.0% wall, 16.6% RAM, despite using disk and averaging 1.34-1.87 CPUs. (2) Scaling: unpruned 5-gram model on 126B tokens of ClueWeb09 (after spam filtering, dedup, tokenization, truecasing) on one machine with 140 GB RAM and six HDDs in RAID5 (405 MB/s sustained read): 123 GB RAM, 2.8 days wall, 5.4 CPU-days. Unique n-grams per order (millions): 393, 3,775, 17,629, 39,919, 59,794. Downstream test: the model, quantized to 10 bits and compressed to 643 GB, was added as an extra feature to Edinburgh's phrase-based Moses system for WMT13 unconstrained Czech/French/Spanish-to-English; uncased BLEU improved by 0.8 on all three pairs (27.4 to 28.2, 32.6 to 33.4, 31.8 to 32.6).",
+  "limitations": "Single-machine scale-up, not a distributed algorithm - clusters were deliberately out of scope, so 126B tokens is near the practical ceiling and larger corpora would need distribution. Only 5-gram order and exact counts are supported (no count pruning, though the hash table is the one component that can grow with vocabulary). The model file must be quantized and compressed (643 GB) plus a 1 TB RAM machine for decoding. Evaluations stop at perplexity-era MT; no neural comparison, and MSRLM could not be compiled for timing. Feature weights were retrained per pair, so the BLEU gain reflects a tuned system.",
+  "impact": "KenLM became the standard fast LM estimator and lookup library for a decade: it powered the top WMT statistical MT systems, was embedded in Moses and subsequent NMT-era toolkits, and its arpa/binary formats and quantized trie remain in use. It reset the cost of KN smoothing from clusters to single machines, and the paper is one of the most-cited systems papers in NLP. The streaming + external-sort design pattern also carried into fast neural-data tooling.",
+  "reading_guide": "Read sections 3.1-3.5 slowly with Figure 2 beside you - the four passes and three sorts are the whole contribution. Skim sections 2 and 4 unless you care about the MapReduce critique or merge-sort details. Then jump to Table 2 for the payoff.",
+  "discussion_questions": [
+    "Why does streaming in suffix order make both adjusted counts and interpolation possible without random access?",
+    "What breaks if you buffer normalization in memory instead of using the sum/divide thread pair?",
+    "Why is exact integer arithmetic emphasized, and what numerical problem does it avoid relative to SRILM?",
+    "How would you extend this pipeline to count-pruned models or to Common Crawl scale?",
+    "Why does the backoff file get written without keys in suffix order, and what does the joining pass gain from it?"
+  ],
+  "glossary": [
+    {
+      "term": "modified Kneser-Ney smoothing",
+      "explanation": "KN variant that discounts counts and backs off using continuation counts, giving the lowest perplexity among classical n-gram smoothers."
+    },
+    {
+      "term": "backoff",
+      "explanation": "Weight multiplying a lower-order probability when the full context was not seen (or gives away mass)."
+    },
+    {
+      "term": "continuation count",
+      "explanation": "Number of distinct word types that can follow a context; the adjusted count $a(w_1^{n})$ for orders below N."
+    },
+    {
+      "term": "suffix order",
+      "explanation": "Lexicographic order keyed by the last word first; makes continuations of a shorter sequence consecutive."
+    },
+    {
+      "term": "context order",
+      "explanation": "Lexicographic order keyed by the first word of the context; groups all extensions $w_1^{n-1} x$ together."
+    },
+    {
+      "term": "lazy merge sort",
+      "explanation": "Pipelined sorting where input, computation, and output run as concurrent threads, overlapping CPU and disk work."
+    },
+    {
+      "term": "pseudo probability u",
+      "explanation": "Discounted-count fraction before interpolation; the discarded mass becomes the backoff."
+    },
+    {
+      "term": "quantization",
+      "explanation": "Storing probabilities at reduced precision (10 bits here) to shrink the model file."
+    },
+    {
+      "term": "reverse trie",
+      "explanation": "Trie over reversed words enabling fast suffix lookups; built here in the same pass as joining."
+    },
+    {
+      "term": "ClueWeb09",
+      "explanation": "Large web crawl used as the 126-billion-token training corpus after filtering."
+    }
+  ],
+  "sources": [
+    "https://aclanthology.org/P13-2121/",
+    "https://github.com/kpu/kenlm"
+  ],
+  "verified": true,
+  "one_liner": "Fixed-RAM streaming passes plus merge sort make unpruned Kneser-Ney estimation scale to 126B tokens on one machine.",
+  "keywords": [
+    {
+      "term": "modified Kneser-Ney",
+      "meaning": "discounting + continuation-count smoothing giving best classical perplexity."
+    },
+    {
+      "term": "streaming estimation",
+      "meaning": "four sequential passes, each reading sorted data linearly."
+    },
+    {
+      "term": "external merge sort",
+      "meaning": "disk-based sorting with RAM-sized buffers sets the algorithm's arity."
+    },
+    {
+      "term": "continuation counts",
+      "meaning": "adjusted counts measuring how many types continue a context."
+    },
+    {
+      "term": "KenLM",
+      "meaning": "open-source toolkit implementing this estimator and fast lookup."
+    },
+    {
+      "term": "suffix order",
+      "meaning": "sort key enabling continuation counting and interpolation streaming."
+    }
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "read_first": [
+    "word2vec-nips2013"
+  ],
+  "read_next": [
+    "transformer-xl-acl2019",
+    "bpe-acl2016"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Corpus] --> B[Count 5-grams<br/>hash + spill + merge sort]\n  B --> C[Sort: suffix order]\n  C --> D[Adjust counts a<br/>collect t_n,k]\n  D --> E[Discounts D_n k]\n  E --> F[Sort: context order]\n  F --> G[Normalize: sum thread +<br/>divide thread -> u, b]\n  G --> H[Interpolate in suffix order<br/>p = u + b*p_lower]\n  H --> I[Join b with p<br/>+ reverse trie]",
+    "caption": "The four streaming passes with their sorts; every arrow goes through disk with bounded RAM."
+  },
+  "idea_in_5": "KN smoothing is expensive because it needs all n-grams in memory. This paper reframes estimation as streaming passes over sorted data. Merge sort with fixed RAM produces those sorted streams from disk. Four passes then count, adjust, normalize, and interpolate. The result: 126B tokens on one machine.",
+  "analogy": "Like grading an exam without holding all papers at once: you sort the stack, keep one pile of running tallies per student, and walk the sorted stack once per grading stage, writing summaries to disk between stages.",
+  "toy_example": "Corpus: 'I love NLP', 'I love parsing'. For the 2-gram context 'I love', continuations are {NLP, parsing}, so a('I love') = 2. If D_1 subtracts 0.5 from each count level, each bigram's pseudo probability is (1 - 0.5)/2 = 0.25, and the backoff b('I love') = (0.5 + 0.5)/2 = 0.5 flows to the unigram 'love'.",
+  "walkthrough": [
+    {
+      "title": "Count the highest order",
+      "what": "Stream the corpus, hash word strings, count exactly-N n-grams in a hash table, spill to disk and merge sort.",
+      "why": "Lower orders are recoverable; unpruned counts are required for smoothing statistics."
+    },
+    {
+      "title": "Sort into suffix order",
+      "what": "External merge sort with RAM-sized 64 MB buffers; last word becomes the primary key.",
+      "why": "Continuations of any shorter sequence become consecutive records."
+    },
+    {
+      "title": "Adjust counts and collect statistics",
+      "what": "Replace counts by continuation counts for orders below N; count how many n-grams have adjusted count k = 1..4.",
+      "why": "Continuation counts drive KN; the t statistics are enough for the closed-form discounts."
+    },
+    {
+      "title": "Compute discounts",
+      "what": "Apply the Chen-Goodman formula to get one discount D_n(k) per count level 1-3 per order.",
+      "why": "Discounts decide how much mass each seen n-gram keeps versus backs off."
+    },
+    {
+      "title": "Sort into context order",
+      "what": "Second external sort so all extensions of each context are adjacent.",
+      "why": "The normalization denominator sums over one context's continuations at once."
+    },
+    {
+      "title": "Normalize with two threads",
+      "what": "Sum thread computes denominator and backoff terms ahead; divide thread streams records (w, u, b) using a cached secondary stream.",
+      "why": "Avoids O(N|vocabulary|) buffering while the denominator is still incomplete."
+    },
+    {
+      "title": "Park backoffs in suffix order",
+      "what": "Write backoff values to keyless secondary files, one per order, in suffix order.",
+      "why": "Normalization saw contexts in context order; joining later needs suffix order."
+    },
+    {
+      "title": "Interpolate recursively",
+      "what": "Jointly iterate N suffix-ordered streams, computing p = u + b * p_lower, terminating at the uniform distribution.",
+      "why": "Suffix lexicographic order guarantees the lower-order probability is ready when needed."
+    },
+    {
+      "title": "Join and store",
+      "what": "Merge suffix-ordered backoffs with suffix-ordered probabilities; build the quantized reverse trie in the same pass.",
+      "why": "One pass produces the final model in both flat and trie form."
+    }
+  ],
+  "pseudocode": "# Step 1: count highest-order n-grams\nstream corpus; hash words; count N-grams in RAM table\nspill to disk when full; merge sort; combine duplicates\n# Step 2: sort into suffix order\nexternal merge sort, arity = RAM buffers of 64 MB\n# Step 3: adjust counts; collect t[n][k]\nsweep suffix-ordered file, maintain running a per context\nemit adjusted records; tally t[n][k] for k in 1..4\n# Step 4: discounts\nD[n][k] = closed form from t[n][1..4]; D=0 at k=0, D=D[3] above 3\n# Step 5: sort into context order\nexternal merge sort keyed by context\n# Step 6: normalize (two threads per order)\nsum thread: denominator + backoff terms -> secondary stream\ndivide thread: emit (w, u, b) using cached secondary stream\n# Step 7: park backoffs\nwrite b values keyless, suffix-ordered, one file per order\n# Step 8: interpolate\njointly iterate N suffix-ordered streams\np(w|ctx) = u(w|ctx) + b(ctx) * p_lower(w|shorter ctx)\n# Step 9: join and store\nmerge suffix-ordered b file with suffix-ordered p\nbuild quantized reverse trie in same pass",
+  "results_tables": [
+    {
+      "caption": "Counts of unique n-grams (in millions) for the 5 orders in the large LM.",
+      "columns": [
+        "Order",
+        "Unique n-grams (millions)"
+      ],
+      "rows": [
+        [
+          "1",
+          "393"
+        ],
+        [
+          "2",
+          "3,775"
+        ],
+        [
+          "3",
+          "17,629"
+        ],
+        [
+          "4",
+          "39,919"
+        ],
+        [
+          "5",
+          "59,794"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Uncased BLEU results from the 2013 Workshop on Machine Translation.",
+      "columns": [
+        "Source",
+        "Baseline",
+        "Large"
+      ],
+      "rows": [
+        [
+          "Czech",
+          "27.4",
+          "28.2"
+        ],
+        [
+          "French",
+          "32.6",
+          "33.4"
+        ],
+        [
+          "Spanish",
+          "31.8",
+          "32.6"
+        ]
+      ],
+      "source": "Table 2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BLEU gain (WMT13)",
+      "meaning": "Uncased BLEU improvement from adding the 126B-token LM as an MT feature.",
+      "better": "higher",
+      "context": "+0.8 on all three pairs: Czech 27.4->28.2, French 32.6->33.4, Spanish 31.8->32.6."
+    },
+    {
+      "name": "RAM for 302M tokens",
+      "meaning": "Peak memory of unpruned estimation versus toolkits that died at 64 GB.",
+      "better": "lower",
+      "context": "7.7% of SRILM's RAM and 16.6% of IRSTLM's; KenLM capped at 3.5 GB."
+    },
+    {
+      "name": "Scale on one machine",
+      "meaning": "Largest unpruned KN model estimated on a single host.",
+      "better": "higher",
+      "context": "126B tokens, 5 orders, 123 GB RAM, 2.8 days wall, 5.4 CPU-days (Brants 2007: 400 machines)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Streaming + disk sorting removes the memory wall for KN estimation.",
+      "evidence": "302M-token model in 7.7% of SRILM's RAM, 14.0% of wall time, at 25.4% of its CPU time; SRILM and IRSTLM exhausted 64 GB.",
+      "source": "Section 5.1, Figures 4-5"
+    },
+    {
+      "claim": "One machine can estimate an unpruned 126B-token 5-gram KN model.",
+      "evidence": "140 GB RAM host: 123 GB used, 2.8 days wall, 59.8B unique 5-grams; Google's 2007 pipeline needed 400 machines for 31B words.",
+      "source": "Section 5.2, Table 1"
+    },
+    {
+      "claim": "The large model translates as well as tuned constrained systems.",
+      "evidence": "+0.8 uncased BLEU over first-place constrained Moses on Czech/French/Spanish-English at WMT13.",
+      "source": "Table 2"
+    }
+  ],
+  "remember": [
+    "Four streaming passes plus three sorts replace in-memory n-gram tables.",
+    "Continuation counts and t[n][k] statistics give closed-form KN discounts.",
+    "Suffix order makes interpolation streamable; 126B tokens fit on one machine."
+  ],
+  "self_check": [
+    {
+      "q": "Why does normalization need two threads per order?",
+      "a": "The context denominator is only known after all continuations are read, but every record needs it immediately; the sum thread runs ahead into a small cached secondary stream instead of buffering everything."
+    },
+    {
+      "q": "What is the difference between suffix order and context order here?",
+      "a": "Suffix order (last word primary) makes continuations of a context consecutive for adjusted counts and lets interpolation stream; context order groups a context's extensions for normalization."
+    },
+    {
+      "q": "What did KenLM cost for the 126B-token model?",
+      "a": "123 GB RAM on a 140 GB single machine, 2.8 days wall time (5.4 CPU-days), six HDDs in RAID5."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "n-gram language models",
+      "one_line": "Probability of a word given its previous words, estimated from counts.",
+      "learn": null
+    },
+    {
+      "concept": "Smoothing and backoff",
+      "one_line": "Redistribute probability from seen to unseen n-grams.",
+      "learn": null
+    },
+    {
+      "concept": "External memory sorting",
+      "one_line": "Merge sort with bounded RAM using disk blocks.",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/knlm-estimation-acl2013/fig1-mapreduce.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Two columns: MapReduce Steps runs Filesystem, Map, Reduce 1, Filesystem, Identity Map, Reduce 2, Filesystem; Optimized drops most boxes and dots.",
+      "caption": "Figure 1: Each MapReduce performs three copies over the network when only one is required. Arrows denote copies over the network (i.e. to and from a distributed filesystem). Both options use local disk within each reducer for merge sort."
+    },
+    {
+      "file": "assets/figs/knlm-estimation-acl2013/fig2-pipeline.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Single column of diamonds: Corpus, Counting, Adjusting Counts, then Summing and Division side by side with crossing arrows, then Interpolation, ending at Model.",
+      "caption": "Figure 2: Data flow in the estimation pipeline. Normalization has two threads per order: summing and division. Thick arrows indicate sorting."
+    },
+    {
+      "file": "assets/figs/knlm-estimation-acl2013/fig3-orders.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Letter rows under two orderings: Suffix columns numbered 3 2 1, Context columns 2 1 3. Same three rows rearranged, with crossing lines between the columns.",
+      "caption": "Figure 3: In suffix order, the last word is primary. In context order, the penultimate word is primary."
+    },
+    {
+      "file": "assets/figs/knlm-estimation-acl2013/fig4-ram.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Peak virtual memory vs Tokens (millions). SRI (red) and SRI compact (green) climb steeply past 40; IRST (blue) passes 40 near 650; This work (magenta) stays flat below 5.",
+      "caption": "Figure 4: Peak virtual memory usage."
+    },
+    {
+      "file": "assets/figs/knlm-estimation-acl2013/fig5-cpu.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "CPU usage vs Tokens (millions), axis 0 to 8. Three lines - red, green, blue dash-dot - rise steeply and stop near 400 million tokens; the magenta dotted line climbs gently to about 2.",
+      "caption": "Figure 5: CPU usage (system plus user)."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/knlm-estimation-acl2013.js",
+    "caption": "Six scenes: the two 2013 dead ends, the four-pass streaming pipeline, suffix vs context order, the sum/divide thread trick, the interpolation ladder, and the headline numbers."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/knlm-estimation-acl2013/fig2-pipeline.png",
+    "source": "Data flow in the estimation pipeline. Normalization has two threads per order: summing and division. Thick arrows indicate sorting.",
+    "steps": [
+      {
+        "caption": "The whole estimation pipeline as one vertical data flow: a corpus of text is counted, the counts are adjusted for pruning, normalized, and finally interpolated into the Kneser-Ney language model.",
+        "focus": null
+      },
+      {
+        "caption": "Upstream stages: the raw corpus is scanned to collect n-gram counts (Counting), and counts that would be discarded by the modified discounting are fixed up before normalization (Adjusting Counts). The thick arrows into this part of the graph indicate sorting, which groups identical n-grams so each is processed once.",
+        "focus": [
+          [
+            0.03,
+            0.0,
+            1.0,
+            0.55
+          ]
+        ]
+      },
+      {
+        "caption": "Normalization runs as two threads per order of n-grams: Summing accumulates the total count of each context, and Division then divides each adjusted count by that sum to produce conditional probabilities. The side-fed Summing box is why the paper's pipeline uses only one network shuffle per stage instead of three.",
+        "focus": [
+          [
+            0.03,
+            0.42,
+            1.0,
+            0.78
+          ]
+        ]
+      },
+      {
+        "caption": "The final stage, Interpolation, blends the normalized higher-order distributions with lower-order ones according to the modified Kneser-Ney weights, yielding the final language model.",
+        "focus": [
+          [
+            0.15,
+            0.62,
+            1.0,
+            1.0
+          ]
+        ]
+      }
+    ]
+  }
+}

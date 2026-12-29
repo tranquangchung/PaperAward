@@ -1,0 +1,623 @@
+{
+  "id": "prefix-tuning-acl2021",
+  "domain": "nlp",
+  "title": "Prefix-Tuning: Optimizing Continuous Prompts for Generation",
+  "authors": [
+    "Xiang Lisa Li",
+    "Percy Liang"
+  ],
+  "year": 2021,
+  "venue": "ACL 2021",
+  "conference": "ACL",
+  "arxiv_id": "2101.00190",
+  "pdf_url": "https://arxiv.org/pdf/2101.00190",
+  "code_url": "https://github.com/XiangLi1999/PrefixTuning",
+  "award": null,
+  "difficulty": 3,
+  "tags": [
+    "parameter-efficient fine-tuning",
+    "prompting",
+    "NLG",
+    "GPT-2",
+    "BART",
+    "PEFT"
+  ],
+  "tldr": "Freeze the whole language model and train only a small sequence of continuous 'virtual tokens' (the prefix) prepended to every layer's attention. With 0.1% of the parameters, GPT-2 matches fine-tuning on table-to-text and beats it in low-data and unseen-topic settings.",
+  "one_liner": "Steer a frozen LM with learned continuous prompts instead of updating its weights.",
+  "idea_in_5": "Fine-tuning GPT-2 means storing a full copy per task. A prompt is a context that steers an LM without changing it. Prefix-tuning makes the prompt out of free parameters: continuous vectors prepended as 'virtual tokens' at every layer. Optimizing only these vectors (0.1% of parameters) matches fine-tuning on full data and wins in low-data regimes. One frozen model can then serve many tasks, each just a small prefix.",
+  "problem": "Fine-tuning a 774M-parameter GPT-2 (or 175B GPT-3) requires storing a modified copy of the whole model per task, which is prohibitively expensive. Lightweight alternatives like adapter-tuning help (2-4% extra parameters) but still insert modules inside the shared model, so they cannot batch across users/tasks and still deviate from the pretrained weights. Discrete prompting needs no training but is far less expressive and cannot exploit training data beyond the context window.",
+  "why_it_matters": "Prefix-tuning started the modern parameter-efficient fine-tuning (PEFT) wave for generation: 0.1% of parameters, 1000x less storage than fine-tuning, one shared frozen LM with many small task prefixes, and better extrapolation to unseen topics. Its successor P-tuning v2 (applying prefixes at every layer with deep prompts) became a standard technique, and the idea of 'tunable soft prompts' underpins prompt learning, control tokens, and multi-tenant serving where each user or task is just a few hundred KB.",
+  "prerequisites": "- **Transformers and attention** - prefix-tuning works entirely inside the attention sublayer: the prefix is extra key-value rows every real token can attend to.\n- **Fine-tuning** - the baseline being replaced: updating every pretrained weight separately for each downstream task.\n- **Language modeling** - the objective is the usual next-token log-likelihood $\\sum_i \\log p(z_i \\mid h_{<i})$, just reparametrized.\n- **Prompts and in-context learning** - the paper reframes 'prompting' as learned continuous activations rather than text.",
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer",
+      "one_line": "The frozen architecture whose activations the prefix manipulates.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Attention",
+      "one_line": "The prefix works by being attended to, like extra key-value slots.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Language modeling",
+      "one_line": "The baseline being replaced: update every pretrained weight for each task.",
+      "learn": "language-modeling"
+    },
+    {
+      "concept": "Softmax",
+      "one_line": "Turns the final-layer logits into the next-token distribution.",
+      "learn": "softmax"
+    }
+  ],
+  "keywords": [
+    {
+      "term": "prefix-tuning",
+      "meaning": "freeze the LM; train continuous prefix vectors prepended at every layer",
+      "foundation": "attention"
+    },
+    {
+      "term": "soft prompts",
+      "meaning": "learnable continuous vectors that act as virtual tokens without any word embedding",
+      "foundation": "transformer"
+    },
+    {
+      "term": "parameter-efficient fine-tuning",
+      "meaning": "adapting a large pretrained model by updating a tiny fraction of parameters",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "reparametrization",
+      "meaning": "optimize the prefix through an MLP for stability, then discard the MLP",
+      "foundation": "softmax"
+    },
+    {
+      "term": "table-to-text",
+      "meaning": "generating a text description from a structured table (E2E, WebNLG, DART)",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "extrapolation",
+      "meaning": "generalizing to topics unseen during training, where prefix-tuning beats fine-tuning",
+      "foundation": "language-modeling"
+    }
+  ],
+  "diagram": {
+    "mermaid": "graph TD\n  A[frozen GPT-2 / BART] --> B[prepend prefix at every layer]\n  B --> C[prefix rows = free parameters P_theta]\n  C --> D[real tokens attend to prefix as virtual tokens]\n  D --> E[train only prefix: 0.1% of params]\n  E --> F[one frozen LM, many task prefixes]"
+  },
+  "key_equations": [
+    {
+      "latex": "h_i = \\text{LM}_\\phi(z_i, h_{<i})",
+      "explanation": "Eq. (1): the frozen autoregressive LM computes the activation at step $i$ from the token $z_i$ and all past activations. The prefix simply replaces some of these $h_i$ with free parameters (Eq. 3).",
+      "intuition": "Everything downstream of the prefix is computed as usual; the prefix only changes what the model sees on the left.",
+      "symbols": [
+        {
+          "symbol": "h_i",
+          "meaning": "activation vector at step i: concatenation of all layers hᵢ = [hᵢ⁽¹⁾; ⋯; hᵢ⁽ⁿ⁾]"
+        },
+        {
+          "symbol": "\\text{LM}_\\phi",
+          "meaning": "the frozen Transformer language model, parameters φ"
+        },
+        {
+          "symbol": "z_i",
+          "meaning": "the token (or prefix row) at position i"
+        },
+        {
+          "symbol": "h_{<i}",
+          "meaning": "all activations to the left of i; the prefix lives here"
+        }
+      ]
+    },
+    {
+      "latex": "p_\\phi(z_{i+1} \\mid h_{\\leq i}) = \\operatorname{softmax}(W_\\phi \\, h_i^{(n)})",
+      "explanation": "The last layer $h_i^{(n)}$ (a key-value pair, dim 1024 each in GPT-2) is mapped by the frozen output matrix $W_\\phi$ to logits over the vocabulary.",
+      "intuition": "The prefix never touches this readout; it only steers what the final layer ends up computing.",
+      "symbols": [
+        {
+          "symbol": "p_\\phi(z_{i+1} \\mid h_{\\leq i})",
+          "meaning": "predicted distribution for the next token"
+        },
+        {
+          "symbol": "W_\\phi",
+          "meaning": "frozen pretrained matrix mapping activations to vocabulary logits"
+        },
+        {
+          "symbol": "h_i^{(n)}",
+          "meaning": "top-layer activation (key-value pair) at step i"
+        }
+      ]
+    },
+    {
+      "latex": "\\max_\\phi \\log p_\\phi(y \\mid x) = \\sum_{i \\in \\text{Y}_{idx}} \\log p_\\phi(z_i \\mid h_{<i})",
+      "explanation": "Eq. (2): the fine-tuning objective — maximize the log-likelihood of the target $y$ over all trainable parameters $\\phi$. Prefix-tuning keeps this same objective but swaps $\\phi$ for the prefix parameters $\\theta$.",
+      "intuition": "Same training signal as fine-tuning; only the set of parameters that receives gradients changes.",
+      "symbols": [
+        {
+          "symbol": "x, y",
+          "meaning": "source input (table / article) and target output"
+        },
+        {
+          "symbol": "\\text{Y}_{idx}",
+          "meaning": "indices of the target tokens"
+        },
+        {
+          "symbol": "\\phi",
+          "meaning": "language-model parameters (frozen in prefix-tuning)"
+        }
+      ]
+    },
+    {
+      "latex": "h_i = \\begin{cases} P_\\theta[i,:] & \\text{if } i \\in \\text{P}_{idx}, \\\\ \\text{LM}_\\phi(z_i, h_{<i}) & \\text{otherwise.} \\end{cases}",
+      "explanation": "Eq. (3): the whole method. For prefix positions the activation is copied straight from a trainable matrix $P_\\theta$; everywhere else the frozen LM computes it as usual. For encoder-decoder models there are two prefixes: $z = [\\text{Prefix}; x; \\text{Prefix}'; y]$.",
+      "intuition": "The prefix rows are 'virtual tokens': real key-value slots, but their content is learned rather than looked up.",
+      "symbols": [
+        {
+          "symbol": "P_\\theta",
+          "meaning": "trainable prefix matrix, |P_idx| × dim(hᵢ)"
+        },
+        {
+          "symbol": "\\text{P}_{idx}",
+          "meaning": "set of prefix indices; |P_idx| = prefix length"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "the only trainable parameters in prefix-tuning"
+        }
+      ]
+    },
+    {
+      "latex": "P_\\theta[i,:] = \\text{MLP}_\\theta(P'_\\theta[i,:])",
+      "explanation": "Reparametrization: each prefix row is produced by a feed-forward network from a smaller matrix $P'_\\theta$ ($k = 512$ for table-to-text, $800$ for summarization). Direct optimization of $P_\\theta$ was unstable and sensitive to learning rate and initialization. After training the MLP can be dropped and only $P_\\theta$ saved.",
+      "intuition": "Train through a smooth bottleneck, then throw the bottleneck away — the deployed artifact is just the prefix.",
+      "symbols": [
+        {
+          "symbol": "\\text{MLP}_\\theta",
+          "meaning": "feed-forward net mapping dim k to dim(hᵢ)"
+        },
+        {
+          "symbol": "P'_\\theta",
+          "meaning": "smaller matrix actually optimized (|P_idx| × k)"
+        },
+        {
+          "symbol": "k",
+          "meaning": "512 (table-to-text) or 800 (summarization)"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Start from a frozen LM",
+      "what": "Take a pretrained autoregressive LM (GPT-2) or encoder-decoder (BART). All $\\phi$ stay fixed forever.",
+      "why": "One shared copy of the big model serves every task; nothing is ever modified."
+    },
+    {
+      "title": "Define the prefix indices",
+      "what": "Mark the first $|\\text{P}_{idx}|$ positions of the sequence as prefix slots: $z = [\\text{Prefix}; x; y]$ (or $[\\text{Prefix}; x; \\text{Prefix}'; y]$ for encoder-decoder).",
+      "why": "These slots will hold learned 'virtual tokens' instead of real ones."
+    },
+    {
+      "title": "Copy activations from $P_\\theta$",
+      "what": "For prefix positions, set $h_i = P_\\theta[i,:]$ at every layer; the rest is computed by Eq. (1) as usual.",
+      "why": "The prefix injects trainable key-value pairs into every layer's attention, not just the input embeddings."
+    },
+    {
+      "title": "Optimize through an MLP bottleneck",
+      "what": "Parametrize $P_\\theta[i,:] = \\text{MLP}_\\theta(P'_\\theta[i,:])$ with a smaller $P'_\\theta$ and train only $\\theta$ on the standard log-likelihood.",
+      "why": "Direct optimization of the prefix is unstable; the MLP smooths the loss landscape."
+    },
+    {
+      "title": "Initialize from real words",
+      "what": "Initialize the prefix with activations of real words (e.g. 'summarize', 'table-to-text') rather than random noise.",
+      "why": "Random init gives low performance with high variance in low-data settings; real-word init stays close to the pretrained LM."
+    },
+    {
+      "title": "Drop the bottleneck, keep the prefix",
+      "what": "After training, discard $P'_\\theta$ and the MLP; save only $P_\\theta$ (e.g. 250K parameters).",
+      "why": "The deployed artifact per task is a few hundred KB next to the frozen 345M-774M model."
+    },
+    {
+      "title": "Serve many tasks from one model",
+      "what": "At inference, prepend the task's prefix to the input; batch requests from different users by giving each its own prefix.",
+      "why": "Adapters interleaved inside shared layers cannot batch across users; prefixes can."
+    }
+  ],
+  "pseudocode": "# Step 1: freeze LM params phi; allocate prefix matrix P_theta (len x dim)\n# Step 2: z = [Prefix; x; y]; mark prefix indices P_idx\n# Step 3: for i in P_idx: h_i = MLP_theta(P'_theta[i])   else h_i = LM_phi(z_i, h_<i)\n# Step 4: loss = -sum_{i in Y_idx} log p_phi(z_i | h_<i); backprop through theta only\n# Step 5: initialize prefix from real-word activations; train with AdamW, lr 5e-5, 10 epochs\n# Step 6: after training, discard MLP and P'_theta; store only P_theta per task\n# Step 7: inference: prepend task prefix; different prefixes can share one batch",
+  "experiments": "## Setup\n\nTable-to-text on **E2E** (~50K examples, restaurant reviews, 8 fields), **WebNLG** (22K examples, DBpedia triples; test split has 5 unseen categories), and **DART** (82K open-domain examples), all with GPT-2 (MEDIUM and LARGE). Summarization on **XSUM** (225K news articles, avg 431 words) with BART-LARGE, articles truncated to 512 BPE tokens. Baselines: full fine-tuning, fine-tuning only the top 2 layers (FT-top2), adapter-tuning at 3% and 0.1% matched size. Defaults: AdamW, 10 epochs, batch 5, lr $5\\cdot10^{-5}$, prefix length 10; beam search (beam 5 for table-to-text, 6 for summarization).\n\n## Main results (full data)\n\nOn E2E with GPT-2-MEDIUM, prefix-tuning with **0.1%** of the parameters (250K vs 345M) gets BLEU 69.7 vs 68.2 for full fine-tuning, and beats the size-matched Adapter (0.1%) by 4.1 BLEU on average across the three datasets. On WebNLG the gain concentrates in unseen categories: BLEU 45.6 (UNSEEN) vs 27.7 for fine-tuning. On XSUM with BART, prefix-tuning slightly trails fine-tuning (ROUGE-L 36.05 at 2% params vs 37.25; 35.05 at 0.1%).\n\n## Low data and extrapolation\n\nSubsampling E2E and XSUM to 50-500 examples (5 draws x 2 seeds), prefix-tuning beats fine-tuning by 2.9 BLEU on average and stays more faithful to the source (fine-tuning hallucinates attributes at 100-200 examples). On XSUM extrapolation splits (news-to-sports, within-news) prefix-tuning wins on all metrics (e.g. ROUGE-1 39.23 vs 38.15 news-to-sports).\n\n## Ablations\n\nPrefix length matters up to a threshold (200 for summarization, 10 for table-to-text), then slightly overfits. Tuning only embeddings (Emb-10: BLEU 62.2) is far worse than full prefix-tuning (69.7) — the expressiveness chain is discrete prompting << embedding-only << prefix-tuning. Infixing (trainable activations between $x$ and $y$) slightly underperforms prefixing because it cannot influence $x$. Initializing from real words ('summarize', 'table-to-text') beats random init with much lower variance.",
+  "metrics": [
+    {
+      "name": "BLEU",
+      "meaning": "n-gram overlap with reference text; main table-to-text metric",
+      "better": "higher",
+      "context": "E2E: Prefix(0.1%) 69.7 vs Fine-tune 68.2, GPT-2-MEDIUM (Table 1)"
+    },
+    {
+      "name": "ROUGE",
+      "meaning": "recall-oriented R-1/R-2/L overlap; summarization metrics",
+      "better": "higher",
+      "context": "XSUM: Fine-tune R-1 45.14 vs Prefix(2%) 43.80 (Table 2)"
+    },
+    {
+      "name": "Trainable params",
+      "meaning": "fraction of LM parameters updated per task",
+      "better": "lower",
+      "context": "0.1% = 250K of 345M GPT-2 parameters vs 345M for fine-tuning (Table 1)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "0.1% of parameters matches or beats full fine-tuning on table-to-text.",
+      "evidence": "E2E BLEU 69.7 (prefix, 250K params) vs 68.2 (full fine-tune, 345M params) with GPT-2-MEDIUM; 70.3 vs 68.5 with GPT-2-LARGE.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Prefix-tuning extrapolates much better to unseen topics.",
+      "evidence": "WebNLG UNSEEN BLEU 45.6 vs 27.7 for fine-tuning; XSUM news-to-sports ROUGE-1 39.23 vs 38.15.",
+      "source": "Table 1, Table 3"
+    },
+    {
+      "claim": "In low-data regimes prefix-tuning wins by 2.9 BLEU on average.",
+      "evidence": "E2E/XSUM subsampled to 50-500 examples, 10 models per point; prefix beats fine-tuning and is more faithful to the source.",
+      "source": "Figure 3, §6.3"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table-to-text results (GPT-2-MEDIUM rows; E2E / WebNLG / DART). WebNLG columns are per metric (BLEU, MET, TER) split SEEN / UNSEEN / ALL.",
+      "columns": [
+        "Method",
+        "E2E BLEU",
+        "E2E NIST",
+        "E2E MET",
+        "E2E R-L",
+        "E2E CIDEr",
+        "WebNLG BLEU (S/U/A)",
+        "WebNLG MET (S/U/A)",
+        "WebNLG TER (S/U/A)",
+        "DART BLEU",
+        "DART MET",
+        "DART TER"
+      ],
+      "rows": [
+        [
+          "Fine-tune (100%)",
+          "68.2",
+          "8.62",
+          "46.2",
+          "71.0",
+          "2.47",
+          "64.2 / 27.7 / 46.5",
+          "0.45 / 0.30 / 0.38",
+          "0.33 / 0.76 / 0.53",
+          "46.2",
+          "0.39",
+          "0.46"
+        ],
+        [
+          "Adapter (0.1%)",
+          "66.3",
+          "8.41",
+          "45.0",
+          "69.8",
+          "2.40",
+          "54.5 / 45.1 / 50.2",
+          "0.39 / 0.36 / 0.38",
+          "0.40 / 0.46 / 0.43",
+          "42.4",
+          "0.36",
+          "0.48"
+        ],
+        [
+          "Prefix (0.1%)",
+          "69.7",
+          "8.81",
+          "46.1",
+          "71.4",
+          "2.49",
+          "62.9 / 45.6 / 55.1",
+          "0.44 / 0.38 / 0.41",
+          "0.35 / 0.49 / 0.41",
+          "46.4",
+          "0.38",
+          "0.46"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Summarization on XSUM with BART-LARGE.",
+      "columns": [
+        "Method",
+        "R-1",
+        "R-2",
+        "R-L"
+      ],
+      "rows": [
+        [
+          "Fine-tune (Lewis et al., 2020)",
+          "45.14",
+          "22.27",
+          "37.25"
+        ],
+        [
+          "Prefix (2%)",
+          "43.80",
+          "20.93",
+          "36.05"
+        ],
+        [
+          "Prefix (0.1%)",
+          "42.92",
+          "20.03",
+          "35.05"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Extrapolation on XSUM: train on one topic set, test on unseen topics.",
+      "columns": [
+        "Method",
+        "news-to-sports R-1",
+        "news-to-sports R-2",
+        "news-to-sports R-L",
+        "within-news R-1",
+        "within-news R-2",
+        "within-news R-L"
+      ],
+      "rows": [
+        [
+          "Fine-tune",
+          "38.15",
+          "15.51",
+          "30.26",
+          "39.20",
+          "16.35",
+          "31.15"
+        ],
+        [
+          "Prefix",
+          "39.23",
+          "16.74",
+          "31.51",
+          "39.41",
+          "16.87",
+          "31.47"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Intrinsic evaluation on E2E: full prefix vs embedding-only vs infixing (prefix lengths 1/10/20).",
+      "columns": [
+        "Variant",
+        "BLEU",
+        "NIST",
+        "MET",
+        "ROUGE",
+        "CIDEr"
+      ],
+      "rows": [
+        [
+          "Prefix",
+          "69.7",
+          "8.81",
+          "46.1",
+          "71.4",
+          "2.49"
+        ],
+        [
+          "Emb-1",
+          "48.1",
+          "3.33",
+          "32.1",
+          "60.2",
+          "1.10"
+        ],
+        [
+          "Emb-10",
+          "62.2",
+          "6.70",
+          "38.6",
+          "66.4",
+          "1.75"
+        ],
+        [
+          "Emb-20",
+          "61.9",
+          "7.11",
+          "39.3",
+          "65.6",
+          "1.85"
+        ],
+        [
+          "Infix-1",
+          "67.9",
+          "8.63",
+          "45.8",
+          "69.4",
+          "2.42"
+        ],
+        [
+          "Infix-10",
+          "67.2",
+          "8.48",
+          "45.8",
+          "69.9",
+          "2.40"
+        ],
+        [
+          "Infix-20",
+          "66.7",
+          "8.47",
+          "45.8",
+          "70.0",
+          "2.42"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "method": "## The idea: learned prompts\n\nPrompting shows that context steers a frozen LM: prepend 'Barack' and the LM assigns much higher probability to 'Obama'. Natural-language instructions ('summarize the following table') guide human annotators but often fail pretrained LMs, and discrete token search is computationally hard. Prefix-tuning instead makes the prompt entirely out of free parameters: a matrix $P_\\theta$ whose rows are inserted as activations — 'virtual tokens' that every subsequent token can attend to, at **every layer**, not just the input embedding.\n\n## Formal method\n\nFor an autoregressive LM (GPT-2), the input becomes $z = [\\text{Prefix}; x; y]$. The activation recursion of Eq. (1) is kept, except that at prefix positions the activation is copied from the trainable matrix: $h_i = P_\\theta[i,:]$ if $i \\in \\text{P}_{idx}$, else $h_i = \\text{LM}_\\phi(z_i, h_{<i})$ (Eq. 3). Note $h_i$ concatenates all layers, and in GPT-2 the top layer is a key-value pair of dim 1024 — so each prefix row is a learned key-value slot at every layer. For an encoder-decoder (BART), two prefixes are used: $z = [\\text{Prefix}; x; \\text{Prefix}'; y]$, where Prefix steers the encoder's reading of $x$ and Prefix' steers the decoder's generation of $y$.\n\nThe training objective is the same log-likelihood as fine-tuning (Eq. 2), but the only trainable parameters are $\\theta$. Every activation $h_i$ still depends on $\\theta$: prefix rows directly, and all other positions through the left context.\n\n## Stabilizing optimization: MLP reparametrization\n\nDirectly optimizing $P_\\theta$ proved very sensitive to learning rate and initialization, with unstable optimization and a slight performance drop. The fix: reparametrize each row through a feed-forward network, $P_\\theta[i,:] = \\text{MLP}_\\theta(P'_\\theta[i,:])$, where $P'_\\theta$ is smaller (dim $k = 512$ for table-to-text, $800$ for summarization, vs $\\dim(h_i) = 1024$ per key/value). The MLP maps the small matrix up to activation dimension. After training, the reparametrization parameters can be dropped entirely — the stored artifact is just the prefix $P_\\theta$.\n\n## Why every layer matters\n\nThe paper orders three variants by expressiveness: discrete prompting $\\ll$ embedding-only $\\ll$ prefix-tuning. A discrete prompt must match a real word's embedding; the embedding-only ablation frees the input embeddings but lets the Transformer compute upper layers, and gets BLEU 62.2 (Emb-10) vs 69.7 for full prefix-tuning; prefix-tuning intervenes in all layers' activations and wins. Infix-tuning (trainable activations placed between $x$ and $y$) slightly underperforms (67.2 vs 69.7 at length 10), because a prefix can influence the activations of both $x$ and $y$, while an infix can only influence $y$.\n\n## Initialization\n\nIn low-data settings, random prefix initialization gives low performance with high variance. Initializing the prefix with activations of real words computed by the same LM fixes this; task-relevant words ('summarize', 'table-to-text') are slightly better than task-irrelevant ones ('elephant', 'divide'), but any real words beat random. This is concordant with the paper's philosophy: preserve the pretrained LM as much as possible.\n\n## Practical properties\n\nPrefix length trades expressiveness against overfitting: performance rises up to a threshold (200 for summarization, 10 for table-to-text) then drops slightly; longer prefixes have negligible inference cost because attention over the prefix is parallelized on GPUs. Training is also cheaper: 0.2h vs 0.3h per epoch on 22K examples. Because the LM is untouched, one frozen model serves many tasks: each task is a small prefix (250K parameters), prefixes can be added or deleted per user without cross-contamination, and — unlike adapter-tuning, which inserts modules between shared layers — requests from different users can be batched together by simply prepending their own prefix.\n\n**Practical details.** Training uses AdamW with a linear learning-rate schedule: a learning rate of $5 \\times 10^{-5}$ for 10 epochs with batch size 5 - a small budget, since only the prefix matrices are updated. The default prefix length is 10 positions per layer, and XSUM source articles are truncated to 512 BPE tokens. For the decoder-only GPT-2 the prefix sits at the beginning of the sequence; for the encoder-decoder BART one prefix is prepended to the encoder input and a second prefix to the decoder input. Because each task needs its own prefix, storing 100 tasks costs 100 x 250K parameters rather than 100 copies of the model - the 1000x reduction that motivates the method.",
+  "limitations": "- On full-data summarization (XSUM) prefix-tuning slightly underperforms fine-tuning (ROUGE-L 35.05 at 0.1% vs 37.25) — the advantage is clearest for table-to-text, low data, and unseen topics.\n- Evaluated at GPT-2 scale (345M-774M) and BART-large; the authors suggest but do not show that it scales to GPT-3-size models (later work, P-tuning v2, found prefixes hurt at very large scales without deep normalization tricks).\n- Generation-only focus: classification/QA were not evaluated here; discrete-prompt-style methods remained competitive there.\n- Prefix hyperparameters (length, initialization words) are task-specific: thresholds differ 20x between summarization (200) and table-to-text (10).\n- The MLP reparametrization is required for stable training; a naive direct parameterization is sensitive to learning rate and initialization.\n",
+  "impact": "Prefix-tuning is one of the three founding PEFT methods (with adapters and LoRA) and the one that made 'soft prompts' a standard tool. It directly seeded P-tuning / P-tuning v2 (Liu et al., 2021-2022), which applies prefixes at every layer with a deep MLP and reparametrization and became a go-to for BART/T5 generation tasks; the reparametrization trick is still used in modern prompt-tuning implementations. Its multi-tenant property — one frozen model, many small prefixes, batchable across users — prefigured today's LoRA adapter serving (e.g. S-LoRA, Punica), where hundreds of task adapters share one GPU-resident base model. The finding that preserving pretrained weights improves extrapolation to unseen topics fed into the broader discussion of why parameter-efficient methods generalize better out of domain.",
+  "reading_guide": "Read §4.1 for the prompting intuition, then Eq. (3) — the whole method is that one equation. Figure 2 shows exactly where the prefix sits for autoregressive vs encoder-decoder models. §6.1 + Table 1 give the main claim (0.1% ≈ fine-tuning); §6.3-6.4 + Figure 3 and Table 3 give where it actually wins (low data, unseen topics); §7 (Tables 4, Figures 4-5) is the ablation story you should internalize: every layer matters, position matters, initialization matters.",
+  "discussion_questions": [
+    "Why does inserting the prefix at every layer beat tuning only the input embeddings, even though both are 'prompts'?",
+    "The prefix improves UNSEEN-category BLEU by 18 points over fine-tuning but only loses 1.3 on SEEN — what does that asymmetry say about what fine-tuning memorizes?",
+    "Under what serving conditions would you choose per-task prefixes over per-task LoRA adapters, and vice versa?"
+  ],
+  "glossary": [
+    {
+      "term": "prefix",
+      "explanation": "a sequence of continuous, trainable vectors prepended to the input and injected as activations at every layer"
+    },
+    {
+      "term": "virtual tokens",
+      "explanation": "the paper's name for prefix rows: key-value slots that behave like tokens but are free parameters"
+    },
+    {
+      "term": "reparametrization",
+      "explanation": "optimizing a smaller matrix through an MLP, then discarding the MLP after training"
+    },
+    {
+      "term": "infix-tuning",
+      "explanation": "ablation placing trainable activations between x and y instead of before x; slightly worse"
+    },
+    {
+      "term": "PEFT",
+      "explanation": "parameter-efficient fine-tuning: adapting a frozen LM with a small set of extra parameters"
+    }
+  ],
+  "self_check": [
+    {
+      "q": "What fraction of parameters does prefix-tuning train on E2E, and what does it achieve?",
+      "a": "0.1% — 250K of GPT-2's 345M parameters — reaching BLEU 69.7 vs 68.2 for full fine-tuning on E2E."
+    },
+    {
+      "q": "Why is the prefix optimized through an MLP?",
+      "a": "Direct optimization of the prefix matrix is unstable and sensitive to learning rate and initialization; the MLP bottleneck smooths training, and is discarded afterward so only the prefix is stored."
+    },
+    {
+      "q": "Where does prefix-tuning beat fine-tuning?",
+      "a": "Low-data regimes (+2.9 BLEU on average), unseen topics (WebNLG UNSEEN BLEU 45.6 vs 27.7), and it is more faithful to source content; full-data summarization is the exception where fine-tuning stays ahead."
+    }
+  ],
+  "toy_example": "Task: describe the table 'name: The Eagle || type: coffee shop || food: Chinese || price: cheap || area: riverside || near: Burger King'. Fine-tuning rewrites all 345M GPT-2 weights per task. Prefix-tuning instead learns, say, 10 prefix rows (10 x 1024 per key and value per layer) initialized from the activations of the word 'table-to-text'. All 345M weights stay frozen; the prefix steers every layer so the frozen GPT-2 outputs 'The Eagle is a cheap Chinese coffee shop located near Burger King.' Swap the task and you swap only the 250K-parameter prefix — the model copy is shared.",
+  "analogy": "Fine-tuning is rewriting an entire encyclopedia for each new question. Prefix-tuning is writing a sticky note that gets taped into every chapter: the encyclopedia never changes, the note redirects what each chapter emphasizes, and one encyclopedia answers every question with its own note.",
+  "remember": [
+    "Prefix-tuning = learned continuous prompts injected at every layer.",
+    "0.1% of parameters (250K) matches full fine-tuning on table-to-text.",
+    "Wins in low data and on unseen topics; stores 1000x less."
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2101.00190",
+    "https://aclanthology.org/2021.acl-long.353/",
+    "https://github.com/XiangLi1999/PrefixTuning"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 30
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "gpt3-neurips2020"
+  ],
+  "read_next": [
+    "lora-iclr2022",
+    "qlora-neurips2023"
+  ],
+  "verified": true,
+  "must_read": {
+    "reason": "Founding paper of soft-prompt PEFT for generation; ~7k citations and the direct ancestor of P-tuning v2 and adapter-serving systems.",
+    "citations": 6981,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2101.00190?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/prefix-tuning-acl2021/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Prefix-tuning freezes a language model and learns only small continuous prefix activations; every other activation is computed by the frozen Transformer. Top: autoregressive GPT-2. Bottom: encoder-decoder BART.",
+        "focus": []
+      },
+      {
+        "caption": "In the autoregressive model (e.g., GPT-2), prefix activations come first, then the source utterance $x$; the frozen Transformer computes the remaining activations and produces the target $y$.",
+        "focus": [[0.0, 0.0, 0.565, 0.5]]
+      },
+      {
+        "caption": "Only the activations at prefix indices $P_{idx} = [1,2]$ are drawn from the trainable matrix $P_\\theta$; they are learned, while every other activation stays computed by the frozen Transformer.",
+        "focus": [[0.0, 0.07, 0.15, 0.495]]
+      },
+      {
+        "caption": "The encoder-decoder model (e.g., BART) adds a second prefix $PREFIX'$: it sits after the source $x$ and before the target $y$, and steers the decoder's generation.",
+        "focus": [[0.0, 0.52, 0.645, 1.0]]
+      },
+      {
+        "caption": "The second prefix grows the prefix index set, $P_{idx} += [9,10]$, so these learned activations are read right before the target $y$ is generated.",
+        "focus": [[0.315, 0.565, 0.405, 0.97]]
+      },
+      {
+        "caption": "One frozen LM serves many tasks: each task swaps in its own small learned prefix instead of updating weights, unlike full fine-tuning, which needs a separate copy per task.",
+        "focus": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig1.png",
+      "label": "Figure 1",
+      "section": "story",
+      "what_to_see": "Top: fine-tuning grows a full Transformer copy per task. Bottom: one frozen 'Pretrained' Transformer shared by all tasks, each with a small red prefix.",
+      "caption": "Figure 1: Fine-tuning (top) updates all Transformer parameters (the red Transformer box) and requires storing a full model copy for each task. We propose prefix-tuning (bottom), which freezes the Transformer parameters and only optimizes the prefix (the red prefix blocks). Consequently, we only need to store the prefix for each task, making prefix-tuning modular and space-efficient. Note that each vertical block denote transformer activations at one time step."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Top: autoregressive LM receives one sequence: prefix, input, then output. Bottom: encoder-decoder needs two prefixes, one conditioning each side. The prefix activations are produced by a small trainable matrix.",
+      "caption": "Figure 2: An annotated example of prefix-tuning using an autoregressive LM (top) and an encoder-decoder model (bottom). The prefix activations for all i in P_idx, h_i are drawn from a trainable matrix P_theta. The remaining activations are computed by the Transformer."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Left: example outputs at 50-500 training examples; prefix-tuning stays faithful to the table. Right: PT (orange) beats FT (blue) on all four curves as data shrinks.",
+      "caption": "Figure 3: (Left) qualitative examples in low-data settings. (Right) prefix-tuning (orange) outperforms fine-tuning (blue) in low-data regimes in addition to requiring many fewer parameters. The top two plots correspond to summarization, measured by ROUGE-1 and ROUGE-2. The bottom two plots correspond to table-to-text, measured by BLEU and ROUGE-L. The x-axis is the training size and the y-axis is the evaluation metric (higher is better)."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Performance rises with prefix length up to a threshold (200 for XSUM, 10 for DART), then drops slightly — longer prefixes overfit.",
+      "caption": "Figure 4: Prefix length vs. performance on summarization (left) and table-to-text (right). Performance increases as the prefix length increases up to a threshold (200 for summarization and 10 for table-to-text) and then a slight performance drop occurs. Each plot reports two metrics (on two vertical axes)."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Box plots of BLEU by init strategy: random has a low median and huge spread; real-word inits ('summarize', 'table-to-text') are tight and high.",
+      "caption": "Figure 5: Initializing the prefix with activations of real words significantly outperforms random initialization, in low-data settings."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Appendix detail: PT (orange) above FT (blue) on ROUGE-1/2/L (top) and NIST/METEOR/CIDEr (bottom) across training sizes 50-500.",
+      "caption": "Figure 6: Prefix-tuning (orange) outperforms fine-tuning (blue) in low-data regimes in addition to requiring many fewer parameters. The top three plots correspond to summarization, measured by ROUGE-1, ROUGE-2, and ROUGE-L. The bottom three plots correspond to table-to-text, measured by NIST, METEOR, and CIDEr. The x-axis is the training size and the y-axis is the evaluation metric (higher is better)."
+    },
+    {
+      "file": "assets/figs/prefix-tuning-acl2021/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Appendix detail at 100 training examples: random init (blue) has the lowest median on NIST/METEOR/ROUGE/CIDEr with wide boxes; real words are compact and high.",
+      "caption": "Figure 7: Initializing the prefix with activations of real words significantly outperforms random initialization, in a low-data setting with 100 training data."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/prefix-tuning-acl2021.js",
+    "caption": "From full-model copies to one frozen LM plus tiny learned prefixes."
+  }
+}

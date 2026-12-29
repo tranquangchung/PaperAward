@@ -1,0 +1,709 @@
+{
+  "id": "griffin-arxiv2024",
+  "title": "Griffin: Mixing Gated Linear Recurrences with Local Attention for Efficient Language Models",
+  "authors": [
+    "Soham De",
+    "Samuel L. Smith",
+    "Anushan Fernando",
+    "Aleksandar Botev",
+    "George Cristian-Muraru",
+    "Albert Gu",
+    "Ruba Haroun",
+    "Leonard Berrada",
+    "Yutian Chen",
+    "Srivatsan Srinivasan",
+    "Guillaume Desjardins",
+    "Arnaud Doucet",
+    "David Budden",
+    "Yee Whye Teh",
+    "Razvan Pascanu",
+    "Nando De Freitas",
+    "Caglar Gulcehre"
+  ],
+  "year": 2024,
+  "conference": "arXiv",
+  "venue": "arXiv 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "language model",
+    "recurrent neural network",
+    "gated linear recurrence",
+    "hybrid architecture",
+    "efficient inference",
+    "scaling laws",
+    "long context"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2402.19427",
+  "pdf_url": "https://arxiv.org/pdf/2402.19427",
+  "code_url": null,
+  "tldr": "Griffin mixes gated linear recurrences (RG-LRU) with local sliding-window attention in a 2:1 block pattern, matching Llama-2-13B average accuracy (69.5 vs 69.3) on roughly 7 times fewer tokens (300B vs 2T), with fixed-size inference state and higher decoding throughput.",
+  "why_it_matters": "Language models that keep Transformer quality but decode cheaply: fixed-size recurrent state instead of a KV cache that grows with sequence length, trained at up to 14B parameters on TPUs.",
+  "prerequisites": "## Background needed\n\n- **Transformer decoders**: multi-head and multi-query attention, causal self-attention, RoPE (any GPT-style model).\n- **RNN basics**: hidden states, gating (LSTM-style), why recurrent updates are cheap at inference.\n- **Scaling-law practice**: loss-vs-FLOPs curves, Chinchilla-style token budgets per parameter.\n- **TPU/GPU memory hierarchy** (helpful): HBM bandwidth vs on-chip memory, memory-bound vs compute-bound kernels.",
+  "problem": "RNNs have fast inference and scale efficiently on long sequences, but they are difficult to train and hard to scale. Transformers are easy to train and scale, but their attention cost grows quadratically with sequence length, and at inference every generated token extends a KV cache whose memory grows with the context, so decoding long sequences becomes slow and memory-hungry. The paper asks whether a recurrent alternative — a gated linear recurrence — can be trained like a Transformer at 1B-14B scale on TPUs, match Transformer quality, and still deliver the constant-size state that makes RNN inference cheap. A second question is how much long-range ability such models actually keep: can they extrapolate beyond training lengths, and can they copy or retrieve exact information?",
+  "method": "Every Griffin model is a stack of N identical residual blocks followed by a final RMSNorm, a linear layer, and a softmax whose weights are shared with the input embedding. Each block follows a prenorm-inspired layout: RMSNorm, then a temporal-mixing component, merged with a skip connection; then RMSNorm again, then a gated MLP block, merged with a second skip connection. The gated MLP creates two branches, each a linear layer projecting the D-dimensional input to M times D (the paper uses M = 3), applies GeLU to one branch, multiplies the two branches element-wise, and projects the product back to D with a final linear layer.\n\nThe temporal-mixing slot is where the architecture's choice lives. The paper evaluates three options: global multi-query attention (MQA), local sliding-window MQA, and a recurrent block. The MQA baselines use head dimension D_head = 128 with H times D_head = D (so D is a multiple of 128), RoPE rotary position embeddings, and no absolute position embeddings. The local variant bounds the KV cache to the sliding window, which is 1024 tokens unless stated otherwise.\n\nThe recurrent block is built on the paper's gated linear recurrence, RG-LRU. Two gates are computed from the input alone: a recurrence gate r_t = sigmoid(W_a x_t + b_a) and an input gate i_t = sigmoid(W_x x_t + b_x). The per-timestep retention $a_t = a^{c r_t}$ raises a base retention a = sigmoid(Lambda), with Lambda learnable, to a scaled exponent with scalar constant c = 8; since a is in [0, 1], the state coefficient a_t stays in [0, 1], which gives stable training. Exponentiation is computed in log-space. The state update is h_t = a_t h_(t-1) + sqrt(1 - a_$t^{2}$) * (i_t * x_t), with all operations element-wise (the recurrence is diagonal). Because neither gate depends on h_(t-1), the whole sequence can be processed in parallel during training and the update is cheap on-device. Initialization uses LeCun init for W_a and W_x, and Lambda is initialized so $a^{c}$ is uniform in [0.9, 0.999]. The paper found complex-valued algebra not beneficial for language modeling (matching the Gu and Dao 2023 finding), uses no HiPPO-style initialization, and does not treat the recurrence as a discretization of a continuous system. The recurrence gate is the novel piece: it interpolates between the standard linear-recurrence update and keeping the previous hidden state, which lets the model preserve all history when needed and enables what the paper calls super-exponential memory.\n\nThe recurrent block itself is similar to the GSS block of Hyena/Mamba-style designs: the D-dimensional input goes through two parallel linear layers to a recurrent width D_RNN. Branch one applies a separable Conv1D temporal filter (filter dimension 4, borrowed from Shift-SSM in H3, costing only 4 times D_RNN parameters) and then the RG-LRU. Branch two applies GeLU. The two branches are merged with an element-wise product and a final linear layer projects back to D. For the pure-RNN model Hawk, the paper sets D_RNN to roughly 4D/3 to roughly match the parameter count of a multi-head attention block.\n\nGriffin is the hybrid: it alternates TWO residual blocks whose temporal-mixing component is the recurrent block with ONE whose temporal-mixing component is local MQA with the 1024-token window. Complexity per layer is O(T $D^{2}$) for the linear layers, O(T D) for the RG-LRU, and O($T^{2}$ D) for global attention — Griffin's attention is local, so its cost stays linear in T.\n\nTraining setup: models from 100M to 7B (plus a 14B Griffin) are trained on a MassiveText subset with sequence length 2048, AdamW, and hyper-parameters (learning rate, weight decay, beta2) tuned on small models and extrapolated with scaling rules; token counts follow Chinchilla-prescribed proportions of parameter count. For device efficiency, the paper shards gated MLP and MQA linear layers Megatron-style (one all-reduce in forward and one in backward), shards attention over heads, uses a block-diagonal gate with 16 blocks so W_x and W_a cost D_$RNN^{2}$/16 parameters each, and uses ZeRO for optimizer states in bfloat16. The RG-LRU update is memory-bound: it reads 6 bytes (bfloat16 h_(t-1), a_t, x_t) and writes 2 bytes (h_t) for 6 FLOPs, a FLOPs-to-byte ratio of 0.75 against the TPU-v3's elementwise capacity of 4.2. A custom Pallas kernel keeps the scan state in VMEM with chunked transfers, giving almost 3x speedup over the native JAX linear scan and 10-20% lower training time per step end-to-end on full Hawk models.",
+  "key_equations": [
+    {
+      "latex": "r_t = \\sigma(W_a x_t + b_a)",
+      "explanation": "The recurrence gate. From the input x_t alone, a sigmoid produces a value in [0, 1] per state dimension that decides how strongly the previous state is retained at timestep t. Neither gate depends on the previous hidden state, so all timesteps can be computed in parallel.",
+      "intuition": "Think of it as a per-channel volume knob for memory: high r_t means 'keep what you had', low r_t means 'let new information through'.",
+      "symbols": [
+        {
+          "symbol": "r_t",
+          "meaning": "recurrence gate at timestep t, element-wise"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid function, maps to [0, 1]"
+        },
+        {
+          "symbol": "W_a",
+          "meaning": "learnable input-to-recurrence-gate weight matrix (LeCun init)"
+        },
+        {
+          "symbol": "b_a",
+          "meaning": "bias of the recurrence gate"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "model input at timestep t"
+        }
+      ]
+    },
+    {
+      "latex": "i_t = \\sigma(W_x x_t + b_x)",
+      "explanation": "The input gate. Also computed from the input alone, it decides how much of the projected input i_t * x_t is written into the state at timestep t.",
+      "intuition": "A gate on the write head: the state only absorbs input the model has decided is worth remembering.",
+      "symbols": [
+        {
+          "symbol": "i_t",
+          "meaning": "input gate at timestep t, element-wise"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid function"
+        },
+        {
+          "symbol": "W_x",
+          "meaning": "learnable input-to-input-gate weight matrix (LeCun init)"
+        },
+        {
+          "symbol": "b_x",
+          "meaning": "bias of the input gate"
+        }
+      ]
+    },
+    {
+      "latex": "a_t = a^{c \\cdot r_t}",
+      "explanation": "The per-timestep state-retention coefficient. The base retention a = sigmoid(Lambda) is learnable, and r_t scales the exponent by the scalar constant c = 8. Because a lies in [0, 1], a_t also lies in [0, 1], which keeps the recurrence stable; the exponentiation is computed in log-space. Lambda is initialized so that $a^{c}$ is uniform in [0.9, 0.999].",
+      "intuition": "Raising a base retention to a gate-scaled exponent reaches very strong memory (or a full reset) without leaving the stable range.",
+      "symbols": [
+        {
+          "symbol": "a_t",
+          "meaning": "state-retention coefficient at timestep t, element-wise, in [0, 1]"
+        },
+        {
+          "symbol": "a",
+          "meaning": "base retention, a = sigmoid(Lambda), element-wise, learnable"
+        },
+        {
+          "symbol": "\\Lambda",
+          "meaning": "learnable parameter underlying the base retention"
+        },
+        {
+          "symbol": "c",
+          "meaning": "scalar constant, 8"
+        },
+        {
+          "symbol": "r_t",
+          "meaning": "recurrence gate from equation 1"
+        }
+      ]
+    },
+    {
+      "latex": "h_t = a_t \\odot h_{t-1} + \\sqrt{1 - a_t^2} \\odot (i_t \\odot x_t)",
+      "explanation": "The RG-LRU state update. The new state blends the old state, scaled element-wise by the retention a_t, with the gated input, scaled by sqrt(1 - a_$t^{2}$). The output of the block is y_t = h_t. All operations are element-wise (the recurrence is diagonal, no matrix products over the state), and the state is a fixed-size vector per sequence — this is what makes inference memory constant in sequence length.",
+      "intuition": "Exponential moving average over states with learned, input-dependent decay: a_t near 1 preserves history, a_t near 0 forgets it, and sqrt factor keeps both on comparable scales.",
+      "symbols": [
+        {
+          "symbol": "h_t",
+          "meaning": "recurrent state (and block output) at timestep t; y_t = h_t"
+        },
+        {
+          "symbol": "h_{t-1}",
+          "meaning": "previous recurrent state"
+        },
+        {
+          "symbol": "a_t",
+          "meaning": "state-retention coefficient from equation 3"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "element-wise (Hadamard) product"
+        },
+        {
+          "symbol": "i_t",
+          "meaning": "input gate from equation 2"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "model input at timestep t"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Time}_{\\text{next token}} \\approx \\frac{\\mathrm{param\\ size} + \\mathrm{batch\\ size} \\times \\mathrm{cache\\ size}}{\\mathrm{memory\\ bandwidth}}",
+      "explanation": "The paper's model for decoding latency (equation 5): the time to sample the next token is roughly the parameters plus the per-sequence cache, multiplied by batch size, divided by memory bandwidth. For a Transformer the cache is the KV cache, which grows with sequence length and can match or exceed the parameter size; for an RNN it is the fixed-size recurrent state.",
+      "intuition": "Decoding is a memory-loading problem: every token re-reads the weights and the cache. Keep the cache constant and the per-token time stays flat no matter how long the sequence is.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{cache\\ size}",
+          "meaning": "per-sequence cache: KV cache for Transformers (grows with T), recurrent state for RNNs (fixed)"
+        },
+        {
+          "symbol": "\\mathrm{batch\\ size}",
+          "meaning": "number of sequences decoded together; decoding is memory-bound for batch sizes up to about 128"
+        },
+        {
+          "symbol": "\\mathrm{memory\\ bandwidth}",
+          "meaning": "accelerator memory bandwidth (TPU-v3: 900 GB/s HBM)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Scaling (Figure 1a): all model families (MQA baseline, Hawk, Griffin) from 100M to 7B, plus a 14B Griffin, are trained on a MassiveText subset at sequence length 2048, with validation loss plotted against training FLOPs on log-log axes. Loss follows a power law as for Transformers, and Griffin achieves the lowest held-out loss at ALL FLOPs budgets despite having no global attention; Hawk is slightly higher but the gap closes as the budget grows. Downstream tasks (Table 1): models are overtrained on 300B tokens at a range of scales. Hawk-3B, trained on 300B tokens, exceeds the reported performance of Mamba-3B (trained on 600B) on the 7-task average (59.5 vs 58.5); Griffin-7B and Griffin-14B match Llama-2-13B on the average (65.8 and 69.5 vs 69.3) despite being trained on far fewer tokens — the abstract says 'over 6 times fewer tokens', the introduction and Table 1 caption say 'roughly 7 times fewer' (Mamba saw 2x the tokens, Llama-2 nearly 7x). The paper cautions that Mamba and Llama-2 were trained on different datasets and with different hyper-parameter tuning strategies, which may partially explain the strong performance. Evaluation is character-normalized accuracy on MMLU, HellaSwag, PIQA, ARC-E, ARC-C, and absolute accuracy with partial scoring on WinoGrande. Training efficiency (Figure 3): per-step time relative to the MQA baseline at 2K sequence length, with batch size lowered proportionally as sequence length grows so total tokens per batch stay fixed; the Transformer slows down as sequence length grows while Griffin's runtime stays roughly constant, and at 7B Griffin is slightly slower at short sequences because the MQA baseline has slightly fewer parameters at the same scale. Inference (Figures 1b, 4): 1B-parameter models are compared on latency of sampling 128-4096 tokens (batch size 16) after an empty prefill and after a 4k-token prefill, and on throughput (max tokens/s) when sampling 512/1024/2048/4096 tokens after an empty prompt. Hawk and Griffin have lower sampling latency for long sequences and Griffin matches Hawk's latency; both achieve significantly higher throughput than MQA, since the fixed-size recurrent state lets larger batches fit in memory (Figure 1b prints per-curve multipliers up to 14.8x over the MQA baseline). Long context (Figure 5): on held-out books, 1B models trained at 2048 extrapolate to at least 4x longer sequences, and models trained at 8192 keep improving past the training length, while RoPE Transformer baselines degrade; the 2k-trained models are slightly better at short lengths, so training length should match the intended use. Synthetic tasks (Figure 6): on selective copying, induction-head and phonebook-lookup tasks, 5-layer 64-dim models trained explicitly on the tasks show Griffin learning copying as fast as Transformers while Hawk learns significantly slower; pretrained 7B Hawk/Griffin vs 6B MQA (all on 300B MassiveText tokens) solve phonebook lookup perfectly up to Griffin's 1024-token window, whereas pretrained Hawk and Griffin are worse than the Transformer at copying and exact retrieval without fine-tuning — 'more work is needed to improve these capabilities'. Window ablation (Figure 9): for 400M models, a fixed local window of 1024 in Griffin outperforms all global and local MQA Transformer baselines across training lengths from 0K to 12K, although the gap shrinks as sequence length grows.",
+  "limitations": "The paper states its own caveats. (1) The Mamba and Llama-2 comparisons are against reported numbers from different datasets and different hyper-parameter tuning strategies, which 'may partially explain our strong performance'. (2) Pre-trained Hawk and Griffin perform WORSE than Transformers on copying and exact-retrieval tasks without fine-tuning: pretrained 7B Hawk is only OK at very short phonebooks and fails as length grows, and pretrained Griffin solves phonebook lookup perfectly only up to its 1024-token window before degrading — the authors write that 'more work is needed to improve these capabilities for such models'. (3) The training-efficiency conclusions are TPU-v3-specific: the Pallas kernel and the memory-bound analysis 'do not necessarily apply to other accelerators'. (4) The 8k-trained models are slightly worse at short sequence lengths than the 2k-trained ones, so the training length must be chosen for the intended use. (5) In the window ablation, the advantage of Griffin-1K over the global-attention MQA baseline shrinks as sequence length grows, and the optimal window size is hardware-dependent. (6) The paper token-ratio phrasing differs across sections: 'over 6 times fewer tokens' (abstract, conclusion) vs 'roughly 7 times fewer' (intro, Table 1 caption).",
+  "impact": "Griffin and Hawk showed that a carefully engineered gated linear recurrence can be trained at Transformer scale (up to 14B) on commodity accelerators with comparable step time, while keeping the constant-size inference state that makes RNNs attractive. The 2:1 recurrent-to-local-attention hybrid became a template that later production-scale models follow, and the paper's TPU kernel analysis (memory-bound recurrences, VMEM-resident scans) influenced how linear-attention layers are implemented on accelerators. The long-context extrapolation results and the honest negative result on copying/exact retrieval framed an open question — how much associative memory do recurrences need — that subsequent work on hybrid architectures has continued to chase.",
+  "reading_guide": "Read Section 2 (model architecture) closely — the RG-LRU equations and the recurrent-block construction are the core contribution. Skim Section 3's scaling curves, then read Table 1 with its caption caveats. Section 4 (training on device) matters if you care about TPU implementation; Section 5's equation 5 explains the whole inference story in one line. Section 6 is the most interesting for practitioners: the extrapolation results are strong, the phonebook results are honestly limited.",
+  "discussion_questions": [
+    "Griffin reaches Llama-2-13B average accuracy on roughly 7x fewer tokens, but Mamba and Llama-2 numbers come from different datasets and tuning. What would a fair comparison require, and does the conclusion survive it?",
+    "Pre-trained Griffin solves phonebook lookup only up to its 1024-token attention window. Is exact retrieval a job for attention, or could a recurrence with better gates close this gap without any attention layers?",
+    "The RG-LRU state is a fixed-size vector per sequence. What information-theoretic limit does that impose on recall, and how does the 2:1 attention interleaving trade off state capacity against exact local access?"
+  ],
+  "glossary": [
+    {
+      "term": "RG-LRU",
+      "explanation": "Real-valued Gated Linear Recurrence Unit: a diagonal linear recurrence h(t) = a(t) h(t-1) + sqrt(1 - a(t$)^{2}$) (i(t) x(t)) whose retention coefficient a(t) comes from input-driven gates"
+    },
+    {
+      "term": "recurrence gate",
+      "explanation": "The novel sigmoid gate r_t that scales the exponent of the base retention; it interpolates between the standard LRU update and keeping the previous hidden state"
+    },
+    {
+      "term": "super-exponential memory",
+      "explanation": "The paper's term for the ability of the gated exponentiation $a^{c r_t}$ to realize retention far stronger than a fixed base retention allows"
+    },
+    {
+      "term": "MQA (multi-query attention)",
+      "explanation": "Attention variant with a single set of key/value heads shared across query heads; the paper's Transformer baseline uses head dim 128 with RoPE"
+    },
+    {
+      "term": "local (sliding-window) attention",
+      "explanation": "Attention restricted to the most recent W tokens (1024 here), which bounds the KV cache to the window"
+    },
+    {
+      "term": "KV cache",
+      "explanation": "Per-layer key/value tensors stored for all previous tokens during decoding; grows with sequence length and makes Transformer decoding memory-bound"
+    },
+    {
+      "term": "Pallas",
+      "explanation": "JAX's low-level kernel language for TPUs; the paper's custom scan kernel keeps the recurrent state in VMEM to avoid HBM round-trips"
+    },
+    {
+      "term": "Hawk",
+      "explanation": "The paper's pure-RNN model: residual blocks whose temporal mixing is only the RG-LRU recurrent block (D_RNN about 4D/3)"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2402.19427"
+  ],
+  "verified": true,
+  "one_liner": "A hybrid language model that replaces two of every three attention blocks with gated linear recurrences, matching Llama-2-13B on roughly 7x fewer tokens.",
+  "keywords": [
+    {
+      "term": "gated linear recurrence",
+      "meaning": "diagonal recurrent unit with input-driven retention, trainable in parallel over the sequence",
+      "foundation": "lstm-am-interspeech2014"
+    },
+    {
+      "term": "multi-query attention",
+      "meaning": "one shared key/value head per layer; the paper's Transformer baseline",
+      "foundation": "attention-neurips2017"
+    },
+    {
+      "term": "hybrid architecture",
+      "meaning": "interleaving attention layers with cheaper sequence mixers; Griffin's 2:1 recurrent-to-local pattern",
+      "foundation": "retnet-arxiv2023"
+    },
+    {
+      "term": "scaling laws",
+      "meaning": "power-law loss vs training FLOPs; Griffin is lowest at every budget up to 14B",
+      "foundation": "chinchilla-arxiv2022"
+    },
+    {
+      "term": "KV cache",
+      "meaning": "growing per-token key/value memory that makes long decoding slow; Griffin replaces it with fixed-size state",
+      "foundation": "gpt3-neurips2020"
+    },
+    {
+      "term": "sliding-window attention",
+      "meaning": "attend only to the last 1024 tokens, bounding the cache to the window",
+      "foundation": "transformer-xl-acl2019"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 35
+  },
+  "read_first": [
+    "mamba-colm2024"
+  ],
+  "read_next": [
+    "attention-neurips2017",
+    "chinchilla-arxiv2022",
+    "rwkv-emnlp2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"input embedding (D)\"] --> B[\"residual block 1:\\nRMSNorm -> RG-LRU recurrent block\"]\n  B --> C[\"residual block 2:\\nRMSNorm -> RG-LRU recurrent block\"]\n  C --> D[\"residual block 3:\\nRMSNorm -> local MQA attention (window 1024)\"]\n  D --> E[\"gated MLP (expansion M = 3)\"]\n  E --> F[\"... repeated N times\"]\n  F --> G[\"final RMSNorm -> linear -> softmax\\n(weights shared with embedding)\"]",
+    "caption": "One Griffin residual block group: two RG-LRU recurrent blocks followed by one local-attention block, plus a gated MLP; stacked N times (N = 40 at 14B)."
+  },
+  "idea_in_5": "Transformers grow expensive on long sequences: attention costs grow quadratically and the KV cache grows with context. Griffin keeps two of every three residual blocks as gated linear recurrences (RG-LRU) with fixed-size state, and one as local sliding-window attention. Scaled to 14B, Griffin's average 69.5 matches Llama-2-13B's 69.3 on roughly 7x fewer tokens (300B vs 2T). Inference state is fixed-size: latency stays flat and throughput beats MQA transformers. It extrapolates to sequences at least 4x longer than training.",
+  "analogy": "Reading a long document with a fixed-size notebook. The recurrence is the notebook: each token rewrites one page, keeping a fading summary of everything so far. Local attention is the desk: only the last 1024 tokens lie there in full detail. Griffin alternates — notebook, notebook, desk.",
+  "toy_example": "Toy walkthrough (every number except $c = 8$ is toy). The recurrence keeps a state $h$; each step the gate picks retention $a_t = a^{c r_t}$ with $c = 8$, and $a^c$ is initialized between 0.9 and 0.999. Suppose the token \"key is 7\" arrives at position 1. Its gate outputs toy $r_t = 0.1$, so $a_t = 0.999^{0.8} = 0.9992$: after 1000 filler steps the key's contribution is $0.9992^{1000} \\approx 0.45$ of its size — still alive. Meanwhile a filler token gets toy $r_t = 0.9$, so $a_t = 0.999^{7.2} \\approx 0.993$, and its contribution shrinks $0.993^{1000} \\approx 9\\times10^{-4}$ — effectively erased in tens of steps. The gate $r_t$ thus chooses per-token history decay, remembering critical tokens super-exponentially longer than a fixed base retention allows. Numbers are toy, not measured behavior.",
+  "walkthrough": [
+    {
+      "title": "1. The gated state update",
+      "what": "$h_t = a_t \\odot h_{t-1} + \\sqrt{1 - a_t^2} \\odot (i_t \\odot x_t)$: combines a gated fraction of old state with gated current input.",
+      "why": "A fixed-size D_RNN vector carries all history — no KV cache, so decoding cost never grows with length."
+    },
+    {
+      "title": "2. The recurrence gate",
+      "what": "$r_t = \\sigma(W_a x_t + b_a)$ sets retention $a_t = a^{c r_t}$ with scalar $c = 8$, computed in log-space for stability.",
+      "why": "The gate interpolates between the standard LRU update and keeping the previous state, giving super-exponential memory."
+    },
+    {
+      "title": "3. The recurrent block",
+      "what": "Input projects to D_RNN ≈ 4D/3, passes a width-4 separable Conv1D (Shift-SSM) then RG-LRU, merged multiplicatively with a GeLU branch.",
+      "why": "The small convolution gives each step local context the pure recurrence lacks; D_RNN ≈ 4D/3 matches attention's parameter count."
+    },
+    {
+      "title": "4. The Griffin pattern",
+      "what": "Stack two recurrent blocks then one local MQA block (window 1024, head dim 128, RoPE), plus a gated MLP with expansion M = 3.",
+      "why": "Recurrences compress distant history cheaply; one local attention layer restores exact access to the recent window."
+    },
+    {
+      "title": "5. Scaling it up",
+      "what": "Train 100M-14B on MassiveText (300B tokens for the headline models), sequence length 2048, AdamW, Chinchilla-prescribed token budgets.",
+      "why": "Griffin has the lowest held-out validation loss at every FLOPs budget, with no global attention anywhere."
+    },
+    {
+      "title": "6. Making it fast on TPU",
+      "what": "A Pallas kernel keeps the recurrence state in VMEM with chunked HBM transfers (~3x faster than JAX's linear scan); Megatron-style sharding shards recurrences without communication.",
+      "why": "The update is memory-bound (FLOPs:byte 0.75 vs the device's 4.2 elementwise capacity), so end-to-end step time drops 10-20%."
+    },
+    {
+      "title": "7. Inference and long context",
+      "what": "Decode latency stays flat vs MQA's growth; 1B models extrapolate to at least 4x the training length and solve phonebook retrieval perfectly up to the 1024 window.",
+      "why": "Fixed-size state buys throughput and long-context stability, but pretrained exact-retrieval beyond the window still fails."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# One RG-LRU step (all tensors are [batch, D_RNN]; c = 8 is a scalar)\ndef rg_lru_step(x, h, Wa, Wx, ba, bx, a):\n    r = sigmoid(x @ Wa + ba)          # recurrence gate, r_t\n    i = sigmoid(x @ Wx + bx)          # input gate, i_t\n    a_t = a ** (8 * r)                # retention a^{c r_t}, log-space on device\n    new_in = i * x                    # gated input\n    return a_t * h + sqrt(1 - a_t**2) * new_in\n\n# Griffin backbone: two recurrent blocks, then one local-attention block\nfor block in blocks:                  # N blocks (40 at 14B)\n    x = x + (block[0] if recurrent else local_mqa(x, window=1024))\n    x = x + gated_mlp(x, expansion=3)\nx = softmax(final_norm(x) @ W_embed.T)",
+    "caption": "RG-LRU is element-wise and gate-only, so training scans the whole sequence in parallel; at inference it is one fixed-size state update per token."
+  },
+  "results_table": {
+    "caption": "Table 1 | Character normalized accuracy. Hawk is competitive with our Transformer baseline, and exceeds the reported performance of Mamba despite being trained on half as many tokens. Griffin outperforms our Transformer baseline, and matches the performance of Llama-2 despite being trained on roughly 7 times fewer tokens. We report unnormalized accuracy with partial scoring for WinoGrande.",
+    "columns": [
+      "Model (params, training tokens)",
+      "MMLU",
+      "HellaSwag",
+      "PIQA",
+      "WinoGrande",
+      "ARC-E",
+      "ARC-C",
+      "Average"
+    ],
+    "rows": [
+      [
+        "Mamba 3B (600B)",
+        "26.2",
+        "71.0",
+        "78.1",
+        "65.9",
+        "68.2",
+        "41.7",
+        "58.5"
+      ],
+      [
+        "Mamba 7B (2T)",
+        "45.3",
+        "77.2",
+        "78.8",
+        "69.2",
+        "75.2",
+        "45.9",
+        "65.3"
+      ],
+      [
+        "Llama-2 13B (2T)",
+        "54.8",
+        "80.7",
+        "80.5",
+        "72.8",
+        "77.3",
+        "49.4",
+        "69.3"
+      ],
+      [
+        "MQA 1B (300B)",
+        "28.9",
+        "64.8",
+        "75.0",
+        "62.0",
+        "60.2",
+        "35.4",
+        "54.4"
+      ],
+      [
+        "MQA 3B (300B)",
+        "31.7",
+        "71.0",
+        "77.6",
+        "66.1",
+        "68.1",
+        "39.2",
+        "59.0"
+      ],
+      [
+        "MQA 6B (300B)",
+        "38.9",
+        "77.0",
+        "79.5",
+        "70.4",
+        "74.1",
+        "45.2",
+        "64.2"
+      ],
+      [
+        "Hawk 1B (300B)",
+        "29.7",
+        "63.3",
+        "76.1",
+        "57.2",
+        "60.6",
+        "34.6",
+        "53.6"
+      ],
+      [
+        "Hawk 3B (300B)",
+        "31.3",
+        "71.7",
+        "78.8",
+        "66.5",
+        "68.4",
+        "40.2",
+        "59.5"
+      ],
+      [
+        "Hawk 7B (300B)",
+        "35.0",
+        "77.6",
+        "80.0",
+        "69.9",
+        "74.4",
+        "45.9",
+        "63.8"
+      ],
+      [
+        "Griffin 1B (300B)",
+        "29.5",
+        "67.2",
+        "77.4",
+        "65.2",
+        "67.0",
+        "36.9",
+        "57.2"
+      ],
+      [
+        "Griffin 3B (300B)",
+        "32.6",
+        "73.5",
+        "78.1",
+        "67.2",
+        "71.5",
+        "41.4",
+        "60.7"
+      ],
+      [
+        "Griffin 7B (300B)",
+        "39.3",
+        "78.6",
+        "81.0",
+        "72.6",
+        "75.4",
+        "47.9",
+        "65.8"
+      ],
+      [
+        "Griffin 14B (300B)",
+        "49.5",
+        "81.4",
+        "81.8",
+        "74.1",
+        "79.1",
+        "50.8",
+        "69.5"
+      ]
+    ],
+    "source": "Table 1"
+  },
+  "metrics": [
+    {
+      "name": "Character-normalized downstream accuracy",
+      "meaning": "average over MMLU, HellaSwag, PIQA, ARC-E, ARC-C (character-normalized); WinoGrande uses absolute accuracy with partial scoring",
+      "better": "higher",
+      "context": "300B-token overtrained models in Table 1; Griffin-14B averages 69.5 vs Llama-2-13B's 69.3"
+    },
+    {
+      "name": "Held-out validation loss vs training FLOPs",
+      "meaning": "power-law curve on a MassiveText subset, log-log axes, models 100M-14B",
+      "better": "lower",
+      "context": "Griffin is lowest at all FLOPs budgets (Figure 1a)"
+    },
+    {
+      "name": "Decode throughput and latency",
+      "meaning": "max tokens/s and per-token sampling latency for 1B models, batch size 16",
+      "better": "throughput higher, latency lower",
+      "context": "Figures 1b and 4; latency sampled after empty and 4k-token prefills"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Griffin achieves the lowest held-out loss at every training-FLOPs budget from 100M to 14B, despite using no global attention.",
+      "evidence": "Figure 1a power-law scaling on MassiveText; the Hawk gap is slightly higher but closes as the budget grows.",
+      "source": "Figure 1a, Section 3.1"
+    },
+    {
+      "claim": "Griffin-14B matches Llama-2-13B (69.5 vs 69.3): abstract says 6x fewer tokens, Table 1 says 7x (300B vs 2T).",
+      "evidence": "Table 1; the paper cautions Mamba and Llama-2 were trained on different datasets and tuning strategies.",
+      "source": "Table 1, Sections 3.2, 5"
+    },
+    {
+      "claim": "Fixed-size state buys flat decode latency and throughput, extrapolates 4x+ lengths, but exact retrieval degrades past the 1024-token window.",
+      "evidence": "Figures 1b, 4, 5, 6: phonebook lookup is perfect up to the window, then fails; 'more work is needed' for copy/retrieval capabilities.",
+      "source": "Sections 5, 6, Figures 4-6"
+    }
+  ],
+  "remember": [
+    "Griffin alternates two RG-LRU recurrent blocks with one local-attention block.",
+    "Recurrence state is fixed-size; attention's KV cache grows with length.",
+    "Griffin-14B matches Llama-2-13B accuracy on roughly 7x fewer tokens."
+  ],
+  "self_check": [
+    {
+      "q": "Why can the RG-LRU recurrence be trained in parallel over a sequence?",
+      "a": "The gates $r_t$, $i_t$, and retention $a_t$ depend only on the input $x_t$, not on the hidden state $h_{t-1}$, so the scan's operands are all computable upfront and the recurrence is element-wise and associative."
+    },
+    {
+      "q": "What does the recurrence gate r_t actually control, and why is c = 8 used?",
+      "a": "$r_t$ scales the exponent of the base retention: $a_t = a^{c r_t}$. Small $r_t$ pushes retention toward 1 (super-exponential memory); $c = 8$ sharpens the gate's range, and exponentiation in log-space keeps it numerically stable."
+    },
+    {
+      "q": "Why does Griffin keep one local-attention block per group if recurrence is cheaper?",
+      "a": "Local attention gives exact access to the most recent 1024 tokens, which pure recurrences handle poorly (copying and retrieval); in the window ablation, Griffin with a 1K window beat all global- and local-attention MQA baselines across training lengths."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Autoregressive transformers",
+      "one_line": "decoder-only attention networks with a causal mask and a growing KV cache at inference.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "RNNs and gating",
+      "one_line": "hidden-state recurrence with sigmoid gates that decide what to keep — the LRU lineage Griffin extends.",
+      "learn": "lstm-am-interspeech2014"
+    },
+    {
+      "concept": "Scaling laws",
+      "one_line": "power-law loss vs compute; Chinchilla prescribes tokens proportional to parameters.",
+      "learn": "chinchilla-arxiv2022"
+    },
+    {
+      "concept": "State-space / modern RNN language models",
+      "one_line": "linear-recurrence sequence models (S4 lineage, Mamba) that Griffin's RG-LRU joins.",
+      "learn": "mamba-colm2024"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig1.png",
+      "label": "Scaling and throughput",
+      "section": "results",
+      "what_to_see": "(a) Validation loss vs training FLOPs: the Hawk curve (green) sits above MQA and Griffin, while the MQA and Griffin curves overlap. (b) Max tokens/s at 1B: with MQA as the 1.0x baseline, Griffin prints 1.1x/1.8x/3.3x/6.6x and Hawk 2.5x/4.1x/7.3x/14.8x for decode lengths 512/1024/2048/4096.",
+      "caption": "Figure 1 | a) Hawk, Griffin and our MQA Transformer baseline all show power law scaling between held-out loss and training FLOPs, with Griffin achieving the lowest held-out loss at all FLOPs budgets. The largest Griffin model shown has 14B parameters. b) Hawk and Griffin achieve significantly higher throughput than our MQA Transformer, especially when the length of the sample increases."
+    },
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig2.png",
+      "label": "Architecture",
+      "section": "method",
+      "what_to_see": "(a) Residual block repeated N times: RMSNorm then a temporal-mixing block (MQA or recurrent) merged by skip connection, then RMSNorm then the MLP block, again merged by a skip. (b) Gated MLP block: a linear branch multiplied element-wise by a GeLU branch, then projected by a linear layer. (c) Recurrent block: the same gated MLP shape, but one branch is an RG-LRU fed through a temporal Conv1D instead of local attention.",
+      "caption": "Figure 2 | a) The main backbone of our mode architecture is the residual block, which is stacked 𝑁 times. b) The gated MLP block that we use. c) The recurrent block that we propose as an alternative to Multi Query Attention (MQA). It uses our proposed RG-LRU layer, defined in Section 2.4."
+    },
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig4.png",
+      "label": "Decode latency",
+      "section": "results",
+      "what_to_see": "Time taken per sample vs tokens decoded (128-4096), with and without a 4k prefill. In both panels MQA (blue) curves sharply upward at the longest lengths while Griffin and Hawk overlap on a much gentler slope - the growing KV cache is what makes MQA expensive.",
+      "caption": "Figure 4 | Latency of different 1B parameter models for a range of sequence lengths for (a) sampling from an empty prefill and (b) sampling from a prefill of 4k tokens."
+    },
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig5.png",
+      "label": "Length extrapolation",
+      "section": "results",
+      "what_to_see": "Mean-so-far NLL vs token position. (a) MQA with NoPE and with RoPE both shoot upward just past their ~2K training window, while Griffin keeps falling to the lowest curve. (b) Widening the local window (2k vs 8k, dotted vs solid) lowers the plateau for both Griffin and Hawk; the 2k variants turn upward at longer positions.",
+      "caption": "Figure 5 | Performance of various 1B parameter models on a held-out evaluation set of books. On the left, the models have been trained with sequence length 2048, and on the right with sequence lengths of respectively 2048 (2k) and 8192 (8k). Hawk and Griffin are able to extrapolate to significantly longer sequences than the Transformer baselines, and further improve performance when trained on longer sequences."
+    },
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig6.png",
+      "label": "Copying and retrieval",
+      "section": "results",
+      "what_to_see": "(a) Selective copying: MQA and Griffin reach accuracy 1.0 within the first ~10K steps while Hawk stays near zero until about 50K steps, then jumps up. (b) Induction heads: Griffin sits at 1.0 across evaluation lengths past the dashed train-length marker, while MQA collapses right after it. (c) Phonebook lookup: MQA holds up until the dashed marker then drops, Griffin declines gradually, and Hawk falls to zero early - these tasks are Griffin's acknowledged weak spot without task-specific training.",
+      "caption": "Figure 6 | Exploring the copying and retrieval capabilities of Hawk and Griffin on three synthetic tasks. Figures (a) and (b) show the performance of 5 layer deep models on a held out eval set when explicitly trained on these tasks. Figure (c) shows the performance on a phone number lookup task when evaluating our pre-trained 7B Hawk and Griffin models against our 6B MQA Transformer baseline."
+    },
+    {
+      "file": "assets/figs/griffin-arxiv2024/fig9.png",
+      "label": "Window ablation",
+      "section": "results",
+      "what_to_see": "400M-scale validation loss grouped by train length (2K/4K/8K), one bar per local-attention window size (each bar labelled, e.g. 512/1K/2K under Train Length 2K). Loss falls as the window grows for both models, and Griffin's bars are consistently below MQA's - evidence the local window contributes real gains.",
+      "caption": "Figure 9 | Performance of 400M parameter Griffin and MQA Transformer models using different local attention window sizes and different training sequence lengths. The window sizes of the local attention layers are shown above each bar in the plot. We notice that a global attention MQA Transformer is much better than local attention variants of the MQA Transformer (where the window size is smaller than the training sequence length). Furthermore, we see that using a fixed local attention window size of 1024 (denoted '1K' in the plot) for the Griffin model outperforms all global attention and local attention MQA Transformer baselines across all training sequence lengths."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/griffin-arxiv2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Griffin's architecture: (a) a residual block repeated N times, (b) its gated MLP, (c) the recurrent block. Griffin stacks blocks 2:1, two recurrent blocks per local-attention block.",
+        "focus": null
+      },
+      {
+        "caption": "Inside the residual block, data flows bottom-up: RMSNorm, temporal mixing, a skip add, RMSNorm again, then the gated MLP with its own skip.",
+        "focus": [
+          [
+            0.23,
+            0.594,
+            0.361,
+            0.682
+          ],
+          [
+            0.23,
+            0.342,
+            0.361,
+            0.417
+          ],
+          [
+            0.23,
+            0.21,
+            0.361,
+            0.296
+          ],
+          [
+            0.23,
+            0.726,
+            0.361,
+            0.801
+          ]
+        ]
+      },
+      {
+        "caption": "Two Linears project the input; GeLU transforms one branch; element-wise multiplication gates the branches; a final Linear projects the result back to the model width.",
+        "focus": [
+          [
+            0.438,
+            0.367,
+            0.534,
+            0.422
+          ],
+          [
+            0.562,
+            0.367,
+            0.659,
+            0.422
+          ],
+          [
+            0.438,
+            0.282,
+            0.534,
+            0.339
+          ],
+          [
+            0.499,
+            0.112,
+            0.597,
+            0.167
+          ]
+        ]
+      },
+      {
+        "caption": "The recurrent block splits the input into two branches: the left runs a Linear then GeLU, while the right begins the recurrence path.",
+        "focus": [
+          [
+            0.695,
+            0.753,
+            0.792,
+            0.81
+          ],
+          [
+            0.695,
+            0.669,
+            0.792,
+            0.726
+          ],
+          [
+            0.82,
+            0.753,
+            0.917,
+            0.81
+          ]
+        ]
+      },
+      {
+        "caption": "The recurrence path flows through a temporal Conv1D, then RG-LRU, a linear recurrence whose decay gate is $a_t = a^{c \\cdot r_t}$ computed from the input.",
+        "focus": [
+          [
+            0.821,
+            0.654,
+            0.916,
+            0.74
+          ],
+          [
+            0.82,
+            0.574,
+            0.918,
+            0.637
+          ]
+        ]
+      },
+      {
+        "caption": "RG-LRU keeps a fixed-size state, $h_t = a_t \\odot h_{t-1} + \\sqrt{1 - a_t^2} \\odot (i_t \\odot x_t)$, merged with the GeLU branch before the output Linear.",
+        "focus": [
+          [
+            0.82,
+            0.574,
+            0.918,
+            0.637
+          ],
+          [
+            0.758,
+            0.422,
+            0.854,
+            0.479
+          ]
+        ]
+      }
+    ]
+  }
+}

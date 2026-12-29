@@ -1,0 +1,778 @@
+{
+  "id": "mp-senet-interspeech2023",
+  "title": "MP-SENet: A Speech Enhancement Model with Parallel Denoising of Magnitude and Phase Spectra",
+  "authors": [
+    "Ye-Xin Lu",
+    "Yang Ai",
+    "Zhen-Hua Ling"
+  ],
+  "year": 2023,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2023",
+  "domain": "speech",
+  "arxiv_id": "2305.13686",
+  "pdf_url": "https://arxiv.org/pdf/2305.13686",
+  "code_url": "https://github.com/yxlu-0102/MP-SENet",
+  "tldr": "MP-SENet denoises a speech spectrogram by predicting the clean magnitude spectrum and the clean phase spectrum in parallel with two decoders, instead of refining one complex spectrum. It reaches state-of-the-art PESQ 3.50 on VoiceBank+DEMAND with 2.05M parameters.",
+  "one_liner": "Denoise magnitude and phase spectra in parallel: the first direct enhancement of the phase spectrum.",
+  "idea_in_5": "Most enhancers predict a magnitude mask and keep the noisy phase, or refine a complex spectrum, so phase errors stay unaddressed. MP-SENet encodes compressed magnitude and wrapped phase together in a Conformer-embedded codec. Two parallel decoders then predict the clean magnitude mask and the clean phase directly. An explicit wrapped-phase loss with time and frequency derivatives optimizes the phase branch. This reaches PESQ 3.50 on VoiceBank+DEMAND, beating CMGAN, TridentSE and DB-AIAT.",
+  "analogy": "Most tuners fix only the volume of each string; MP-SENet retunes pitch and volume in parallel. Correcting the phase too is what makes the chord ring true.",
+  "toy_example": "Take one time-frequency bin of a 1-second 16 kHz utterance: magnitude $|Y| = 4$ with wrapped phase $\\phi = 3.0$ rad. MP-SENet compresses the magnitude to $4^{0.3} \\approx 1.52$, encodes it together with the phase, and predicts a compressed mask of about $\\hat{M}^{c} = 0.8$ plus a corrected phase $\\hat\\phi = 2.6$ rad. Decompression gives the clean magnitude $(1.52 \\times 0.8)^{1/0.3} \\approx 1.9$, and the ISTFT reassembles all such bins into a cleaner waveform.",
+  "prerequisites": "You should know what an STFT and a spectrogram are and what a time-frequency mask does to one; basic CNNs help. If the transform is new, read the spectrogram foundation page first.",
+  "problem": "Speech enhancement must remove noise while preserving speech. Most time-frequency systems estimate only a magnitude mask and resynthesize with the original noisy phase, or they refine a full complex spectrum. Both leave the phase untouched or entangled with magnitude: the noisy phase carries noise-induced distortion, and magnitude-phase compensation limits enhancement precision. MP-SENet attacks this by enhancing the phase spectrum directly, in parallel with the magnitude.",
+  "method": "MP-SENet is a time-frequency (TF) codec for speech enhancement: an encoder compresses the noisy spectra, two parallel decoders restore the magnitude and the phase, and an inverse STFT rebuilds the enhanced waveform. The full pipeline has eight stages.\n\nStage 1, analysis. The noisy waveform $x$ passes a 400-point STFT with a 400-point (25 ms) Hanning window and a 100-sample (6.25 ms) hop, after all audio is resampled to 16 kHz. This yields a complex spectrum, and the model takes its magnitude $Y_m$ and its wrapped phase $Y_p$, each a $T \\times F$ matrix (T frames, F frequency bins), with the phase confined to $(-\\pi, \\pi]$.\n\nStage 2, input construction. The magnitude is power-law compressed to $Y_m^{c}$ with exponent $c = 0.3$, shrinking its huge dynamic range so that the later mask stays well behaved. The compressed magnitude is stacked with the wrapped phase into a two-channel input tensor $Y_{in}$ of shape $T \\times F \\times 2$.\n\nStage 3, encoder. A conv block feeds a dilated DenseNet whose blocks use dilations 1, 2, 4 and 8 (dense connections let every layer receive the features of all earlier layers), followed by a strided conv block that downsamples time and frequency. The encoder summarizes the noisy input into a compact latent with a large receptive field.\n\nStage 4, TS-Conformer bridge. Four time-shifted Conformers, adopted from CMGAN, sit between the encoder and the two decoders. Each mixes information across time and frequency with a shifted window, giving the decoders long-range context at moderate cost.\n\nStage 5, magnitude mask decoder. A dilated DenseNet followed by a deconv block expands the latent back to full resolution and predicts a compressed time-frequency mask $\\hat{M}^{c}$. The mask passes through LSigmoid, $L(t) = \\beta / (1 + e^{1 - \\alpha t})$, with fixed $\\beta = 2.0$ and trainable per-frequency-band $\\alpha$. LSigmoid keeps the mask bounded inside $(0, \\beta)$ while letting each band learn its own slope, and the ablation shows replacing it with PReLU costs PESQ (3.50 down to 3.40). The clean magnitude is recovered by element-wise multiplication and decompression, $\\hat{X}_m = (Y_m^{0.3} \\odot \\hat{M}^{0.3})^{1/0.3}$.\n\nStage 6, phase decoder. This is the paper's main break. Instead of reusing the noisy phase or refining a complex spectrum, a second dilated DenseNet plus deconv stack predicts the clean phase spectrum directly. Two parallel convolutions produce pseudo-real and pseudo-imaginary components $\\hat{X}_p^{(r)}$ and $\\hat{X}_p^{(i)}$, and their ratio gives the phase through Arctan2, written in the paper as $\\hat{X}_p = \\arctan(\\hat{X}_p^{(i)} / \\hat{X}_p^{(r)})$ with a quadrant correction $-(\\pi/2)\\,\\mathrm{Sgn}^*(\\hat{X}_p^{(i)})\\,[\\mathrm{Sgn}^*(\\hat{X}_p^{(r)}) - 1]$ that keeps the result in $(-\\pi, \\pi]$. Because phase is circular (phases $\\pi$ and $-\\pi$ describe the same sinusoid), both the decoder and its losses must respect this wrapping.\n\nStage 7, resynthesis. The enhanced magnitude and phase are combined as $\\hat{X}_m e^{j\\hat{X}_p}$ and an inverse STFT (ISTFT) produces the enhanced waveform $\\hat{x}$.\n\nStage 8, training with five loss families. A time-domain L1 loss compares $x$ with $\\hat{x}$. A magnitude loss pulls $\\hat{X}_m$ toward the clean magnitude $X_m$ in L2. A complex loss matches the real and imaginary parts of the clean complex spectrum. A metric discriminator, trained adversarially but regressing toward a perceptual metric (PESQ rescaled to (0, 1)), is pushed toward 1 on the estimate and toward the clean speech's metric on the clean side. A phase loss combines three anti-wrapped terms: an instance-wise L1 term, a frequency-axis differential term and a time-axis differential term, each passed through $f_{AW}(t) = |t - 2\\pi\\,\\mathrm{round}(t/2\\pi)|$ to remove the $2\\pi$ ambiguity. The generator minimizes the weighted sum $\\gamma_1 L_{Time} + \\gamma_2 L_{Mag} + \\gamma_3 L_{Com} + \\gamma_4 L_{Metric} + \\gamma_5 L_{Pha.}$ with weights $(0.2, 0.9, 0.1, 0.05, 0.3)$. Training uses AdamW for 100 epochs at initial learning rate 0.0005, halved every 30 epochs. Note that inference is a single forward pass with no discriminator or iteration: the discriminator only shapes the generator's weights through the metric term, so deployment cost is unchanged from a plain regression model, and every reported score reflects exactly what a deployed system computes at inference time. The whole model has 2.05M parameters, and the metric discriminator is used only during training.",
+  "why_it_matters": "Phase carries much of speech's fine structure, yet most enhancers treat it as a leftover. MP-SENet shows that predicting phase directly, with a wrapping-aware loss, yields the best published objective scores on VoiceBank+DEMAND while staying small (2.05M parameters), and its ablations show the phase decoder and explicit phase loss are each worth about 0.1 to 0.2 PESQ points. The recipe also simplifies training: without the metric discriminator the model still matches CMGAN, at lower training cost.",
+  "experiments": "All experiments use VoiceBank+DEMAND at 16 kHz: 11,572 clean clips from 28 speakers for training, 872 clips from 2 unseen speakers for testing, mixed with 10 noise types (8 from DEMAND plus 2 artificial) at SNRs of 0, 5, 10 and 15 dB for training, and 5 unseen DEMAND noises at SNRs of 2.5, 7.5, 12.5 and 17.5 dB for testing. MP-SENet achieves PESQ 3.50, CSIG 4.73, CBAK 3.95, COVL 4.22, SSNR 10.64 and STOI 0.96, the best PESQ and best MOS-predicting scores among all compared systems (SEGAN, DEMUCS, SE-Conformer, MetricGAN, MetricGAN+, DPT-FSNet, TridentSE, DB-AIAT, CMGAN, PHASEN). Against PHASEN, the only other magnitude-plus-phase system, it improves PESQ by 0.51 and COVL by 0.60. Spectrogram comparisons show it repairs the low-frequency harmonic damage CMGAN leaves behind. The ablation (Table 2) removes each key piece: dropping magnitude compression collapses PESQ to 2.97, removing the explicit phase loss costs about 0.11 PESQ and removing the phase decoder costs about 0.19 PESQ, and dropping the metric discriminator still leaves PESQ 3.39, comparable to CMGAN.",
+  "limitations": "Evaluation covers only one simulated dataset (VoiceBank+DEMAND) at 16 kHz, with no real-recording or 48 kHz results. SSNR stays slightly below DB-AIAT (10.79) and CMGAN (11.10), so the gain is not universal across metrics. The parallel design doubles decoder cost relative to magnitude-only models, and phase prediction adds wrapped-phase machinery (pseudo real/imaginary split, anti-wrapping loss) that only pays off when the extra loss terms are tuned. The authors leave dereverberation, separation and super-resolution to future work.",
+  "impact": "MP-SENet established direct phase enhancement as a viable alternative to complex-spectrum refinement and became a standard baseline in subsequent speech enhancement work. Its wrapping-aware phase loss (instance plus time and frequency derivatives) has been reused in later TF-domain enhancers, and its small size (2.05M parameters) makes phase-aware enhancement practical for lightweight deployment.",
+  "reading_guide": "Read Section 2 with Figure 1 open: follow one spectrogram from STFT through compression, encoder, TS-Conformers, and the two decoders to ISTFT. Then read the five loss definitions (Equations 4 to 12) slowly, since the phase losses are the core novelty. Skim Section 3.2 for the main table, then Table 2 for the ablations, which tell you which pieces matter most.",
+  "verified": true,
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 15,
+    "full": 35
+  },
+  "tags": [
+    "speech enhancement",
+    "speech denoising",
+    "time-frequency",
+    "phase spectrum",
+    "conformer",
+    "codec"
+  ],
+  "award": null,
+  "keywords": [
+    {
+      "term": "speech enhancement",
+      "meaning": "recovering clean speech from a noisy recording",
+      "foundation": null
+    },
+    {
+      "term": "phase spectrum",
+      "meaning": "angle of each STFT bin; wrapped to (-pi, pi]",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "magnitude compression",
+      "meaning": "power-law scaling with exponent 0.3 before masking",
+      "foundation": null
+    },
+    {
+      "term": "LSigmoid",
+      "meaning": "bounded mask activation with trainable per-band slope",
+      "foundation": "activation-functions"
+    },
+    {
+      "term": "dense connections",
+      "meaning": "every layer receives all earlier layers' features",
+      "foundation": "residual-connection"
+    },
+    {
+      "term": "metric discriminator",
+      "meaning": "GAN discriminator that regresses toward a perceptual metric",
+      "foundation": "gan"
+    },
+    {
+      "term": "PESQ",
+      "meaning": "standard intrusive speech-quality score; higher is better",
+      "foundation": null
+    },
+    {
+      "term": "anti-wrapping",
+      "meaning": "removing 2pi ambiguity before comparing phases",
+      "foundation": null
+    }
+  ],
+  "read_first": [
+    "segan-interspeech2017",
+    "metricgan-plus-interspeech2021",
+    "dccrn-interspeech2020"
+  ],
+  "read_next": [
+    "conformer-interspeech2020",
+    "dns2020-interspeech2020",
+    "nisqa-interspeech2021"
+  ],
+  "walkthrough": [
+    {
+      "title": "Analyze with STFT",
+      "what": "Resample to 16 kHz, run a 400-point STFT (25 ms window, 6.25 ms hop), and split the complex spectrum into magnitude and wrapped phase.",
+      "why": "Enhancement happens in time-frequency, where noise and speech occupy different bins."
+    },
+    {
+      "title": "Compress and stack",
+      "what": "Raise the magnitude to the power 0.3 and stack it with the wrapped phase into a two-channel input.",
+      "why": "Compression tames the magnitude's dynamic range; feeding phase explicitly lets the model use it."
+    },
+    {
+      "title": "Encode to a latent",
+      "what": "Pass the input through a conv block, a dilated DenseNet (dilations 1, 2, 4, 8), and a strided conv block.",
+      "why": "Dense dilated convolutions capture long context compactly while downsampling compute."
+    },
+    {
+      "title": "Mix with TS-Conformers",
+      "what": "Four time-shifted Conformers exchange information across time and frequency before decoding.",
+      "why": "Speech structure spans seconds; shifted attention adds that context cheaply."
+    },
+    {
+      "title": "Predict the magnitude mask",
+      "what": "A dilated DenseNet plus deconv stack outputs a mask passed through LSigmoid (beta = 2.0, trainable alpha per band).",
+      "why": "A bounded, per-band-tunable activation predicts precise masks; PReLU loses 0.10 PESQ."
+    },
+    {
+      "title": "Predict the phase directly",
+      "what": "A parallel decoder outputs pseudo-real and pseudo-imaginary components; Arctan2 with quadrant correction gives the clean wrapped phase.",
+      "why": "This is the break: phase is enhanced, not inherited from noise or refined from a complex mask."
+    },
+    {
+      "title": "Resynthesize the waveform",
+      "what": "Combine enhanced magnitude and phase as $X_m * \\exp(j * X_p)$ and run the inverse STFT.",
+      "why": "The listener hears a waveform, so both spectra must be rebuilt consistently."
+    },
+    {
+      "title": "Train with five losses",
+      "what": "Minimize time L1, magnitude L2, complex L2, metric-discriminator, and anti-wrapped phase losses with weights 0.2, 0.9, 0.1, 0.05, 0.3.",
+      "why": "Each family covers a failure mode; the explicit phase loss is pivotal per ablation."
+    }
+  ],
+  "pseudocode": {
+    "caption": "MP-SENet forward pass and training objective (8 steps).",
+    "code": "def mp_senet(x_noisy):\n    # Step 1: analyze\n    Y = STFT(x_noisy, fft=400, win=400, hop=100)\n    Y_m, Y_p = magnitude(Y), wrapped_phase(Y)        # T x F each\n    # Step 2: compress and stack\n    Y_in = stack(Y_m ** 0.3, Y_p)                    # T x F x 2\n    # Step 3: encode\n    z = conv_block(dilated_densenet(conv_block(Y_in)))   # dilations 1,2,4,8\n    # Step 4: bridge across time and frequency\n    z = ts_conformer_1(z); z = ts_conformer_2(z)\n    z = ts_conformer_3(z); z = ts_conformer_4(z)\n    # Step 5: magnitude mask branch\n    M_hat = LSigmoid(deconv(dilated_densenet(z)))    # beta=2.0, per-band alpha\n    X_m_hat = (Y_m ** 0.3 * M_hat) ** (1 / 0.3)      # decompress\n    # Step 6: phase branch (direct prediction)\n    r, i = parallel_convs(dilated_densenet(z))       # pseudo-real / pseudo-imag\n    X_p_hat = arctan2_quadrant(i, r)                 # result in (-pi, pi]\n    # Step 7: resynthesize\n    x_hat = ISTFT(X_m_hat * exp(1j * X_p_hat))\n    # Step 8: five losses, weights (0.2, 0.9, 0.1, 0.05, 0.3)\n    loss = 0.2 * L1(x, x_hat) + 0.9 * L2(X_m, X_m_hat) + 0.1 * L_com\n         + 0.05 * L_metric + 0.3 * (L_IP + L_GD + L_IAF)\n    return x_hat, loss"
+  },
+  "key_equations": [
+    {
+      "latex": "L(t) = \\frac{\\beta}{1 + e^{1 - \\alpha t}}",
+      "explanation": "LSigmoid activation for the mask decoder. $\\beta = 2.0$ fixes the upper bound and $\\alpha$ is trainable per frequency band, so each band chooses its own slope while the mask stays inside $(0, 2)$.",
+      "intuition": "A soft gate that can never fully open or close, with a per-band slope learned from data.",
+      "symbols": [
+        {
+          "symbol": "L(t)",
+          "meaning": "mask value for pre-activation t"
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "fixed upper bound, 2.0"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "trainable slope per frequency band"
+        },
+        {
+          "symbol": "t",
+          "meaning": "pre-activation from the deconv stack"
+        },
+        {
+          "symbol": "e",
+          "meaning": "base of the natural logarithm"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{X}_m = (Y_m^{c} \\odot \\hat{M}^{c})^{1/c}, \\quad c = 0.3",
+      "explanation": "The clean magnitude is the compressed noisy magnitude scaled by the compressed mask, then decompressed back with exponent $1/c$. Element-wise product $\\odot$ applies the mask per time-frequency bin.",
+      "intuition": "Masking happens in a compressed domain where loud and quiet bins have comparable scale.",
+      "symbols": [
+        {
+          "symbol": "\\hat{X}_m",
+          "meaning": "estimated clean magnitude spectrum"
+        },
+        {
+          "symbol": "Y_m",
+          "meaning": "noisy magnitude spectrum"
+        },
+        {
+          "symbol": "\\hat{M}^{c}",
+          "meaning": "predicted compressed time-frequency mask"
+        },
+        {
+          "symbol": "c",
+          "meaning": "compression exponent, 0.3"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "element-wise multiplication"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{X}_p = \\arctan\\!\\left(\\frac{\\hat{X}_p^{(i)}}{\\hat{X}_p^{(r)}}\\right) - \\frac{\\pi}{2}\\,\\mathrm{Sgn}^*(\\hat{X}_p^{(i)})\\left[\\mathrm{Sgn}^*(\\hat{X}_p^{(r)}) - 1\\right]",
+      "explanation": "The clean wrapped phase is recovered from the decoder's pseudo-real and pseudo-imaginary outputs via Arctan2, plus a quadrant correction so the angle lands in $(-\\pi, \\pi]$ instead of $(-\\pi/2, \\pi/2)$.",
+      "intuition": "A plain arctan cannot tell opposite quadrants apart; the sign terms fold the angle back into the full circle.",
+      "symbols": [
+        {
+          "symbol": "\\hat{X}_p",
+          "meaning": "estimated clean wrapped phase"
+        },
+        {
+          "symbol": "\\hat{X}_p^{(r)}",
+          "meaning": "pseudo-real component from a parallel conv"
+        },
+        {
+          "symbol": "\\hat{X}_p^{(i)}",
+          "meaning": "pseudo-imaginary component from a parallel conv"
+        },
+        {
+          "symbol": "\\mathrm{Sgn}^*(t)",
+          "meaning": "1 if t ≥ 0 else -1"
+        },
+        {
+          "symbol": "\\pi",
+          "meaning": "circle constant; phase wraps at multiples of it"
+        }
+      ]
+    },
+    {
+      "latex": "L_{Time} = \\mathbb{E}\\left\\| x - \\hat{x} \\right\\|_1",
+      "explanation": "Time-domain L1 loss between the clean and enhanced waveforms; L1 is less sensitive to outliers than L2 in the waveform domain.",
+      "intuition": "Keeps the resynthesized audio close to the reference sample by sample.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "clean reference waveform"
+        },
+        {
+          "symbol": "\\hat{x}",
+          "meaning": "enhanced waveform from ISTFT"
+        },
+        {
+          "symbol": "\\mathbb{E}",
+          "meaning": "average over the batch"
+        }
+      ]
+    },
+    {
+      "latex": "L_{Mag} = \\mathbb{E}\\left\\| X_m - \\hat{X}_m \\right\\|_2^2",
+      "explanation": "L2 loss between the clean and estimated magnitude spectra, the dominant generator weight (0.9).",
+      "intuition": "Directly pulls the estimated loudness of every bin toward the clean one.",
+      "symbols": [
+        {
+          "symbol": "X_m",
+          "meaning": "clean magnitude spectrum"
+        },
+        {
+          "symbol": "\\hat{X}_m",
+          "meaning": "estimated clean magnitude spectrum"
+        }
+      ]
+    },
+    {
+      "latex": "L_{Com} = \\mathbb{E}\\left\\| X_r - \\hat{X}_r \\right\\|_2^2 + \\mathbb{E}\\left\\| X_i - \\hat{X}_i \\right\\|_2^2",
+      "explanation": "Complex-spectrum loss on the real and imaginary parts separately; an implicit phase constraint because phase is encoded in their ratio.",
+      "intuition": "Matches the underlying complex spectrogram, nudging magnitude and phase together.",
+      "symbols": [
+        {
+          "symbol": "X_r, X_i",
+          "meaning": "real and imaginary parts of the clean complex spectrum"
+        },
+        {
+          "symbol": "\\hat{X}_r, \\hat{X}_i",
+          "meaning": "estimated real and imaginary parts"
+        }
+      ]
+    },
+    {
+      "latex": "L_D = \\mathbb{E}\\left\\| D(X_m, X_m) - 1 \\right\\|_2^2 + \\mathbb{E}\\left\\| D(X_m, \\hat{X}_m) - Q_{PESQ} \\right\\|_2^2",
+      "explanation": "Metric discriminator training: $D$ must output 1 on clean magnitude pairs and the rescaled PESQ value $Q_{PESQ} \\in (0, 1)$ on enhanced pairs, teaching the discriminator to predict perceptual quality.",
+      "intuition": "A judge trained to score speech the way PESQ would, usable only at training time.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "metric discriminator network"
+        },
+        {
+          "symbol": "Q_{PESQ}",
+          "meaning": "PESQ rescaled into (0, 1)"
+        },
+        {
+          "symbol": "\\hat{X}_m",
+          "meaning": "estimated clean magnitude spectrum"
+        }
+      ]
+    },
+    {
+      "latex": "L_{IP} = \\mathbb{E}\\left\\| f_{AW}(X_p - \\hat{X}_p) \\right\\|_1, \\quad f_{AW}(t) = |t - 2\\pi \\cdot \\mathrm{round}(t / 2\\pi)|",
+      "explanation": "Instantaneous phase loss: L1 between the clean and estimated wrapped phases after the anti-wrapping map $f_{AW}$ folds any difference into $(-\\pi, \\pi]$.",
+      "intuition": "A 0.01 error across the π boundary must not be punished as a 2π error; f_AW fixes that.",
+      "symbols": [
+        {
+          "symbol": "X_p, \\hat{X}_p",
+          "meaning": "clean and estimated wrapped phase spectra"
+        },
+        {
+          "symbol": "f_{AW}",
+          "meaning": "anti-wrapping map, folds angles into (-π, π]"
+        },
+        {
+          "symbol": "\\mathrm{round}(\\cdot)",
+          "meaning": "rounds to nearest integer"
+        }
+      ]
+    },
+    {
+      "latex": "L_{GD} = \\mathbb{E}\\left\\| f_{AW}(\\Delta_{DF}(X_p - \\hat{X}_p)) \\right\\|_1",
+      "explanation": "Frequency-axis differential phase loss: the phase error differences along the frequency axis are anti-wrapped and penalized with L1.",
+      "intuition": "Phase should change smoothly across frequency; this enforces local consistency between neighboring bins.",
+      "symbols": [
+        {
+          "symbol": "\\Delta_{DF}",
+          "meaning": "first-order difference along the frequency axis"
+        },
+        {
+          "symbol": "f_{AW}",
+          "meaning": "anti-wrapping map"
+        }
+      ]
+    },
+    {
+      "latex": "L_{IAF} = \\mathbb{E}\\left\\| f_{AW}(\\Delta_{DT}(X_p - \\hat{X}_p)) \\right\\|_1",
+      "explanation": "Time-axis differential phase loss: same idea as $L_{GD}$ but the differences run along the time axis.",
+      "intuition": "Keeps phase errors smooth from frame to frame, reducing musical-artifact noise in the enhanced audio.",
+      "symbols": [
+        {
+          "symbol": "\\Delta_{DT}",
+          "meaning": "first-order difference along the time axis"
+        },
+        {
+          "symbol": "f_{AW}",
+          "meaning": "anti-wrapping map"
+        }
+      ]
+    },
+    {
+      "latex": "L_{Pha.} = L_{IP} + L_{GD} + L_{IAF}",
+      "explanation": "The total phase loss sums the instantaneous and both differential terms; together they form the paper's explicit phase supervision.",
+      "intuition": "One term fixes each bin's phase, two more enforce its shape across time and frequency.",
+      "symbols": [
+        {
+          "symbol": "L_{IP}",
+          "meaning": "instantaneous phase loss"
+        },
+        {
+          "symbol": "L_{GD}",
+          "meaning": "frequency-axis differential phase loss"
+        },
+        {
+          "symbol": "L_{IAF}",
+          "meaning": "time-axis differential phase loss"
+        }
+      ]
+    },
+    {
+      "latex": "L_G = \\gamma_1 L_{Time} + \\gamma_2 L_{Mag} + \\gamma_3 L_{Com} + \\gamma_4 L_{Metric} + \\gamma_5 L_{Pha.}, \\quad \\gamma = (0.2,\\ 0.9,\\ 0.1,\\ 0.05,\\ 0.3)",
+      "explanation": "The generator minimizes this weighted sum. The magnitude term dominates ($\\gamma_2 = 0.9$), phase gets 0.3, and the metric-discriminator term is small ($\\gamma_4 = 0.05$).",
+      "intuition": "A carefully tuned balance: magnitude leads, phase and waveform support, metric signal stays subtle.",
+      "symbols": [
+        {
+          "symbol": "L_G",
+          "meaning": "total generator loss"
+        },
+        {
+          "symbol": "\\gamma_1..\\gamma_5",
+          "meaning": "weights (0.2, 0.9, 0.1, 0.05, 0.3)"
+        }
+      ]
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Objective comparison on VoiceBank+DEMAND test set",
+      "columns": [
+        "Method",
+        "Year",
+        "Input",
+        "#Param.",
+        "PESQ",
+        "CSIG",
+        "CBAK",
+        "COVL",
+        "SSNR",
+        "STOI"
+      ],
+      "rows": [
+        [
+          "Noisy",
+          "-",
+          "-",
+          "-",
+          "1.97",
+          "3.35",
+          "2.44",
+          "2.63",
+          "1.68",
+          "0.91"
+        ],
+        [
+          "SEGAN",
+          "2017",
+          "Waveform",
+          "43.18M",
+          "2.16",
+          "3.48",
+          "2.94",
+          "2.80",
+          "7.73",
+          "0.92"
+        ],
+        [
+          "DEMUCS",
+          "2021",
+          "Waveform",
+          "33.53M",
+          "3.07",
+          "4.31",
+          "3.40",
+          "3.63",
+          "-",
+          "0.95"
+        ],
+        [
+          "SE-Conformer",
+          "2021",
+          "Waveform",
+          "-",
+          "3.13",
+          "4.45",
+          "3.55",
+          "3.82",
+          "-",
+          "0.95"
+        ],
+        [
+          "MetricGAN",
+          "2019",
+          "Magnitude",
+          "-",
+          "2.86",
+          "3.99",
+          "3.18",
+          "3.42",
+          "-",
+          "-"
+        ],
+        [
+          "MetricGAN+",
+          "2021",
+          "Magnitude",
+          "-",
+          "3.15",
+          "4.14",
+          "3.16",
+          "3.64",
+          "-",
+          "-"
+        ],
+        [
+          "DPT-FSNet",
+          "2021",
+          "Complex",
+          "0.88M",
+          "3.33",
+          "4.58",
+          "3.72",
+          "4.00",
+          "-",
+          "0.96"
+        ],
+        [
+          "TridentSE",
+          "2023",
+          "Complex",
+          "3.03M",
+          "3.47",
+          "4.70",
+          "3.81",
+          "4.10",
+          "-",
+          "0.96"
+        ],
+        [
+          "DB-AIAT",
+          "2021",
+          "Magnitude+Complex",
+          "2.81M",
+          "3.31",
+          "4.61",
+          "3.75",
+          "3.96",
+          "10.79",
+          "-"
+        ],
+        [
+          "CMGAN",
+          "2022",
+          "Magnitude+Complex",
+          "1.83M",
+          "3.41",
+          "4.63",
+          "3.94",
+          "4.12",
+          "11.10",
+          "0.96"
+        ],
+        [
+          "PHASEN",
+          "2020",
+          "Magnitude+Phase",
+          "-",
+          "2.99",
+          "4.21",
+          "3.55",
+          "3.62",
+          "10.18",
+          "-"
+        ],
+        [
+          "MP-SENet",
+          "2023",
+          "Magnitude+Phase",
+          "2.05M",
+          "3.50",
+          "4.73",
+          "3.95",
+          "4.22",
+          "10.64",
+          "0.96"
+        ]
+      ],
+      "source": "Table 1 (objective comparison on VoiceBank+DEMAND)"
+    },
+    {
+      "caption": "Ablation studies: removing each component from MP-SENet",
+      "columns": [
+        "Method",
+        "PESQ",
+        "CSIG",
+        "CBAK",
+        "COVL",
+        "SSNR"
+      ],
+      "rows": [
+        [
+          "MP-SENet",
+          "3.50",
+          "4.73",
+          "3.95",
+          "4.22",
+          "10.64"
+        ],
+        [
+          "w/o Mag. comp.",
+          "2.97",
+          "4.06",
+          "3.61",
+          "3.56",
+          "9.39"
+        ],
+        [
+          "w/o LSigmoid",
+          "3.40",
+          "4.67",
+          "3.87",
+          "4.14",
+          "10.10"
+        ],
+        [
+          "w/o Pha. dec.",
+          "3.31",
+          "4.61",
+          "3.82",
+          "4.06",
+          "10.05"
+        ],
+        [
+          "w/o Pha. loss",
+          "3.39",
+          "4.65",
+          "3.87",
+          "4.13",
+          "10.19"
+        ],
+        [
+          "w/o Com. loss",
+          "3.44",
+          "4.72",
+          "3.89",
+          "4.19",
+          "10.21"
+        ],
+        [
+          "w/o Metric disc.",
+          "3.39",
+          "4.69",
+          "3.89",
+          "4.15",
+          "10.48"
+        ]
+      ],
+      "source": "Table 2 (ablation studies)"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "PESQ",
+      "meaning": "intrusive perceptual quality score, roughly 0.5 to 4.5",
+      "better": "higher",
+      "context": "MP-SENet 3.50 vs CMGAN 3.41 and TridentSE 3.47"
+    },
+    {
+      "name": "STOI",
+      "meaning": "predicted speech intelligibility, 0 to 1",
+      "better": "higher",
+      "context": "MP-SENet 0.96 ties the best baselines"
+    },
+    {
+      "name": "CSIG",
+      "meaning": "MOS-predicting score for signal distortion",
+      "better": "higher",
+      "context": "MP-SENet 4.73, best among all compared methods"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Direct phase enhancement beats magnitude-only and complex refinement.",
+      "evidence": "PESQ 3.50 vs PHASEN 2.99 and CMGAN 3.41; +0.51 PESQ over PHASEN.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Phase decoder and explicit phase loss are both pivotal.",
+      "evidence": "Removing either drops PESQ to 3.31 and 3.39 from 3.50.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The metric discriminator is optional for quality.",
+      "evidence": "Without it, PESQ 3.39 still matches CMGAN while saving training cost.",
+      "source": "Table 2"
+    }
+  ],
+  "remember": [
+    "Phase is enhanced directly, not inherited from the noisy spectrum.",
+    "Wrapped phase needs anti-wrapping losses with time and frequency derivatives.",
+    "Magnitude compression with power 0.3 keeps the masking task well conditioned."
+  ],
+  "self_check": [
+    {
+      "q": "Why compress the magnitude before masking?",
+      "a": "Raw magnitudes span huge dynamic ranges; the power-0.3 compression keeps the mask's job well conditioned. Removing it collapses PESQ from 3.50 to 2.97."
+    },
+    {
+      "q": "Why can't the phase loss just use plain L1 on phase error?",
+      "a": "Phase wraps at $\\pi$, so a small error across the boundary looks like a $2\\pi$ error. The anti-wrapping map $f_{AW}$ removes the ambiguity, and the differential terms enforce smoothness along frequency and time."
+    },
+    {
+      "q": "Which component matters most according to the ablation?",
+      "a": "Magnitude compression: removing it drops PESQ to 2.97 and CSIG to 4.06. The phase decoder and phase loss each matter about 0.1-0.2 PESQ; the metric discriminator is least critical."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "STFT",
+      "explanation": "Short-time Fourier transform: slices the waveform into frames and turns each frame into magnitude and phase values per frequency bin."
+    },
+    {
+      "term": "Wrapped phase",
+      "explanation": "Phase values constrained to one turn, typically $(-\\pi, \\pi]$; angles crossing the boundary jump from near $\\pi$ to near $-\\pi$."
+    },
+    {
+      "term": "Time-frequency mask",
+      "explanation": "A per-bin gain between 0 and 2 that multiplies the noisy spectrum to approximate the clean one."
+    },
+    {
+      "term": "LSigmoid",
+      "explanation": "Custom bounded activation $\\beta/(1+e^{1-\\alpha t})$ with trainable per-frequency-band slope; used instead of plain sigmoid for masking."
+    },
+    {
+      "term": "Dilated dense block",
+      "explanation": "Convolution stack where each layer skips to all following layers and dilation rates (1, 2, 4, 8) grow the receptive field."
+    },
+    {
+      "term": "TS-Conformer",
+      "explanation": "Conformer variant where part of the attention heads are shifted along time or frequency to exchange information across both axes."
+    },
+    {
+      "term": "Anti-wrapping",
+      "explanation": "Map $f_{AW}(t) = |t - 2\\pi\\,\\mathrm{round}(t/2\\pi)|$ that folds an angle difference into $(-\\pi, \\pi]$ so losses treat small boundary errors correctly."
+    },
+    {
+      "term": "Metric discriminator",
+      "explanation": "A GAN discriminator trained to output the rescaled PESQ of a magnitude pair; used only at training time."
+    },
+    {
+      "term": "PESQ",
+      "explanation": "Perceptual Evaluation of Speech Quality: intrusive metric from about 0.5 to 4.5 predicting listening quality."
+    },
+    {
+      "term": "ISTFT",
+      "explanation": "Inverse STFT: reassembles magnitude and phase spectra back into a time-domain waveform."
+    }
+  ],
+  "discussion_questions": [
+    "Why does predicting phase directly beat complex-spectrum refinement, even though a complex mask can encode phase implicitly?",
+    "MP-SENet's SSNR (10.64) is below CMGAN's (11.10) while its PESQ is higher. Which objective would you trust more for perceived quality, and why?",
+    "How would you extend the anti-wrapping phase loss to speech separation, where two speakers share the same mixture spectrogram?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2305.13686",
+    "https://github.com/yxlu-0102/MP-SENet"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "STFT spectrogram",
+      "one_line": "Magnitude and phase representation of a signal per time frame and frequency bin.",
+      "learn": null
+    },
+    {
+      "concept": "Time-frequency masking",
+      "one_line": "Multiplying a noisy spectrum by per-bin gains to approximate the clean spectrum.",
+      "learn": null
+    },
+    {
+      "concept": "Dilated convolution",
+      "one_line": "Convolutions with gaps between taps that grow the receptive field cheaply.",
+      "learn": null
+    },
+    {
+      "concept": "Adversarial training",
+      "one_line": "Training a generator against a discriminator to sharpen outputs toward real data.",
+      "learn": null
+    },
+    {
+      "concept": "Perceptual metrics",
+      "one_line": "PESQ, CSIG, and friends predict how humans rate enhanced speech.",
+      "learn": null
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[noisy waveform] --> B[STFT 400/400/100]\n    B --> C[compressed magnitude Y^0.3]\n    B --> D[wrapped phase]\n    C --> E[encoder: conv + dilated DenseNet]\n    D --> E\n    E --> F[4 x TS-Conformer]\n    F --> G[magnitude decoder + LSigmoid]\n    F --> H[phase decoder + Arctan2]\n    G --> I[decompressed mask]\n    I --> J[magnified magnitude X_m_hat]\n    J --> K[ISTFT]\n    H --> K\n    K --> L[enhanced waveform]\n    J -.-> M[L_Mag + L_Com]\n    H -.-> N[L_Pha = IP + GD + IAF]\n    L -.-> O[L_Time + L_Metric]"
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/mp-senet-interspeech2023/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "The stacked encoder, the split into a magnitude mask branch and a phase branch, and the training-only discriminator paths.",
+      "caption": "Figure 1: Overall structure and training principles of the proposed MP-SENet. The “Mag. Comp.” and “Mag. Decomp.” denote the magnitude compression and magnitude decompression operations, respectively. The dim parts only appear at the training stage."
+    },
+    {
+      "file": "assets/figs/mp-senet-interspeech2023/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Low-frequency regions of noisy, clean, CMGAN-enhanced, and MP-SENet-enhanced speech; the MP-SENet panel stays closest to clean.",
+      "caption": "Figure 2: Spectrogram visualization of the natural noisy speech, natural clean speech, and speeches enhanced by the CMGAN and our proposed MP-SENet. For a more intuitive comparison, we only visualised the low-frequency areas."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/mp-senet-interspeech2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"caption": "MP-SENet denoises magnitude and phase spectra in parallel — the first enhancer that predicts the clean phase spectrum directly, instead of keeping the noisy one."},
+      {"caption": "The noisy speech is turned into magnitude and phase spectra; the magnitude is compressed to its power 0.3, then both are stacked as the two-channel input.", "focus": [[0.005, 0.41, 0.165, 0.72]]},
+      {"caption": "A dilated encoder and repeated TS-Conformer blocks extract shared features from the stacked spectrogram.", "focus": [[0.165, 0.40, 0.335, 0.79]]},
+      {"caption": "The Magnitude Mask Decoder predicts a mask $\\hat{M}$ for the compressed magnitude; Mag. Decomp. then recovers the estimate $\\hat{X}_m$.", "focus": [[0.335, 0.235, 0.512, 0.595], [0.505, 0.30, 0.637, 0.61]]},
+      {"caption": "In parallel, the Phase Decoder predicts the phase spectrum — ending in Arctan2, which maps its outputs to a proper phase — giving the estimate $\\hat{X}_p$.", "focus": [[0.352, 0.598, 0.506, 0.956], [0.56, 0.61, 0.66, 0.965]]},
+      {"caption": "Estimated magnitude and phase are recombined into a complex spectrogram; the inverse STFT yields the Enhanced Waveform.", "focus": [[0.615, 0.58, 0.825, 0.68]]},
+      {"caption": "Training-only supervision: a Metric Discriminator judges the magnitude estimate, Time and Complex losses compare with the clean reference, and the pink Anti-wrapping Phase Loss fixes the $2\\pi$ wrap-around.", "focus": [[0.655, 0.25, 0.735, 0.38], [0.805, 0.575, 0.88, 0.765], [0.658, 0.77, 0.757, 0.88]]},
+      {"caption": "Takeaway: two parallel decoders enhance both spectra at once — direct phase-spectrum enhancement, MP-SENet's core novelty.", "focus": [[0.335, 0.235, 0.512, 0.595], [0.352, 0.598, 0.506, 0.956]]}
+    ]
+  },
+  "article": "Speech enhancement has a split personality. For decades, most systems have looked only at the magnitude spectrum, quietly assuming the phase of a noisy speech signal is good enough to keep. The assumption is convenient, not true: phase carries about half of the information humans use to understand speech, and when noise corrupts it, keeping the noisy phase injects distortion that no magnitude fix can undo. MP-SENet (Interspeech 2023) attacks both halves at once, with a network whose two output branches enhance magnitude and phase in parallel rather than one after the other.\n\nThe architecture is shown in [[fig:1]]. The noisy waveform enters a short-time Fourier transform, and the two spectra are prepared very differently. Magnitude gets compressed to the power 0.3 before a dilated dense network and a stack of four TS-Conformer blocks extract shared features; the compressed domain matters more than it looks, because raw magnitudes span enormous dynamic ranges and the ablation shows PESQ collapsing from 3.50 to 2.97 without compression. Phase travels through its own path and is treated as a first-class target: the phase decoder outputs pseudo-real and pseudo-imaginary components, and an Arctan2-style correction maps them onto a full $(-\\pi, \\pi]$ circle instead of the half-circle a plain arctangent would give.\n\nThe training recipe is where the paper earns its result. Magnitude gets an L2 loss (weight 0.9), the waveform an L1 loss (0.2), the complex spectrum a small L2 (0.1), and a metric discriminator trained to predict PESQ contributes a gentle 0.05. Then comes the phase loss, the paper's signature ingredient. Because phase wraps, a naive L1 penalty on phase error treats a tiny error across the $\\pi$ boundary as a full $2\\pi$ mistake; the authors fold every difference through an anti-wrapping map and add two more terms that penalize phase-error differences along frequency and time, so the estimated phase is not only close per bin but smoothly shaped. The total phase weight is 0.3, and removing either the phase decoder or this loss costs about 0.1-0.19 PESQ.\n\nThe numbers, summarized in [[fig:2]], are strong for a 2.05M-parameter model. On VoiceBank+DEMAND, MP-SENet reaches PESQ 3.50, beating CMGAN (3.41), TridentSE (3.47), and MetricGAN+ (3.15), while also taking the top CSIG (4.73) and COVL (4.22) scores. STOI ties the best systems at 0.96. The ablation doubles as a design guide: magnitude compression is the load-bearing wall, the phase decoder and phase loss are the next strongest, and the metric discriminator, despite the fashionable GAN framing, is the least critical part, with the model still matching CMGAN at PESQ 3.39 without it.\n\nThe takeaway for anyone building sequence-to-sequence denoisers is a shift of priorities. Enhancing phase directly is not a refinement; it is the difference between inheriting noise and removing it. If you take one equation from this paper, take the anti-wrapping map: any loss on a periodic quantity needs it, whether you are enhancing speech, denoising audio, or tracking oscillator phases in some other domain entirely."
+}

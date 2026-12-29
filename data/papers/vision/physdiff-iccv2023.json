@@ -1,0 +1,949 @@
+{
+ "id": "physdiff-iccv2023",
+ "title": "PhysDiff: Physics-Guided Human Motion Diffusion Model",
+ "authors": [
+  "Ye Yuan",
+  "Jiaming Song",
+  "Umar Iqbal",
+  "Arash Vahdat",
+  "Jan Kautz"
+ ],
+ "year": 2023,
+ "conference": "ICCV",
+ "venue": "ICCV 2023",
+ "domain": "vision",
+ "award": null,
+ "tags": [
+  "human-motion",
+  "motion-diffusion",
+  "physics-simulation",
+  "text-to-motion",
+  "motion-imitation",
+  "character-animation",
+  "reinforcement-learning",
+  "physically-plausible"
+ ],
+ "difficulty": 4,
+ "arxiv_id": "2212.02500",
+ "pdf_url": "https://arxiv.org/pdf/2212.02500v3",
+ "code_url": "https://nvlabs.github.io/PhysDiff",
+ "tldr": "PhysDiff inserts a physics-based motion projection into the denoising loop of motion diffusion models. A trained imitation policy re-simulates each denoised motion in a physics simulator, removing floating, ground penetration, and foot sliding while keeping quality.",
+ "why_it_matters": "Generated human motion increasingly feeds games, film previsualization, and robotics data, and all of those need motion a character can actually perform. PhysDiff removes the floating, sinking, and sliding artifacts that make diffusion motion look weightless, at the cost of some inference time and with no retraining. Because it wraps any pretrained motion diffusion model, the idea generalizes: wherever a cheap simulator or checker exists, physics can be projected inside the generative loop instead of after it.",
+ "prerequisites": "Familiarity with diffusion or score-based generative models helps (the training objective and the DDIM sampler); reinforcement-learning basics (policy, reward, PPO) help for the imitation policy; human motion representation (SMPL joints, rotations) is used throughout but explained as needed.",
+ "problem": "Motion diffusion models generate human motion by learning to denoise noise into motion sequences. They are trained purely from motion-capture data with no notion of physics, so their outputs often violate physical laws: characters float above the ground, feet slide across the floor while appearing planted (foot skating), or body parts sink into the floor (ground penetration). These artifacts look wrong on screen and break downstream uses that require physically executable motion, such as character animation in games or simulation. The natural fix is post-processing: run a physics simulator over the finished motion. The paper shows this fails (Figure 2, left): when the diffusion output is physically implausible, projecting once at the end yields unnatural motion, because the simulator cannot imitate a motion that has already lost balance or contact. The problem PhysDiff addresses is how to enforce physics during generation, not after it, without retraining the motion diffusion model.",
+ "method": "PhysDiff is a plug-in modification to the sampler of any pretrained motion diffusion model, not a new generative model. It wraps existing models such as MDM or MotionDiffuse and inserts a physics-based motion projection into the denoising loop. Nothing is retrained: the diffusion model keeps its weights, while a separately trained imitation policy performs the correction at inference time.\n\nBackground: motion diffusion. A motion is a sequence $x_{1:H}$ of poses, where each pose $x_h$ lies in $\\mathbb{R}^{J \\times D}$ ($J$ joints, $D$-dimensional per-joint parameters). Training (Eq 3) samples a real motion $x$, a timestep $t$, and Gaussian noise $\\epsilon$, then trains the denoiser $D$ to recover $x$ from the noisy input $x + \\sigma_t \\epsilon$ under the condition $c$ (a text description or an action label), weighted by $\\lambda(t)$. At sampling time, generation starts from pure noise $x_T$ and follows the reverse stochastic differential equation of Eq (1), whose drift is driven by the score $\\nabla_x \\log p_t(x)$ and whose noise level is controlled by $\\beta_t$. The paper adopts the DDIM-style one-step update of Algorithm 1: the denoiser output $\\tilde{x}$ is the MMSE estimate of Eq (2), the mean of the next state $x_s$ interpolates between $x_t$ and $\\tilde{x}$, and the variance is a scalar set by the hyperparameter $\\eta$. In the paper's convention, $\\eta = 0$ corresponds to DDPM and $\\eta = 1$ to DDIM, and the authors find $\\eta = 0$ performs better; sampling uses 50 timesteps with classifier-free guidance.\n\nPhysics-based projection. The projection $P_\\pi$ re-simulates a proposed motion with an imitation policy $\\pi$ inside a physics simulator, producing a corrected motion with the same content. The policy is trained as a Markov decision process. Its state contains the character's physical state (joint angles and velocities, rigid-body positions and rotations, linear and angular velocities), the residual between the character and the next input pose, and character attributes such as SMPL gender and shape; a heading coordinate makes the representation invariant to global rotation and translation. The action is a target joint angle for a PD controller plus residual forces. The policy is a Gaussian policy with an MLP mean and a fixed diagonal covariance, trained with PPO to maximize a discounted return. Its per-step reward (Eq 4) is a weighted sum of four exponential terms, each measuring agreement with a ground-truth quantity from the target motion: local joint rotations (Eq 5), finite-difference joint velocities (Eq 6), world-space joint positions (Eq 7), and global joint rotations (Eq 8). Tracking these rewards forces the simulated character to reproduce the motion while respecting gravity, contacts, and balance.\n\nWhere to project. Simulation is expensive, so PhysDiff projects at only a few timesteps, and projecting too early is harmful: at high noise the denoiser output approximates the mean motion of the data distribution given the condition — a mode-averaged guess — and forcing physics onto that mean pushes samples away from the data distribution, with later steps then having to undo the correction. The paper compares four-projection schedules on HumanML3D (Table 4): uniform spacing, start-plus-end splits, and end-only placements with varying gaps between projections. Projecting at the last four consecutive steps gives the best trade-off between motion quality and physical error; the paper uses this default for all main results.\n\nIntegration with the sampler. In Algorithm 2, when the scheduler marks a timestep for projection, the denoised motion is first converted to SMPL joint angles — via inverse kinematics for HumanML3D-style position-based data — tracked by the policy in IsaacGym, and the simulated result $\\hat{x}$ replaces $\\tilde{x}$ in the DDIM mean update; all other timesteps pass $\\tilde{x}$ through unchanged.\n\nWhy not post-processing. Figure 6 tests applying the projection after the full diffusion process. Post-hoc projection degrades both motion quality and physical plausibility: a finished kinematic motion can be too implausible to imitate — balance and contact are already lost — so the simulated character drifts away from the input motion. Interleaving physics and diffusion avoids this failure mode.\n\nCost. Generating a single motion takes 51.6 s with PhysDiff versus 19.6 s with MDM alone (2.5x), because simulation runs sequentially per motion; in batches of 256 the overhead shrinks to 1.7x (471.3 s versus 280.3 s) since simulator environments run in parallel.",
+ "key_equations": [
+  {
+   "latex": "dx = -(\\beta_t + \\dot{\\sigma}_t)\\,\\sigma_t\\, \\nabla_x \\log p_t(x)\\, dt + \\sqrt{2\\beta_t\\,\\sigma_t}\\; d\\omega_t",
+   "explanation": "Eq (1): the reverse-time stochastic differential equation that generates the motion. Starting from pure noise, it walks the sample back toward the data distribution; the score $\\nabla_x \\log p_t(x)$ is estimated by the denoiser. Setting $\\beta_t = 0$ removes the noise term and recovers a deterministic ODE.",
+   "intuition": "A guided random walk from noise to motion: the score pulls the sample toward realistic motions while $\\beta_t$ controls how much randomness is injected.",
+   "symbols": [
+    {
+     "symbol": "x",
+     "meaning": "the motion (a sequence of poses) being generated"
+    },
+    {
+     "symbol": "t",
+     "meaning": "diffusion timestep; $t = T$ is pure noise, $t = 0$ is clean motion"
+    },
+    {
+     "symbol": "\\beta_t",
+     "meaning": "stochasticity level at step $t$; $\\beta_t = 0$ gives the deterministic ODE"
+    },
+    {
+     "symbol": "\\sigma_t",
+     "meaning": "noise scale of the forward corruption at step $t$"
+    },
+    {
+     "symbol": "\\dot{\\sigma}_t",
+     "meaning": "time derivative of $\\sigma_t$"
+    },
+    {
+     "symbol": "\\nabla_x \\log p_t(x)",
+     "meaning": "score of the noisy data distribution, estimated by the denoiser"
+    },
+    {
+     "symbol": "d\\omega_t",
+     "meaning": "increment of a standard Wiener process (Brownian motion)"
+    }
+   ]
+  },
+  {
+   "latex": "\\tilde{x} := \\mathbb{E}[\\,x \\mid x_t\\,] = x_t + \\sigma_t^2\\, \\nabla_{x_t} \\log p_t(x_t)",
+   "explanation": "Eq (2): the MMSE estimate of the clean motion given the current noisy motion $x_t$. The denoiser network outputs exactly this quantity, and it is the $\\tilde{x}$ that the sampler projects through physics when the schedule says so.",
+   "intuition": "One network call already produces the best guess of the final motion; physics projection then refines that guess instead of refining raw noise.",
+   "symbols": [
+    {
+     "symbol": "\\tilde{x}",
+     "meaning": "MMSE estimate of the clean motion given the noisy input"
+    },
+    {
+     "symbol": "x_t",
+     "meaning": "motion corrupted with noise at timestep $t$"
+    },
+    {
+     "symbol": "\\sigma_t",
+     "meaning": "noise scale at step $t$; its square weights the score correction"
+    },
+    {
+     "symbol": "\\nabla_{x_t} \\log p_t(x_t)",
+     "meaning": "score evaluated at the noisy motion"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathbb{E}_{x \\sim p_0,\\, t \\sim p(t),\\, \\epsilon \\sim p(\\epsilon)}\\left[\\, \\lambda(t)\\, \\lVert x - D(x + \\sigma_t \\epsilon,\\, t,\\, c) \\rVert_2^2 \\,\\right]",
+   "explanation": "Eq (3): the training objective of the motion diffusion model. The denoiser $D$ is trained to recover the real motion $x$ from a noised version of itself under condition $c$. PhysDiff reuses pretrained models trained with this objective unchanged.",
+   "intuition": "Corrupt real motions with known noise and teach the network to invert the corruption; the condition $c$ tells it which motion to build.",
+   "symbols": [
+    {
+     "symbol": "x",
+     "meaning": "a real motion sampled from the data distribution $p_0$"
+    },
+    {
+     "symbol": "t",
+     "meaning": "random timestep from $p(t)$"
+    },
+    {
+     "symbol": "\\epsilon",
+     "meaning": "Gaussian noise drawn from $p(\\epsilon)$"
+    },
+    {
+     "symbol": "\\lambda(t)",
+     "meaning": "non-negative weighting over timesteps"
+    },
+    {
+     "symbol": "D",
+     "meaning": "the denoiser network"
+    },
+    {
+     "symbol": "c",
+     "meaning": "condition: text description or action label"
+    },
+    {
+     "symbol": "\\sigma_t",
+     "meaning": "noise scale at timestep $t$"
+    },
+    {
+     "symbol": "\\lVert \\cdot \\rVert_2^2",
+     "meaning": "squared Euclidean (reconstruction) distance"
+    }
+   ]
+  },
+  {
+   "latex": "\\hat{x}_{1:H} := P_\\pi(\\tilde{x}_{1:H})",
+   "explanation": "The projection itself: when the scheduler picks a timestep, the denoised motion $\\tilde{x}$ is handed to the imitation policy $\\pi$ in a physics simulator, which returns $\\hat{x}$ — a motion with the same content that obeys gravity and contact. On non-projecting timesteps $\\hat{x} = \\tilde{x}$.",
+   "intuition": "Instead of asking the network to learn physics, ask a simulator: replay the motion through a physically-accurate character and keep the corrected version.",
+   "symbols": [
+    {
+     "symbol": "\\hat{x}_{1:H}",
+     "meaning": "projected motion over $H$ poses, fed into the DDIM update"
+    },
+    {
+     "symbol": "P_\\pi",
+     "meaning": "physics-based projection operator implemented by policy $\\pi$"
+    },
+    {
+     "symbol": "\\pi",
+     "meaning": "motion imitation policy controlling the simulated character"
+    },
+    {
+     "symbol": "\\tilde{x}_{1:H}",
+     "meaning": "denoiser output: MMSE estimate of the clean motion"
+    }
+   ]
+  },
+  {
+   "latex": "v_s = \\eta\\, \\frac{\\sigma_s^2}{\\sigma_t^2}\\,(\\sigma_t^2 - \\sigma_s^2), \\qquad \\mu_s := \\hat{x} + \\frac{\\sqrt{\\sigma_s^2 - v_s}}{\\sigma_t}\\,(x_t - \\hat{x}), \\qquad x_s \\sim \\mathcal{N}(\\mu_s,\\, v_s I)",
+   "explanation": "The DDIM update of Algorithm 2 with the projected motion $\\hat{x}$ substituted for $\\tilde{x}$. The scalar $\\eta$ sets the variance $v_s$: in this paper's convention $\\eta = 0$ corresponds to DDPM and $\\eta = 1$ to DDIM, and the authors find $\\eta = 0$ performs better, which is what they use.",
+   "intuition": "The next noisy motion is built by pointing from the noisy input toward the projected motion and adding just enough new noise to continue denoising.",
+   "symbols": [
+    {
+     "symbol": "\\eta",
+     "meaning": "variance hyperparameter: $\\eta = 0$ is the paper's DDPM setting (best for PhysDiff), $\\eta = 1$ the DDIM setting"
+    },
+    {
+     "symbol": "\\sigma_s, \\sigma_t",
+     "meaning": "noise scales at the next step $s$ and current step $t$"
+    },
+    {
+     "symbol": "v_s",
+     "meaning": "variance of the Gaussian added at step $s$, set by $\\eta$"
+    },
+    {
+     "symbol": "\\mu_s",
+     "meaning": "mean of the next motion $x_s$"
+    },
+    {
+     "symbol": "\\hat{x}",
+     "meaning": "projected motion ($= \\tilde{x}$ when the step does not project)"
+    },
+    {
+     "symbol": "x_t",
+     "meaning": "current noisy motion"
+    },
+    {
+     "symbol": "x_s",
+     "meaning": "next noisy motion, sampled from the Gaussian"
+    }
+   ]
+  },
+  {
+   "latex": "r^h = w_p\\, r^h_p + w_v\\, r^h_v + w_j\\, r^h_j + w_q\\, r^h_q",
+   "explanation": "Eq (4): the policy's per-step reward, a weighted sum of four exponential agreement terms. The paper's setting uses weights $(w_p, w_v, w_j, w_q) = (0.6, 0.1, 0.2, 0.1)$, so local rotations dominate while velocity, world position, and global orientation also matter.",
+   "intuition": "Reward = how closely the simulated character matches the target pose, velocity, position, and orientation, compressed into one number between 0 and 1.",
+   "symbols": [
+    {
+     "symbol": "r^h",
+     "meaning": "scalar reward at simulation step $h$"
+    },
+    {
+     "symbol": "r^h_p, r^h_v, r^h_j, r^h_q",
+     "meaning": "agreement terms for local rotations, velocities, world positions, global rotations"
+    },
+    {
+     "symbol": "w_p, w_v, w_j, w_q",
+     "meaning": "weights: $(0.6, 0.1, 0.2, 0.1)$ in the paper's setting"
+    },
+    {
+     "symbol": "h",
+     "meaning": "simulation (physics) timestep"
+    }
+   ]
+  },
+  {
+   "latex": "r^h_p = \\exp\\!\\left(-\\alpha_p \\sum_j \\lVert o^h_j \\ominus \\bar{o}^h_j \\rVert^2 \\right)",
+   "explanation": "Eq (5): reward for matching local joint rotations. $\\ominus$ is the relative-rotation operator and the norm of it is the rotation angle, so the term shrinks smoothly as joint angles agree with the target; $\\alpha_p = 60$ sharpens it.",
+   "intuition": "The core tracking signal: if the character's limb angles match the target, the exponent stays near 0 and reward stays high; mismatches decay it exponentially.",
+   "symbols": [
+    {
+     "symbol": "o^h_j",
+     "meaning": "local rotation of joint $j$ at step $h$ in the simulation"
+    },
+    {
+     "symbol": "\\bar{o}^h_j",
+     "meaning": "target local rotation of joint $j$ from the ground-truth motion"
+    },
+    {
+     "symbol": "\\ominus",
+     "meaning": "relative-rotation composition operator"
+    },
+    {
+     "symbol": "\\alpha_p",
+     "meaning": "sharpness of the rotation term; $\\alpha_p = 60$"
+    },
+    {
+     "symbol": "j",
+     "meaning": "joint index"
+    }
+   ]
+  },
+  {
+   "latex": "r^h_v = \\exp\\!\\left(-\\alpha_v\\, \\lVert v^h - \\bar{v}^h \\rVert^2 \\right)",
+   "explanation": "Eq (6): reward for matching joint velocities, estimated by finite differences. Velocity matching is what makes the simulated motion move with the same tempo as the reference rather than freezing or jerking. $\\alpha_v = 0.2$.",
+   "intuition": "Penalizes motion that matches the pose but not the speed — a character frozen mid-pose would fail this term.",
+   "symbols": [
+    {
+     "symbol": "v^h",
+     "meaning": "simulated joint velocity at step $h$"
+    },
+    {
+     "symbol": "\\bar{v}^h",
+     "meaning": "target joint velocity from the ground-truth motion"
+    },
+    {
+     "symbol": "\\alpha_v",
+     "meaning": "sharpness; $\\alpha_v = 0.2$"
+    }
+   ]
+  },
+  {
+   "latex": "r^h_j = \\exp\\!\\left(-\\alpha_j \\sum_j \\lVert p^h_j - \\bar{p}^h_j \\rVert^2 \\right)",
+   "explanation": "Eq (7): reward for matching world-space joint positions. This is the term that fights floating and ground penetration: if a joint drifts above or below the floor relative to the target, the reward drops. $\\alpha_j = 100$.",
+   "intuition": "Keeps the character's body where the reference says it should be in 3D space — the anchor against weightless artifacts.",
+   "symbols": [
+    {
+     "symbol": "p^h_j",
+     "meaning": "world position of joint $j$ at step $h$ in the simulation"
+    },
+    {
+     "symbol": "\\bar{p}^h_j",
+     "meaning": "target world position of joint $j$"
+    },
+    {
+     "symbol": "\\alpha_j",
+     "meaning": "sharpness; $\\alpha_j = 100$"
+    }
+   ]
+  },
+  {
+   "latex": "r^h_q = \\exp\\!\\left(-\\alpha_q \\sum_j \\lVert q^h_j - \\bar{q}^h_j \\rVert^2 \\right)",
+   "explanation": "Eq (8): reward for matching global joint rotations (orientations in world space), complementing the local-rotation term of Eq (5). $\\alpha_q = 40$. Together Eqs (5)–(8) define what 'same motion, physically possible' means for the policy.",
+   "intuition": "The whole body must also face the right way, not just bend the right way; this term fixes global orientation drift.",
+   "symbols": [
+    {
+     "symbol": "q^h_j",
+     "meaning": "global rotation (quaternion) of joint $j$ at step $h$ in the simulation"
+    },
+    {
+     "symbol": "\\bar{q}^h_j",
+     "meaning": "target global rotation of joint $j$"
+    },
+    {
+     "symbol": "\\alpha_q",
+     "meaning": "sharpness; $\\alpha_q = 40$"
+    }
+   ]
+  },
+  {
+   "latex": "J(\\pi) = \\mathbb{E}_\\pi\\!\\left[ \\sum_h \\gamma^h\\, r^h \\right]",
+   "explanation": "The imitation policy maximizes this discounted return with PPO: 3-layer MLP policy, 8,192 parallel environments in IsaacGym, discount $\\gamma = 0.99$, trained on AMASS motions. High reward means the simulated character can actually perform the requested motion.",
+   "intuition": "The policy is trained the way RL agents are: collect reward frame by frame, discount the future, and climb toward policies that track motions well.",
+   "symbols": [
+    {
+     "symbol": "J(\\pi)",
+     "meaning": "expected discounted return of policy $\\pi$"
+    },
+    {
+     "symbol": "\\gamma",
+     "meaning": "discount factor; $\\gamma = 0.99$"
+    },
+    {
+     "symbol": "r^h",
+     "meaning": "reward at simulation step $h$ from Eq (4)"
+    },
+    {
+     "symbol": "\\pi",
+     "meaning": "the Gaussian imitation policy (MLP mean, fixed diagonal covariance)"
+    }
+   ]
+  }
+ ],
+ "experiments": "The paper evaluates on three motion datasets. Text-to-motion uses HumanML3D, which contains 14,616 motion sequences paired with 44,970 text descriptions. Action-to-motion uses HumanAct12 (about 1,200 clips over 12 actions) and UESTC (40 action classes, 40 subjects, roughly 25,000 samples); for these two, evaluation sequences are taken from Petrovich et al. Text-to-motion baselines are JL2P, Text2Gesture, T2M, MDM, and MotionDiffuse; action-to-motion baselines are Action2Motion, ACTOR, and INR. The authors plug their projection into two pretrained denoisers, MDM and MotionDiffuse, without retraining either. Quality is measured by FID (distribution distance), R-Precision (text relevancy) for HumanML3D, and action-classifier Accuracy for the other two datasets, all computed with MDM's open-source evaluation code. Physics is measured with Penetrate, Float, and Skate (distances in mm under a 5 mm contact tolerance), whose sum is Phys-Err. Ablations cover projection schedules on HumanML3D (Table 4), comparison against post-processing (Figure 6), and inference cost for one motion and for batches of 256.",
+ "limitations": "The physics projection costs inference time: generating a single motion takes 51.6 s versus 19.6 s for MDM alone, about 2.5x slower because simulation is sequential. The projection schedule (4 consecutive late projections) is a suggestion tuned on HumanML3D comparisons, not a universal law. The imitation policy is trained per character setup on AMASS motion, so transfer to new bodies or domains needs retraining the policy. Phys-Err covers only three artifact types and does not measure self-intersection. Ground truth for HumanAct12 and UESTC comes from Petrovich et al.'s tracking, and FID/R-Precision rely on MDM's evaluation code.",
+ "impact": "PhysDiff made physics a first-class part of motion diffusion at inference time, with no retraining of the generative model. Two ideas outlived the paper: projecting inside the denoising loop rather than after it, and the observation that when and where physics is applied matters as much as applying it. It became a standard reference point for physically plausible motion generation, and its recipe (pretrained motion diffusion + imitation policy + late consecutive projections) is reused in later work; its physical-error metrics were widely adopted by follow-up papers.",
+ "reading_guide": "Start with Section 3: 3.1 covers diffusion background (Eqs 1-3) and 3.2 the imitation policy (Eqs 4-8), then Algorithm 2 ties them together. Table 1 is the headline text-to-motion result; Tables 2-3 extend to action-to-motion. Section 4.3 with Table 4 explains the projection schedule, and Figure 6 shows why post-processing fails. Appendix B lists policy hyperparameters; Appendix A defines the physical metrics.",
+ "discussion_questions": [
+  "Uniform projection spreads 4 projections over all 50 steps yet loses on physical error; late consecutive projections win. What does that say about which denoising steps carry physical content?",
+  "The imitation policy is trained on AMASS motion for one character setup. How would an adaptive scheduler or a style-aware policy behave when the denoiser proposes motion far from the training distribution?",
+  "Phys-Err measures floating, penetration, and skating but not self-intersection. Design a fourth physics metric; would adding it change the Table 4 schedule conclusions?",
+  "For which classes of diffusion outputs would a single late projection suffice, and what property of the denoiser makes mid-loop projection necessary?"
+ ],
+ "glossary": [
+  {
+   "term": "motion diffusion model",
+   "explanation": "Generative model that turns noise into motion by iteratively denoising, conditioned on text or an action label."
+  },
+  {
+   "term": "physics-based projection ($P_\\pi$)",
+   "explanation": "Re-simulating a motion in a physics simulator so the result respects gravity, contact, and balance."
+  },
+  {
+   "term": "motion imitation policy",
+   "explanation": "RL policy controlling a simulated character to track a target motion; trained with PPO in IsaacGym."
+  },
+  {
+   "term": "foot skating",
+   "explanation": "Artifact where feet slide while planted, measured as horizontal displacement of contacting feet."
+  },
+  {
+   "term": "floating",
+   "explanation": "Artifact where the character hovers above the ground, measured as the distance of the lowest body vertex to the floor."
+  },
+  {
+   "term": "ground penetration",
+   "explanation": "Artifact where body parts sink below the floor, measured as the depth of the lowest vertex."
+  },
+  {
+   "term": "Phys-Err",
+   "explanation": "Sum of Penetrate, Float, and Skate errors in mm; the paper's overall physical-implausibility score."
+  },
+  {
+   "term": "SMPL",
+   "explanation": "Parameterized 3D human body model; motions are converted to its joint angles before simulation."
+  },
+  {
+   "term": "IsaacGym",
+   "explanation": "GPU physics simulator running 8,192 parallel environments used to train the imitation policy."
+  },
+  {
+   "term": "DDIM",
+   "explanation": "Diffusion sampler interpolating noise levels; in this paper's convention its $\\eta$ knob relates to DDPM/DDIM variants, with $\\eta = 0$ performing best."
+  },
+  {
+   "term": "classifier-free guidance",
+   "explanation": "Sampling technique strengthening the condition signal; PhysDiff uses coefficient 2.5."
+  },
+  {
+   "term": "denoising schedule",
+   "explanation": "Choice of which diffusion timesteps apply physics projection; late consecutive steps work best here."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2212.02500",
+  "https://nvlabs.github.io/PhysDiff"
+ ],
+ "verified": true,
+ "one_liner": "Run a physics simulator inside diffusion sampling: every few denoising steps, an imitation policy replays the motion so it obeys gravity and contact.",
+ "keywords": [
+  {
+   "term": "motion diffusion model",
+   "meaning": "Generative model that turns noise into motion by iteratively denoising, conditioned on text or action.",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "physics-based projection",
+   "meaning": "Re-simulating a motion in a physics simulator so gravity, contact, and balance are respected."
+  },
+  {
+   "term": "motion imitation policy",
+   "meaning": "RL policy that controls a simulated character to track a target motion."
+  },
+  {
+   "term": "foot skating",
+   "meaning": "Artifact where feet slide while planted; measured as horizontal displacement of contacting feet."
+  },
+  {
+   "term": "floating",
+   "meaning": "Artifact where a character hovers above ground; distance of lowest body vertex to ground."
+  },
+  {
+   "term": "ground penetration",
+   "meaning": "Artifact where body parts sink below the floor; depth of the lowest vertex."
+  },
+  {
+   "term": "denoising schedule",
+   "meaning": "Choice of which diffusion timesteps apply physics projection; late consecutive steps work best."
+  },
+  {
+   "term": "DDIM",
+   "meaning": "Diffusion sampler whose noise level interpolates; this paper finds its eta=0 variant best."
+  }
+ ],
+ "time_to_read": {
+  "quick": 6,
+  "full": 20
+ },
+ "read_first": [
+  "guided-diffusion-neurips2021",
+  "latent-diffusion-cvpr2022"
+ ],
+ "read_next": [
+  "video-diffusion-neurips2022",
+  "motionbert-iccv2022"
+ ],
+ "diagram": {
+  "mermaid": "graph LR\n    A[\"Noisy motion x_T, condition c\"] --> D[\"Pretrained denoiser D\"]\n    D --> P{\"Projection schedule: project at this step?\"}\n    P -- no --> U[\"DDIM update using denoised motion\"]\n    P -- yes --> K[\"Convert to SMPL joint angles\"]\n    K --> S[\"Imitation policy tracks motion in physics simulator\"]\n    S --> X[\"Physics-corrected motion\"]\n    X --> U2[\"DDIM update using corrected motion\"]\n    U --> Q[\"Next motion, repeat 50 steps\"]\n    U2 --> Q\n    Q --> D\n    Q --> O[\"Physically plausible motion output\"]"
+ },
+ "animation": {
+  "src": "assets/anim/physdiff-iccv2023.js",
+  "caption": "Watch PhysDiff's sampler: at selected late diffusion steps the denoised motion is handed to a physics policy in a simulator, and the corrected motion steers the next steps, removing floating, penetration, and skating."
+ },
+ "idea_in_5": "Motion diffusion models generate fluid-looking human motion but ignore physics: characters float, sink into the floor, and slide their feet. Fixing this only after generation fails, because the motion is too implausible for a simulator to imitate. PhysDiff instead projects inside the diffusion loop. Every few denoising steps, a reinforcement-learning policy replays the denoised motion in a physics simulator. The physics-corrected motion then guides the remaining denoising steps.",
+ "analogy": "Writing an essay with a fact-checker who revises every few paragraphs instead of proofreading at the end. The checker (the physics policy) fixes claims that could not really happen, and later paragraphs build on the corrected version instead of reintroducing the errors.",
+ "toy_example": "A toy run: the sampler has 50 steps and the default schedule projects only at the last 4 consecutive steps. Imagine mid-sampling the denoiser outputs a walk where the right foot is 3 cm below the floor (a toy value, not a measurement). No projection happens that early, and plain diffusion keeps denoising. Near the end, the first projection step hands the denoised motion to the policy: the local-rotation reward of Eq (5) rises when joint rotations match the target, so the simulated character plants the foot, and the corrected motion enters the DDIM update. The remaining projection steps refine it further, and the final motion no longer penetrates the floor. (Only the 3 cm value is illustrative.)",
+ "walkthrough": [
+  {
+   "title": "Start from pure noise",
+   "what": "Initialize the motion $x_T$ from the forward process's noise level $\\sigma_T$, with the condition $c$ (text or action label) ready to enter the denoiser.",
+   "why": "Diffusion sampling begins where the data distribution is indistinguishable from noise."
+  },
+  {
+   "title": "Denoise with the pretrained model",
+   "what": "Compute the denoised estimate $\\tilde{x} = D(x_t, t, c)$ using a motion diffusion model (MDM or MotionDiffuse) that is never retrained.",
+   "why": "Physics guidance is a sampling-time modification, so any pretrained denoiser works as-is."
+  },
+  {
+   "title": "Check the projection schedule",
+   "what": "A scheduler decides whether this timestep is one of the 4 chosen projection steps; the default picks the last 4 consecutive steps out of 50.",
+   "why": "Early denoised estimates are mode-averaged means, so projecting them would push motion off the data distribution."
+  },
+  {
+   "title": "Convert to joint angles",
+   "what": "For HumanML3D-style vectors (positions, rotations, velocities), inverse kinematics converts the motion to SMPL joint angles that a character can execute.",
+   "why": "The physics simulator controls a skeleton, not raw feature vectors."
+  },
+  {
+   "title": "Track with the imitation policy",
+   "what": "The projection $P_\\pi$ runs the imitation policy $\\pi$ in IsaacGym, maximizing the weighted reward of Eq (4) so the simulated character reproduces the motion.",
+   "why": "Re-simulation with gravity, contacts, and balance produces a physically executable version of the motion."
+  },
+  {
+   "title": "Replace with the projected motion",
+   "what": "If the schedule projects, $\\hat{x} := P_\\pi(\\tilde{x})$ replaces the denoised estimate; otherwise $\\hat{x} := \\tilde{x}$ passes through unchanged.",
+   "why": "Only the selected steps pay the simulation cost, keeping the slowdown modest."
+  },
+  {
+   "title": "Take the DDIM update",
+   "what": "Compute the variance $v_s$ from $\\eta$, then $\\mu_s := \\hat{x} + \\frac{\\sqrt{\\sigma_s^2 - v_s}}{\\sigma_t}(x_t - \\hat{x})$ and sample $x_s \\sim \\mathcal{N}(\\mu_s, v_s I)$.",
+   "why": "The corrected motion steers the next denoised estimate toward physically plausible regions."
+  },
+  {
+   "title": "Repeat, then output",
+   "what": "Loop over 50 timesteps total; the final $x_0$ is the generated motion, now free of floating, penetration, and foot skating.",
+   "why": "Iterating projection and diffusion lets physics and the denoiser correct each other."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "caption": "Algorithm 2 in 8 steps: projection inserted into the DDIM loop at scheduled timesteps.",
+  "code": "# Step 1: start from pure noise; condition c enters through the denoiser\nx = sample_noise()\nfor t, s in schedule(50):\n    # Step 2: denoise with the pretrained motion diffusion model\n    x_tilde = denoiser(x, t, c)\n    # Step 3: the scheduler picks which steps apply physics projection\n    if t in projection_schedule:  # default: last 4 consecutive steps\n        # Step 4: convert to SMPL joint angles (inverse kinematics)\n        angles = ik_to_smpl(x_tilde)\n        # Step 5: imitation policy re-simulates the motion in IsaacGym\n        x_hat = policy.track(angles)  # maximizes the Eq (4) reward\n    else:\n        # Step 6: non-projecting steps pass the estimate through\n        x_hat = x_tilde\n    # Step 7: DDIM update steered by the (possibly corrected) estimate\n    v_s = eta**2 * (sigma_s**2 - ...)  # variance from the eta knob\n    mu = x_hat + sqrt(sigma_s**2 - v_s) / sigma_t * (x - x_hat)\n    x = gaussian(mu, v_s)\n# Step 8: return the physically plausible motion\nreturn x"
+ },
+ "results_tables": [
+  {
+   "caption": "Text-to-motion results on HumanML3D. FID and R-Precision measure quality and text relevancy; Penetrate, Float, Skate, and Phys-Err are physical artifacts in mm (lower is better). Dashes mean the baseline does not report that metric.",
+   "columns": [
+    "Method",
+    "FID ↓",
+    "R-Precision ↑",
+    "Penetrate ↓",
+    "Float ↓",
+    "Skate ↓",
+    "Phys-Err ↓"
+   ],
+   "rows": [
+    [
+     "JL2P",
+     "11.020",
+     "0.486",
+     "-",
+     "-",
+     "-",
+     "-"
+    ],
+    [
+     "Text2Gesture",
+     "7.664",
+     "0.345",
+     "-",
+     "-",
+     "-",
+     "-"
+    ],
+    [
+     "T2M",
+     "1.067",
+     "0.740",
+     "11.897",
+     "7.779",
+     "2.908",
+     "22.584"
+    ],
+    [
+     "MDM",
+     "0.544",
+     "0.611",
+     "11.291",
+     "18.876",
+     "1.406",
+     "31.572"
+    ],
+    [
+     "MotionDiffuse",
+     "0.630",
+     "0.782",
+     "20.278",
+     "6.450",
+     "3.925",
+     "30.652"
+    ],
+    [
+     "PhysDiff w/ MDM",
+     "0.551",
+     "0.780",
+     "0.898",
+     "1.368",
+     "0.423",
+     "2.690"
+    ],
+    [
+     "PhysDiff w/ MotionDiffuse",
+     "0.433",
+     "0.631",
+     "0.998",
+     "2.601",
+     "0.512",
+     "4.111"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "Action-to-motion results on HumanAct12. Accuracy comes from a trained action classifier; FID and R-Precision-style physical metrics follow Table 1's convention.",
+   "columns": [
+    "Method",
+    "FID ↓",
+    "Accuracy ↑",
+    "Penetrate ↓",
+    "Float ↓",
+    "Skate ↓",
+    "Phys-Err ↓"
+   ],
+   "rows": [
+    [
+     "Action2Motion",
+     "0.338",
+     "0.917",
+     "-",
+     "-",
+     "-",
+     "-"
+    ],
+    [
+     "ACTOR",
+     "0.120",
+     "0.955",
+     "8.939",
+     "14.479",
+     "2.277",
+     "25.695"
+    ],
+    [
+     "INR",
+     "0.088",
+     "0.973",
+     "7.055",
+     "13.212",
+     "0.928",
+     "22.096"
+    ],
+    [
+     "MDM",
+     "0.100",
+     "0.990",
+     "5.600",
+     "6.703",
+     "1.075",
+     "13.377"
+    ],
+    [
+     "PhysDiff w/ MDM",
+     "0.096",
+     "0.983",
+     "0.689",
+     "2.002",
+     "0.159",
+     "2.850"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Action-to-motion results on UESTC. Same metric convention as Table 2.",
+   "columns": [
+    "Method",
+    "FID ↓",
+    "Accuracy ↑",
+    "Penetrate ↓",
+    "Float ↓",
+    "Skate ↓",
+    "Phys-Err ↓"
+   ],
+   "rows": [
+    [
+     "ACTOR",
+     "23.43",
+     "0.911",
+     "8.441",
+     "9.737",
+     "1.073",
+     "19.251"
+    ],
+    [
+     "INR",
+     "15.00",
+     "0.941",
+     "5.999",
+     "4.633",
+     "0.741",
+     "11.373"
+    ],
+    [
+     "MDM",
+     "12.81",
+     "0.950",
+     "13.077",
+     "13.912",
+     "1.383",
+     "28.371"
+    ],
+    [
+     "PhysDiff w/ MDM",
+     "13.27",
+     "0.956",
+     "0.874",
+     "0.201",
+     "0.389",
+     "1.463"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "Projection schedule comparison on HumanML3D. Each row is an alternative placement of 4 projections over 50 steps (not cumulative ablations); 'Space' is the gap between consecutive projections at the end. The paper selects End 4, Space 1 as the default.",
+   "columns": [
+    "Schedule",
+    "FID ↓",
+    "R-Precision ↑",
+    "Penetrate ↓",
+    "Float ↓",
+    "Skate ↓",
+    "Phys-Err ↓"
+   ],
+   "rows": [
+    [
+     "Uniform 4",
+     "0.473",
+     "0.630",
+     "0.979",
+     "3.479",
+     "0.463",
+     "4.921"
+    ],
+    [
+     "Start 3, End 1",
+     "0.510",
+     "0.623",
+     "0.918",
+     "3.173",
+     "0.459",
+     "4.550"
+    ],
+    [
+     "Start 2, End 2",
+     "0.503",
+     "0.623",
+     "0.918",
+     "2.723",
+     "0.492",
+     "4.133"
+    ],
+    [
+     "End 4, Space 3",
+     "0.469",
+     "0.630",
+     "0.990",
+     "3.226",
+     "0.473",
+     "4.689"
+    ],
+    [
+     "End 4, Space 2",
+     "0.469",
+     "0.630",
+     "0.990",
+     "3.004",
+     "0.476",
+     "4.470"
+    ],
+    [
+     "End 4, Space 1",
+     "0.433",
+     "0.631",
+     "0.998",
+     "2.601",
+     "0.512",
+     "4.111"
+    ]
+   ],
+   "source": "Table 4"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "FID",
+   "meaning": "Frechet distance between generated and real motion distributions; computed with MDM's open-source evaluation code.",
+   "better": "lower",
+   "context": "All three datasets; quality dimension."
+  },
+  {
+   "name": "Phys-Err",
+   "meaning": "Sum of Penetrate, Float, and Skate errors in mm under a 5 mm contact tolerance (Appendix A).",
+   "better": "lower",
+   "context": "All three datasets; overall physical-plausibility error."
+  },
+  {
+   "name": "R-Precision / Accuracy",
+   "meaning": "R-Precision measures text relevancy (HumanML3D); Accuracy from a trained action classifier replaces it on HumanAct12 and UESTC.",
+   "better": "higher",
+   "context": "Condition-relevancy dimension."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Physics projection inside the loop cuts physical error on HumanML3D by more than 86% while improving motion quality.",
+   "evidence": "PhysDiff with MDM lowers Phys-Err from 31.572 mm to 4.111 mm and FID from 0.544 to 0.433 versus MDM alone.",
+   "source": "Table 1"
+  },
+  {
+   "claim": "The gain carries to action-to-motion generation on two datasets.",
+   "evidence": "Phys-Err falls from 13.377 mm to 2.850 mm on HumanAct12 (over 78%) and from 28.371 mm to 1.463 mm on UESTC (94%), while FID and accuracy stay close to MDM's.",
+   "source": "Tables 2 and 3"
+  },
+  {
+   "claim": "Among 4-projection schedules, projecting at the last 4 consecutive steps balances quality and physics best.",
+   "evidence": "End 4, Space 1 reaches FID 0.433 and Phys-Err 4.111, beating Uniform 4 (FID 0.473, Phys-Err 4.921) and End 4, Space 3 (FID 0.469, Phys-Err 4.689).",
+   "source": "Table 4"
+  }
+ ],
+ "remember": [
+  "Project physics inside the diffusion loop, not after it.",
+  "An RL imitation policy replays denoised motions so gravity and contact hold.",
+  "Late, consecutive projection steps best balance motion quality and physical error."
+ ],
+ "self_check": [
+  {
+   "q": "Why does PhysDiff project physics inside the diffusion loop instead of as post-processing?",
+   "a": "Applying one projection after diffusion fails: the final kinematic motion is too physically implausible for the simulator to imitate, and post-processing degrades both quality and plausibility (Figures 2 and 6). Iterating diffusion and physics lets each correct the other."
+  },
+  {
+   "q": "Why are early denoising steps not projected?",
+   "a": "At high noise the denoised estimate is close to a mode-averaged mean of the data; forcing physics on it would push the motion away from the data distribution, and early projections are also the ones that most hurt FID and R-Precision."
+  },
+  {
+   "q": "What does the imitation policy optimize?",
+   "a": "A weighted reward (Eq 4) combining local rotations, joint velocities, world joint positions, and global rotations against ground-truth motion, maximized with PPO in 8,192 parallel IsaacGym environments."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "diffusion models",
+   "one_line": "Generators that learn to reverse a noise-corruption process, trained to denoise data at many noise levels."
+  },
+  {
+   "concept": "score matching",
+   "one_line": "Technique for estimating the gradient of the data log-density, which diffusion samplers follow."
+  },
+  {
+   "concept": "RL and PPO",
+   "one_line": "Training policies from rewards; PPO is the clipped policy-gradient algorithm used for the imitation policy."
+  },
+  {
+   "concept": "physics simulation",
+   "one_line": "Rigid-body engines like IsaacGym that enforce gravity, contacts, and balance frame by frame."
+  },
+  {
+   "concept": "SMPL and motion capture",
+   "one_line": "Parameterized human body model and the captured motion data (AMASS) used to train policies."
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig1.png",
+   "label": "Figure 1",
+   "section": "idea",
+   "what_to_see": "Side-by-side teaser of motions: PhysDiff versus state-of-the-art baselines, highlighting the eliminated physical artifacts.",
+   "caption": "Our PhysDiff model generates physically-plausible motions using a physics-based motion projection in the diffusion process, eliminating artifacts such as floating, ground penetration, and foot sliding, often observed with state-of-the-art models."
+  },
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig2.png",
+   "label": "Figure 2",
+   "section": "method",
+   "what_to_see": "Left: one projection after diffusion yields unnatural motion. Right: interleaving physics and diffusion keeps the motion natural.",
+   "caption": "(Left) Performing one physics-based projection step (post-processing) at the end yields unnatural motion since the motion is too physically-implausible to correct. (Right) Our approach solves this issue by iteratively applying physics and diffusion."
+  },
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "Pipeline diagram: denoiser, scheduler, and policy-in-simulator projection inside each diffusion step.",
+   "caption": "Overview of PhysDiff. Each physics-guided diffusion step denoises a motion from timestep t to s, where physics-based motion projection is used to enforce physical constraints. The projection is achieved using a motion imitation policy to control a character in a physics simulator. A scheduler controls when the physics-based projection is applied. The denoiser can be any motion-denoising network."
+  },
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig4.png",
+   "label": "Figure 4",
+   "section": "results",
+   "what_to_see": "Qualitative frames from all three datasets showing baseline artifacts next to PhysDiff outputs.",
+   "caption": "Visual comparison of PhysDiff against the SOTA, MDM [79], on HumanML3D, HumanAct12, and UESTC. PhysDiff reduces physical artifacts such as floating and penetration significantly. Please refer to the project page for more qualitative comparison."
+  },
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig5.png",
+   "label": "Figure 5",
+   "section": "results",
+   "what_to_see": "Curves of quality and physical error versus number of projection steps.",
+   "caption": "Effect of varying the number of physics-based projection steps for text-to-motion generation on HumanML3D [22]."
+  },
+  {
+   "file": "assets/figs/physdiff-iccv2023/fig6.png",
+   "label": "Figure 6",
+   "section": "results",
+   "what_to_see": "Post-processing projection compared against in-loop projection.",
+   "caption": "Comparison with post-processing, i.e., applying physics-based projections after the diffusion process."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/physdiff-iccv2023/fig3.png",
+  "source": "Figure 3 of the paper",
+  "steps": [
+   {
+    "caption": "PhysDiff in one view: a text-conditioned motion diffusion that, inside every denoising step, checks with a scheduler whether to run H policy steps of physics-based projection — a learned imitation policy plus an off-the-shelf physics simulator — so the walk stays physically plausible."
+   },
+   {
+    "caption": "It starts from pure noise x_T (left) and enters the physics-guided motion diffusion loop, exactly like a standard motion diffusion model.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.24,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Inside the loop, a denoiser D estimates the motion $x_t^{1:H}$ for the current noise level, conditioned on the text prompt — here, \"A person slowly walks forward.\"",
+    "focus": [
+     [
+      0.24,
+      0.0,
+      0.36,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "A scheduler then decides: apply physics at this step? Not every step needs correction — the schedule controls when the expensive projection runs.",
+    "focus": [
+     [
+      0.33,
+      0.1,
+      0.44,
+      0.85
+     ]
+    ]
+   },
+   {
+    "caption": "When applied, the motion is projected by the physics-based operator P_pi: H policy steps where an imitation policy proposes actions and a physics simulator rolls them out, pulling the motion toward physical plausibility while keeping it close to the diffusion prediction.",
+    "focus": [
+     [
+      0.4,
+      0.05,
+      0.6,
+      0.95
+     ]
+    ]
+   },
+   {
+    "caption": "The projected motion $x_s^{1:H}$ leaves the projection block and is fed back through a second diffusion refinement, so diffusion quality and physics stay compatible.",
+    "focus": [
+     [
+      0.6,
+      0.0,
+      0.79,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Result: the generated motion $x_0^{1:H}$ — a walk with correct contacts and momentum, no foot skating or floating, which plain diffusion often produces.",
+    "focus": [
+     [
+      0.78,
+      0.0,
+      1.0,
+      1.0
+     ]
+    ]
+   }
+  ]
+ }
+}

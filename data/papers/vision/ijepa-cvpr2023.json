@@ -1,0 +1,929 @@
+{
+  "id": "ijepa-cvpr2023",
+  "title": "Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture",
+  "authors": [
+    "Mahmoud Assran",
+    "Quentin Duval",
+    "Ishan Misra",
+    "Piotr Bojanowski",
+    "Pascal Vincent",
+    "Michael Rabbat",
+    "Yann LeCun",
+    "Nicolas Ballas"
+  ],
+  "year": 2023,
+  "conference": "CVPR",
+  "venue": "CVPR 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "self-supervised learning",
+    "joint-embedding predictive architecture",
+    "masked image modeling",
+    "vision transformer",
+    "representation learning",
+    "I-JEPA",
+    "EMA target encoder"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2301.08243",
+  "pdf_url": "https://arxiv.org/pdf/2301.08243",
+  "code_url": "https://github.com/facebookresearch/ijepa",
+  "tldr": "I-JEPA learns vision by predicting the representations of masked image regions, never the pixels. An EMA teacher supplies targets and prevents collapse, so a ViT-H/14 reaches 79.3% ImageNet linear accuracy in just 300 epochs.",
+  "why_it_matters": "MAE-style masked autoencoders reconstruct pixels, forcing models to burn capacity on texture and background rather than semantics. I-JEPA shows that predicting in *representation* space instead is both cheaper and better: it needs no view augmentations to avoid collapse, trains a ViT-H/14 in under 1,200 GPU hours (16 A100s for under 72 hours), beats MAE and data2vec on linear evaluation, and closes the gap with view-invariance methods like DINO and iBOT, even surpassing them on object counting and depth prediction. It is the practical proof of LeCun's JEPA argument that intelligence needs predictive world models in abstract space, and it became the representational backbone of later Meta vision systems.",
+  "prerequisites": "## Background needed\n\n- **Vision Transformers (ViT)**: images split into patches, processed by stacked self-attention blocks; you should know what patch tokens and CLS tokens are ([vit-iclr2021](/paper/vit-iclr2021)).\n- **Masked image modeling**: the MAE recipe of masking 75% of patches and reconstructing pixels ([mae-cvpr2022](/paper/mae-cvpr2022)).\n- **Self-supervised representation learning**: why we pretrain without labels and evaluate with linear probing or fine-tuning.\n\n## Helpful context\n\n- **Distillation with a momentum teacher**: BYOL/DINO use an exponential-moving-average copy of the encoder; I-JEPA reuses exactly that trick, but the \"student predicts the teacher's embeddings of *other regions*\", not of augmented views.\n- **Contrastive vs non-contrastive methods**: SimCLR/BYOL/DINO enforce view invariance through augmentations; I-JEPA is neither contrastive nor augmentation-based.",
+  "problem": "How can a vision model learn semantic representations from unlabeled images without (a) reconstructing pixels, which wastes capacity on low-level detail, or (b) relying on hand-crafted view augmentations, which bake in human priors and cost compute? Pixel reconstruction (MAE, data2vec) forces the network to explain texture, lighting and background; contrastive methods (SimCLR, BYOL, DINO, MSN, iBOT) need strong augmentations and still spend most compute on view generation. The goal: a pretraining objective that predicts *what is where* in an abstract embedding space, at a fraction of the compute.",
+  "method": "I-JEPA is a **Joint-Embedding Predictive Architecture (JEPA)** for images. It has three Transformer components and one clever masking recipe. The prediction target is never a pixel: it is the *representation* of a masked region, produced by a slowly-updated copy of the encoder itself.\n\n**Components.** (1) The *context encoder* $f_\\theta$ is a Vision Transformer that sees only the visible patches of an image and outputs patch-level representations $s_x$. (2) The *target encoder* $f_{\\bar\\theta}$ is an identical-architecture copy whose weights are never trained by gradient descent; at every iteration they are replaced by an exponential moving average of the context-encoder weights (momentum $0.996$, linearly ramped to $1.0$ over pretraining, initialized equal to $\\theta$). It processes the *full* image and outputs the target representations $s_y$. (3) The *predictor* $g_\\phi$ is a narrower Vision Transformer than the encoders; it takes the context output plus one *mask token* per patch to be predicted, and outputs predicted representations for those patch positions.\n\n**Masking strategy — the core design choice.** For each image the sampler draws $M = 4$ *target blocks*: rectangles with area scale sampled in $(0.15, 0.2)$ of the image and aspect ratio in $(0.75, 1.5)$. These blocks are deliberately large — large enough to contain whole objects or object parts, so predicting them forces semantic understanding rather than texture interpolation. Then it draws one *context block* with scale in $(0.85, 1.0)$ and unit aspect ratio, and removes any patches that overlap a target block from the context. The result: a sparse but spatially distributed view (about 85-100% of the image minus the targets) that the context encoder can process cheaply, plus four semantic holes to fill. This single design choice dominates everything else: the paper's ablations show multi-block masking scoring 54.2% vs 15.5% for rasterized-quadrant masks and 17.6% for random patch masks (Table 6), and target scale $(0.15, 0.2)$ beating both much smaller blocks (19.2% at scale $(0.075, 0.2)$) and larger ones (38.9% at $(0.2, 0.25)$) (Table 8).\n\n**Prediction.** For target block $i$ covering patch set $B_i$, the predictor consumes the context representations $s_x$ together with mask tokens $\\{m_j\\}_{j \\in B_i}$. A mask token is a single shared learnable vector plus the positional embedding of patch $j$ — so every hidden patch asks the same question, \"what representation belongs at this location?\", with position the only difference. The predictor applies attention over the visible context and emits predicted representations $\\hat{s}_y(i)$ for the block's positions. Because there are $M$ target blocks, the predictor is applied $M$ times per image, once per block.\n\n**Loss.** The objective is the average squared $L_2$ distance between predicted and target representations over the $M$ blocks — nothing is computed in pixel space. Since the target encoder is an EMA copy, gradients flow only into $\\theta$ and $\\phi$; the EMA mechanism is what prevents the degenerate solution where every representation collapses to a constant. Crucially, the targets are the *masking outputs* of the target encoder (its layer outputs at the masked positions), not its final pooled representation.\n\n**Why it is cheap.** Representation-space prediction removes the pixel decoder entirely and allows large semantic targets with a sparse context, so each iteration costs less and far fewer iterations are needed: the paper reports representation-space targets run about 7% slower per iteration but need about 5x fewer iterations than pixel-space reconstruction, and the whole ViT-H/14 pretraining fits in under 1,200 GPU hours — more than 2.5x faster than iBOT ViT-S/16 and more than 10x more efficient than MAE ViT-H/14.\n\n**Post-hoc decoding.** To inspect what the predictor knows, the authors freeze the context encoder and predictor and train an RCDM diffusion decoder to map the average-pooled predictor output back to pixels. The decoded samples capture high-level object parts in the correct pose (the back of a bird, the top of a car) while discarding low-level detail and background — direct visual evidence that the representation is semantic.",
+  "key_equations": [
+    {
+      "latex": "\\mathcal{L} \\;=\\; \\frac{1}{M}\\sum_{i=1}^{M}\\ \\sum_{j\\in B_i}\\ \\lVert \\hat{s}_{y_j} - s_{y_j} \\rVert_2^2",
+      "explanation": "The I-JEPA training loss. $\\mathcal{L}$ is the scalar loss minimized during pretraining. $M = 4$ is the number of target blocks sampled per image. $B_i$ is the set of patch indices covered by target block $i$. $s_{y_j}$ is the target-encoder representation of patch $j$ (the prediction target, produced by the EMA copy). $\\hat{s}_{y_j}$ is the predictor's estimate of that representation. $\\lVert\\cdot\\rVert_2^2$ is the squared Euclidean distance in embedding space. The loss averages this gap over all patches of all four blocks; no term is computed in pixel space.",
+      "intuition": "One squared gap per hidden patch, averaged over four blocks — the model chases meaning, not pixels.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "Training loss; average squared gap between predicted and target block representations."
+        },
+        {
+          "symbol": "M",
+          "meaning": "Number of target blocks sampled per image; fixed at 4."
+        },
+        {
+          "symbol": "B_i",
+          "meaning": "Set of patch indices covered by target block i."
+        },
+        {
+          "symbol": "s_{y_j}",
+          "meaning": "Target-encoder (EMA copy) representation of patch j; the prediction target."
+        },
+        {
+          "symbol": "\\hat{s}_{y_j}",
+          "meaning": "Predictor's estimate of patch j's representation."
+        },
+        {
+          "symbol": "\\lVert\\cdot\\rVert_2^2",
+          "meaning": "Squared Euclidean distance in embedding space."
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{s}_y(i) \\;=\\; \\{\\hat{s}_{y_j}\\}_{j\\in B_i} \\;=\\; g_\\phi\\big(s_x,\\ \\{m_j\\}_{j\\in B_i}\\big)",
+      "explanation": "The predictor's output for target block $i$. $g_\\phi$ is the predictor network (a narrower Vision Transformer with weights $\\phi$). $s_x$ is the context encoder's output for all visible patches. $m_j$ is the mask token for patch $j$ (defined below). $\\hat{s}_y(i)$ is the set of predicted representations at the positions in $B_i$. The predictor is applied once per target block, so $M$ applications per image produce predictions $\\hat{s}_y(1),\\dots,\\hat{s}_y(M)$.",
+      "intuition": "Mask tokens are location queries: the predictor fills in embeddings exactly where asked.",
+      "symbols": [
+        {
+          "symbol": "g_\\phi",
+          "meaning": "Predictor network (narrower ViT, weights φ); applied once per target block."
+        },
+        {
+          "symbol": "s_x",
+          "meaning": "Context encoder's representations of all visible patches."
+        },
+        {
+          "symbol": "m_j",
+          "meaning": "Mask token fed to the predictor asking for patch j's representation."
+        },
+        {
+          "symbol": "\\hat{s}_y(i)",
+          "meaning": "Predicted representations for all positions in target block i."
+        }
+      ]
+    },
+    {
+      "latex": "m_j \\;=\\; m_{\\mathrm{shared}} + p_j",
+      "explanation": "Parameterization of a mask token. $m_{\\mathrm{shared}}$ is one learnable vector shared by every masked patch; $p_j$ is the positional embedding of patch $j$; $m_j$ is the resulting query token fed to the predictor. Because the learnable part is identical for all positions, position information is the only thing distinguishing queries — the predictor learns a single 'what goes here?' request that is answered differently per location.",
+      "intuition": "Every hidden patch asks the same question; its coordinates are the only differing word.",
+      "symbols": [
+        {
+          "symbol": "m_j",
+          "meaning": "Mask token for patch j; the query fed to the predictor."
+        },
+        {
+          "symbol": "m_{\\mathrm{shared}}",
+          "meaning": "Single learnable vector shared by every masked patch."
+        },
+        {
+          "symbol": "p_j",
+          "meaning": "Positional embedding of patch j; the only thing distinguishing mask tokens."
+        }
+      ]
+    },
+    {
+      "latex": "\\bar\\theta \\leftarrow \\lambda\\,\\bar\\theta + (1-\\lambda)\\,\\theta,\\qquad \\lambda: 0.996 \\to 1.0",
+      "explanation": "The exponential-moving-average update of the target encoder. $\\theta$ are the context-encoder weights (updated by gradient descent); $\\bar\\theta$ are the target-encoder weights (never gradient-trained); $\\lambda$ is the momentum, set to $0.996$ and linearly increased to $1.0$ throughout pretraining; both start identical. Each iteration the teacher drifts a tiny step toward the student, so targets stay stable while the student improves — this asymmetry is what prevents representational collapse.",
+      "intuition": "A lagging copy of the student becomes the teacher; slow drift keeps targets stable.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "Context-encoder weights; updated by gradient descent."
+        },
+        {
+          "symbol": "\\bar\\theta",
+          "meaning": "Target-encoder weights; never gradient-trained, only EMA-updated."
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "EMA momentum; 0.996 ramped linearly to 1.0 over pretraining."
+        }
+      ]
+    },
+    {
+      "latex": "D(\\hat{s}_y(i),\\, s_y(i)) \\;=\\; \\sum_{j\\in B_i}\\ \\lVert \\hat{s}_{y_j} - s_{y_j} \\rVert_2^2",
+      "explanation": "The per-block distance used inside the loss. $D$ measures how far the predicted block representation $\\hat{s}_y(i)$ is from the target block representation $s_y(i)$, by summing squared Euclidean distances patch-by-patch over $j \\in B_i$. Writing the total loss as $\\frac{1}{M}\\sum_i D(\\hat{s}_y(i), s_y(i))$ makes explicit that each block contributes one scalar term to the average.",
+      "intuition": "A block-level ruler: sum the per-patch squared gaps, then average across blocks.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "Per-block distance between predicted and target block representations."
+        },
+        {
+          "symbol": "\\hat{s}_y(i)",
+          "meaning": "Predictor output for target block i."
+        },
+        {
+          "symbol": "s_y(i)",
+          "meaning": "Target-encoder output for target block i (its masking outputs)."
+        },
+        {
+          "symbol": "j\\in B_i",
+          "meaning": "Summation over the patches inside block i."
+        }
+      ]
+    }
+  ],
+  "experiments": "Pretraining on ImageNet-1K (and ImageNet-22k for scaling), evaluation spans: linear probing on ImageNet-1K (Tables 1-2), 1%-labels semi-supervised evaluation vs GPU hours (Figure 5), linear-probe transfer to CIFAR100 / Places205 / iNaturalist18 / Clevr-Count / Clevr-Dist (Tables 3-5), full fine-tuning on ImageNet (Table 15), and extensive ablations of masking strategy, target space, target/context geometry, predictor size, and weight decay (Tables 6-14). Headline numbers: 79.3% linear top-1 with ViT-H/14 in 300 epochs; 81.1% with ViT-H/16 at resolution 448; 87.1% after fine-tuning — within 1% of MAE's 87.8% using 5.3x fewer epochs.",
+  "limitations": "Predicting representations inherits the encoder's blind spots: the RCDM visualizations show the predictor discards low-level detail and background, so tasks needing fine texture or dense geometry are weaker (Clevr/Count 86.7 vs MAE's 90.5, Table 4). Large patches (ViT-H/16) trade low-level accuracy for semantics. The method still relies on ImageNet-scale curated data to shine; representation-space prediction also complicates direct inspection — you need a separately trained diffusion decoder to see what a representation contains. Finally, linear-probe results depend on the frozen backbone; fine-tuning gaps vs MAE remain small (87.1 vs 87.8).",
+  "impact": "I-JEPA established representation-space prediction as a first-class alternative to pixel reconstruction and augmented contrastive learning, with a compute profile that made huge models affordable (ViT-H/14 under 1,200 GPU hours). It directly inspired Meta's subsequent vision systems (MSN-lineage distillation work and the V-JEPA line extending JEPA to video), and its masking design — semantic multi-block targets, sparse context — is now a standard ablation reference for masked image modeling. For practitioners it offers a recipe: predict embeddings of large semantic blocks from a wide context, use an EMA teacher, skip augmentations.",
+  "reading_guide": "Read Sections 3-4 first: the masking-strategy figure (Figure 4) and the loss are the whole method. Then Table 1 for the headline result and Table 7 (representation vs pixel targets) for the key evidence. Ablations Tables 6, 8, 10 explain *why* the geometry matters. Skip the appendix RCDM derivations unless you want the visualization decoder. Pair with the [MAE](/paper/mae-cvpr2022) page to see the pixel-space baseline it improves on.",
+  "discussion_questions": [
+    "Why does predicting EMA-teacher embeddings avoid collapse when naively predicting a student encoder's own output would not?",
+    "The ablations show target scale (0.15, 0.2) is optimal — what breaks when targets are tiny (texture interpolation) or huge (too little context)?",
+    "I-JEPA discards low-level detail by design; which downstream tasks would still need pixel-level reconstruction?",
+    "Could the same representation-space objective transfer to video (where V-JEPA applies it) without temporal augmentations?",
+    "Mask tokens share one learnable vector — does giving each block its own query vector change the positional-uncertainty behavior seen in Figure 6?"
+  ],
+  "glossary": [
+    {
+      "term": "JEPA",
+      "explanation": "Joint-Embedding Predictive Architecture: predicts embeddings of one signal from another, instead of reconstructing the signal itself."
+    },
+    {
+      "term": "Context block",
+      "explanation": "The large visible region (scale 0.85-1.0) of the image fed to the context encoder; overlapping target patches are removed."
+    },
+    {
+      "term": "Target block",
+      "explanation": "One of M=4 sampled rectangles (scale 0.15-0.2, aspect 0.75-1.5) whose representations the predictor must estimate."
+    },
+    {
+      "term": "Mask token",
+      "explanation": "A shared learnable vector plus a patch's positional embedding; queries the predictor for that location's representation."
+    },
+    {
+      "term": "EMA target encoder",
+      "explanation": "Copy of the context encoder whose weights follow an exponential moving average (momentum 0.996 to 1.0); produces prediction targets and prevents collapse."
+    },
+    {
+      "term": "Linear probing",
+      "explanation": "Evaluating frozen representations by training only a linear classifier on top; the paper's main benchmark."
+    },
+    {
+      "term": "Collapse",
+      "explanation": "Degenerate solution where all inputs map to the same representation; EMA asymmetry prevents it without augmentations."
+    },
+    {
+      "term": "RCDM",
+      "explanation": "Representation-driven diffusion decoder trained post-hoc to visualize what a representation contains in pixel space."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2301.08243",
+    "https://ar5iv.labs.arxiv.org/html/2301.08243",
+    "https://github.com/facebookresearch/ijepa"
+  ],
+  "one_liner": "Predict embeddings of masked image regions, not pixels — a vision transformer learns semantics with far less compute than MAE or iBOT.",
+  "keywords": [
+    {
+      "term": "I-JEPA",
+      "meaning": "Predicts embeddings of masked blocks in representation space; no pixel targets.",
+      "foundation": "jepa"
+    },
+    {
+      "term": "Joint-embedding predictive architecture (JEP)",
+      "meaning": "Family predicting embeddings of a signal from a compatible signal.",
+      "foundation": "jepa"
+    },
+    {
+      "term": "Target blocks",
+      "meaning": "Sampled semantic regions whose embeddings the predictor must predict.",
+      "foundation": null
+    },
+    {
+      "term": "Context block",
+      "meaning": "Large sparse visible crop (85-100% scale) with targets removed.",
+      "foundation": null
+    },
+    {
+      "term": "Mask tokens",
+      "meaning": "Shared learnable vector plus positional embedding per target block.",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "EMA target encoder",
+      "meaning": "Momentum copy of the encoder supplies prediction targets; blocks collapse.",
+      "foundation": "jepa"
+    },
+    {
+      "term": "Linear probing",
+      "meaning": "Freeze backbone, fit linear classifier; measures representation quality.",
+      "foundation": "transfer-learning"
+    },
+    {
+      "term": "Vision transformer",
+      "meaning": "Image split into patch tokens processed by stacked attention layers.",
+      "foundation": "transformer"
+    }
+  ],
+  "time_to_read": {
+    "quick": 7,
+    "full": 35
+  },
+  "read_first": [
+    "vit-iclr2021",
+    "mae-cvpr2022"
+  ],
+  "read_next": [
+    "data2vec-icml2022",
+    "dinov2-tmlr2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Image x] --> B[Sample M=4 target blocks]\n  A --> C[Sample context block, remove overlaps]\n  C --> D[Context encoder f_theta -> s_x]\n  D --> E[Predictor g_phi + mask tokens]\n  A --> F[EMA target encoder f_theta_bar -> s_y]\n  E --> G[Mean L2 loss in embedding space]\n  F --> G\n  G --> H[Update theta, phi only]\n  H --> I[EMA drift theta_bar]"
+  },
+  "idea_in_5": "Pixel reconstruction spends capacity on texture and background. I-JEPA predicts representations of four semantic target blocks from a sparse visible context. An EMA copy of the encoder supplies the targets, preventing collapse without augmentations. Embedding-space targets cost about 7% more per iteration but need about 5x fewer iterations. ViT-H/14 reaches 79.3% ImageNet linear top-1 in 300 epochs, under 1,200 GPU hours.",
+  "analogy": "Like a quiz where you don't redraw the hidden parts of a picture, just describe them: given most of a photo, you predict what the hidden objects are and where they are — concepts, not pixels. An EMA teacher grades you.",
+  "toy_example": "Toy setup (made-up 2-D embeddings, real arithmetic). Image is a $4\\times4$ patch grid. Target blocks $B_1,B_2$ each hold one patch.\n\nPredictor output for block 1: $\\hat{s}_{y_1} = [0.6, -0.3]$. Target encoder says $s_{y_1} = [0.5, -0.1]$.\n\nPer-block distance: $\\|\\hat{s}_{y_1}-s_{y_1}\\|^2 = (0.6-0.5)^2 + (-0.3+0.1)^2 = 0.01 + 0.04 = 0.05$.\n\nBlock 2: $\\hat{s}_{y_2} = [-0.1, 0.0]$ vs $s_{y_2} = [0.0, 0.1]$, so $\\|\\hat{s}_{y_2}-s_{y_2}\\|^2 = 0.01 + 0.01 = 0.02$.\n\nLoss: $\\frac{1}{2}(0.05 + 0.02) = 0.035$ — tiny mismatch, small penalty. If the predictor instead guessed $[5.0, 0.0]$ for block 1, the penalty would be $(5.0-0.5)^2+(0.0+0.1)^2 = 20.25 + 0.01 = 20.26$, so gradients pull predictions toward the teacher's embedding neighborhood, not toward pixel colors.",
+  "walkthrough": [
+    {
+      "title": "Sample target blocks",
+      "what": "Draw M=4 target blocks with area scale (0.15, 0.2) and aspect ratio (0.75, 1.5), snapped to patch grid.",
+      "why": "Blocks are large and semantic, not random pixels."
+    },
+    {
+      "title": "Sample the context block",
+      "what": "Draw one context block at scale (0.85, 1.0), unit aspect, then delete any patch overlapping a target block.",
+      "why": "Context stays informative but sparse: 15-30% of the image is hidden."
+    },
+    {
+      "title": "Encode the context",
+      "what": "Feed only the visible context patches to encoder $f_{\\theta}$, producing representation $s_x$.",
+      "why": "No full-image processing: this is the efficiency win."
+    },
+    {
+      "title": "Build mask tokens",
+      "what": "For each of the M target blocks, form $m_j =$ shared learnable vector + its positional embedding.",
+      "why": "Tells the predictor where to guess, not what the patch looks like."
+    },
+    {
+      "title": "Predict per block",
+      "what": "Run a narrower 12-layer predictor $g_{\\phi}$ (width 384) over $(s_x$, mask tokens) once per target block, giving hat_s_y(i).",
+      "why": "Predictor is applied M times with the same weights; cheaper than a wide head."
+    },
+    {
+      "title": "Encode targets with the EMA teacher",
+      "what": "Full image goes through f_theta_bar (EMA copy, momentum 0.996 toward 1.0); take its masking-output embeddings $s_y$.",
+      "why": "Representation targets, not pixels; EMA prevents collapse."
+    },
+    {
+      "title": "Mean L2 loss in embedding space",
+      "what": "Loss = mean over i and j of ||hat_s_yj - s_yj||^2. Gradients flow only to theta and phi.",
+      "why": "Distance in embedding space, so texture noise is ignored."
+    },
+    {
+      "title": "Drift the teacher",
+      "what": "After each update, theta_bar <- lambda*theta_bar + (1-lambda)*theta with lambda ramping 0.996 to 1.0.",
+      "why": "Slowly moving targets stabilize training."
+    },
+    {
+      "title": "Repeat for 300 epochs",
+      "what": "Resample masks every iteration; ViT-H/14 finishes in under 1,200 GPU hours on 16 A100s.",
+      "why": "About 5x fewer iterations than pixel-reconstruction methods."
+    },
+    {
+      "title": "Evaluate by linear probing",
+      "what": "Freeze the encoder, fit a single linear classifier on ImageNet-1K features; report top-1 accuracy.",
+      "why": "Measures semantic quality without touching the backbone."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1-2: sample masks\ntargets = sample_blocks(M=4, scale=(0.15,0.2), aspect=(0.75,1.5))\ncontext = sample_block(scale=(0.85,1.0)) - overlap(targets)\n# Step 3: encode visible context only\ns_x = f_theta(patches(context))\n# Step 4-5: predict each target block's embedding\nfor j in range(M):\n    m_j = m_shared + pos(j)\n    hat_s_y[j] = g_phi(s_x, m_j)\n# Step 6: EMA teacher targets on the full image\nwith no_grad(): s_y = f_theta_bar(full_image).masking_outputs(targets)\n# Step 7-8: embedding-space L2 loss; update theta, phi\nloss = mean(sum((hat_s_y[j]-s_y[j])**2 for j in range(M)))\nloss.backward(); opt.step()\n# Step 9: slowly drift the teacher\ntheta_bar = lam*theta_bar + (1-lam)*theta  # lam: 0.996 -> 1.0",
+    "caption": "One I-JEPA iteration: mask, encode context, predict embeddings, match the EMA teacher."
+  },
+  "results_tables": [
+    {
+      "caption": "ImageNet-1K linear evaluation. I-JEPA ViT-H/14 reaches 79.3% in 300 epochs; the 448-resolution ViT-H/16 reaches 81.1%. Augmentation-based methods need far more epochs.",
+      "columns": [
+        "Method",
+        "Backbone",
+        "Epochs",
+        "Linear top-1 (%)"
+      ],
+      "rows": [
+        [
+          "data2vec",
+          "ViT-L/16",
+          "1600",
+          "77.3"
+        ],
+        [
+          "MAE",
+          "ViT-B/16",
+          "1600",
+          "68.0"
+        ],
+        [
+          "MAE",
+          "ViT-L/16",
+          "1600",
+          "76.0"
+        ],
+        [
+          "MAE",
+          "ViT-H/14",
+          "1600",
+          "77.2"
+        ],
+        [
+          "CAE",
+          "ViT-B/16",
+          "1600",
+          "70.4"
+        ],
+        [
+          "CAE",
+          "ViT-L/16",
+          "1600",
+          "78.1"
+        ],
+        [
+          "I-JEPA",
+          "ViT-B/16",
+          "600",
+          "72.9"
+        ],
+        [
+          "I-JEPA",
+          "ViT-L/16",
+          "600",
+          "77.5"
+        ],
+        [
+          "I-JEPA",
+          "ViT-H/14",
+          "300",
+          "79.3"
+        ],
+        [
+          "I-JEPA",
+          "ViT-H/16 448",
+          "300",
+          "81.1"
+        ],
+        [
+          "SimCLR v2 (+aug)",
+          "RN152 (2x)",
+          "800",
+          "79.1"
+        ],
+        [
+          "DINO (+aug)",
+          "ViT-B/8",
+          "300",
+          "80.1"
+        ],
+        [
+          "iBOT (+aug)",
+          "ViT-L/16",
+          "250",
+          "81.0"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "ImageNet-1% semi-supervised evaluation with only 1% of labels; linear probe or fine-tuning, whichever works best per method.",
+      "columns": [
+        "Method",
+        "Backbone",
+        "Epochs",
+        "Top-1 (%)"
+      ],
+      "rows": [
+        [
+          "data2vec",
+          "ViT-L/16",
+          "1600",
+          "73.3"
+        ],
+        [
+          "MAE",
+          "ViT-L/16",
+          "1600",
+          "67.1"
+        ],
+        [
+          "MAE",
+          "ViT-H/14",
+          "1600",
+          "71.5"
+        ],
+        [
+          "I-JEPA",
+          "ViT-L/16",
+          "600",
+          "69.4"
+        ],
+        [
+          "I-JEPA",
+          "ViT-H/14",
+          "300",
+          "73.3"
+        ],
+        [
+          "I-JEPA",
+          "ViT-H/16 448",
+          "300",
+          "77.3"
+        ],
+        [
+          "iBOT (+aug)",
+          "ViT-B/16",
+          "400",
+          "69.7"
+        ],
+        [
+          "DINO (+aug)",
+          "ViT-B/8",
+          "300",
+          "70.0"
+        ],
+        [
+          "SimCLR v2 (+aug)",
+          "RN151 (2x)",
+          "800",
+          "70.2"
+        ],
+        [
+          "BYOL (+aug)",
+          "RN200 (2x)",
+          "800",
+          "71.2"
+        ],
+        [
+          "MSN (+aug)",
+          "ViT-B/4",
+          "300",
+          "75.7"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Linear-probe transfer to five downstream datasets. I-JEPA ViT-H/14 beats MAE ViT-H/14 on all three classification tasks, e.g. 47.6 vs 32.9 on iNat18, while MAE keeps Clevr/Count (90.5 vs 86.7).",
+      "columns": [
+        "Method",
+        "CIFAR100",
+        "Places205",
+        "iNat18",
+        "Clevr/Count",
+        "Clevr/Dist"
+      ],
+      "rows": [
+        [
+          "data2vec ViT-L/16",
+          "81.6",
+          "54.6",
+          "28.1",
+          "85.3",
+          "71.3"
+        ],
+        [
+          "MAE ViT-H/14",
+          "77.3",
+          "55.0",
+          "32.9",
+          "90.5",
+          "72.4"
+        ],
+        [
+          "I-JEPA ViT-H/14",
+          "87.5",
+          "58.4",
+          "47.6",
+          "86.7",
+          "72.4"
+        ],
+        [
+          "DINO ViT-B/8",
+          "84.9",
+          "57.9",
+          "55.9",
+          "86.6",
+          "53.4"
+        ],
+        [
+          "iBOT ViT-L/16",
+          "88.3",
+          "60.4",
+          "57.3",
+          "85.7",
+          "62.8"
+        ]
+      ],
+      "source": "Tables 3-4"
+    },
+    {
+      "caption": "Ablating dataset and model size. ImageNet-22k pretraining and ViT-G/16 improve transfer over ImageNet-1k ViT-H/14.",
+      "columns": [
+        "Pretrain data",
+        "Backbone",
+        "CIFAR100",
+        "Places205",
+        "iNat18",
+        "Clevr/Count",
+        "Clevr/Dist"
+      ],
+      "rows": [
+        [
+          "ImageNet-1K",
+          "ViT-H/14",
+          "87.5",
+          "58.4",
+          "47.6",
+          "86.7",
+          "72.4"
+        ],
+        [
+          "ImageNet-22k",
+          "ViT-H/14",
+          "89.5",
+          "57.8",
+          "50.5",
+          "88.6",
+          "75.0"
+        ],
+        [
+          "ImageNet-22k",
+          "ViT-G/16",
+          "89.5",
+          "59.1",
+          "55.3",
+          "86.7",
+          "73.0"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Masking strategy ablation (ViT-B/16, 300 epochs, ImageNet-1% linear). Multi-block semantic masks beat quadrant, single-block and random masks.",
+      "columns": [
+        "Masking strategy",
+        "Top-1 (%)"
+      ],
+      "rows": [
+        [
+          "Multi-block (I-JEPA)",
+          "54.2"
+        ],
+        [
+          "Rasterized quadrant",
+          "15.5"
+        ],
+        [
+          "Single block",
+          "20.2"
+        ],
+        [
+          "Random pixels",
+          "17.6"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Representation-space vs pixel targets (ViT-L/16). Embedding targets reach 66.9 in 500 epochs; pixels only 40.7 even at 800 epochs.",
+      "columns": [
+        "Target space",
+        "Epochs",
+        "ImageNet-1% linear (%)"
+      ],
+      "rows": [
+        [
+          "Representation space",
+          "500",
+          "66.9"
+        ],
+        [
+          "Pixels",
+          "800",
+          "40.7"
+        ]
+      ],
+      "source": "Table 7"
+    },
+    {
+      "caption": "Target block size sweep with context scale (0.85, 1.0), ViT-B/16 300 epochs. Larger semantic targets (0.15, 0.2) win.",
+      "columns": [
+        "Target scale",
+        "ImageNet-1% linear (%)"
+      ],
+      "rows": [
+        [
+          "(0.075, 0.2)",
+          "19.2"
+        ],
+        [
+          "(0.1, 0.2)",
+          "39.2"
+        ],
+        [
+          "(0.125, 0.2)",
+          "42.4"
+        ],
+        [
+          "(0.15, 0.2)",
+          "54.2"
+        ],
+        [
+          "(0.2, 0.25)",
+          "38.9"
+        ],
+        [
+          "(0.2, 0.3)",
+          "33.6"
+        ]
+      ],
+      "source": "Table 8"
+    },
+    {
+      "caption": "Number of target blocks M. Going from 1 to 4 blocks jumps accuracy from 9.0 to 54.2 (ViT-B/16, 300 epochs).",
+      "columns": [
+        "M (targets)",
+        "ImageNet-1% linear (%)"
+      ],
+      "rows": [
+        [
+          "1",
+          "9.0"
+        ],
+        [
+          "2",
+          "22.0"
+        ],
+        [
+          "3",
+          "48.5"
+        ],
+        [
+          "4",
+          "54.2"
+        ]
+      ],
+      "source": "Table 10"
+    },
+    {
+      "caption": "Full ImageNet fine-tuning, 50 epochs. I-JEPA ViT-H/16 448 closes to within 1% of MAE ViT-H/14 while using 5.3x fewer pretraining epochs.",
+      "columns": [
+        "Method",
+        "Resolution",
+        "Pretrain epochs",
+        "Fine-tune top-1 (%)"
+      ],
+      "rows": [
+        [
+          "MAE ViT-H/14",
+          "448",
+          "1600",
+          "87.8"
+        ],
+        [
+          "I-JEPA ViT-H/16 448",
+          "448",
+          "300",
+          "87.1"
+        ]
+      ],
+      "source": "Table 15"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Linear-probe top-1 accuracy",
+      "meaning": "Accuracy of one linear layer fitted on frozen backbone features.",
+      "better": "higher",
+      "context": "Main quality metric: ImageNet-1K linear eval, ImageNet-1%, transfer suites."
+    },
+    {
+      "name": "Pretraining GPU hours",
+      "meaning": "Total accelerator time spent pretraining the encoder.",
+      "better": "lower",
+      "context": "ViT-H/14 under 1,200 hours: >2.5x faster than iBOT ViT-S/16, >10x more efficient than MAE ViT-H/14."
+    },
+    {
+      "name": "Pretraining epochs",
+      "meaning": "Number of passes over ImageNet-1K (1 epoch = 1,281,167 images).",
+      "better": "lower",
+      "context": "300 epochs for ViT-H/14 vs 1,600 for MAE at similar or better accuracy."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Representation-space targets beat pixel targets on semantic tasks at far less compute.",
+      "evidence": "66.9 vs 40.7 on ImageNet-1% linear (ViT-L/16); 79.3% ImageNet-1K in 300 epochs vs MAE's 77.2% in 1,600.",
+      "source": "Tables 1, 7"
+    },
+    {
+      "claim": "No view augmentations needed; EMA target encoder plus representation targets avoid collapse.",
+      "evidence": "I-JEPA ViT-H/16 448 reaches 81.1%, beating augmentation-based DINO (80.1) and iBOT (81.0) at smaller scale.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Gains persist under fine-tuning and scale: within 1% of MAE at 5.3x fewer epochs; ImageNet-22k and ViT-G/16 improve transfer.",
+      "evidence": "87.1 vs 87.8 fine-tuned; 89.5 CIFAR100 and 55.3 iNat18 on ImageNet-22k ViT-G/16.",
+      "source": "Tables 5, 15"
+    }
+  ],
+  "remember": [
+    "Predict representations of masked blocks, not pixels — semantics come from the target space.",
+    "The EMA target encoder prevents collapse without augmentations or stop-gradient tricks.",
+    "Large semantic targets (0.15-0.2 scale) plus 85-100% context drive the gains."
+  ],
+  "self_check": [
+    {
+      "q": "Why predict embeddings instead of pixels?",
+      "a": "Pixels force capacity on texture and background; embeddings let the model discard nuisance detail and keep semantics, which is what linear probes reward."
+    },
+    {
+      "q": "How does I-JEPA avoid representation collapse without contrastive negatives?",
+      "a": "The target encoder is an EMA copy of the context encoder (momentum 0.996 toward 1.0) and receives no gradients; slowly moving targets plus a narrow predictor prevent degenerate solutions."
+    },
+    {
+      "q": "Why sample 4 large semantic target blocks instead of random patches?",
+      "a": "Table 6: multi-block semantic masks give 54.2 vs 15.5 (quadrant), 20.2 (single block), 17.6 (random); Table 10 shows accuracy climbing 9.0 to 54.2 as M goes 1 to 4. Large blocks force relational, semantic prediction."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vision transformers",
+      "one_line": "Images as patch-token sequences processed by stacked self-attention.",
+      "learn": "vit-iclr2021"
+    },
+    {
+      "concept": "Masked image modeling",
+      "one_line": "Reconstruct or predict masked patches; MAE reconstructs pixels, I-JEPA predicts embeddings.",
+      "learn": "mae-cvpr2022"
+    },
+    {
+      "concept": "EMA teachers and collapse",
+      "one_line": "BYOL/DINO use a momentum teacher to avoid degenerate constant representations.",
+      "learn": "byol-neurips2020"
+    },
+    {
+      "concept": "Linear probing",
+      "one_line": "Freeze features, fit one linear classifier to read out representation quality.",
+      "learn": "deit-icml2021"
+    }
+  ],
+  "must_read": {
+    "reason": "Defined representation-space masked prediction; its ViT-H recipe and efficiency results shaped every later JEPA and video-SSL system.",
+    "citations": 1987,
+    "citations_source": "https://www.semanticscholar.org/paper/ee57e4d7a125f4ca8916284a857c3760d7d378d3",
+    "checked": "2026-12-24"
+  },
+  "animation": {
+    "src": "assets/anim/ijepa-cvpr2023.js",
+    "caption": "Walks one I-JEPA iteration: masking, context encoding, per-block prediction, EMA teacher targets, embedding-space loss, then the efficiency payoff."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/ijepa-cvpr2023/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "Overview: I-JEPA. A context encoder processes a large visible block of an image, a narrow predictor forecasts the representations of masked target blocks, and a slowly-updated target encoder defines what to predict.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Step 1: the context block is a large crop of the image with the target regions removed; its visible patches are fed into the context encoder, a Vision Transformer $f_\\theta$.",
+        "focus": [
+          [
+            0.01,
+            0.06,
+            0.31,
+            0.47
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Step 2: the predictor is a narrow ViT; for each target position it gets the context output plus a positional mask token shown in color, and predicts that block's representation.",
+        "focus": [
+          [
+            0.49,
+            0.015,
+            0.8,
+            0.56
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Step 3: target blocks come from the same image; their patches go through the target encoder $f_{\\bar\\theta}$, whose weights are an exponential moving average of the context encoder.",
+        "focus": [
+          [
+            0.01,
+            0.56,
+            0.45,
+            0.99
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Step 4: each predicted representation (the colored outputs) is matched to its target-encoder counterpart by an $L_2$ loss — the training signal of I-JEPA.",
+        "focus": [
+          [
+            0.71,
+            0.06,
+            0.8,
+            0.56
+          ],
+          [
+            0.31,
+            0.74,
+            0.99,
+            0.91
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "The headline: accuracy vs. pre-training GPU hours. I-JEPA (teal) sits top-left, matching or beating pixel-reconstruction methods while spending far fewer GPU-hours.",
+      "caption": "Figure 1: ImageNet Linear Evaluation. The I-JEPA method learns semantic image representations without using any view data augmentations during pretraining. By predicting in representation space, I-JEPA produces semantic representations while using less compute than previous methods."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Three SSL design choices side by side. Only (c) Joint-Embedding Predictive predicts the embeddings of a signal from a compatible one, instead of matching embeddings (a) or reconstructing pixels (b).",
+      "caption": "Figure 2: Common architectures for self-supervised learning, in which the system learns to capture the relationships between its inputs. The objective is to assign a high energy (large scaler value) to incompatible inputs, and to assign a low energy (low scaler value) to compatible inputs. (a) Joint-Embedding Architectures learn to output similar embeddings for compatible inputs x, y and dissimilar embeddings for incompatible inputs. (b) Generative Architectures learn to directly reconstruct a signal y from a compatible signal x, using a decoder network that is conditioned on additional (possibly latent) variables z to facilitate reconstruction. (c) Joint-Embedding Predictive Architectures learn to predict the embeddings of a signal y from a compatible signal x, using a predictor network that is conditioned on additional (possibly latent) variables z to facilitate prediction."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The full I-JEPA pipeline: a context block is encoded, a narrow predictor proposes representations for colored target positions, and an EMA target-encoder supplies the L2 supervision.",
+      "caption": "Figure 3: I-JEPA. The Image-based Joint-Embedding Predictive Architecture uses a single context block to predict the representations of various target blocks originating from the same image. The context encoder is a Vision Transformer (ViT), which only processes the visible context patches. The predictor is a narrow ViT that takes the context encoder output and, conditioned on positional tokens (shown in color), predicts the representations of a target block at a specific location. The target representations correspond to the outputs of the target-encoder, the weights of which are updated at each iteration via an exponential moving average of the context encoder weights."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "The masking rule in action: one sparse context block (top-left) and several small, semantic target blocks scattered across the same image, which the model must predict in representation space.",
+      "caption": "Figure 4: Examples of our context and target-masking strategy. Given an image, we randomly sample 4 target blocks with scale in the range (0.15, 0.2) and aspect ratio in the range (0.75, 1.5). Next, we randomly sample a context block with scale in the range (0.85, 1.0) and remove any overlapping target blocks. Under this strategy, the target-blocks are relatively semantic, and the context-block is informative, yet sparse (efficient to process)."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Semi-supervised ImageNet-1K 1%: as pre-training compute grows, the I-JEPA curve (teal) climbs faster than MAE, data2vec, and iBOT, needing fewer epochs for a given accuracy.",
+      "caption": "Figure 5: Scaling. Semi-supervised evaluation on ImageNet-1K 1% as a function of pretraining GPU hours. I-JEPA requires less compute than previous methods to achieve strong performance. Compared to MAE and data2vec, I-JEPA obtains a significant speedup by requiring fewer pretraining epochs. Compared to iBOT, which relies on hand-crafted data-augmentations, a huge I-JEPA model (ViT-H/14) requires less compute than their smallest model (ViT-S/16)."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig6.png",
+      "label": "Figure 6",
+      "section": "story",
+      "what_to_see": "What the predictor actually keeps: decoding its output recovers object parts and pose (bird, car roof) but discards fine texture and background, the sign of semantic representations.",
+      "caption": "Figure 6: Visualization of I-JEPA predictor representations. For each image: first column contains the original image; second column contains the context image, which is processed by a pretrained I-JEPA ViT-H/14 encoder. Green bounding boxes in subsequent columns contain samples from a generative model decoding the output of the pretrained I-JEPA predictor, which is conditioned on positional mask tokens corresponding to the location of the green bounding box. Qualities that are common across samples represent information that contained is in the I-JEPA prediction. The I-JEPA predictor is correctly capturing positional uncertainty and producing high-level object parts with a correct pose (e.g., the back of the bird and top of a car). Qualities that vary across samples represent information that is not contained in the representation. In this case, the I-JEPA predictor discards the precise low-level details as well as background information."
+    },
+    {
+      "file": "assets/figs/ijepa-cvpr2023/fig7.png",
+      "label": "Figure 7",
+      "section": "story",
+      "what_to_see": "The target-encoder output decoded: I-JEPA consistently recovers the object and its pose across samples, showing the representation captures high-level content rather than pixel detail.",
+      "caption": "Figure 7: Visualization of I-JEPA target-encoder representations. For each image: first column contains the original image; subsequent columns contain samples from a generative model decoding the average-pooled output of a pretrained I-JEPA target-encoder. Qualities that are common across samples represent information that contained is in the I-JEPA representation. I-JEPA is able to correctly capture the high-level information regarding objects and their poses. Qualities that vary across samples represent information that is not contained in the representation. I-JEPA encoder discards the precise low-level details as well as background information."
+    }
+  ],
+  "verified": true
+}

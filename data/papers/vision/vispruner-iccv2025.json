@@ -1,0 +1,682 @@
+{
+ "id": "vispruner-iccv2025",
+ "title": "Beyond Text-Visual Attention: Exploiting Visual Cues for Effective Token Pruning in VLMs",
+ "authors": [
+  "Qizhe Zhang",
+  "Aosong Cheng",
+  "Ming Lu",
+  "Renrui Zhang",
+  "Zhiyong Zhuo",
+  "Jiajun Cao",
+  "Shaobo Guo",
+  "Qi She",
+  "Shanghang Zhang"
+ ],
+ "year": 2025,
+ "conference": "ICCV",
+ "venue": "ICCV 2025",
+ "arxiv_id": "2412.01818",
+ "pdf_url": "https://arxiv.org/pdf/2412.01818",
+ "code_url": "https://github.com/Theia-4869/VisPruner",
+ "domain": "vision",
+ "award": null,
+ "verified": true,
+ "time_to_read": {
+  "quick": 10,
+  "full": 25
+ },
+ "one_liner": "Prune visual tokens with the vision encoder's own attention plus similarity deduplication, before the language model runs, not inside it.", "tldr": "FastV judges visual tokens by attention inside the language model, where rotary position decay skews scores toward late image patches. VisPruner instead prunes with visual-encoder attention plus similarity dedup, before the LM - 94.4% pruned, 91.5% performance kept.",
+ "idea_in_5": "When VLMs answer image questions, hundreds of visual tokens enter the language model, most redundant. FastV-style methods score tokens with text-visual attention inside the LM and drop low scorers. This paper shows those scores are positionally skewed and statistically flat, missing truly important patches. VisPruner instead scores tokens with the visual encoder's [CLS] attention, keeps high scorers, and fills the budget with similarity-deduplicated diverse tokens. Training-free, it cuts LLaVA-1.5-7B FLOPs by 91% and latency by 75%.",
+ "problem": "Vision-language models serialize an image into hundreds of visual tokens (576 for LLaVA-1.5, up to 2880 for LLaVA-NeXT, 2048 for an 8-frame Video-LLaVA clip), and those tokens dominate the language model's compute. Existing training-free pruning methods such as FastV decide which tokens to keep by reading the text-visual attention inside the language model. This paper's analysis shows that signal is a poor importance score: rotary position embedding's long-term decay makes later text tokens attend preferentially to lower image patches (attention shift), and the attention density curve is high-entropy and low-peak (attention dispersion), so pruning by it discards genuinely important visual information, especially at high reduction ratios.",
+ "why_it_matters": "Serving a VLM means paying attention cost over every image patch on every question. If most visual tokens can be dropped without retraining, inference gets cheaper for everyone. But the paper's central message is subtler than another speedup: the default importance signal (text-visual attention) is systematically biased, so a whole family of pruning methods inherits that bias. Replacing it with the visual encoder's own attention and a diversity-completion step keeps 91.5% of LLaVA-1.5-7B's average accuracy across 10 benchmarks after pruning 94.4% of visual tokens, with no training at all.",
+ "impact": "VisPruner is plug-and-play across architectures: it works unchanged for MLP-projector models (LLaVA, InternVL, CogVLM) and adapts naturally to Q-Former models (Qwen-VL). Because it prunes before the language model rather than inside it, it stays compatible with fused attention kernels like FlashAttention, which in-LM methods like FastV cannot use. The analysis of attention shift and dispersion also serves as a caution for any method that ranks tokens by text-visual attention inside a RoPE-based LM. Reported gains: 96.6% of original performance retained on LLaVA-1.5-7B when keeping 64 of 576 tokens (vs 86.4% for the best text-visual-attention baseline SparseVLM), 86.7% retained on LLaVA-NeXT-7B at 94.4% reduction, and a 4x inference-latency reduction for LLaVA-NeXT on POPE.",
+ "method": "VisPruner is a training-free, plug-and-play token-pruning pipeline that runs entirely between the vision encoder and the language model. Its design comes out of a careful dissection of why the standard pruning signal fails, followed by two complementary selection steps - importance and diversity - whose union fills the token budget.\n\nPreliminaries. A VLM has a Transformer vision encoder (e.g., CLIP) and a causal language model (e.g., Llama 2). The vision encoder computes scaled dot-product self-attention over the patch sequence plus a [CLS] token: $\\bm{Q}=\\bm{X}\\bm{W}_Q$, $\\bm{K}=\\bm{X}\\bm{W}_K$, $\\bm{V}=\\bm{X}\\bm{W}_V$, then $\\bm{A}=\\text{softmax}(\\bm{Q}\\bm{K}^T/\\sqrt{d})$. The first row of $\\bm{A}$ - attention from the [CLS] token to all patch tokens - is what the paper calls [CLS] attention. The language model instead uses causal attention with rotary position embedding (RoPE): $\\bm{A}=\\text{softmax}(((\\bm{R}_\\theta\\bm{Q})(\\bm{R}_\\theta\\bm{K})^T+\\bm{M})/\\sqrt{d})$, where $\\bm{R}_\\theta$ is the block-diagonal rotation matrix of RoPE and $\\bm{M}$ is the lower-triangular causal mask. Following FastV, the attention each visual token receives from the last text token is called last attention.\n\nFinding 1: attention shift. Analyzing FastV's pruning decisions at 75% reduction after layer 2 of the LM, the paper finds token selection frequency correlates positively with received attention, but with a strong positional bias: text tokens - which sit after all image patches in the input sequence - attend more to visual tokens with higher indices (lower parts of the image), because RoPE's long-term decay favors nearby positions. The bias exists from the first LM layer and is more pronounced in shallower layers. Figure 2(c) shows the consequence: in shallow layers, keeping only visual tokens from the central region of the image yields higher performance than keeping tokens from either end.\n\nFinding 2: attention dispersion. Even if you eliminate the positional-bias source by adjusting position embeddings for the visual-token part, the attention density curve remains high-entropy and low-peak - close to uniform - so last attention still cannot separate truly important tokens. Figure 3(c) shows pruning by last attention (with decay removed) can still underperform random pruning on some benchmarks (TextVQA), while [CLS] attention pruning consistently leads.\n\nStep 1 - visual attention scoring. Rather than trusting the LM, VisPruner reads attention from the vision encoder, where global self-attention has no causal mask or RoPE decay. The head-averaged attention matrix $\\bm{A}$ from the encoder is used directly: for encoders with a [CLS] token (CLIP-style), the first row $\\bm{a}_v\\in\\mathbb{R}^n$ is taken as the importance score of each of the $n$ patch tokens; for encoders without [CLS] (e.g., SigLIP), the rows are averaged, giving each patch the mean attention it receives from all others.\n\nStep 2 - dynamic threshold and important tokens. Given a computation budget $R$ (fraction of original tokens kept) and a hyperparameter $r$ (the share of that budget reserved for important tokens), a threshold $\\tau$ is defined as the $(1-R\\cdot r)$-percentile of $\\bm{a}_v$, written compactly as $\\tau=\\min\\{\\tau\\mid |\\{a\\in\\bm{a}_v\\mid a\\geq\\tau\\}|\\leq n\\times(1-R\\cdot r)\\}$. Tokens whose attention $\\bm{a}_v^i\\geq\\tau$ form the important set $\\bm{Z}_v^{imp}$ - the patches the vision encoder itself considers information-rich (foreground objects, salient content).\n\nStep 3 - similarity-based diverse tokens. Visual-encoder attention focuses on the foreground, so important-only selection loses background information needed for background questions. The remaining budget $R\\cdot(1-r)$ is spent on diversity: starting from the unselected tokens, Algorithm 1 iteratively pairs them up (even vs. odd indices), computes cosine similarity between paired normalized tokens, scores each token by the maximum similarity to its partner, sorts scores descending, and drops the $r$ most redundant tokens per iteration, repeating until $R\\cdot(1-r)$ tokens remain. The surviving set $\\bm{Z}_v^{div}$ covers more of the image and complements the important tokens.\n\nStep 4 - inference. The two sets are concatenated, sorted back into their original patch positions in the image, projected by the multimodal projector $g$, and fed to the language model with the question embeddings: $\\bm{H}_v=g(\\bm{Z}_v^{imp}\\oplus\\bm{Z}_v^{div})$, $\\bm{X}_a=f_\\phi(\\bm{H}_v\\oplus\\bm{H}_q)$, where $\\oplus$ is concatenation. Because pruning happens before the LM, the LM never materializes the full sequence and stays compatible with FlashAttention - something FastV cannot do, since FastV needs the text-visual attention matrices computed inside the LM.\n\nArchitecture adaptations. For Q-Former projectors (Qwen-VL), the method first extracts per-patch attention from the visual encoder, then tracks each Q-Former query's attention over patch tokens; integrating the two yields an attention vector over the final query sequence. InternVL and CogVLM use MLP projectors, so VisPruner applies to them exactly as to LLaVA. The paper does not state a numeric value for the hyperparameter $r$ in the main text; experiments vary the retained-token count (128/64/32 of 576, 160 of 2880, etc.) and report relative performance for each.",
+ "walkthrough": [
+  {
+   "step": 1,
+   "title": "Score patches with the vision encoder's attention",
+   "what": "Average the encoder's attention heads; take the [CLS] row as per-patch scores $a_v$, or average all rows for encoders without [CLS].",
+   "why": "The encoder's global attention has no causal mask or RoPE decay, so scores reflect visual salience instead of text-side positional bias."
+  },
+  {
+   "step": 2,
+   "title": "Set a dynamic threshold from the token budget",
+   "what": "Compute $\\tau$ as the $(1-R\\cdot r)$-percentile of $a_v$, where $R$ is the kept-token fraction and $r$ the important-token share of the budget.",
+   "why": "A percentile threshold adapts to every model, image, and reduction ratio without tuning an absolute score cutoff."
+  },
+  {
+   "step": 3,
+   "title": "Select important tokens",
+   "what": "Keep every patch token whose attention $a_v^i\\geq\\tau$ as the important set $Z_v^{imp}$, filling $R\\cdot r$ of the budget.",
+   "why": "High [CLS] attention marks information-rich patches - typically foreground objects the question is likely about."
+  },
+  {
+   "step": 4,
+   "title": "Deduplicate the rest by similarity",
+   "what": "On remaining tokens, iteratively pair even/odd indices, score each by max cosine similarity to its partner, and drop the most redundant $r$ per pass until $R\\cdot(1-r)$ remain.",
+   "why": "Important-only selection loses background; similarity dedup spreads the second budget across distinct image regions."
+  },
+  {
+   "step": 5,
+   "title": "Merge and restore image order",
+   "what": "Concatenate important and diverse tokens, then sort them back by their original positions in the patch sequence.",
+   "why": "Preserving spatial order keeps the projector and LM seeing a coherent image layout rather than a shuffled subset."
+  },
+  {
+   "step": 6,
+   "title": "Project and run the language model",
+   "what": "Pass the merged tokens through projector $g$, concatenate with question embeddings $H_q$, and generate the answer with $f_\\phi$.",
+   "why": "Pruning before the LM means the LM never sees dropped tokens, enabling FlashAttention-compatible speedups."
+  }
+ ],
+ "key_equations": [
+  {
+   "latex": "\\bm{A}=\\text{softmax}\\left(\\frac{(\\bm{R}_\\theta\\bm{Q})(\\bm{R}_\\theta\\bm{K})^T+\\bm{M}}{\\sqrt{d}}\\right)",
+   "intuition": "Causal self-attention inside the LM - the source of the problem: RoPE decay makes attention distance-biased, so last attention favors patches near the text.",
+   "explanation": "$\\bm{A}$ is the attention matrix; $\\bm{Q}$ and $\\bm{K}$ are the query and key matrices; $\\bm{R}_\\theta\\in\\mathbb{R}^{d\\times d}$ is RoPE's block-diagonal rotation matrix that injects relative position by rotating query and key vectors; $\\bm{M}\\in\\mathbb{R}^{l\\times l}$ is the lower-triangular causal mask (each token attends only to itself and earlier tokens); $d$ is the hidden-state size; $l$ is the full sequence length (system prompt + image patches + question). The paper's finding: with $[\\text{image},\\text{text}]$ ordering, later text tokens give higher attention to visual tokens with larger indices (lower image patches), a bias present from the first layer.",
+   "source": "Sec. 3.1, Eq. (3)"
+  },
+  {
+   "latex": "\\tau=\\min\\left\\{\\tau\\ \\middle|\\ \\left|\\{a\\in\\bm{a}_v\\mid a\\geq\\tau\\}\\right|\\leq n\\times(1-R\\cdot r)\\right\\}",
+   "intuition": "Instead of a fixed score cutoff, the threshold is a percentile of this image's own attention distribution, so it automatically adapts to every image and every budget.",
+   "explanation": "$\\tau$ is the dynamic threshold; $\\bm{a}_v\\in\\mathbb{R}^n$ holds the visual attention scores of all $n$ patch tokens (head-averaged [CLS] attention, or row-averaged attention for encoders without [CLS]); $R$ is the computation budget, the fraction of original visual tokens kept; $r$ is a hyperparameter giving the share of that budget reserved for important tokens (no numeric value is stated in the main text). In practice $\\tau$ is set as the $(1-R\\cdot r)$-percentile of $\\bm{a}_v$, so exactly the top-scoring patches pass.",
+   "source": "Sec. 4.1, Eq. (4)"
+  },
+  {
+   "latex": "\\bm{Z}_v^{imp}=\\{\\bm{z}_v^i\\in\\bm{Z}_v\\mid \\bm{a}_v^i\\geq\\tau\\}",
+   "intuition": "The important-token set: every patch the vision encoder itself flagged as information-rich survives pruning.",
+   "explanation": "$\\bm{Z}_v$ is the full set of normalized visual patch tokens from the encoder; $\\bm{z}_v^i$ is the $i$-th patch token; $\\bm{a}_v^i$ is its attention score; $\\tau$ is the dynamic threshold from Eq. (4). Because encoder attention concentrates on foreground objects, this set alone would lose background content - which the diverse set below compensates for.",
+   "source": "Sec. 4.1, Eq. (5)"
+  },
+  {
+   "latex": "\\bm{H}_v=g(\\bm{Z}_v^{imp}\\oplus\\bm{Z}_v^{div}),\\quad \\bm{X}_a=f_\\phi(\\bm{H}_v\\oplus\\bm{H}_q)",
+   "intuition": "The final inference step: merge important and diverse tokens, project them into the LM's space, and let the (untouched) language model answer.",
+   "explanation": "$\\oplus$ denotes concatenation; $\\bm{Z}_v^{imp}$ are the attention-selected important tokens and $\\bm{Z}_v^{div}$ the similarity-deduplicated diverse tokens, concatenated and re-sorted by original patch position; $g$ is the multimodal projector (linear/MLP for LLaVA-style, Q-Former-derived attention for Qwen-VL); $\\bm{H}_v$ is the projected visual sequence; $\\bm{H}_q$ are the tokenized question embeddings; $f_\\phi$ is the language model with parameters $\\phi$; $\\bm{X}_a$ is the generated answer. Pruning before $f_\\phi$ keeps FlashAttention compatibility.",
+   "source": "Sec. 4.3, Eq. (6)"
+  }
+ ],
+ "results_tables": [
+  {
+   "title": "Token pruning on LLaVA-1.5-7B across 10 benchmarks (selected columns)",
+   "columns": [
+    "Method",
+    "#Tok",
+    "VQAv2",
+    "GQA",
+    "TextVQA",
+    "POPE",
+    "MME",
+    "MM-Vet",
+    "Acc. (avg/10)",
+    "Rel. (%)"
+   ],
+   "rows": [
+    [
+     "Upper bound (all 576 tokens)",
+     "576",
+     "78.5",
+     "62.0",
+     "58.2",
+     "85.9",
+     "1510.7",
+     "31.1",
+     "63.1",
+     "100"
+    ],
+    [
+     "FastV, retain 32",
+     "32",
+     "43.4",
+     "41.5",
+     "42.5",
+     "32.5",
+     "884.6",
+     "20.7",
+     "39.0",
+     "64.1"
+    ],
+    [
+     "SparseVLM, retain 32",
+     "32",
+     "58.6",
+     "48.3",
+     "46.1",
+     "67.9",
+     "1046.7",
+     "18.6",
+     "49.3",
+     "77.9"
+    ],
+    [
+     "VisionZip, retain 32",
+     "32",
+     "67.1",
+     "51.8",
+     "53.1",
+     "68.7",
+     "1247.4",
+     "25.5",
+     "55.8",
+     "89.0"
+    ],
+    [
+     "VisPruner, retain 128",
+     "128",
+     "75.8",
+     "58.2",
+     "57.0",
+     "84.6",
+     "1461.4",
+     "33.7",
+     "62.4",
+     "99.6"
+    ],
+    [
+     "VisPruner, retain 64",
+     "64",
+     "72.7",
+     "55.4",
+     "55.8",
+     "80.4",
+     "1369.9",
+     "32.3",
+     "60.4",
+     "96.6"
+    ],
+    [
+     "VisPruner, retain 32",
+     "32",
+     "67.7",
+     "52.2",
+     "53.9",
+     "72.7",
+     "1271.0",
+     "28.8",
+     "57.2",
+     "91.5"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "title": "High-resolution inputs: LLaVA-NeXT-7B at 94.4% reduction (retain 160 of 2880 tokens)",
+   "columns": [
+    "Method",
+    "Rel. (%)"
+   ],
+   "rows": [
+    [
+     "VisPruner (Ours)",
+     "86.7"
+    ],
+    [
+     "VisionZip",
+     "82.3"
+    ],
+    [
+     "FastV",
+     "74.7"
+    ],
+    [
+     "SparseVLM",
+     "74.5"
+    ]
+   ],
+   "source": "Table 2 / Sec. 5.3 text"
+  },
+  {
+   "title": "Video QA with Video-LLaVA (2048 visual tokens from 8 frames; first 1K samples per benchmark, gpt-3.5-turbo scoring; Acc / Score)",
+   "columns": [
+    "Method",
+    "#Tok",
+    "TGIF-QA",
+    "MSVD-QA",
+    "MSRVTT-QA",
+    "Average"
+   ],
+   "rows": [
+    [
+     "Upper bound (all 2048 tokens)",
+     "2048",
+     "19.8 / 2.53",
+     "70.5 / 3.93",
+     "57.5 / 3.50",
+     "49.3 / 3.32"
+    ],
+    [
+     "FastV, retain 114",
+     "114",
+     "10.6 / 2.29",
+     "64.1 / 3.78",
+     "52.4 / 3.39",
+     "42.4 / 3.15"
+    ],
+    [
+     "VisPruner, retain 114",
+     "114",
+     "14.1 / 2.35",
+     "65.4 / 3.79",
+     "54.1 / 3.41",
+     "44.5 / 3.18"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "title": "Generalization across VLM architectures (average accuracy and relative performance)",
+   "columns": [
+    "Model",
+    "Full tokens",
+    "Setting",
+    "FastV Rel. (%)",
+    "VisPruner Rel. (%)",
+    "VisPruner Acc."
+   ],
+   "rows": [
+    [
+     "Qwen-VL-7B (Q-Former)",
+     "256",
+     "retain 128, 50% pruned",
+     "94.9",
+     "96.4",
+     "58.8"
+    ],
+    [
+     "InternVL-Chat-13B (MLP projector)",
+     "576",
+     "retain 144, 75% pruned",
+     "96.1",
+     "97.9",
+     "62.3"
+    ],
+    [
+     "CogVLM-chat-1.1-17B (MLP projector)",
+     "1225",
+     "retain 123, 90% pruned",
+     "80.2",
+     "91.0",
+     "59.5"
+    ]
+   ],
+   "source": "Table 4"
+  },
+  {
+   "title": "Efficiency: LLaVA-NeXT-7B on POPE, single NVIDIA A100-80GB",
+   "columns": [
+    "Method",
+    "#Tokens",
+    "FLOPs (T)",
+    "Storage (MB)",
+    "GPU memory (GB)",
+    "CUDA time (ms)"
+   ],
+   "rows": [
+    [
+     "LLaVA-NeXT-7B (no pruning)",
+     "2880",
+     "43.6",
+     "1440",
+     "17.0",
+     "313"
+    ],
+    [
+     "FastV",
+     "640",
+     "13.5",
+     "380",
+     "16.9",
+     "148"
+    ],
+    [
+     "VisPruner",
+     "640",
+     "11.5",
+     "360",
+     "14.8",
+     "117"
+    ],
+    [
+     "FastV",
+     "160",
+     "6.3",
+     "95",
+     "16.9",
+     "112"
+    ],
+    [
+     "VisPruner",
+     "160",
+     "3.8",
+     "80",
+     "14.7",
+     "78"
+    ]
+   ],
+   "source": "Table 5"
+  },
+  {
+   "title": "Ablation: retain 64 tokens on LLaVA-1.5-7B (accuracy on two benchmarks)",
+   "columns": [
+    "Selection",
+    "TextVQA",
+    "POPE"
+   ],
+   "rows": [
+    [
+     "Random",
+     "48.5",
+     "75.3"
+    ],
+    [
+     "Important only",
+     "53.5",
+     "76.8"
+    ],
+    [
+     "VisPruner (important + diverse)",
+     "55.8",
+     "80.4"
+    ]
+   ],
+   "source": "Fig. 5"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "At aggressive pruning ratios, visual-encoder attention beats text-visual attention decisively on image QA.",
+   "evidence": "On LLaVA-1.5-7B with 64 of 576 tokens retained (88.9% pruned), VisPruner keeps 96.6% of the unpruned average accuracy across 10 benchmarks, versus 86.4% for SparseVLM, the best text-visual-attention method - a gap of 10.2 percentage points; the paper reports the drop as only 3.4% of original performance.",
+   "source": "Table 1 / Sec. 5.2 text"
+  },
+  {
+   "claim": "The advantage grows with visual redundancy: high-resolution images and video benefit even more.",
+   "evidence": "On LLaVA-NeXT-7B (2880 tokens) retaining 160 tokens, VisPruner keeps 86.7% of original performance vs FastV 74.7% and VisionZip 82.3%; on Video-LLaVA it keeps 95.1% at 88.9% reduction (227 tokens) and 90.3% at 94.4% (114 tokens), while the paper cites FastV at 86%.",
+   "source": "Table 2 / Table 3 / Sec. 5.3-5.4 text"
+  },
+  {
+   "claim": "Pruning before the language model buys real systems savings, not just FLOPs.",
+   "evidence": "With 160 tokens retained on LLaVA-NeXT-7B (POPE, single A100-80GB), latency drops from 313 ms unpruned to 78 ms - the 4x reduction the paper highlights - with 3.8T FLOPs vs 43.6T, and less GPU memory than FastV at the same budget (14.7 vs 16.9 GB); pre-LM pruning also keeps FlashAttention usable, which FastV's in-LM design forbids.",
+   "source": "Table 5 / Sec. 5.7"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Rel. (relative performance)",
+   "meaning": "Average percentage of the unpruned model's performance maintained across the benchmark suite at a given reduction ratio; higher is better.",
+   "better": "higher",
+   "context": "Reported per pruning method in Tables 1-4; the headline claims are 99.6/96.6/91.5% at 128/64/32 retained tokens for LLaVA-1.5-7B."
+  },
+  {
+   "name": "Acc. (average accuracy)",
+   "meaning": "Mean accuracy across all evaluated benchmarks (10 image benchmarks for LLaVA-1.5; 6 for the architecture table); higher is better.",
+   "better": "higher",
+   "context": "Upper bound for LLaVA-1.5-7B is 63.1; VisPruner retain-32 reaches 57.2."
+  },
+  {
+   "name": "CUDA time / FLOPs",
+   "meaning": "Measured inference latency in milliseconds and floating-point operations for one forward pass setup; lower is better.",
+   "better": "lower",
+   "context": "LLaVA-NeXT-7B on POPE, single A100-80GB (Table 5): 313 ms / 43.6T unpruned vs 78 ms / 3.8T for VisPruner with 160 tokens."
+  }
+ ],
+ "experiments": "Main comparison (Table 1): LLaVA-1.5-7B against ToMe, FastV, SparseVLM, PruMerge+ and VisionZip at three budgets (128/64/32 of 576 tokens) over VQAv2, GQA, VizWiz, SQA-IMG, TextVQA, POPE, MME, MMBench, MMBench-CN and MM-Vet. High resolution (Table 2): LLaVA-NeXT-7B with up to 2880 tokens. Video (Table 3): Video-LLaVA on TGIF-QA, MSVD-QA and MSRVTT-QA, restricted to the first 1,000 samples per benchmark because of commercial API limits, scored by gpt-3.5-turbo. Architectures (Table 4): Qwen-VL-7B, InternVL-Chat-13B and CogVLM-chat-1.1-17B. Efficiency (Table 5 plus appendix Tables 6-8): FLOPs, cache storage, GPU memory and CUDA latency vs FastV on one A100-80GB, including a FlashAttention compatibility analysis. Ablation (Fig. 5): random vs important-only vs full VisPruner at 64 retained tokens on TextVQA and POPE - important tokens add 5% (TextVQA) and 1.5% (POPE) over random, and the diverse complement adds a further 2.3% and 3.6%.",
+ "glossary": [
+  {
+   "term": "LVLM / VLM",
+   "explanation": "Large vision-language model: a language model that also consumes visual tokens produced by a vision encoder, e.g. LLaVA or Qwen-VL."
+  },
+  {
+   "term": "text-visual attention",
+   "explanation": "Attention inside the language model from text tokens to visual tokens. FastV and similar pruners use it (specifically last attention: from the final text token) to rank visual tokens; this paper shows it is biased and dispersed."
+  },
+  {
+   "term": "[CLS] attention",
+   "explanation": "The first row of the vision encoder's attention matrix: how much the [CLS] token attends to each image patch. VisPruner uses head-averaged [CLS] attention as the importance score."
+  },
+  {
+   "term": "attention shift",
+   "explanation": "The paper's finding that RoPE's long-term decay makes later text tokens attend more to lower-index-adjacent (later, lower) image patches, biasing text-visual attention toward the bottom of the image."
+  },
+  {
+   "term": "attention dispersion",
+   "explanation": "The paper's finding that the attention density curve is high-entropy and low-peak - nearly uniform - even after removing the positional-bias source, so it cannot reliably identify important tokens."
+  },
+  {
+   "term": "important tokens",
+   "explanation": "Patch tokens whose [CLS] attention exceeds the dynamic threshold $\\tau$; the information-rich foreground content of the image."
+  },
+  {
+   "term": "diverse tokens",
+   "explanation": "Tokens selected from the remainder by iteratively removing the most cosine-similar duplicates, so the second part of the budget covers distinct, often background, image regions."
+  },
+  {
+   "term": "training-free pruning",
+   "explanation": "Dropping tokens at inference time without any fine-tuning or retraining of the VLM; VisPruner needs no training for any model it is applied to."
+  }
+ ],
+ "keywords": [
+  {
+   "term": "token pruning",
+   "meaning": "Removing low-value tokens from a model's input sequence to cut inference cost.",
+   "foundation": "attention"
+  },
+  {
+   "term": "visual token reduction",
+   "meaning": "The VLM-specific form of token reduction, exploiting the higher redundancy of image patches vs text.",
+   "foundation": "transformer"
+  },
+  {
+   "term": "rotary position embedding",
+   "meaning": "Rotates query/key vectors to encode position; long-term decay causes the attention shift this paper exposes.",
+   "foundation": "attention"
+  },
+  {
+   "term": "cosine similarity",
+   "meaning": "Angle-based similarity between token embeddings, used to detect and remove redundant (duplicate) visual tokens.",
+   "foundation": "embeddings"
+  },
+  {
+   "term": "FlashAttention",
+   "meaning": "Fused, memory-efficient attention kernel; usable here because pruning happens before the LM, not inside it.",
+   "foundation": "flash-attention-io"
+  },
+  {
+   "term": "CLIP visual encoder",
+   "meaning": "The vision backbone whose [CLS]-row attention supplies importance scores; global attention with no causal mask.",
+   "foundation": "clip-icml2021"
+  }
+ ],
+ "limitations": "The hyperparameter $r$ (share of the budget reserved for important tokens) has no numeric value stated in the main text, so exact budget splits cannot be reproduced from the paper alone. Visual-encoder attention is foreground-biased by design - the diverse-token step mitigates this, but the paper's own ablation shows important-only selection already loses background information. The video evaluation uses only the first 1,000 samples per benchmark (commercial API limits) and gpt-3.5-turbo as scorer, so absolute video numbers are not directly comparable to full-set evaluations. The analysis of attention shift is tied to RoPE-based causal LMs with [image, text] input ordering; models with different positional schemes could behave differently. Finally, as with all pruning, extreme ratios still cost accuracy - at 94.4% reduction on LLaVA-1.5-7B, 91.5% of original performance is retained, not all of it.",
+ "discussion_questions": [
+  "If [CLS] attention is the right importance signal, does its quality depend on the vision encoder's pretraining objective (contrastive CLIP vs. captioning vs. SigLIP)?",
+  "Could combining visual-encoder attention with a small amount of unbiased text-visual attention (e.g., attention measured after removing RoPE decay) beat either signal alone?",
+  "The deduplication drops pairs by max cosine similarity - would a coverage-maximizing selection (farthest-point style) preserve background information better at the same budget?",
+  "How does VisPruner interact with pruning-aware fine-tuning? The paper is training-free; would a short fine-tune close the remaining 8.5% gap at 94.4% reduction?"
+ ],
+ "prerequisites": "Transformer self-attention and multi-head attention; how vision encoders turn images into patch tokens (ViT/CLIP); causal language models and rotary position embedding (RoPE) basics; the LLaVA-style VLM layout (vision encoder + projector + LM).",
+ "prerequisites_v2": [
+  {
+   "concept": "Self-attention",
+   "one_line": "Every token computes weighted sums of other tokens' values, weights from query-key dot products.",
+   "learn": "transformer"
+  },
+  {
+   "concept": "RoPE",
+   "one_line": "Position is injected by rotating query/key vectors, giving attention a long-term decay with distance.",
+   "learn": "positional-encoding"
+  },
+  {
+   "concept": "LLaVA architecture",
+   "one_line": "CLIP patch tokens pass through an MLP projector and are concatenated with text embeddings before the LM.",
+   "learn": "llava-neurips2023"
+  },
+  {
+   "concept": "Cosine similarity",
+   "one_line": "Measures the angle between two embedding vectors; near 1 means redundant content.",
+   "learn": "embeddings"
+  }
+ ],
+ "reading_guide": "Read Sec. 3 (the two findings) with Fig. 2 first - it is the paper's real contribution and explains why FastV-style pruning fails. Then Sec. 4 with Fig. 4 for the method; Algorithm 1 is short enough to read inline. Skip Sec. 5.1 setup details, then read Tables 1, 3 and 5 with the accompanying paragraphs. Appendix efficiency tables (6-8) are worth a skim if you care about FlashAttention compatibility.",
+ "read_first": [],
+ "read_next": [
+  "clip-icml2021",
+  "detr-eccv2020",
+  "dover-iccv2023"
+ ],
+ "remember": [
+  "Text-visual attention inside RoPE LMs is positionally biased - don't prune by it.",
+  "[CLS] attention from the vision encoder scores patches without causal or distance bias.",
+  "Important tokens + similarity-deduplicated diverse tokens beat merging similar ones."
+ ],
+ "self_check": [
+  {
+   "q": "Why does FastV's attention-based pruning favor lower image patches?",
+   "a": "Text tokens sit after image patches in the sequence, and RoPE's long-term decay makes nearby positions win - so later text tokens attend more to visual tokens with larger indices, i.e., the lower part of the image."
+  },
+  {
+   "q": "What two token sets does VisPruner keep, and in what proportions?",
+   "a": "Important tokens (attention above the $(1-R\\cdot r)$ percentile threshold) filling $R\\cdot r$ of the kept-token budget, plus diverse tokens filling $R\\cdot(1-r)$, selected by iteratively dropping the most cosine-similar duplicates."
+  },
+  {
+   "q": "Why can VisPruner use FlashAttention but FastV cannot?",
+   "a": "VisPruner drops tokens before the language model runs, so the LM's attention never needs materialized full text-visual attention matrices; FastV reads those matrices inside the LM, which fused kernels do not expose."
+  }
+ ],
+ "difficulty": 2,
+ "diagram": {
+  "mermaid": "flowchart LR\n  IMG[Input image] --> VE[Vision encoder]\n  VE -->|\"[CLS] attention a_v\"| TH[\"Dynamic threshold tau (Eq. 4)\"]\n  TH --> IMP[\"Important tokens Z_imp (Eq. 5)\"]\n  VE -->|remaining tokens| DEDUP[\"Iterative similarity dedup (Alg. 1)\"]\n  DEDUP --> DIV[\"Diverse tokens Z_div\"]\n  IMP --> MERGE[\"Concat + sort by patch position\"]\n  DIV --> MERGE\n  MERGE --> PROJ[\"Projector g\"]\n  PROJ --> LM[\"Language model f_phi\"]\n  Q[Question] --> LM\n  LM --> ANS[Answer X_a]",
+  "caption": "VisPruner pipeline: the vision encoder scores patches, attention selects important tokens, similarity dedup selects diverse tokens, and the merged set goes to an untouched language model."
+ },
+ "pseudocode": {
+  "lang": "python",
+  "caption": "VisPruner inference (simplified from Sec. 4 and Algorithm 1).",
+  "code": "# Step 1: score patches with vision-encoder attention\na_v = head_average(encoder_attention).cls_row  # or mean over rows if no [CLS]\n\n# Step 2: dynamic threshold from budget R and ratio r\ntau = percentile(a_v, 1 - R * r)\n\n# Step 3: important tokens = attention above threshold\nZ_imp = [z for z, a in zip(tokens, a_v) if a >= tau]\n\n# Step 4: diverse tokens = dedup the rest by cosine similarity (Algorithm 1)\nremaining = [z for z, a in zip(tokens, a_v) if a < tau]\nwhile need_more:\n    score = max_cosine_similarity_to_partner(remaining)  # even/odd pairing\n    drop the r most similar tokens from remaining\n\n# Step 5: merge and restore original patch order\nZ_v = sort(Z_imp + remaining, key=original_patch_index)\n\n# Step 6: project and run the untouched language model\nH_v = projector(Z_v)\nanswer = LM(concat(H_v, H_q))"
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/vispruner-iccv2025/fig1.png",
+   "label": "Figure 1",
+   "section": "idea",
+   "what_to_see": "Same question, four pruning methods: FastV hallucinates the man's hand object, random pruning invents a suitcase and stop sign, VisPruner answers correctly and even adds detail.",
+   "caption": "Figure 1. The illustration of different pruning methods. Correct answer parts are shown in blue, while hallucinations due to pruning are shown in red. Text-visual attention methods like FastV often preserve the lower parts of input images, which can lead to the loss of crucial visual information during early pruning (e.g. the iron in the man's hand). Random pruning removes positional bias but still fails to preserve important visual information, leading to even more hallucinations (e.g. suitcase and stop sign). Our VisPruner, which uses visual cues for pruning, effectively answers the question with a significant token reduction ratio and provides more details (e.g. the type and color of the car, shown in green)."
+  },
+  {
+   "file": "assets/figs/vispruner-iccv2025/fig2.png",
+   "label": "Figure 2",
+   "section": "method",
+   "what_to_see": "The attention shift finding: selection frequency follows attention but piles up at high visual-token indices (a); in shallow LM layers attention concentrates on the largest-index quartile (b); keeping central-region tokens alone scores best in shallow layers (c).",
+   "caption": "Figure 2. Analysis of text-visual attention shift. (a) Selection frequency and received attention of visual tokens. There is a clear positive correlation between selection frequency and the attention received, which is also accompanied by a positional bias. (b) Proportion of visual tokens with top 25% text-visual attention across each quartile position. In the shallower layers of the language model, attention is notably concentrated on visual tokens with larger indices. (c) Performance with only visual tokens from each quartile position. In the shallower layers, retaining visual tokens located in the central region yields higher performance."
+  },
+  {
+   "file": "assets/figs/vispruner-iccv2025/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "The dispersion finding: [CLS] attention is spiky while last attention is flat (a, b); pruning by [CLS] attention wins on all four benchmarks, and decay-removed last attention can even lose to random on TextVQA (c).",
+   "caption": "Figure 3. Analysis of text-visual attention dispersion. (a) Cumulative distribution of different attentions. In [CLS] attention, a few visual tokens absorb the majority of attention, while last attention is relatively dispersed. (b) Density distribution of different attentions. Unlike [CLS] attention, the density of last attention, both before and after the elimination of position embedding decay, is obviously high entropy and low peak. (c) Performance of pruning based on different attentions across various benchmarks. Last attention, with position embedding decay removed, achieves performance gains but still underperforms random pruning on some benchmarks due to the dispersion issue, while pruning based on [CLS] attention consistently takes the lead."
+  },
+  {
+   "file": "assets/figs/vispruner-iccv2025/fig4.png",
+   "label": "Figure 4",
+   "section": "method",
+   "what_to_see": "The full pipeline: [CLS] attention picks important tokens (Step 1), iterative pairing drops duplicates from the rest (Step 2), then the two sets are sorted, projected, and fed to the frozen LM alongside the question.",
+   "caption": "Figure 4. Illustration of VisPruner. We begin by selecting a small portion of important tokens with rich information, based on the [CLS] attention from the visual encoder. For the remaining tokens, we progressively remove duplicates based on similarity, ultimately retaining another set of diverse tokens. These two parts complement each other, ensuring that the model maintains comparable performance even after a significant reduction of visual tokens, without relying on any additional training."
+  },
+  {
+   "file": "assets/figs/vispruner-iccv2025/fig5.png",
+   "label": "Figure 5",
+   "section": "results",
+   "what_to_see": "Ablation at 64 retained tokens: attention-selected important tokens beat random by 5 points on TextVQA and 1.5 on POPE, and adding diverse tokens on top gains a further 2.3 and 3.6.",
+   "caption": "Figure 5. Ablation study of the core components. Random denotes randomly selecting tokens, Important refers to selecting only tokens with high attention scores, and VisPruner represents the final version of our method, which also includes a diverse set of tokens with low redundancy as a complement."
+  }
+ ],
+ "animation": {
+  "src": "assets/anim/vispruner-iccv2025.js",
+  "caption": "From biased text-visual attention to VisPruner: why the LM's scores miss important patches, how [CLS] attention plus similarity dedup selects tokens, and the payoff at 94.4% pruning."
+ },
+ "sources": [
+  "https://arxiv.org/abs/2412.01818",
+  "https://doi.org/10.1109/iccv51701.2025.01939",
+  "https://github.com/Theia-4869/VisPruner"
+ ],
+ "tags": [
+  "token-pruning",
+  "efficient-inference",
+  "vlm",
+  "training-free",
+  "attention-analysis"
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/vispruner-iccv2025/fig4.png",
+  "source": "Figure 4 of the paper",
+  "steps": [
+   {
+    "caption": "VisPruner prunes visual tokens in two training-free steps, then sends the kept tokens to the language model."
+   },
+   {
+    "caption": "The input image goes through a frozen vision encoder, producing the visual tokens $z_v$ and the [CLS] attention scores $A_v$.",
+    "focus": [
+     [
+      0.01,
+      0.05,
+      0.14,
+      0.75
+     ]
+    ]
+   },
+   {
+    "caption": "Step 1: select a small portion of important tokens with rich information, ranked by the [CLS] attention from the visual encoder.",
+    "focus": [
+     [
+      0.19,
+      0.05,
+      0.4,
+      0.78
+     ]
+    ]
+   },
+   {
+    "caption": "Step 2: for the remaining tokens, progressively drop duplicates based on similarity, ultimately retaining a diverse set $z_v^{div}$.",
+    "focus": [
+     [
+      0.33,
+      0.26,
+      0.64,
+      0.78
+     ]
+    ]
+   },
+   {
+    "caption": "The important tokens $z_v^{imp}$ and the diverse tokens are sorted and forwarded; the question is tokenized separately.",
+    "focus": [
+     [
+      0.39,
+      0.13,
+      0.72,
+      0.6
+     ]
+    ]
+   },
+   {
+    "caption": "A projector maps the kept visual tokens to $H_v$, and a tokenizer maps the question to $H_q$.",
+    "focus": [
+     [
+      0.72,
+      0.2,
+      0.78,
+      0.72
+     ]
+    ]
+   },
+   {
+    "caption": "The language model reads both sets and produces the answer, keeping performance despite a large token reduction.",
+    "focus": [
+     [
+      0.79,
+      0.22,
+      1.0,
+      0.73
+     ]
+    ]
+   }
+  ]
+ }
+}

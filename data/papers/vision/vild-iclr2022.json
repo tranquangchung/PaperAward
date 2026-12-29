@@ -1,0 +1,961 @@
+{
+  "id": "vild-iclr2022",
+  "title": "Open-vocabulary Object Detection via Vision and Language Knowledge Distillation",
+  "authors": [
+    "Xiuye Gu",
+    "Tsung-Yi Lin",
+    "Weicheng Kuo",
+    "Yin Cui"
+  ],
+  "year": 2022,
+  "conference": "ICLR",
+  "venue": "ICLR 2022",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "open-vocabulary",
+    "object-detection",
+    "knowledge-distillation",
+    "clip",
+    "lvis",
+    "zero-shot"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2104.13921",
+  "pdf_url": "https://arxiv.org/pdf/2104.13921",
+  "code_url": "https://github.com/tensorflow/tpu/tree/master/models/official/detection/projects/vild",
+  "tldr": "ViLD distills CLIP's open-vocabulary knowledge into a two-stage Mask R-CNN detector: text embeddings become region classifiers (ViLD-text) while region embeddings are regressed toward CLIP image embeddings (ViLD-image), enabling detection of categories with no training annotations.",
+  "why_it_matters": "Open-vocabulary detection asks a detector to find objects it was never annotated for. Before ViLD, the best routes were zero-shot R-CNN hacks (crop, run CLIP, hope the box is right) or heavy end-to-end language conditioning. ViLD showed that a frozen image-text teacher can be distilled into a standard two-stage detector through just two losses - text embeddings as the classifier, and an L1 pull toward the teacher's image embeddings - so the detector keeps Mask R-CNN's speed and localization while gaining CLIP's vocabulary.",
+  "prerequisites": "Two-stage object detection (RPN proposals, RoI heads) as in Faster/Mask R-CNN; embeddings and cosine similarity; cross-entropy training; the idea of CLIP-style image-text contrastive pretraining. Familiarity with LVIS (long-tailed vocabulary) and APr metrics helps but is explained in the paper.",
+  "problem": "## The vocabulary problem in detection\n\nA standard detector learns one output row per training category, so its vocabulary is frozen at training time. Real-world catalogs are far bigger than any annotation budget: LVIS has 1,203 categories, and the 337 rare ones have almost no boxes at all. A detector trained on the 866 frequent and common categories simply cannot name a scooter or a hot air balloon.\n\n## Why the obvious fixes fall short\n\nTwo naive routes exist. Zero-shot R-CNN style methods run a pretrained image classifier (CLIP) on cropped proposals - but CLIP scores whole images, not boxes: its scores do not reflect box quality, the classifier has no notion of 'background', and every category must be re-scored from scratch. End-to-end open-vocabulary detectors condition the whole architecture on language, which is powerful but slower, harder to train, and departs from the mature detection stack. Finetuning on the new categories solves accuracy but requires exactly the annotations we lack, and destroys the transfer story: retrained weights cannot recognize the original vocabulary without retraining.\n\n## The question ViLD asks\n\nCan a frozen, web-scale image-text teacher lend its vocabulary to a conventional detector through distillation alone - keeping the detector's fast inference and mature architecture, supporting novel categories as new text at inference time, and still transferring to entirely new datasets through language?",
+  "method": "## From fixed classifier to text embeddings\n\nA two-stage detector such as Mask R-CNN turns each proposal into one region-embedding vector, then feeds it to a fixed fully-connected classifier plus class-agnostic box-regression and mask prediction heads. ViLD keeps that skeleton and replaces only the classifier. Each category's weights row is replaced by a frozen text embedding $t_i = T(\\text{prompt}(\\text{category}_i))$ from a pretrained image-text model such as CLIP, where $T(\\cdot)$ is the text encoder. Because the classifier is now a similarity search over text embeddings, a novel category joins the vocabulary the moment its name is stringed into a prompt - no retraining, no new weights.\n\nTraining uses base categories $C_B$ only. On LVIS that is 866 frequent and common categories; the 337 rare categories are held out with zero bounding boxes. The region proposals and localization heads stay class-agnostic, so adding categories never touches localization.\n\n## ViLD-text: text embeddings as the classifier\n\nFor proposal $r$ with region embedding $e_r = R(\\phi(I), r)$ (backbone-feature extractor $\\phi$, projection head $R$), ViLD scores the proposal against a learned background embedding $e_{bg}$ and every base-category text embedding by cosine similarity $\\text{sim}(a,b) = a^\\top b / (\\|a\\|\\,\\|b\\|)$, forming the score vector $z(r)$. A softmax over $z(r)/\\tau$ with temperature $\\tau = 0.01$ is trained with cross-entropy against the proposal's label (Equation 2). The background embedding is the key trick: it absorbs 'nothing here' mass that CLIP-style classifiers have no slot for, and at transfer time it is kept fixed so the model retains its LVIS grounding.\n\n## ViLD-image: distilling the teacher's picture of the world\n\nViLD-text teaches naming; ViLD-image teaches seeing. Offline, the authors mine proposals from the base-trained detector, crop them at 1x and 1.5x scales, and encode each crop with CLIP's image encoder $V(\\cdot)$, ensembling the two scales by summing and renormalizing (Equation 1). The student regresses its own region embedding toward the precomputed teacher vector with an L1 loss (Equation 3). Crucially, the proposal pool is class-agnostic, so crops regularly contain novel objects - the teacher still describes them, and the student absorbs visual semantics for categories nobody ever annotated. Category names and prompts are never needed here.\n\n## Combining the two losses\n\nThe total objective is $L_{\\text{ViLD}} = L_{\\text{ViLD-text}} + w \\cdot L_{\\text{ViLD-image}}$ (Equation 4). The sweep over $w$ (Table 7) shows L1 beats L2, and larger $w$ trades frequent-category accuracy for rare-category accuracy: APr climbs from 10.4 (no distillation) to 17.3 at $w = 1.0$ with L1 while APf falls. Because the two objectives compete, the paper also proposes ViLD-ensemble: two identical students, one per objective, fused at inference by a weighted geometric mean with $\\lambda = 2/3$ (Equation 5) - the supervised-style head carries base categories, the distilled head carries novel ones.\n\n## Implementation notes\n\nThe default student is Mask R-CNN with a ResNet-50 backbone and FPN, trained on 1024x1024 images for 180,000 iterations with batch size 256, learning rate 0.32, and weight decay 4e-5; the teacher is CLIP ViT-B/32 at 224x224, and the temperature is fixed at $\\tau = 0.01$. For the strong-teacher runs the backbone grows to EfficientNet-b7, the projection widens (1024-2048 dims), and the teacher becomes either ViT-L/14 or ALIGN - an EfficientNet-l2 plus BERT-large pair. The ViLD-image head adds MBConv blocks and global average pooling on top of the shared region features. At inference the detector keeps at most 300 detections per image.\n\n## Inference: objectness, attributes, and transfer\n\nCLIP scores alone do not reflect box quality, so ViLD computes objectness as $1 - \\text{background score}$ and multiplies it into class scores before class-specific NMS. Vocabulary expansion (Equations 6-8) factors the joint probability of a category word $v$ and an attribute word $a$ given $e_r$ into two independent softmax similarities, multiplying $p$ categories by $q$ attributes - eleven color attributes expand the category vocabulary 11-fold without retraining. Transfer to a new dataset keeps the LVIS background embedding and simply adds the new dataset's category text embeddings: Table 5 shows ViLD lands within a few AP points of finetuning while finetuning-forgetting never happens, making this (to the authors' knowledge) the first direct transfer of a detection vocabulary through language alone.",
+  "key_equations": [
+    {
+      "latex": "v_{\\mathrm{norm}} = \\frac{V\\big(\\mathrm{crop}(I, \\tilde{r}_{1\\times})\\big) + V\\big(\\mathrm{crop}(I, \\tilde{r}_{1.5\\times})\\big)}{\\big\\| V\\big(\\mathrm{crop}(I, \\tilde{r}_{1\\times})\\big) + V\\big(\\mathrm{crop}(I, \\tilde{r}_{1.5\\times})\\big) \\big\\|}",
+      "explanation": "The teacher's image embedding for a proposal is computed once, offline. The crop is taken at two scales, encoded by CLIP's image encoder $V$, summed, and renormalized to unit length. This ensembled vector $v_{\\mathrm{norm}}$ is the regression target for ViLD-image, and it needs no category name at all.",
+      "intuition": "Ensembling two crop scales smooths the teacher target, so the student regresses toward a more stable picture of the crop than either scale alone.",
+      "symbols": [
+        {
+          "symbol": "v_{\\mathrm{norm}}",
+          "meaning": "unit-normalized ensembled teacher image embedding (regression target)"
+        },
+        {
+          "symbol": "V",
+          "meaning": "frozen CLIP (or ALIGN) image encoder"
+        },
+        {
+          "symbol": "I",
+          "meaning": "input image"
+        },
+        {
+          "symbol": "\\tilde{r}",
+          "meaning": "proposal box"
+        },
+        {
+          "symbol": "\\tilde{r}_{1\\times},\\ \\tilde{r}_{1.5\\times}",
+          "meaning": "the proposal crop at 1x and 1.5x scales"
+        },
+        {
+          "symbol": "\\|\\cdot\\|",
+          "meaning": "L2 norm used for renormalization"
+        }
+      ]
+    },
+    {
+      "latex": "e_r = R(\\phi(I), r), \\qquad z(r) = \\big[\\mathrm{sim}(e_r, e_{bg}),\\ \\mathrm{sim}(e_r, t_1),\\ \\dots,\\ \\mathrm{sim}(e_r, t_{|C_B|})\\big]",
+      "explanation": "ViLD-text's score vector. The detector's region embedding $e_r$ for proposal $r$ is compared by cosine similarity $\\text{sim}(a,b) = a^\\top b/(\\|a\\|\\|b\\|)$ against a learned background embedding $e_{bg}$ and the frozen text embeddings $t_1, \\dots, t_{|C_B|}$ of the base categories. Because $t_i$ comes from the text encoder $T$, a novel category's score is just one more cosine - computed by encoding its name at inference.",
+      "intuition": "The classifier becomes a nearest-neighbor search in a shared image-text space; new categories enter by adding rows to a frozen table, not by learning weights.",
+      "symbols": [
+        {
+          "symbol": "e_r",
+          "meaning": "region embedding of proposal r from the RoI head"
+        },
+        {
+          "symbol": "\\phi",
+          "meaning": "detection backbone + FPN feature extractor"
+        },
+        {
+          "symbol": "R",
+          "meaning": "projection head mapping features to the text-embedding space"
+        },
+        {
+          "symbol": "r",
+          "meaning": "a region proposal"
+        },
+        {
+          "symbol": "z(r)",
+          "meaning": "score vector over background and base categories"
+        },
+        {
+          "symbol": "e_{bg}",
+          "meaning": "learned background embedding ('no object' slot)"
+        },
+        {
+          "symbol": "t_i",
+          "meaning": "frozen text embedding of base category i (prompt-ensembled)"
+        },
+        {
+          "symbol": "C_B",
+          "meaning": "set of base categories with annotations"
+        },
+        {
+          "symbol": "\\mathrm{sim}",
+          "meaning": "cosine similarity"
+        },
+        {
+          "symbol": "T",
+          "meaning": "frozen text encoder of the teacher model"
+        }
+      ]
+    },
+    {
+      "latex": "L = \\frac{1}{N}\\sum_{r} L_{\\mathrm{CE}}\\Big( \\mathrm{softmax}\\big(z(r)/\\tau\\big),\\ y_r \\Big), \\qquad \\tau = 0.01",
+      "explanation": "ViLD-text's training loss: a cross-entropy $L_{\\mathrm{CE}}$ between the softmax of the scaled score vector $z(r)/\\tau$ and the proposal's label $y_r$ (a base category, or background), averaged over $N$ proposals. The temperature $\\tau = 0.01$ sharpens the cosine-similarity distribution so gradients concentrate on the top-scoring candidates.",
+      "intuition": "Push each region embedding toward its category's text embedding and away from background - exactly how CLIP was pretrained, re-aimed at detection.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "ViLD-text distillation loss"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of training proposals"
+        },
+        {
+          "symbol": "L_{\\mathrm{CE}}",
+          "meaning": "cross-entropy loss"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "softmax turning scores into probabilities"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "temperature (0.01) sharpening the similarity distribution"
+        },
+        {
+          "symbol": "y_r",
+          "meaning": "label of proposal r (base category or background)"
+        },
+        {
+          "symbol": "z(r)",
+          "meaning": "score vector from cosine similarities"
+        }
+      ]
+    },
+    {
+      "latex": "L = \\frac{1}{M}\\sum_{r} \\big\\| V\\big(\\mathrm{crop}(I, \\tilde{r}_{\\{1\\times,\\,1.5\\times\\}})\\big) - R(\\phi(I), \\tilde{r}) \\big\\|_1",
+      "explanation": "ViLD-image's loss: over $M$ offline-mined proposals, the student's region embedding $R(\\phi(I), \\tilde{r})$ is pulled toward the precomputed teacher image embedding of the same crop (Equation 1) with an L1 distance, averaged. The proposals are class-agnostic, so many crops contain novel objects the teacher can still describe.",
+      "intuition": "Instead of teaching names, teach vision: region features inherit the teacher's picture of every crop, including objects absent from any annotation.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "ViLD-image distillation loss"
+        },
+        {
+          "symbol": "M",
+          "meaning": "number of offline precomputed proposals"
+        },
+        {
+          "symbol": "V",
+          "meaning": "frozen teacher image encoder"
+        },
+        {
+          "symbol": "\\mathrm{crop}(I, \\tilde{r}_{\\{1\\times,\\,1.5\\times\\}})",
+          "meaning": "proposal crop at both scales"
+        },
+        {
+          "symbol": "R(\\phi(I), \\tilde{r})",
+          "meaning": "student region embedding for proposal r̃"
+        },
+        {
+          "symbol": "\\|\\cdot\\|_1",
+          "meaning": "L1 norm (beats L2 in the ablation)"
+        }
+      ]
+    },
+    {
+      "latex": "L_{\\mathrm{ViLD}} = L_{\\mathrm{ViLD\\text{-}text}} + w \\cdot L_{\\mathrm{ViLD\\text{-}image}}",
+      "explanation": "The combined objective: ViLD-text loss plus the ViLD-image loss scaled by weight $w$. The sweep in Table 7 shows the trade-off: raising $w$ lifts rare-category APr (10.4 to 17.3 with L1) while common and frequent AP fall, so the paper also runs two separate students (ViLD-ensemble) to avoid the competition.",
+      "intuition": "One knob balances 'name things like CLIP' against 'see things like CLIP'; too much of either starves the other, which motivates the ensemble.",
+      "symbols": [
+        {
+          "symbol": "L_{\\mathrm{ViLD}}",
+          "meaning": "total ViLD training loss"
+        },
+        {
+          "symbol": "L_{\\mathrm{ViLD\\text{-}text}}",
+          "meaning": "text-embedding classifier loss (Equation 3)"
+        },
+        {
+          "symbol": "L_{\\mathrm{ViLD\\text{-}image}}",
+          "meaning": "image-embedding regression loss (Equation 4)"
+        },
+        {
+          "symbol": "w",
+          "meaning": "distillation weight (0.5 for R50, 1.0-2.0 for larger students)"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{p}_i = p_{i,\\mathrm{ViLD\\text{-}text}}^{\\lambda}\\; p_{i,\\mathrm{cls}}^{1-\\lambda}\\ \\ (i \\in C_B), \\qquad \\hat{p}_i = p_{i,\\mathrm{cls}}^{\\lambda}\\; p_{i,\\mathrm{ViLD\\text{-}text}}^{1-\\lambda}\\ \\ (i \\in C_N), \\qquad \\lambda = 2/3",
+      "explanation": "ViLD-ensemble fuses the two heads at inference with a weighted geometric mean. For a base category $i \\in C_B$, the text-embedding head's score is raised to $\\lambda = 2/3$ and the supervised-style classifier's score to $1-\\lambda$; the exponents swap for a novel category $i \\in C_N$, letting each head lead where it is strongest.",
+      "intuition": "A geometric mean with swapped exponents lets the annotated-data head carry base categories and the distilled head carry novel ones, removing their mutual competition.",
+      "symbols": [
+        {
+          "symbol": "\\hat{p}_i",
+          "meaning": "final ensembled score for category i"
+        },
+        {
+          "symbol": "p_{i,\\mathrm{ViLD\\text{-}text}}",
+          "meaning": "score from the text-embedding classifier"
+        },
+        {
+          "symbol": "p_{i,\\mathrm{cls}}",
+          "meaning": "score from the supervised-style classification head"
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "mixing exponent (2/3)"
+        },
+        {
+          "symbol": "C_B,\\ C_N",
+          "meaning": "base and novel category sets"
+        }
+      ]
+    },
+    {
+      "latex": "\\Pr(v_i, a_j \\mid e_r) = \\Pr(v_i \\mid e_r) \\cdot \\Pr(a_j \\mid e_r), \\qquad \\Pr(v_i \\mid e_r) = \\mathrm{softmax}_i\\big( \\mathrm{sim}(e_r, T(v)) / \\tau \\big)",
+      "explanation": "Vocabulary expansion assumes category word $v_i$ and attribute word $a_j$ (e.g. a color) are conditionally independent given the region embedding $e_r$. Each probability is a softmax over cosine similarities to the text embeddings of vocabulary words $T(v)$, so $p$ categories times $q$ attributes yields a $p \\times q$ vocabulary with zero extra training - the same idea as YOLO9000's hierarchical labels.",
+      "intuition": "Multiply two vocabularies instead of training one big one: 11 color attributes expand any category list 11-fold.",
+      "symbols": [
+        {
+          "symbol": "v_i",
+          "meaning": "category word in the vocabulary"
+        },
+        {
+          "symbol": "a_j",
+          "meaning": "attribute word (e.g. color)"
+        },
+        {
+          "symbol": "e_r",
+          "meaning": "region embedding of the proposal"
+        },
+        {
+          "symbol": "T(v)",
+          "meaning": "text embedding of vocabulary word v"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "softmax over similarity scores"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "temperature"
+        },
+        {
+          "symbol": "\\Pr(\\cdot)",
+          "meaning": "conditional probability of a word given the region"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\nMain benchmark is **LVIS v1**: 1,203 categories; 866 frequent+common categories form the base set $C_B$ with full annotations, and 337 rare categories $C_N$ are held out entirely - the detector trains without a single box for them. The headline metric is APr (average precision on rare categories), plus APc and APf. COCO runs use a 48-base / 17-novel split with novel/overall AP. Base student is Mask R-CNN with a ResNet-50 + FPN backbone; teacher is CLIP ViT-B/32 (plus ALIGN and ViT-L/14 for strong-teacher runs). All numbers below come from the paper's tables.\n## Does novel knowledge even help? (Table 1)\nAn R-CNN-style ablation trains on base crops only vs base + novel crops: novel-category recall AR_r rises from 39.3/48.3/55.6 (at 100/300/1000 proposals) to 41.1/50.9/57.0 - justifying the distillation setup before the full system.\n## Main LVIS results (Tables 2, 3, 8)\nA zero-shot baseline that crops proposals and scores them with CLIP (with objectness) reaches 18.9 APr / 17.7 AP; ViLD-text alone reaches 22.6 APr, and ViLD-ensemble (two heads) reaches 16.6 APr with R50 but **26.3 APr with the ALIGN teacher**, only 3.7 APr behind the fully-supervised 2020 LVIS Challenge winner (30.0 APr, ResNeSt269+HTC with tricks). ViLD-ensemble's 25.5 AP already beats the Supervised-RFS baseline (25.4 AP) that sees all category names.\n## Transfer without target annotations (Table 5)\nKeeping the LVIS-trained background embedding, ViLD transfers directly to VOC (72.2 AP50, 36.6 AP box) and COCO (55.6 AP50) and Objects365 (18.2 AP50) - behind finetuning on target boxes (78.9 / 59.8 / 23.9) but far ahead of the other zero-shot methods. This is the first direct language-based transfer between detection datasets.\n## Ablations\nTable 7 sweeps distillation loss and weight $w$: L1 beats L2, and APr climbs with $w$ (10.4 -> 17.3 at $w=1.0$, L1) while APf falls - the trade-off that motivates ViLD-ensemble. Table 9 shows prompt ensembling adds +0.4 APr. Table 6 shows the ALIGN teacher's embeddings are much more objectness-aware than CLIP's on cropped regions. Qualitative runs cover interactive detection (typing new categories or color attributes at inference), 200 CUB bird species, and documented failure modes.",
+  "limitations": "## Scores don't know box quality\nCLIP similarity scores a crop by content, not by how good the bounding box is: a proposal whose box is half off the object can still score highly (Figure 12). ViLD fixes this at inference by taking the geometric mean of the similarity with the objectness (1 - background score) - but the underlying weakness remains for the text-only head.\n## Weak masks on some datasets\nTrained on LVIS boxes, the model's mask head degrades on PASCAL VOC (Figure 10) - the mask pathway does not transfer as gracefully as detection.\n## Recognition failures\nDocumented misses include calling a waffle iron a calculator and missing an elevator car entirely (Figure 9); confusable bird species like Western Gull vs Horned Puffin occasionally confuse the model (Figure 7).\n## Distillation alone is not enough\nViLD-image by itself is weak (11.2 AP on LVIS) - it transfers the teacher's embedding geometry but has no classification path; it only shines combined with ViLD-text. And ViLD-text alone is weaker on common/frequent AP than a supervised head.\n## Still behind supervised SOTA\nEven with the strongest teacher (ALIGN), ViLD trails the fully-supervised LVIS winner by 3.7 APr, and finetuning on the target dataset clearly beats direct transfer in Table 5.",
+  "impact": "ViLD is the canonical recipe for open-vocabulary detection: distill a pretrained image-text model into a standard detector through text-embedding classifiers plus region-embedding regression. It showed that a two-stage detector trained only on base categories could match or beat supervised baselines on categories nobody annotated (26.3 APr with ALIGN, 3.7 behind the fully-supervised LVIS winner), and that the same model transfers to new datasets purely through language (72.2 AP50 on VOC with zero target boxes). The paper became the reference point every later open-vocabulary detector compares against - Detic, Grounding DINO and their successors all build on or cite the text-as-classifier + distillation idea - and its prompt-ensembling and ViLD-ensemble tricks entered the standard toolkit. Its LVIS rare-category numbers were the benchmark for years.",
+  "reading_guide": "Read Sections 3.1-3.2 first: Equation (2) turns text embeddings into the classifier, and Equation (3) is the ViLD-image L1 loss - together they are the whole method. Then Section 3.3 (combining losses, Equation (4)) and the ensemble trick in Section 3.4 (Equation (5), $\\lambda = 2/3$). Section 4.1's Tables 1-3 carry the motivating ablation and the main LVIS results; Table 5 (transfer) is the most surprising result in the paper. The ablations in Tables 7 and 9 explain the loss/weight choice and prompt ensembling. Figure 3 is the architecture cheat-sheet; Figures 6-7 are the best qualitative demos. Appendix F (interactive detection) is short and fun - it shows typing new categories at inference time.",
+  "discussion_questions": [
+    "Why does ViLD use a class-agnostic second stage (one box/mask pathway for all categories)? What would break if each category had its own box head when a novel text embedding arrives?",
+    "ViLD-image distills region embeddings toward the teacher's image embeddings of crops - why does including novel-category objects in the offline proposals matter, and what does ViLD-image contribute that ViLD-text cannot?",
+    "Table 7 shows APr rising with distillation weight $w$ while APf falls. Propose a mechanism for this trade-off, and explain how ViLD-ensemble (geometric mean with $\\lambda = 2/3$) resolves it.",
+    "The zero-shot CLIP-cropped baseline can score a badly-placed box highly because similarity ignores box quality. How does multiplying by objectness fix this, and what other inference-time corrections could you add?",
+    "ViLD transfers to VOC/COCO without any target-dataset boxes but loses a few AP points vs finetuning (Table 5). When would you deploy the transferred model instead of finetuning - and what would you check first?"
+  ],
+  "glossary": [
+    {
+      "term": "Open-vocabulary detection",
+      "explanation": "Detecting categories whose names are known but that have zero bounding-box annotations in training; new categories arrive as text at inference."
+    },
+    {
+      "term": "Base / novel categories",
+      "explanation": "Base categories ($C_B$) have full annotations and are trained on; novel categories ($C_N$) are held out and detected only through language."
+    },
+    {
+      "term": "Knowledge distillation",
+      "explanation": "Training a student model to imitate a teacher's outputs; here the student imitates CLIP's image embeddings and classification behavior."
+    },
+    {
+      "term": "CLIP",
+      "explanation": "A pretrained image-text model whose aligned embeddings let cosine similarity compare a crop to any category description."
+    },
+    {
+      "term": "Region embedding",
+      "explanation": "The detector's feature vector for a proposal crop; ViLD makes it live in the teacher's embedding space so text embeddings can classify it."
+    },
+    {
+      "term": "Prompt ensembling",
+      "explanation": "Averaging over multiple text templates (e.g. 'a photo of a {cat} in the scene') to make each category's text embedding more robust."
+    },
+    {
+      "term": "APr",
+      "explanation": "LVIS metric: average precision restricted to rare categories (fewer than 10 instances each) - the hard, novel-like regime."
+    },
+    {
+      "term": "Temperature (τ)",
+      "explanation": "Softmax sharpness applied to cosine similarities ($\\tau = 0.01$ in ViLD); small values make classification confident and gradients sparse."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2104.13921",
+    "https://arxiv.org/pdf/2104.13921",
+    "https://api.openalex.org/works/doi:10.48550/arXiv.2104.13921",
+    "https://github.com/tensorflow/tpu/tree/master/models/official/detection/projects/vild"
+  ],
+  "one_liner": "Replace the detector's classification head with CLIP text embeddings and distill CLIP image embeddings into region features; Mask R-CNN then detects categories nobody annotated.",
+  "keywords": [
+    {
+      "term": "knowledge distillation",
+      "meaning": "student detector imitates the CLIP teacher's embeddings and decisions",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "CLIP",
+      "meaning": "pretrained image-text model providing aligned embeddings for crops and category names",
+      "foundation": "vision-language"
+    },
+    {
+      "term": "text embeddings",
+      "meaning": "frozen T(c) vectors that act as the detector's classification weights (ViLD-text)",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "region embedding",
+      "meaning": "proposal feature regressed toward the teacher's image embedding of its crop"
+    },
+    {
+      "term": "prompt ensembling",
+      "meaning": "averaging 63 text templates plus synonyms to robustify each category embedding"
+    },
+    {
+      "term": "LVIS",
+      "meaning": "long-tail detection benchmark; rare categories serve as held-out novel set"
+    },
+    {
+      "term": "APr",
+      "meaning": "LVIS average precision on rare categories; ViLD's headline metric",
+      "foundation": "iou-map"
+    },
+    {
+      "term": "embeddings",
+      "meaning": "dense vectors where cosine similarity measures semantic match",
+      "foundation": "embeddings"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "clip-icml2021",
+    "mask-rcnn-iccv2017"
+  ],
+  "read_next": [
+    "grounding-dino-eccv2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  I[Image] --> BB[Backbone + FPN]\n  BB --> RPN[RPN proposals]\n  RPN --> RE[Region embeddings]\n  RE --> HT[ViLD-text head]\n  T[CLIP text encoder T] -->|frozen text embeddings| HT\n  RE --> HI[ViLD-image head]\n  V[CLIP image encoder V] -->|precomputed crop embeddings| HI\n  HT --> S[Detection scores]\n  HI --> S\n  S --> N[Novel categories via text]",
+    "caption": "ViLD in one picture: the detector keeps Mask R-CNN's localization path, but the classification path is frozen CLIP text embeddings (ViLD-text), and a second head regresses region embeddings toward precomputed CLIP image embeddings of proposal crops (ViLD-image)."
+  },
+  "idea_in_5": "Open-vocabulary detectors needed a way to find categories with zero bounding-box annotations. ViLD's trick is knowledge distillation from a pretrained image-text model like CLIP. ViLD-text swaps the fixed classifier for frozen text embeddings of base categories plus a learned background. ViLD-image pulls each proposal's region embedding toward the CLIP image embedding of its crop. At inference, novel-category text embeddings slot right in, yielding 16.1 AP on LVIS rare categories.",
+  "analogy": "Like training a new employee from an experienced mentor's field notebook: the mentor (CLIP) already knows every object, so the employee (detector) learns to point at things and describe them the mentor's way - including products the company never sold, as long as someone can write the product name down.",
+  "toy_example": "Illustrative (not from the paper): suppose the detector trains on three base categories: cat, dog, car. CLIP, frozen, knows thousands of concepts - including snowboard. During ViLD-image training, proposal crops that contain a snowboard are fed to CLIP's image encoder, and the detector's region embedding is pulled toward that vector with an L1 loss - even though no snowboard label exists. ViLD-text meanwhile teaches the region embedding to match $T(\\mathrm{\\text{``a photo of a cat in the scene''}})$ and the learned background embedding. At inference you simply add a new text embedding for snowboard; a crop scored $\\mathrm{sim}(e_r, T(\\mathrm{snowboard})) = 0.31$ against background $0.12$ becomes a detection. Nothing was retrained: the vocabulary grew by one sentence.",
+  "walkthrough": [
+    {
+      "title": "Train a class-agnostic two-stage detector on base categories only",
+      "what": "Mask R-CNN (ResNet-FPN) trains on LVIS base categories $C_B$ with class-agnostic box and mask heads; novel $C_N$ have zero annotations.",
+      "why": "One localization pathway serves every category, so new text embeddings later change only the classification path."
+    },
+    {
+      "title": "Precompute teacher embeddings offline",
+      "what": "Text embeddings $T(c)$ for base categories use 63 prompt templates plus synonyms, ensembled; image embeddings use 1x/1.5x crops, renormalized (Eq. 1).",
+      "why": "Prompt ensembling smooths template sensitivity; crop-scale ensembling matches CLIP's training distribution."
+    },
+    {
+      "title": "ViLD-text: text embeddings as the classifier",
+      "what": "A projection layer maps region embeddings $e_r$ into teacher space; scores are cosine similarities to frozen text embeddings plus a learned background $e_{bg}$ (Eq. 2).",
+      "why": "Classification becomes similarity search - adding a category is adding one vector, no retraining."
+    },
+    {
+      "title": "ViLD-text: cross-entropy over scaled similarities",
+      "what": "Cross-entropy loss on softmax over similarity scores divided by temperature $\\tau = 0.01$ for each of N proposals.",
+      "why": "Sharp softmax keeps the decision confident; the background class absorbs everything that is not a base object."
+    },
+    {
+      "title": "ViLD-image: L1 distillation toward the teacher's picture",
+      "what": "Over M offline proposals - containing base AND novel objects - regress the region embedding toward CLIP's image embedding of the crop with an L1 loss (Eq. 3).",
+      "why": "This is the only signal that teaches region embeddings about categories with no text-classifier row."
+    },
+    {
+      "title": "Combine the losses",
+      "what": "Total loss is $L = L_{\\text{text}} + w \\cdot L_{\\text{image}}$ (Eq. 4); $w$ trades rare-category recall against frequent-category precision.",
+      "why": "One scalar weight controls the whole novel-vs-base trade-off, swept in Table 7."
+    },
+    {
+      "title": "ViLD-ensemble: two heads, geometric mean",
+      "what": "Two identical ViLD heads; base scores use exponent $\\lambda = 2/3$ on the text-embedding score, novel scores on the other head, then geometric mean (Eq. 5).",
+      "why": "Removes competition between the annotated-data head and the distilled head at inference."
+    },
+    {
+      "title": "Inference with novel text and vocabulary expansion",
+      "what": "Score = similarity to novel text embeddings; objectness = 1 - background; R-CNN-style NMS (class-agnostic 0.9, class-specific 0.6), top 300. Eqs. 6-8 multiply categories by attributes.",
+      "why": "Language-only extension: 11 color attributes expand the LVIS vocabulary by 11x with zero training."
+    },
+    {
+      "title": "Transfer to a new dataset via language alone",
+      "what": "Keep the LVIS-trained background embedding, add new category text embeddings; no target-dataset boxes are used (Table 5).",
+      "why": "First direct cross-dataset detection transfer through language: 72.2 AP50 on VOC without touching VOC boxes."
+    }
+  ],
+  "pseudocode": "# Step 1: train Mask R-CNN (ResNet-FPN) on LVIS base categories only;\n#          box + mask heads are class-agnostic\ndetect = BaseTrain(image_crops, categories=C_B)\n\n# Step 2: precompute teacher embeddings offline\nT[c] = mean over 63 templates + synonyms of CLIP_text(template(c))  for c in C_B\nV[crop] = normalize(mean(V(1x crop), V(1.5x crop)))\n\n# Step 3: ViLD-text classifier\ne_r = R(phi(I), r)                    # project region embedding\nz(r) = [sim(e_r, e_bg), sim(e_r, T[c1]), ..., sim(e_r, T[cN])]\n\n# Step 4: text loss\nL_text = CE(softmax(z(r) / tau))      # tau = 0.01, over N proposals\n\n# Step 5: ViLD-image distillation\nL_image = mean over M offline proposals of || e_r - V(crop(r)) ||_1\n\n# Step 6: combine\nL = L_text + w * L_image\n\n# Step 7: ViLD-ensemble - two heads, geometric mean (Eq. 5)\nfor base i: p_i = p_i,ViLD-text^(2/3) * p_i,ViLD-image^(1/3)   # lambda = 2/3\nfor novel i: p_i = p_i,ViLD-text^(1/3) * p_i,ViLD-image^(2/3)\n\n# Step 8: inference with novel text + vocabulary expansion\nobjectness = 1 - p_bg\nscores = objectness * sim(e_r, T[novel])\nfor (cat, attr) in C x A:  score *= Pr(attr | e_r)   # Eqs. 6-8\nNMS(class-agnostic 0.9, class-specific 0.6); keep top 300\n\n# Step 9: transfer\nkeep e_bg from LVIS; add T[c] for new dataset categories; detect",
+  "results_tables": [
+    {
+      "caption": "Motivating ablation: training on novel-category crops (R-CNN style) lifts novel-category recall, justifying the distillation setup.",
+      "columns": [
+        "Training annotations",
+        "AR_r @100",
+        "AR_r @300",
+        "AR_r @1000"
+      ],
+      "rows": [
+        [
+          "Base only",
+          "39.3",
+          "48.3",
+          "55.6"
+        ],
+        [
+          "Base + novel",
+          "41.1",
+          "50.9",
+          "57.0"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Zero-shot CLIP baselines vs supervised variants on LVIS: scoring CLIP crops without objectness collapses; with objectness it is a real baseline; Supervised-RFS sees all category names.",
+      "columns": [
+        "Method",
+        "APr",
+        "APc",
+        "APf",
+        "AP"
+      ],
+      "rows": [
+        [
+          "Supervised, base only",
+          "0.0",
+          "22.6",
+          "32.4",
+          "22.5"
+        ],
+        [
+          "CLIP cropped, w/o objectness",
+          "13.0",
+          "10.6",
+          "6.0",
+          "9.2"
+        ],
+        [
+          "CLIP cropped, with objectness",
+          "18.9",
+          "18.8",
+          "16.0",
+          "17.7"
+        ],
+        [
+          "Supervised, base + novel",
+          "4.1",
+          "23.5",
+          "33.2",
+          "23.9"
+        ],
+        [
+          "Supervised-RFS",
+          "12.3",
+          "24.3",
+          "32.4",
+          "25.4"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Main LVIS v1 results (mask AP). ViLD rows use no novel-category boxes; † = R-CNN-style inference; ‡ = fully supervised with extra tricks.",
+      "columns": [
+        "Method",
+        "APr",
+        "APc",
+        "APf",
+        "AP"
+      ],
+      "rows": [
+        [
+          "R50 + ViT-B/32, CLIP cropped †",
+          "18.9",
+          "18.8",
+          "16.0",
+          "17.7"
+        ],
+        [
+          "R50 + ViT-B/32, ViLD-text + CLIP †",
+          "22.6",
+          "24.8",
+          "29.2",
+          "26.1"
+        ],
+        [
+          "R50, Supervised-RFS",
+          "12.3",
+          "24.3",
+          "32.4",
+          "25.4"
+        ],
+        [
+          "R50, GloVe",
+          "3.0",
+          "20.1",
+          "30.4",
+          "21.2"
+        ],
+        [
+          "R50, ViLD-text",
+          "10.1",
+          "23.9",
+          "32.5",
+          "24.9"
+        ],
+        [
+          "R50, ViLD-image",
+          "11.2",
+          "11.3",
+          "11.1",
+          "11.2"
+        ],
+        [
+          "R50, ViLD (w=0.5)",
+          "16.1",
+          "20.0",
+          "28.3",
+          "22.5"
+        ],
+        [
+          "R50, ViLD-ensemble (w=0.5)",
+          "16.6",
+          "24.6",
+          "30.3",
+          "25.5"
+        ],
+        [
+          "EffNet-b7, ViLD-ens w/ ViT-L/14 (w=1.0)",
+          "21.7",
+          "29.1",
+          "33.6",
+          "29.6"
+        ],
+        [
+          "EffNet-b7, ViLD-ens w/ ALIGN (w=1.0)",
+          "26.3",
+          "27.2",
+          "32.9",
+          "29.3"
+        ],
+        [
+          "ResNeSt269 + HTC, winner ‡",
+          "30.0",
+          "41.9",
+          "46.0",
+          "41.5"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "COCO 48-base/17-novel split (box AP): ViLD combines the best of both worlds - novel AP from language, base AP from annotation.",
+      "columns": [
+        "Method",
+        "Novel AP",
+        "Base AP",
+        "Overall AP"
+      ],
+      "rows": [
+        [
+          "Bilen & Vedaldi",
+          "19.7",
+          "19.6",
+          "19.6"
+        ],
+        [
+          "Ye et al.",
+          "20.3",
+          "20.1",
+          "20.1"
+        ],
+        [
+          "Bansal et al.",
+          "0.3",
+          "29.2",
+          "24.9"
+        ],
+        [
+          "Zhu et al.",
+          "3.4",
+          "13.8",
+          "13.0"
+        ],
+        [
+          "Rahman et al.",
+          "4.1",
+          "35.9",
+          "27.9"
+        ],
+        [
+          "Zareian et al.",
+          "22.8",
+          "46.0",
+          "39.9"
+        ],
+        [
+          "CLIP cropped",
+          "26.3",
+          "28.3",
+          "27.8"
+        ],
+        [
+          "ViLD-text",
+          "5.9",
+          "61.8",
+          "47.2"
+        ],
+        [
+          "ViLD-image",
+          "24.1",
+          "34.2",
+          "31.6"
+        ],
+        [
+          "ViLD (w=0.5)",
+          "27.6",
+          "59.5",
+          "51.3"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Direct transfer to new datasets without target-dataset boxes (box AP; † = VOC supervised row initialized from ImageNet-pretrained weights). ViLD keeps its LVIS background embedding and only adds text embeddings.",
+      "columns": [
+        "Method",
+        "VOC AP50",
+        "VOC AP75",
+        "VOC AP",
+        "COCO AP50",
+        "COCO AP75",
+        "COCO AP",
+        "O365 AP50",
+        "O365 AP75"
+      ],
+      "rows": [
+        [
+          "ViLD-text",
+          "40.5",
+          "31.6",
+          "28.8",
+          "43.4",
+          "31.4",
+          "10.4",
+          "15.8",
+          "11.1"
+        ],
+        [
+          "ViLD",
+          "72.2",
+          "56.7",
+          "36.6",
+          "55.6",
+          "39.8",
+          "11.8",
+          "18.2",
+          "12.6"
+        ],
+        [
+          "Finetuning",
+          "78.9",
+          "60.3",
+          "39.1",
+          "59.8",
+          "42.4",
+          "15.2",
+          "23.9",
+          "16.2"
+        ],
+        [
+          "Supervised",
+          "78.5",
+          "49.0",
+          "46.5",
+          "67.6",
+          "50.9",
+          "25.6",
+          "38.6",
+          "28.0"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Ablation on distillation loss and weight (R50, box+mask, 84,375 iterations): L1 beats L2; APr rises with w while APf/APc fall - the trade-off ViLD-ensemble resolves.",
+      "columns": [
+        "Distillation",
+        "w",
+        "APr",
+        "APc",
+        "APf",
+        "AP"
+      ],
+      "rows": [
+        [
+          "No distill",
+          "0",
+          "10.4",
+          "22.9",
+          "31.3",
+          "24.0"
+        ],
+        [
+          "L2",
+          "0.5",
+          "13.7",
+          "21.7",
+          "31.2",
+          "24.0"
+        ],
+        [
+          "L2",
+          "1.0",
+          "12.4",
+          "22.7",
+          "31.4",
+          "24.3"
+        ],
+        [
+          "L2",
+          "2.0",
+          "13.4",
+          "22.0",
+          "30.9",
+          "24.0"
+        ],
+        [
+          "L1",
+          "0.05",
+          "12.9",
+          "22.4",
+          "31.7",
+          "24.4"
+        ],
+        [
+          "L1",
+          "0.1",
+          "14.0",
+          "20.9",
+          "31.2",
+          "23.8"
+        ],
+        [
+          "L1",
+          "0.5",
+          "16.3",
+          "19.2",
+          "27.3",
+          "21.9"
+        ],
+        [
+          "L1",
+          "1.0",
+          "17.3",
+          "18.2",
+          "25.1",
+          "20.7"
+        ]
+      ],
+      "source": "Table 7"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "APr",
+      "meaning": "LVIS average precision on rare categories (< 10 instances each)",
+      "better": "higher",
+      "context": "16.6 for ViLD-ensemble (R50); 26.3 with the ALIGN teacher"
+    },
+    {
+      "name": "Box AP (COCO)",
+      "meaning": "standard COCO average precision over the 48-base/17-novel split",
+      "better": "higher",
+      "context": "Overall 51.3 for ViLD (w=0.5), vs 39.9 for the strongest prior zero-shot method"
+    },
+    {
+      "name": "AR_r",
+      "meaning": "novel-category recall at 100/300/1000 proposals",
+      "better": "higher",
+      "context": "57.0 at 1000 proposals when novel crops join training (Table 1)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "ViLD-ensemble beats the RFS-supervised baseline on LVIS novel categories (APr) and matches it on overall AP.",
+      "evidence": "Table 3: Supervised-RFS reaches 12.3 APr and 25.4 AP, while ViLD-ensemble (R50) reaches 16.6 APr and 25.5 AP; ViLD-text + CLIP gets 26.1 AP (22.6 APr) with zero novel boxes.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "With the ALIGN teacher, ViLD trails the fully-supervised LVIS winner by only 3.7 APr.",
+      "evidence": "Table 3: ViLD-ensemble w/ ALIGN gets 26.3 APr vs the ResNeSt269+HTC challenge winner's 30.0 APr - which used fully supervised data and extra tricks.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "ViLD transfers to new datasets via language alone, behind finetuning on the target dataset.",
+      "evidence": "Table 5: ViLD reaches 72.2 AP50 on VOC and 55.6 AP50 on COCO with no target boxes; finetuning on target boxes gets 78.9 and 59.8 (6.7 AP50 gap on VOC).",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Swap the classifier for frozen CLIP text embeddings; novel categories arrive as new text.",
+    "L1-distill region embeddings toward CLIP image embeddings of proposal crops.",
+    "Novel-category AP beats RFS baselines; finetuning still wins on the target dataset."
+  ],
+  "self_check": [
+    {
+      "q": "Why does ViLD need class-agnostic box and mask heads in the second stage?",
+      "a": "A single localization pathway serves every category; when novel-category text embeddings arrive at inference, only the classification path changes - there is no per-category box head to retrain."
+    },
+    {
+      "q": "What does ViLD-image add that ViLD-text cannot?",
+      "a": "ViLD-text only has classifier rows for base categories, so region embeddings never see novel objects. ViLD-image's offline proposals include novel-category crops, so region embeddings are regressed toward the teacher's image embeddings for categories the text head cannot name."
+    },
+    {
+      "q": "From the ablation in Table 7, which distillation setting maximizes APr, and at what cost?",
+      "a": "L1 with w=1.0 gives the best APr (17.3), but APf drops to 25.1 and APc to 18.2 - frequent categories suffer as rare ones improve, which is why the ensembled heads at moderate weight perform best overall."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Two-stage object detection",
+      "one_line": "RPN proposes candidate boxes; a second stage classifies and refines them - ViLD's student is Mask R-CNN.",
+      "learn": null
+    },
+    {
+      "concept": "Embeddings and cosine similarity",
+      "one_line": "Semantic match is measured by the angle between dense vectors, not by shared classifier weights.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "Vision transformers (CLIP's image encoder)",
+      "one_line": "CLIP ViT-B/32 produces the image embeddings ViLD distills from.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Knowledge distillation",
+      "one_line": "A student imitates a teacher's representations instead of hard labels.",
+      "learn": null
+    },
+    {
+      "concept": "Open-vocabulary evaluation (LVIS)",
+      "one_line": "Rare LVIS categories are held out entirely and scored with APr.",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "The canonical open-vocabulary detection recipe: CLIP-to-detector distillation that later open-vocab detectors build on.",
+    "citations": 1694,
+    "citations_source": "https://api.openalex.org/works/doi:10.48550/arXiv.2104.13921",
+    "checked": "2026-12-25"
+  },
+  "animation": {
+    "src": "assets/anim/vild-iclr2022.js",
+    "caption": "Six scenes: the base/novel split on LVIS, ViLD-text scoring regions against frozen text embeddings, ViLD-image's L1 pull toward CLIP crop embeddings, the loss trade-off and ensemble, zero-box transfer to VOC, and the LVIS rare-category headline."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/vild-iclr2022/fig1-teaser.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "One detector, two vocabularies: purple categories (cat, dog, car...) were annotated during training; pink ones (giraffe, violin...) were never seen yet still get boxes and labels from their text embeddings.",
+      "caption": "Figure 1: An example of our open-vocabulary detector with arbitrary texts. After training on base categories (purple), we can detect novel categories (pink) that are not present in the training data."
+    },
+    {
+      "file": "assets/figs/vild-iclr2022/fig2-overview.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Training row distills image-encoder embeddings into region embeddings via L1 loss while text embeddings classify via cross entropy; inference row scores proposals against base and novel text embeddings.",
+      "caption": "Figure 2: An overview of using ViLD for open-vocabulary object detection. ViLD distills the knowledge from a pretrained open-vocabulary image classification model. First, the category text embeddings and the image embeddings of cropped object proposals are computed, using the text and image encoders in the pretrained classification model. Then, ViLD employs the text embeddings as the region classifier (ViLD-text) and minimizes the distance between the region embedding and the image embedding for each proposal (ViLD-image). During inference, text embeddings of novel categories are used to enable open-vocabulary detection."
+    },
+    {
+      "file": "assets/figs/vild-iclr2022/fig3-architecture.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "(a) vanilla head feeds a classifier; (b) ViLD-text swaps it for fixed text embeddings plus learnable background after L2 norm; (c) ViLD-image adds L1 distillation against offline image-encoder embeddings; (d) combines both.",
+      "caption": "Figure 3: Model architecture and training objectives. (a) The classification head of a vanilla two-stage detector, e.g., Mask R-CNN. (b) ViLD-text replaces the classifier with fixed text embeddings and a learnable background embedding. The projection layer is introduced to adjust the dimension of region embeddings to be compatible with the text embeddings. (c) ViLD-image distills from the precomputed image embeddings of proposals with an L1 loss. (d) ViLD combines ViLD-text and ViLD-image."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/vild-iclr2022/fig2-overview.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "ViLD in one picture: a training row on top, a text-encoder band in the middle, and an inference row at the bottom. Region embeddings are distilled from a frozen image encoder and matched against text embeddings, so the detector can score categories it never saw.",
+        "focus": []
+      },
+      {
+        "caption": "The training row. Backbone and RPN turn the scene into region proposals; RoIAlign and a conv map each region to an embedding R1, R2. The frozen image encoder embeds the cropped regions (I1, I2), and an L1 loss distills that knowledge into the region embeddings; cross entropy against text embeddings is the only supervision.",
+        "focus": [
+          [
+            0.16,
+            0.05,
+            0.835,
+            0.5
+          ]
+        ]
+      },
+      {
+        "caption": "The text band. Base and novel categories alike are written as prompts - 'A photo of a [category] in the scene' - and a frozen pre-trained text encoder turns each into an embedding B1 to Bn. Nothing here sees an image: novel classes enter purely through their names.",
+        "focus": [
+          [
+            0.21,
+            0.51,
+            0.5,
+            0.74
+          ]
+        ]
+      },
+      {
+        "caption": "At test time the same image pipeline runs, but region embeddings are scored against base and novel text embeddings jointly - the shared embedding space is what lets the detector name a lapponian herder, a category with zero training images.",
+        "focus": [
+          [
+            0.16,
+            0.727,
+            0.755,
+            0.98
+          ],
+          [
+            0.755,
+            0.703,
+            0.835,
+            0.98
+          ]
+        ]
+      }
+    ]
+  }
+}

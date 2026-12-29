@@ -1,0 +1,778 @@
+{
+  "id": "fcn-cvpr2015",
+  "title": "Fully Convolutional Networks for Semantic Segmentation",
+  "authors": [
+    "Jonathan Long",
+    "Evan Shelhamer",
+    "Trevor Darrell"
+  ],
+  "year": 2015,
+  "conference": "CVPR",
+  "venue": "CVPR 2015",
+  "domain": "vision",
+  "award": "CVPR 2025 Longuet-Higgins Prize",
+  "tags": [
+    "semantic segmentation",
+    "fully convolutional",
+    "deconvolution",
+    "skip architecture",
+    "dense prediction",
+    "transfer learning",
+    "PASCAL VOC",
+    "mean IU"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "1411.4038",
+  "pdf_url": "https://arxiv.org/pdf/1411.4038",
+  "code_url": "https://github.com/BVLC/caffe/wiki/Model-Zoo#fcn",
+  "tldr": "Delete AlexNet/VGG/GoogLeNet's fully connected layers, convolve at any image size, upsample with learnable deconvolution, skip-fuse coarse and fine layers, fine-tune end-to-end: 62.2% mean IU on PASCAL VOC 2012 test, a 20% relative jump.",
+  "why_it_matters": "Before this paper, segmentation meant patchwise convnets plus superpixels, proposals, and random-field post-processing. FCN showed a single end-to-end convolutional net trained on whole images beats all of that machinery — and invented the vocabulary (deconvolution, skip fusion, output stride) that every segmentation and detection architecture since has built on. It is the direct ancestor of U-Net, Mask R-CNN's mask branch, and modern pixel-level decoders.",
+  "prerequisites": "- **Convolution and pooling**: kernels, strides, receptive fields — how convnets subsample space.\n- **Classification convnets**: AlexNet, VGG, GoogLeNet and their fully connected heads.\n- **Transfer learning / fine-tuning**: adapting ImageNet-pretrained weights to a new task.\n- **Intersection over union (IoU)**: overlap between predicted and true regions.\n- **SGD with momentum**: the optimizer used for fine-tuning.",
+  "problem": "Semantic segmentation had to predict a class at every pixel, but convnets were built for whole-image labels. Existing recipes glued small convnets onto patchwise training, superpixels, region proposals, or post-hoc random fields — heavy machinery with no transfer from the ImageNet classification boom. The fully connected layers that gave classification nets their power also threw away spatial coordinates, so a classifier could not simply be pointed at a whole image and asked for a dense map. And the obvious dense fixes had costs: shift-and-stitch (running $f^2$ shifted copies) multiplies compute, and finer pooling strides demand huge filters that were hard to learn.",
+  "method": "## Convnets are already fully convolutional\n\nA convnet layer computes $\\mathbf{y}_{ij}=f_{ks}\\left(\\{\\mathbf{x}_{si+\\delta i,\\, sj+\\delta j}\\}_{0\\le\\delta i,\\delta j\\le k}\\right)$ — an output at location $(i,j)$ from a local window of size $k$, subsampled by stride $s$. Composing such layers just composes windows: $f_{ks}\\circ g_{k's'}=(f\\circ g)_{k'+(k-1)s',\\, ss'}$. Nothing in this form requires a fixed input size. The only obstacle is the classification head: fully connected layers have fixed dimensions and discard spatial coordinates. The fix is to reinterpret them as convolutions with kernels covering their entire input region — \"convolutionalizing\" the net. The result accepts input of any size and emits a spatial map of class scores. The payoff is computational: overlapping patches are computed once, layer by layer, for the whole image. AlexNet scores a $227\\times227$ image in 1.2 ms; the fully convolutional version produces a $10\\times10$ output grid from a $500\\times500$ image in 22 ms — over 5× faster than the naïve per-patch approach, which would need 5.4 ms per image times 25 patches. Dense backpropagation amortizes the same way (37 ms for the $10\\times10$ map vs 2.4 ms single-image, scaled up).\n\n## Training on whole images\n\nWith a spatial loss $\\ell(\\mathbf{x};\\theta)=\\sum_{ij}\\ell'(\\mathbf{x}_{ij};\\theta)$, the gradient is the sum of per-location gradients, so SGD on whole images equals SGD on $\\ell'$ with every output cell's receptive field as the minibatch. Patchwise training (the prior norm) becomes loss sampling: drop each final-layer cell from the loss with probability $1-p$ and scale the image count by $1/p$. The experiments find sampling does not speed convergence and costs more wall time, so whole-image training wins. Class balancing is unnecessary despite ~3/4 background labels; mirroring and ±32-pixel jitter augmentation gave no improvement either. A batch of 20 whole images therefore contributes tens of thousands of effective patch examples per step, which helps the tiny 1,112-image segmentation split train stably.\n\n## Upsampling is backwards strided convolution\n\nThe convolutionalized classifier outputs a coarse map — for AlexNet/VGG the stride is 32 pixels. To reach pixel density, the paper notes that upsampling by factor $f$ is convolution with fractional input stride $1/f$, i.e. the forward/backward passes of a strided convolution run in reverse — deconvolution. The final deconvolution is fixed to bilinear interpolation; intermediate ones start at bilinear and are learned, so the network can learn nonlinear upsampling end-to-end from the pixelwise loss. The alternative trick from OverFeat, shift-and-stitch (run $f^2$ shifted inputs, interlace outputs), is shown to be exactly equivalent to filter rarefaction — enlarging filters to $f'_{ij}=f_{i/s,j/s}$ when $s$ divides both $i$ and $j$, else 0 — and is rejected: layer fusion beats it on cost-to-improvement. The fixed final layer is bilinear interpolation itself — each output cell computed from the nearest four inputs — a parameter-free stride jump from coarse cells to pixels.\n\n## Skip architecture: combining what and where\n\nGlobal context says *what*; local detail says *where*. FCN-32s predicts from the last pooling layer (stride 32) only, giving blurry boundaries. The skip net turns the line topology into a DAG: a $1\\times1$ convolution on pool4 adds stride-16 predictions, which are summed with a $2\\times$ upsampled version of the conv7 predictions (FCN-16s); the same fusion adds pool3 predictions at stride 8 (FCN-8s). New skip-branch parameters are zero-initialized so training starts from the unmodified coarse predictions, and the learning rate drops 100×. Each fusion step buys real detail: mean IU on val goes 59.4 → 62.4 → 62.7, then diminishing returns stop the fusing. Appendix A quantifies the bottleneck: upsampling a coarse map caps mean IU at 86.1 for stride 32, versus 92.8, 96.4 and 98.5 at strides 16, 8 and 4 — resolution, not parameters, is what fusion recovers.\n\n## Fine-tuning recipe\n\nDecapitate AlexNet/VGG16/GoogLeNet at the classifier, convolutionalize, append a $1\\times1$ conv with 21 channels (PASCAL classes + background), then a deconvolution layer. SGD with momentum 0.9, batch 20, learning rates $10^{-3}/10^{-4}/5^{-5}$ for the three nets, weight decay $5\\times10^{-4}$ or $2^{-4}$, at least 175 epochs. Fine-tuning FCN-32s takes three days on one Tesla K40c; each skip upgrade about one more day. Even the worst adapted model (AlexNet, 39.8 mean IU) reaches ~75% of state-of-the-art, and FCN-VGG16 is already competitive at 56.0.",
+  "key_equations": [
+    {
+      "latex": "\\mathbf{y}_{ij}=f_{ks}\\left(\\{\\mathbf{x}_{si+\\delta i,\\, sj+\\delta j}\\}_{0\\le\\delta i,\\,\\delta j\\le k}\\right)",
+      "explanation": "The uniform form every convolutional layer obeys: output at $(i,j)$ is a function $f_{ks}$ of a local window of kernel size $k$ and stride $s$. Because the form is size-agnostic, a net of such layers runs on inputs of any size — this is what makes a convnet \"fully convolutional\" once the fixed-size heads are removed.",
+      "intuition": "Every layer just looks at a local window and steps across the image; nothing anywhere cares how big the image is.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}_{ij}",
+          "meaning": "data vector at spatial location (i,j) of the input layer"
+        },
+        {
+          "symbol": "\\mathbf{y}_{ij}",
+          "meaning": "output vector at location (i,j) of the next layer"
+        },
+        {
+          "symbol": "k",
+          "meaning": "kernel size — the window each layer looks at"
+        },
+        {
+          "symbol": "s",
+          "meaning": "stride — how far the window steps per output cell"
+        },
+        {
+          "symbol": "f_{ks}",
+          "meaning": "layer type: conv/pool matrix multiply, max, or nonlinearity"
+        },
+        {
+          "symbol": "\\delta i,\\delta j",
+          "meaning": "offsets inside the kernel window, 0≤δ i,δ j≤ k"
+        }
+      ]
+    },
+    {
+      "latex": "f_{ks}\\circ g_{k's'}=(f\\circ g)_{k'+(k-1)s',\\; ss'}",
+      "explanation": "The composition rule: stacking two such layers yields one of the same form, with effective kernel $k'+(k-1)s'$ and effective stride $ss'$. Repeated composition is why receptive fields grow with depth and why the final output map is coarse (stride 32 for the adapted nets).",
+      "intuition": "Layers snap together like gears: strides multiply, receptive fields add up — the whole net is one giant window sliding over the image.",
+      "symbols": [
+        {
+          "symbol": "f_{ks}",
+          "meaning": "the first layer's kernel size k and stride s"
+        },
+        {
+          "symbol": "g_{k's'}",
+          "meaning": "the following layer's kernel k' and stride s'"
+        },
+        {
+          "symbol": "\\circ",
+          "meaning": "function composition of two layers"
+        },
+        {
+          "symbol": "k'+(k-1)s'",
+          "meaning": "effective kernel size of the composed layer"
+        },
+        {
+          "symbol": "ss'",
+          "meaning": "effective stride of the composed layer"
+        }
+      ]
+    },
+    {
+      "latex": "\\ell(\\mathbf{x};\\theta)=\\sum_{ij}\\ell'(\\mathbf{x}_{ij};\\theta)",
+      "explanation": "The spatial loss: a real-valued loss summed over all output locations. Its gradient is the sum of per-location gradients, so whole-image SGD equals patchwise SGD on $\\ell'$ treating every output cell's receptive field as a minibatch — the formal justification for training on entire images at once (the actual loss is per-pixel multinomial logistic).",
+      "intuition": "One loss per pixel, added up — so one backward pass trains every pixel's prediction simultaneously, with all the overlap amortized by convolution.",
+      "symbols": [
+        {
+          "symbol": "\\ell(\\mathbf{x};\\theta)",
+          "meaning": "total loss for image x with parameters θ"
+        },
+        {
+          "symbol": "\\ell'",
+          "meaning": "per-location (per-pixel) loss term"
+        },
+        {
+          "symbol": "\\mathbf{x}_{ij}",
+          "meaning": "prediction at output location (i,j)"
+        },
+        {
+          "symbol": "\\sum_{ij}",
+          "meaning": "sum over all spatial output locations"
+        }
+      ]
+    },
+    {
+      "latex": "f'_{ij}=\\begin{cases} f_{i/s,\\,j/s} & \\text{if } s \\text{ divides both } i \\text{ and } j \\\\ 0 & \\text{otherwise}\\end{cases}",
+      "explanation": "Filter rarefaction: setting a layer's input stride to 1 (upsampling its output) reproduces OverFeat's shift-and-stitch trick exactly if every filter is enlarged by inserting zeros between its taps. This reinterprets the $f^2$-shift trick as a pure network modification — and shows its cost: filters never see information finer than their original design.",
+      "intuition": "Shift-and-stitch is just zero-stuffing your filters; you get a denser map but the filters stay blind to fine detail.",
+      "symbols": [
+        {
+          "symbol": "f_{ij}",
+          "meaning": "original filter taps (feature dims elided)"
+        },
+        {
+          "symbol": "f'_{ij}",
+          "meaning": "rarefied (zero-stuffed) filter"
+        },
+        {
+          "symbol": "s",
+          "meaning": "the layer's original input stride"
+        },
+        {
+          "symbol": "i,j",
+          "meaning": "zero-based filter indices"
+        },
+        {
+          "symbol": "i/s,\\,j/s",
+          "meaning": "old taps placed at strided positions, zeros elsewhere"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{mean IU}=\\frac{1}{n_{cl}}\\sum_{i}\\frac{n_{ii}}{t_{i}+\\sum_{j}n_{ji}-n_{ii}}",
+      "explanation": "The headline metric: mean per-class intersection over union. From the confusion matrix $n_{ij}$ (pixels of class $i$ predicted as $j$) and class totals $t_i=\\sum_j n_{ij}$, each class's IoU is true pixels over true-predicted union; the mean is taken over all $n_{cl}$ classes including background. Pixel accuracy is the easier sibling $\\sum_i n_{ii}/\\sum_i t_i$, and frequency-weighted IU weights each class's IoU by $t_i/\\sum_k t_k$.",
+      "intuition": "For each class, how much of what should have been called it overlaps what was called it? Average across classes so rare objects count as much as sky.",
+      "symbols": [
+        {
+          "symbol": "n_{ij}",
+          "meaning": "pixels of true class i predicted as class j"
+        },
+        {
+          "symbol": "t_i",
+          "meaning": "total pixels of class i: Σⱼ nᵢⱼ"
+        },
+        {
+          "symbol": "n_{cl}",
+          "meaning": "number of classes (21 for PASCAL, incl. background)"
+        },
+        {
+          "symbol": "n_{ii}",
+          "meaning": "correctly predicted class-i pixels (confusion diagonal)"
+        },
+        {
+          "symbol": "\\sum_j n_{ji}",
+          "meaning": "all pixels predicted as class i (any true class)"
+        },
+        {
+          "symbol": "t_i+\\sum_j n_{ji}-n_{ii}",
+          "meaning": "union of true and predicted class-i regions"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Adapting three classifiers (Table 1, PASCAL VOC 2011 val)\n\nDecapitated and convolutionalized nets, fine-tuned at fixed learning rate for ≥175 epochs: FCN-AlexNet 39.8 mean IU (50 ms forward, 57M params, receptive field 355), FCN-VGG16 56.0 (210 ms, 134M, rf 404), FCN-GoogLeNet 42.5 (59 ms, 6M, rf 907). All three max-stride 32. Even the worst model reaches ~75% of state-of-the-art; the GoogLeNet reimplementation (68.5% top-1, 88.4% top-5 on ILSVRC) underperformed despite similar classification accuracy.\n\n## Skip fusion ablation (Table 2, val subset of 736 images)\n\nFCN-32s-fixed (only the last layer fine-tuned) 45.4 mean IU; full FCN-32s (= FCN-VGG16) 59.4; FCN-16s 62.4 (+3.0); FCN-8s 62.7 (+0.3, then diminishing returns). Pixel accuracy goes 83.0 → 89.1 → 90.0 → 90.3; f.w. IU 72.0 → 81.4 → 83.0 → 83.2. Learning only from pool4 performs poorly; lowering the learning rate without the extra link gains insignificantly.\n\n## PASCAL VOC test (Table 3)\n\nFCN-8s vs previous state of the art SDS: 62.7 vs 52.6 mean IU on VOC 2011 test, 62.2 vs 51.6 on VOC 2012 — a 20% relative improvement. Inference ~175 ms vs SDS's ~50 s: 114× faster convnet-only, 286× overall. R-CNN's segmentation result was 47.9.\n\n## NYUDv2 (Table 4, 1449 RGB-D images, 40 classes, 795/654 split)\n\nFCN-32s RGB 29.2 mean IU; early-fusion RGBD adds little (30.5); HHA depth encoding alone 24.2; late-fusion RGB-HHA 32.8; FCN-16s RGB-HHA 34.0 (pixel acc. 65.4, f.w. IU 49.5) vs Gupta et al.'s 28.6.\n\n## SIFT Flow (Table 5, 2,688 images, 2488/200 split)\n\nA two-headed FCN-16s predicts 33 semantic and 3 geometric labels jointly: 85.2 pixel accuracy, 51.7 mean accuracy, 39.5 mean IU, 76.1 f.w. IU, and 94.3 geometry accuracy — state of the art on both tasks, matching two separately trained models at single-model speed.\n\n## Upper bounds and PASCAL-Context (Appendices A, B, Table 6)\n\nDownsample-upsample simulation of coarse prediction on val: stride factor 128 caps mean IU at 50.9, 64 → 73.3, 32 → 86.1, 16 → 92.8, 8 → 96.4, 4 → 98.5 — pixel-perfect prediction is not needed for high IU. On PASCAL-Context 59-class, FCN-8s scores 35.1 mean IU (11% relative over CFM's 31.5); 33-class 53.5.",
+  "limitations": "## Limitations\n\n- **Coarse output by construction**: the stride-32 final layer caps detail; the appendix shows factor-32 downsampling alone limits mean IU to 86.1, so the metric flatters coarse predictions. Boundaries stay soft until pool3 fusion.\n- **Fusion gains vanish fast**: 59.4 → 62.4 → 62.7; further fusing lower layers hit diminishing returns and was not pursued.\n- **No smaller-stride re-architecture worked**: making pool5 stride 1 would need a $14\\times14$ convolutionalized fc6 — computationally heavy and hard to learn; smaller-filter retries failed, possibly because ImageNet initialization of the upper layers matters.\n- **Single-GPU, three days**: fine-tuning FCN-32s took 3 days on one Tesla K40c in 2015; training from scratch was declared infeasible.\n- **No end-to-end instance reasoning**: semantic segmentation only — objects of the same class merge; proposals/hybrid models (SDS, R-CNN lineage) handled instances until later work (Mask R-CNN) grafted FCN-style masks onto two-stage detection.",
+  "impact": "## Impact\n\n- **Founded modern dense prediction**: \"convolutionalize the classifier + deconvolution upsampling + skip fusion\" is the template behind U-Net, SegNet, DeepLab's ASPP variants, and the mask/segmentation heads of Detectron and SAM.\n- **Made transfer learning the default for segmentation**: first work to train FCNs end-to-end from supervised ImageNet pre-training, replacing small randomly-initialized patchwise nets.\n- **Killed the post-processing machinery**: no superpixels, proposals, random fields, or multi-scale ensembles — one forward pass, whole image at a time.\n- **Vocabulary that stuck**: output stride, skip architecture, deconvolution (later \"transposed convolution\"), shift-and-stitch as filter rarefaction, patchwise training as loss sampling.\n- **44,373+ citations** (Semantic Scholar) — among the most-cited vision papers ever; the CVPR 2015 best-paper-level result that seeded the segmentation industry.",
+  "reading_guide": "**First pass (5 min):** Figure 1 (whole-image dense learning), Figure 3 (the three skip variants), Table 3 (the 20% jump). **Second pass (25 min):** §3.1 (convolutionalizing heads, timing numbers), §3.3 (deconvolution = backwards strided convolution), §4.2 (skip fusion details and zero-init trick), §4.3 (optimization recipe). **Skip on first pass:** §3.2 shift-and-stitch algebra (know the punchline: it is filter rarefaction), Appendix A upper-bound derivation.",
+  "discussion_questions": [
+    "The paper shows shift-and-stitch equals filter rarefaction and rejects it in favor of learned deconvolution. When would the $f^2$-shift version still be preferable — e.g., with a fixed pre-trained net you cannot fine-tune?",
+    "FCN-32s → FCN-16s buys +3.0 mean IU but FCN-16s → FCN-8s only +0.3, yet visually the boundaries sharpen most at stride 8. What does this say about mean IU as a metric for fine-scale accuracy (as Appendix A half-admits)?",
+    "Skip-branch parameters are zero-initialized and the learning rate divided by 100 so training starts from the coarse net's predictions. What would go wrong if the pool4 branch started random, given it shares the loss with the conv7 branch?"
+  ],
+  "glossary": [
+    {
+      "term": "Fully convolutional network (FCN)",
+      "explanation": "A convnet with no fixed-size layers that accepts input of any size and outputs a correspondingly-sized map."
+    },
+    {
+      "term": "Convolutionalization",
+      "explanation": "Reinterpreting fully connected layers as convolutions with kernels covering the whole input region."
+    },
+    {
+      "term": "Deconvolution",
+      "explanation": "Backwards strided convolution used for learnable in-network upsampling; fractional input stride $1/f$."
+    },
+    {
+      "term": "Output stride",
+      "explanation": "How many input pixels one output cell covers — 32 for the base net, 16 or 8 after skip fusion (FCN-32s/16s/8s)."
+    },
+    {
+      "term": "Skip architecture",
+      "explanation": "DAG topology fusing predictions from coarse (conv7) and fine (pool4, pool3) layers by upsampling and summing."
+    },
+    {
+      "term": "Shift-and-stitch",
+      "explanation": "OverFeat trick: run $f^2$ shifted inputs and interlace outputs; equivalent to filter rarefaction."
+    },
+    {
+      "term": "Mean IU",
+      "explanation": "Mean per-class intersection over union, the standard segmentation metric averaged over all classes including background."
+    },
+    {
+      "term": "Patchwise training",
+      "explanation": "Training on random crops; recast here as loss sampling with per-cell dropout probability $1-p$."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/1411.4038",
+    "https://CVPR.net/openaccess/content_cvpr_2015/html/Long_Fully_Convolutional_Networks_2015_CVPR_paper.html",
+    "https://api.semanticscholar.org/graph/v1/paper/arXiv:1411.4038?fields=citationCount",
+    "https://www.thecvf.com/?page_id=413"
+  ],
+  "verified": true,
+  "one_liner": "Delete the fully connected head, keep convolving at any image size, and fuse coarse and fine layers: classification nets become pixel-level segmenters.",
+  "figure_anim": {
+    "figure": "assets/figs/fcn-cvpr2015/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "One figure, three networks: FCN-32s predicts coarsely at stride 32; fusing finer pool4 and pool3 predictions sharpens it into FCN-16s and FCN-8s."
+      },
+      {
+        "caption": "The classification backbone ends at pool5: each feature cell covers a 32x32 patch of the input (stride 32), so the map is tiny.",
+        "focus": [[0.0, 0.44, 0.43, 0.9]]
+      },
+      {
+        "caption": "FCN-32s upsamples pool5's coarse score map 32 times to input resolution: blurry, but already a full-image segmentation.",
+        "focus": [[0.42, 0.02, 0.545, 0.45]]
+      },
+      {
+        "caption": "First fusion: a sum node adds the pool4 prediction (stride 16) to the upsampled FCN-32s prediction, and the result is the finer FCN-16s output.",
+        "focus": [[0.55, 0.02, 0.79, 0.92]],
+        "arrows": [[0.6, 0.3, 0.64, 0.52], [0.6, 0.6, 0.645, 0.56], [0.65, 0.52, 0.68, 0.45]]
+      },
+      {
+        "caption": "Second fusion: the pool3 prediction (stride 8) joins the upsampled FCN-16s prediction at another sum node, giving the sharpest FCN-8s output.",
+        "focus": [[0.755, 0.02, 1.0, 0.92]],
+        "arrows": [[0.82, 0.3, 0.86, 0.52], [0.82, 0.6, 0.865, 0.56], [0.875, 0.52, 0.92, 0.45]]
+      },
+      {
+        "caption": "Skipping finer features sharpens step by step: mean IU on PASCAL val goes 59.4 (FCN-32s) to 62.4 (FCN-16s) to 62.7 (FCN-8s)."
+      }
+    ]
+  },
+  "keywords": [
+    {
+      "term": "fully convolutional",
+      "meaning": "no fixed-size layers: any input size in, correspondingly-sized output map out",
+      "foundation": "convolution"
+    },
+    {
+      "term": "deconvolution",
+      "meaning": "backwards strided convolution — learnable in-network upsampling to pixel density",
+      "foundation": "convolution"
+    },
+    {
+      "term": "skip fusion",
+      "meaning": "sum upsampled predictions from coarse conv7 with finer pool4/pool3 layers",
+      "foundation": "residual-connection"
+    },
+    {
+      "term": "output stride",
+      "meaning": "input pixels per output cell; 32 coarse, 16 or 8 after fusing shallower layers",
+      "foundation": "pooling"
+    },
+    {
+      "term": "mean IU",
+      "meaning": "mean per-class intersection over union over all classes including background",
+      "foundation": "iou-map"
+    },
+    {
+      "term": "fine-tuning",
+      "meaning": "start from ImageNet classification weights, adapt whole net to segmentation",
+      "foundation": "fine-tuning"
+    },
+    {
+      "term": "transfer learning",
+      "meaning": "reusing learned representations across tasks — here classification to dense prediction",
+      "foundation": "transfer-learning"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "alexnet-nips2012"
+  ],
+  "read_next": [
+    "resnet-cvpr2016"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  I[\"Image, any size\"] --> C[\"Convolutionalized AlexNet/VGG/GoogLeNet\"]\n  C --> FC7[\"conv7 map, stride 32 - coarse semantics\"]\n  C --> P4[\"pool4 - finer appearance\"]\n  C --> P3[\"pool3 - finest appearance\"]\n  FC7 --> U1[\"1x1 conv, 21 classes\"]\n  P4 --> U2[\"1x1 conv + fuse with 2x upsampled conv7\"]\n  P3 --> U3[\"1x1 conv + fuse with 2x upsampled pool4 fusion\"]\n  U1 --> D[\"Deconvolution upsampling\"]\n  U2 --> D\n  U3 --> D\n  D --> O[\"Pixel-dense segmentation map\"]"
+  },
+  "animation": {
+    "src": "assets/anim/fcn-cvpr2015.js",
+    "caption": "Six scenes: why classification heads break dense prediction and how convolutionalizing them fixes it; whole-image training as amortized dense backprop; deconvolution as backwards strided convolution; the skip DAG fusing conv7/pool4/pool3 at strides 32/16/8; the fine-tuning recipe on VOC; and the headline numbers — 62.2 mean IU on VOC 2012, a 20% relative jump at 175 ms."
+  },
+  "idea_in_5": "Classification nets end in fixed-size fully connected layers that throw away where things are. FCN reads those layers as convolutions too, so the net runs on any-size image and emits a class map. Deconvolution upsamples the coarse map to pixels; skip fusion adds finer layers back in. Fine-tuning from ImageNet weights on whole images trains it end-to-end. Result: segmentation state of the art falls 20% better, ~100× faster, with no superpixels or proposals.",
+  "analogy": "Cartographer vs stamp collector: a classifier stamps one label on a whole photo; an FCN redraws the map at every pixel. The fixed head was a frame around the map — remove it and the drawing continues; skip fusion overlays a detailed street map on a coarse land-use map.",
+  "toy_example": "## Tracing the stride arithmetic\n\nTake a $500\\times500$ input into convolutionalized AlexNet. The composition rule $f_{ks}\\circ g_{k's'}=(f\\circ g)_{k'+(k-1)s',\\,ss'}$ means strides multiply: by conv7 the effective stride is 32, so the output map is $500/32\\approx16$ cells per side — coarse. The $10\\times10$ example in the paper: 22 ms for the whole grid in one pass, vs $100$ separate $227\\times227$ runs (one per output cell). At AlexNet's 1.2 ms per image on a GPU that is about $100 \\times 1.2 = 120$ ms, over 5× slower; the paper's footnote, with 5.4 ms per unbatched image, gives nearly 25×. The saving comes purely from overlap amortization. Now add one skip: pool4 sits at stride 16, so its $1\\times1$-conv prediction is a $31\\times31$ map; upsampled $2\\times$ it matches conv7's resolution and the two are summed before a final deconvolution to $500\\times500$. Stride halves, detail doubles, parameters added: one $1\\times1$ conv per fused layer — and mean IU jumps 59.4 → 62.4.",
+  "walkthrough": [
+    {
+      "title": "Decapitate and convolutionalize a classifier",
+      "what": "Take AlexNet/VGG16/GoogLeNet, discard the final classifier layer, reinterpret every fully connected layer as a convolution over its whole input region.",
+      "why": "This is the whole enabling move: the net now accepts any-size input and emits a spatial class-score map instead of one fixed-size label vector."
+    },
+    {
+      "title": "Append a 1×1 conv and a deconvolution layer",
+      "what": "Add a $1\\times1$ convolution with 21 channels (PASCAL classes + background) at each coarse location, then a deconvolution (backwards strided convolution, fixed to bilinear) upsampling to pixel density — FCN-32s.",
+      "why": "Gives dense output end-to-end; the final deconvolution stays fixed so the coarse-to-pixel step is a clean interpolation."
+    },
+    {
+      "title": "Fine-tune on whole images with a pixelwise loss",
+      "what": "Train end-to-end on full segmentation ground truths with per-pixel multinomial logistic loss $\\ell=\\sum_{ij}\\ell'(\\mathbf{x}_{ij};\\theta)$, SGD momentum 0.9, batch 20, lr $10^{-4}$ for VGG, ≥175 epochs, three days on one K40c.",
+      "why": "Whole-image training equals patchwise SGD with all overlapping receptive fields as the minibatch — sampling patches bought nothing (Figure 5)."
+    },
+    {
+      "title": "Fuse pool4 for FCN-16s",
+      "what": "Add a $1\\times1$ conv on pool4 (stride 16), upsample the conv7 prediction $2\\times$ (initialized bilinear, then learned), sum the two, upsample to pixels. Zero-initialize new parameters, divide lr by 100.",
+      "why": "Coarse semantics + fine appearance: +3.0 mean IU (59.4 → 62.4) and visibly sharper detail; zero-init makes training start from the already-good coarse predictions."
+    },
+    {
+      "title": "Fuse pool3 for FCN-8s",
+      "what": "Repeat the fusion one level down: pool3 predictions upsampled $2\\times$ and summed with the pool4/conv7 fusion, then upsampled to pixels.",
+      "why": "Stride-8 predictions give final precision: 62.7 mean IU; further fusing hits diminishing returns, so it stops here."
+    },
+    {
+      "title": "Run one forward pass per image",
+      "what": "At test time a single whole-image forward pass produces the segmentation: ~175 ms for FCN-8s vs ~50 s for the SDS proposal-based state of the art.",
+      "why": "No superpixels, proposals, multi-scale ensembles, or random-field refinement — the 114× convnet-only speedup is a direct consequence of dense amortized convolution."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def fcn_segment(image, net):\n    # Step 1 - convolutionalize: fc layers become whole-input convolutions (any input size ok)\n    feats = conv_stem(net, image)          # conv1..conv5/pool5 of e.g. VGG16\n    coarse = conv7_to_conv(net, feats)     # stride-32 semantic map (~16x16 for 500px)\n    # Step 2 - 1x1 conv predicts 21 class scores at each coarse cell\n    scores32 = conv1x1(coarse, channels=21)\n    # Step 4 - skip fusion: pool4 branch at stride 16, summed with 2x-upsampled conv7\n    p4 = conv1x1_zero_init(pool4_feats, channels=21)\n    scores16 = upsample2x(scores32) + p4   # zero-init => starts equal to FCN-32s\n    # Step 5 - second skip: pool3 branch at stride 8 fused the same way\n    p3 = conv1x1_zero_init(pool3_feats, channels=21)\n    scores8 = upsample2x(scores16) + p3\n    # Step 3 - deconvolution upsample scores to pixel density (bilinear, learned intermediates)\n    dense = deconv_upsample_to_pixels(scores8, image.shape)\n    # Step 6 - loss is per-pixel logistic; SGD on whole images = batch of all receptive fields\n    return dense"
+  },
+  "results_tables": [
+    {
+      "caption": "Three classification convnets adapted to segmentation: PASCAL VOC 2011 val mean IU and architecture statistics (500×500 input, Tesla K40c).",
+      "columns": [
+        "Net",
+        "mean IU",
+        "forward time",
+        "conv. layers",
+        "parameters",
+        "rf size",
+        "max stride"
+      ],
+      "rows": [
+        [
+          "FCN-AlexNet",
+          "39.8",
+          "50 ms",
+          "8",
+          "57M",
+          "355",
+          "32"
+        ],
+        [
+          "FCN-VGG16",
+          "56.0",
+          "210 ms",
+          "16",
+          "134M",
+          "404",
+          "32"
+        ],
+        [
+          "FCN-GoogLeNet",
+          "42.5",
+          "59 ms",
+          "22",
+          "6M",
+          "907",
+          "32"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Skip-fusion ablation on a 736-image subset of PASCAL VOC 2011 val: each fusion step buys mean IU and visibly finer detail.",
+      "columns": [
+        "Net",
+        "pixel acc.",
+        "mean acc.",
+        "mean IU",
+        "f.w. IU"
+      ],
+      "rows": [
+        [
+          "FCN-32s-fixed (last layer only)",
+          "83.0",
+          "59.7",
+          "45.4",
+          "72.0"
+        ],
+        [
+          "FCN-32s (= FCN-VGG16)",
+          "89.1",
+          "73.3",
+          "59.4",
+          "81.4"
+        ],
+        [
+          "FCN-16s",
+          "90.0",
+          "75.7",
+          "62.4",
+          "83.0"
+        ],
+        [
+          "FCN-8s",
+          "90.3",
+          "75.9",
+          "62.7",
+          "83.2"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "PASCAL VOC test sets: FCN-8s beats the proposal-based state of the art by a 20% relative mean IU margin at ~286× less inference time.",
+      "columns": [
+        "Model",
+        "VOC2011 test mean IU",
+        "VOC2012 test mean IU",
+        "inference time"
+      ],
+      "rows": [
+        [
+          "R-CNN",
+          "47.9",
+          "—",
+          "—"
+        ],
+        [
+          "SDS (previous SOTA)",
+          "52.6",
+          "51.6",
+          "~50 s"
+        ],
+        [
+          "FCN-8s",
+          "62.7",
+          "62.2",
+          "~175 ms"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "NYUDv2 (1449 RGB-D images, 40 classes, 795 train / 654 test): late fusion of RGB and HHA depth encoding wins; early fusion adds little.",
+      "columns": [
+        "Model",
+        "pixel acc.",
+        "mean acc.",
+        "mean IU",
+        "f.w. IU"
+      ],
+      "rows": [
+        [
+          "Gupta et al.",
+          "60.3",
+          "—",
+          "28.6",
+          "47.0"
+        ],
+        [
+          "FCN-32s RGB",
+          "60.0",
+          "42.2",
+          "29.2",
+          "43.9"
+        ],
+        [
+          "FCN-32s RGBD (early fusion)",
+          "61.5",
+          "42.4",
+          "30.5",
+          "45.5"
+        ],
+        [
+          "FCN-32s HHA",
+          "57.1",
+          "35.2",
+          "24.2",
+          "40.4"
+        ],
+        [
+          "FCN-32s RGB-HHA (late fusion)",
+          "64.3",
+          "44.9",
+          "32.8",
+          "48.0"
+        ],
+        [
+          "FCN-16s RGB-HHA",
+          "65.4",
+          "46.1",
+          "34.0",
+          "49.5"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "SIFT Flow (2488 train / 200 test): one two-headed FCN-16s matches two separately trained models on both semantic (33 classes) and geometric (3 classes) labels.",
+      "columns": [
+        "Model",
+        "pixel acc.",
+        "mean acc.",
+        "mean IU",
+        "f.w. IU",
+        "geom. acc."
+      ],
+      "rows": [
+        [
+          "Liu et al.",
+          "76.7",
+          "—",
+          "—",
+          "—",
+          "—"
+        ],
+        [
+          "Tighe et al. (SVM+MRF)",
+          "78.6",
+          "39.2",
+          "—",
+          "—",
+          "—"
+        ],
+        [
+          "Farabet et al. (multi-scale)",
+          "78.5",
+          "29.6",
+          "—",
+          "—",
+          "—"
+        ],
+        [
+          "Pinheiro et al. (rCNN3)",
+          "77.7",
+          "29.8",
+          "—",
+          "—",
+          "—"
+        ],
+        [
+          "FCN-16s",
+          "85.2",
+          "51.7",
+          "39.5",
+          "76.1",
+          "94.3"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "PASCAL-Context (Table 6, 59-class task): FCN-8s improves the state of the art by 11% relative mean IU; skip fusion again monotone.",
+      "columns": [
+        "Model",
+        "pixel acc.",
+        "mean acc.",
+        "mean IU",
+        "f.w. IU"
+      ],
+      "rows": [
+        [
+          "O2P",
+          "—",
+          "—",
+          "18.1",
+          "—"
+        ],
+        [
+          "CFM (previous SOTA)",
+          "—",
+          "—",
+          "31.5",
+          "—"
+        ],
+        [
+          "FCN-32s",
+          "63.8",
+          "42.7",
+          "31.8",
+          "48.3"
+        ],
+        [
+          "FCN-16s",
+          "65.7",
+          "46.2",
+          "34.8",
+          "50.7"
+        ],
+        [
+          "FCN-8s",
+          "65.9",
+          "46.5",
+          "35.1",
+          "51.0"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Upper bound on mean IU from simulating coarse prediction (downsample then upsample ground truth on VOC 2011 val): IU saturates well below pixel-perfect.",
+      "columns": [
+        "Downsampling factor",
+        "mean IU"
+      ],
+      "rows": [
+        [
+          "128",
+          "50.9"
+        ],
+        [
+          "64",
+          "73.3"
+        ],
+        [
+          "32",
+          "86.1"
+        ],
+        [
+          "16",
+          "92.8"
+        ],
+        [
+          "8",
+          "96.4"
+        ],
+        [
+          "4",
+          "98.5"
+        ]
+      ],
+      "source": "Appendix A"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "mean IU",
+      "meaning": "mean per-class intersection over union over all classes including background — the segmentation headline metric",
+      "better": "higher",
+      "context": "62.2% on VOC 2012 test (62.7 on 2011), a 20% relative improvement over SDS's 51.6; val ablation 59.4 → 62.4 → 62.7 across skip fusions."
+    },
+    {
+      "name": "pixel accuracy",
+      "meaning": "fraction of all pixels labeled correctly, Σᵢ nᵢᵢ/Σᵢ tᵢ",
+      "better": "higher",
+      "context": "90.3% on the VOC val subset for FCN-8s; 85.2% on SIFT Flow class segmentation."
+    },
+    {
+      "name": "inference time",
+      "meaning": "wall time for one whole-image forward pass on a Tesla K40c",
+      "better": "lower",
+      "context": "~175 ms for FCN-8s vs ~50 s for SDS: 114× convnet-only, 286× overall speedup."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "End-to-end FCN training beats the entire proposal/superpixel/random-field machinery.",
+      "evidence": "FCN-8s: 62.7/62.2 mean IU on VOC 2011/2012 test vs SDS 52.6/51.6 — 20% relative — with ~175 ms vs ~50 s inference and no post-processing.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Skip fusion of coarse and fine layers is where the detail comes from.",
+      "evidence": "59.4 → 62.4 (+3.0) adding the stride-16 pool4 fusion, → 62.7 adding stride-8 pool3; Figure 4 shows visibly finer structure at each step; learning pool4 alone or just lowering lr fails.",
+      "source": "Table 2, Figure 4"
+    },
+    {
+      "claim": "Transfer from ImageNet classification is essential and sufficient.",
+      "evidence": "Even worst adapted net (AlexNet) hits ~75% of SOTA with no segmentation-specific pretraining; fine-tuning the last layer only gets 70% of full fine-tuning performance; scratch training declared infeasible.",
+      "source": "Table 1, Table 2, §4.3"
+    }
+  ],
+  "remember": [
+    "Fully connected layers are convolutions with whole-input kernels — any net runs at any size.",
+    "Deconvolution makes upsampling learnable; shift-and-stitch is only filter rarefaction.",
+    "Skip fusion buys detail cheaply: +3.0 IU for one $1\\times1$ conv and a $2\\times$ upsample."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't you just use the coarse stride-32 map and upsample it?",
+      "a": "You can — FCN-32s does exactly that — but the 32-pixel stride caps the scale of detail: boundaries land on a 32-px grid. Appendix A shows stride-32 simulation caps mean IU at 86.1, and Figure 4 shows the visibly blobbier output. Skip fusion at strides 16 and 8 recovers the fine structure."
+    },
+    {
+      "q": "What exactly is a deconvolution layer here?",
+      "a": "Convolution with fractional input stride $1/f$, implemented by reversing the forward and backward passes of a strided convolution. The final layer is fixed to bilinear interpolation; intermediate ones are initialized bilinear then learned, enabling nonlinear learned upsampling."
+    },
+    {
+      "q": "How does whole-image training relate to patchwise training?",
+      "a": "Identical in expectation: with loss $\\ell=\\sum_{ij}\\ell'(\\mathbf{x}_{ij};\\theta)$, SGD on whole images equals SGD on $\\ell'$ treating all final-layer receptive fields of an image as the minibatch. Random patch sampling (drop each cell w.p. $1-p$, scale batch by $1/p$) recovers the old scheme but the paper finds no convergence benefit and worse wall time."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Convolution and pooling",
+      "one_line": "Kernels sliding over images with strides — the primitive everything here composes.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Classification convnets",
+      "one_line": "AlexNet/VGG/GoogLeNet: conv stacks ending in fixed-size fully connected heads.",
+      "learn": "mlp"
+    },
+    {
+      "concept": "Transfer learning",
+      "one_line": "Reusing ImageNet-pretrained weights for a new dense-prediction task.",
+      "learn": "transfer-learning"
+    },
+    {
+      "concept": "Fine-tuning",
+      "one_line": "Adapting all layers of a pretrained net by backprop on the target loss.",
+      "learn": "fine-tuning"
+    },
+    {
+      "concept": "Intersection over union",
+      "one_line": "Overlap ratio between predicted and true regions — the segmentation metric's core.",
+      "learn": "iou-map"
+    },
+    {
+      "concept": "Residual/skip connections",
+      "one_line": "Adding signals from earlier layers to later ones — the fusion idea's ancestor.",
+      "learn": "residual-connection"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/fcn-cvpr2015/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Cat photo left; convnet shrinks it feature-map by feature-map with channel counts; a final stack grows a pixel-level slab right; the colored slab labels every pixel; loss flows backward.",
+      "caption": "Figure 1. Fully convolutional networks can efﬁciently learn to make dense predictions for per-pixel tasks like semantic segmen- tation."
+    },
+    {
+      "file": "assets/figs/fcn-cvpr2015/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Top row: classifier with 4096/1000 fully connected layers, fixed-size input, one score vector. Bottom: replace them with convolutions; any-size photo in, per-pixel tabby-cat heatmap out.",
+      "caption": "Figure 2. Transforming fully connected layers into convolution layers enables a classiﬁcation net to output a heatmap. Adding layers and a spatial loss (as in Figure 1) produces an efﬁcient ma- chine for end-to-end dense learning."
+    },
+    {
+      "file": "assets/figs/fcn-cvpr2015/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "pool3/4/5 grids upsampled to 32x/16x/8x predictions; sum symbols add finer onto coarser; FCN-8s keeps pool3 detail, FCN-32s only conv5; dotted arrows are skips.",
+      "caption": "Figure 3. Our DAG nets learn to combine coarse, high layer information with ﬁne, low layer information. Layers are shown as grids that reveal relative spatial coarseness. Only pooling and prediction layers are shown; intermediate convolution layers (including our converted fully connected layers) are omitted. Solid line (FCN-32s): Our single-stream net, described in Section 4.1, upsamples stride 32 predictions back to pixels in a single step. Dashed line (FCN-16s): Combining predictions from both the ﬁnal layer and the pool4 layer, at stride 16, lets our net predict ﬁner details, while retaining high-level semantic information. Dotted line (FCN-8s): Additional predictions from pool3, at stride 8, provide further precision."
+    },
+    {
+      "file": "assets/figs/fcn-cvpr2015/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Columns: FCN-8s labels, previous best (SDS), ground truth, input photo. On horse/rider, motorbikes and sheep FCN-8s fills whole objects where SDS leaves grey blobs and holes.",
+      "caption": "Figure 6. Fully convolutional segmentation nets produce state- of-the-art performance on PASCAL. The left column shows the output of our highest performing net, FCN-8s. The second shows the segmentations produced by the previous state-of-the-art system by Hariharan et al. [16]. Notice the ﬁne structures recovered (ﬁrst row), ability to separate closely interacting objects (second row), and robustness to occluders (third row). The fourth row shows a failure case: the net sees lifejackets in a boat as people."
+    }
+  ],
+  "must_read": {
+    "reason": "The paper that turned semantic segmentation into ordinary end-to-end convnet fine-tuning — every pixel-level decoder since cites it.",
+    "citations": 44373,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:1411.4038?fields=citationCount",
+    "checked": "2026-12-24"
+  }
+}

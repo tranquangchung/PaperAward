@@ -1,0 +1,567 @@
+{
+  "id": "diffusion-forcing-neurips2024",
+  "title": "Diffusion Forcing: Next-token Prediction Meets Full-Sequence Diffusion",
+  "authors": [
+    "Boyuan Chen",
+    "Diego Marti Monso",
+    "Yilun Du",
+    "Max Simchowitz",
+    "Russ Tedrake",
+    "Vincent Sitzmann"
+  ],
+  "year": 2024,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "diffusion",
+    "autoregressive",
+    "video prediction",
+    "offline RL",
+    "planning",
+    "robotics",
+    "time series"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2407.01392",
+  "pdf_url": "https://arxiv.org/pdf/2407.01392",
+  "code_url": "https://boyuan.space/diffusion-forcing",
+  "tldr": "A diffusion model that denoises each token at its own independent noise level, unifying next-token prediction's variable-length rollouts with full-sequence diffusion's guidance - plus sampling tricks (zig-zag, Monte Carlo guidance) that boost planning.",
+  "one_liner": "Train a diffusion model where every token carries its own noise level, and one causal net does next-token prediction and full-sequence diffusion at once.",
+  "why_it_matters": "Video models and robot planners need both stable long rollouts and the ability to steer generation with rewards or goals. Diffusion Forcing gives both inside one causal model, and it improves maze planning over Diffuser across six D4RL environments.",
+  "problem": "Sequences like video frames or robot actions are usually modeled either by autoregressive next-token prediction or by full-sequence diffusion, each with its own weakness. Next-token prediction is causal and generates variable-length sequences, but on continuous data errors compound and rollouts diverge past the training horizon. Full-sequence diffusion denoises every frame at once with one shared noise level, so it cannot condition on a fixed prefix to grow a longer future, cannot produce variable-length outputs, and guidance gradients cannot flow backward through a causal net to shape far-future tokens.",
+  "analogy": "Think of frames as lamps with individual dimmers. Standard diffusion fades every lamp up at once; next-token prediction lights one lamp at a time. Diffusion Forcing sets each lamp to its own brightness, so a bright finished past and a dim uncertain future coexist in one pass.",
+  "idea_in_5": "During training, draw an independent noise level $k_t$ for every token $t$. The causal net is trained to denoise all levels at once, so one model covers every sub-sequence and prefix mask. At sampling, the 2D noise-level grid becomes a free knob. Keeping the past slightly noisy stops drift; zig-zagging the far future keeps it uncertain. Guidance gradients, or guidance averaged over sampled futures (Monte Carlo guidance), then steer the rollout toward rewards or goals.",
+  "keywords": [
+    {
+      "term": "Diffusion Forcing",
+      "meaning": "Training with per-token independent noise levels in a causal diffusion model."
+    },
+    {
+      "term": "per-token noise level",
+      "meaning": "Each timestep sampled independently; it interpolates between prior and posterior."
+    },
+    {
+      "term": "CDF (causal diffusion)",
+      "meaning": "Causal net (RNN or masked transformer) denoising the sequence left to right."
+    },
+    {
+      "term": "next-token prediction",
+      "meaning": "Causal model trained on ground-truth prefixes; enables variable-length generation.",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "full-sequence diffusion",
+      "meaning": "Non-causal diffusion denoising all tokens at one shared noise level."
+    },
+    {
+      "term": "zig-zag schedule",
+      "meaning": "Sampling order that keeps far-future tokens noisy while denoising the near past."
+    },
+    {
+      "term": "Monte Carlo guidance",
+      "meaning": "Averages guidance gradients over several sampled futures before updating tokens."
+    },
+    {
+      "term": "guidance",
+      "meaning": "Gradient of a reward or goal objective steers generation without retraining."
+    }
+  ],
+  "prerequisites": "Comfort with diffusion models (DDPM forward process, noise-prediction loss), recurrent or causal sequence models, and the idea of gradient guidance; offline RL and MPC vocabulary helps for the planning sections.",
+  "prerequisites_v2": [
+    {
+      "concept": "DDPM diffusion",
+      "one_line": "Gradually add Gaussian noise to data and learn to reverse it step by step.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Noise-prediction loss",
+      "one_line": "Predict the added Gaussian noise and subtract it; MSE against the true noise.",
+      "learn": null
+    },
+    {
+      "concept": "Causal (autoregressive) models",
+      "one_line": "Generate tokens left to right conditioned only on the past; variable-length by design.",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "Classifier guidance",
+      "one_line": "Add the gradient of a log-objective to a sample to steer generation.",
+      "learn": null
+    },
+    {
+      "concept": "Offline RL / MPC",
+      "one_line": "Learn from fixed datasets; plan by optimizing short-horizon action sequences against a reward.",
+      "learn": null
+    }
+  ],
+  "key_equations": [
+    {
+      "name": "Forward diffusion step",
+      "latex": "$$q(\\mathbf{x}^k \\mid \\mathbf{x}^{k-1}) = \\mathcal{N}(\\sqrt{1-\\beta_k}\\,\\mathbf{x}^{k-1},\\ \\beta_k \\mathbf{I})$$",
+      "symbols": [
+        {
+          "symbol": "$q$",
+          "meaning": "the Gaussian corruption applied at one diffusion step"
+        },
+        {
+          "symbol": "$\\mathbf{x}^{k-1}$",
+          "meaning": "the data at noise level $k-1$"
+        },
+        {
+          "symbol": "$\\mathbf{x}^k$",
+          "meaning": "the slightly noisier version at level $k$"
+        },
+        {
+          "symbol": "$\\beta_k$",
+          "meaning": "variance of the noise added at step $k$"
+        },
+        {
+          "symbol": "$\\mathbf{I}$",
+          "meaning": "identity covariance (independent noise per dimension)"
+        }
+      ],
+      "intuition": "The standard DDPM step: shrink the data by $\\sqrt{1-\\beta_k}$ and add Gaussian noise of variance $\\beta_k$. Diffusion Forcing just applies it with different $k$ per token.",
+      "explanation": "This is the standard DDPM Gaussian corruption step, applied at each diffusion step $k$. Diffusion Forcing uses it unchanged, but draws an independent level per token instead of sharing one level across the whole sequence."
+    },
+    {
+      "name": "Per-token noise target",
+      "latex": "$$\\epsilon_t = \\frac{\\mathbf{x}_t^{k_t} - \\sqrt{\\bar{\\alpha}_{k_t}}\\,\\mathbf{x}_t}{\\sqrt{1-\\bar{\\alpha}_{k_t}}}$$",
+      "symbols": [
+        {
+          "symbol": "$\\mathbf{x}_t$",
+          "meaning": "the clean token at timestep $t$"
+        },
+        {
+          "symbol": "$\\mathbf{x}_t^{k_t}$",
+          "meaning": "its noisy version at level $k_t$"
+        },
+        {
+          "symbol": "$\\bar{\\alpha}_{k_t}$",
+          "meaning": "cumulative product $\\prod_{j \\leq k_t}(1-\\beta_j)$ up to level $k_t$"
+        },
+        {
+          "symbol": "$\\epsilon_t$",
+          "meaning": "the noise the network must predict for this token"
+        }
+      ],
+      "intuition": "Each token was noised to its own level $k_t$; this equation recovers exactly the Gaussian noise that was added, giving a regression target per token.",
+      "explanation": "Given a token noised to its own level $k_t$, this defines the Gaussian regression target the network must predict for that token: exactly the noise added during forward diffusion, recoverable from $\\mathbf{x}_t$, $\\mathbf{x}_t^{k_t}$ and the cumulative coefficient $\\bar{\\alpha}_{k_t}$."
+    },
+    {
+      "name": "Causal latent dynamics",
+      "latex": "$$\\mathbf{z}_t \\sim p_\\theta(\\mathbf{z}_t \\mid \\mathbf{z}_{t-1},\\ \\mathbf{x}_t^{k_t},\\ k_t)$$",
+      "symbols": [
+        {
+          "symbol": "$\\mathbf{z}_t$",
+          "meaning": "latent (belief) state after reading token $t$"
+        },
+        {
+          "symbol": "$p_\\theta$",
+          "meaning": "the model's conditional distribution"
+        },
+        {
+          "symbol": "$\\mathbf{z}_{t-1}$",
+          "meaning": "latent state from previous timesteps"
+        },
+        {
+          "symbol": "$\\mathbf{x}_t^{k_t}$",
+          "meaning": "the noisy token at level $k_t$"
+        },
+        {
+          "symbol": "$k_t$",
+          "meaning": "its noise level, given as an extra input"
+        }
+      ],
+      "intuition": "The causal net walks left to right, reading each noisy token plus its level. In the paper's implementation $\\mathbf{z}_t$ is deterministic, so it acts as the belief state.",
+      "explanation": "Defines the causal backbone: at each timestep the net reads the noisy token plus its level and updates a latent state used by all later timesteps. The paper implements it as an RNN with a deterministic latent, so $\\mathbf{z}_t$ is the belief about the past when predicting the future."
+    },
+    {
+      "name": "Training loss (Eq. 3.1)",
+      "latex": "$$\\mathbb{E}_{k_t,\\mathbf{x}_t,\\epsilon_t,\\,\\mathbf{z}_t \\sim p_\\theta}\\; \\sum_{t=1}^{T} \\big\\| \\epsilon_t - \\epsilon_\\theta(\\mathbf{z}_{t-1},\\, \\mathbf{x}_t^{k_t},\\, k_t) \\big\\|^2$$",
+      "symbols": [
+        {
+          "symbol": "$\\epsilon_\\theta$",
+          "meaning": "the network's noise prediction"
+        },
+        {
+          "symbol": "$k_t$",
+          "meaning": "noise level for token $t$, sampled uniformly from $\\{0, \\ldots, K\\}$"
+        },
+        {
+          "symbol": "$\\epsilon_t \\sim \\mathcal{N}(0, \\sigma_{k_t}^2 \\mathbf{I})$",
+          "meaning": "the sampled noise"
+        },
+        {
+          "symbol": "$T$",
+          "meaning": "sequence length; $K$ - maximum noise level"
+        }
+      ],
+      "intuition": "One MSE loss over every timestep and every independently sampled level. This single objective is the entire training loop - no separate heads or losses.",
+      "explanation": "The training objective (paper's Eq. 3.1): MSE between predicted noise $\\epsilon_\\theta$ and true noise $\\epsilon_t$, summed over timesteps with independently sampled levels $k_t$. Theorem 3.1 proves this single loss is a reweighted ELBO covering next-token prediction, full-sequence diffusion and every sub-sequence mask."
+    },
+    {
+      "name": "Sampling: denoise update (Algorithm 2)",
+      "latex": "$$\\mathbf{x}_t^{\\mathrm{new}} \\leftarrow \\frac{1}{\\sqrt{\\alpha_k}}\\Big( \\mathbf{x}_t - \\frac{1-\\alpha_k}{\\sqrt{1-\\bar{\\alpha}_k}}\\, \\epsilon_\\theta(\\mathbf{z}^{\\mathrm{new}}, \\mathbf{x}_t, k) \\Big) + \\sigma_k \\mathbf{w}$$",
+      "symbols": [
+        {
+          "symbol": "$\\alpha_k = 1-\\beta_k$",
+          "meaning": "per-step scale factor"
+        },
+        {
+          "symbol": "$\\bar{\\alpha}_k$",
+          "meaning": "cumulative scale up to level $k$"
+        },
+        {
+          "symbol": "$\\sigma_k$",
+          "meaning": "noise scale at level $k$"
+        },
+        {
+          "symbol": "$\\mathbf{w} \\sim \\mathcal{N}(0, \\mathbf{I})$",
+          "meaning": "fresh randomness"
+        },
+        {
+          "symbol": "$\\mathbf{z}^{\\mathrm{new}}$",
+          "meaning": "latent recomputed after the update"
+        }
+      ],
+      "intuition": "A standard reverse-diffusion step, but applied to each token individually at that token's own level $k$; the whole grid is walked row by row.",
+      "explanation": "The reverse-diffusion update (DDIM-style, with re-noising via $\\sigma_k \\mathbf{w}$) applied per token at that token's own level $k$. Algorithm 2 evaluates it over a 2D grid whose rows index noise levels and columns index timesteps; walking rows downward denoises the sequence."
+    },
+    {
+      "name": "Sampling: guidance step (Algorithm 2)",
+      "latex": "$$\\mathbf{x}_{1:H} \\leftarrow \\mathrm{AddGuidance}(\\mathbf{x}^{\\mathrm{new}}_{1:H},\\ \\nabla_{\\mathbf{x}} \\log c(\\mathbf{x}^{\\mathrm{new}}_{1:H}))$$",
+      "symbols": [
+        {
+          "symbol": "$c$",
+          "meaning": "the guidance objective (e.g. reward sum or goal distance)"
+        },
+        {
+          "symbol": "$\\nabla_{\\mathbf{x}} \\log c$",
+          "meaning": "gradient of its log w.r.t. the tokens"
+        },
+        {
+          "symbol": "$H$",
+          "meaning": "horizon of tokens being guided"
+        },
+        {
+          "symbol": "$\\mathrm{AddGuidance}$",
+          "meaning": "the paper's routine applying the gradient to tokens"
+        }
+      ],
+      "intuition": "A reward or goal gradient nudges the sampled tokens. Because the net is causal, the gradient also flows backward in time, shaping far-future tokens - something full-sequence diffusion cannot do.",
+      "explanation": "An optional per-step injection in Algorithm 2: tokens $\\mathbf{x}_{1:H}$ are shifted along the gradient of the log guidance objective $c$ (a reward sum or goal distance). Causality makes the gradient shape far-future tokens too; Monte Carlo Guidance averages it over sampled futures."
+    }
+  ],
+  "experiments": "(1) Video prediction: a convolutional-RNN causal diffusion model on Minecraft (trained on sequences up to 72 frames) and DMLab (up to 36 frames); Diffusion Forcing rolls out 180 frames - 2x to 5x the training horizon - without a sliding window, and about 2000 frames 'without seeing the model blowing up,' while teacher-forced next-frame diffusion and causal full-sequence diffusion baselines diverge. (2) Maze planning on D4RL: six environments (maze2d-umaze/medium/large-v1, single- and multi-goal); the paper reports Diffusion Forcing outperforms Diffuser and offline-RL baselines across all six (Table 1), with Monte Carlo Guidance adding further gains. (3) Real-robot fruit swap (non-Markovian: the robot must remember the fruit's initial configuration): Diffusion Forcing reaches 80% success; when a distractor bag and camera occlusion perturb observations, treating them as corrupted (prompting with $k>0$) still gives 76%, while a next-frame diffusion baseline drops to 48% and a memoryless diffusion policy fails. (4) Compositional generation on a 2D cross-shaped trajectory dataset: a full-memory model replicates crosses, and a short-memory MPC model stitches sub-trajectories into V-shapes. (5) Time-series forecasting on Solar, Electricity, Traffic, Taxi, and Wikipedia (GluonTS): competitive with prior diffusion and transformer baselines, using 1 MLP + 4 GRUs, batch size 32, early stopping after 6 epochs on summed CRPS.",
+  "limitations": "The causal implementation used is RNN-based; the authors note that higher-resolution video or more complex distributions would likely require large transformers (Appendix B.1), and scaling the approach to internet-scale datasets or tasks is not investigated.",
+  "impact": "Diffusion Forcing showed that one training objective covers next-token prediction, full-sequence diffusion, and every sub-sequence in between, making the noise level itself a control knob at sampling time. It introduced Monte Carlo guidance and the zig-zag schedule for steering generation with rewards, and the decision-sequence-model framing that lets one diffusion model act as both world model and planner.",
+  "reading_guide": "Start with Figure 2 (method overview), then Sections 3.1-3.2 for the masking view and the per-token-noise training loss (Eq. 3.1), then Section 3.3 for the three new capabilities (stabilized rollout, zig-zag schedule, long-horizon guidance), then Section 3.4 for the decision-sequence model and Monte Carlo guidance, then the five experiments in Section 4. Appendix A proves the ELBO connection (Theorem 3.1); Appendix B.7 connects noise levels to the Bayes-filter prior/posterior.",
+  "discussion_questions": [
+    "Why does keeping the past slightly noisy ($0 < k \\ll K$) during rollout stabilize autoregressive generation on continuous data?",
+    "Theorem 3.1 says the training loss optimizes a reweighted ELBO over noise levels; what do the special cases $k_t = 0$ (posterior) and $k_t = K$ (prior) correspond to, and why does mixing them give sub-sequence modeling?",
+    "Why can't full-sequence diffusion perform Monte Carlo guidance, while Diffusion Forcing can?",
+    "In the robot task, why does treating perturbed observations as corrupted (prompting with $k>0$) help, while a next-frame diffusion model that trusts them as ground truth fails?"
+  ],
+  "glossary": [
+    {
+      "term": "Diffusion Forcing",
+      "explanation": "Sequence model trained with independent per-token noise levels."
+    },
+    {
+      "term": "NTP",
+      "explanation": "Next-token prediction; causal generation conditioned on ground-truth prefixes."
+    },
+    {
+      "term": "CDF",
+      "explanation": "Causal diffusion model, e.g. an RNN denoising tokens left to right."
+    },
+    {
+      "term": "noise level $k$",
+      "explanation": "How corrupted a token is: $k=0$ clean, $k=K$ pure noise."
+    },
+    {
+      "term": "zig-zag schedule",
+      "explanation": "Sampling order that alternates near and far tokens to keep the far future uncertain."
+    },
+    {
+      "term": "Monte Carlo guidance (MCG)",
+      "explanation": "Guidance gradient averaged over multiple sampled futures, MPPI-style."
+    },
+    {
+      "term": "SDM",
+      "explanation": "Decision sequence model; plans action-reward-observation tokens over a lookahead horizon."
+    },
+    {
+      "term": "ELBO",
+      "explanation": "Evidence lower bound that the training objective reweights over noise levels."
+    },
+    {
+      "term": "DDIM",
+      "explanation": "Deterministic sampler that takes fewer diffusion steps."
+    },
+    {
+      "term": "Bayes filter",
+      "explanation": "Prior-posterior recursion; DF's noise levels interpolate between the two."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2407.01392",
+    "https://arxiv.org/pdf/2407.01392",
+    "https://boyuan.space/diffusion-forcing"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "diffusion-icml2015",
+    "diffuser-icml2022"
+  ],
+  "read_next": [
+    "transfusion-iclr2025",
+    "flow-matching-iclr2023",
+    "decision-transformer-nips2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[clean trajectory x_1..x_T] --> B[training: sample independent level k_t per token]\n  B --> C[forward-diffuse each token to its own level]\n  C --> D[causal net RNN reads noisy token + level, updates z_t]\n  D --> E[predict noise; MSE loss vs eps_t - Eq. 3.1]\n  F[sampling: init all tokens at level K] --> G[walk 2D grid: rows = levels, columns = time]\n  G --> H[denoise each token at its own level]\n  H --> I[AddGuidance: reward or goal gradient on tokens]\n  I --> J{last row, level 0?}\n  J -->|not yet| G\n  J -->|yes| K[clean sequence x_1..x_T]"
+  },
+  "toy_example": "Toy illustration (levels and numbers invented for explanation, not from the paper): let $T=4$ tokens and sample each training level $k_t$ uniformly from $\\{0, 1000\\}$. One batch draws $k = (0, 350, 800, 1000)$: token 1 is clean, token 2 lightly noised, token 3 heavily noised, token 4 pure noise. The same network must denoise all four at once, so across batches it sees every combination of clean and noisy prefixes - which is why one Diffusion Forcing model can both predict token 5 from tokens 1-4 (next-token prediction) and inpaint a middle frame (masking). At sampling, the same four tokens start at level 1000; a schedule choosing levels $(50, 200, 600, 900)$ would clean token 1 first and leave token 4 most uncertain - a zig-zag in miniature.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "what": "During training, draw an independent integer noise level $k_t$ uniformly from $0$ to $K$ for each timestep $t$.",
+      "why": "Per-token levels make one model cover every combination of noisy and clean tokens - every prefix mask.",
+      "title": "Sample noise levels per token"
+    },
+    {
+      "step": 2,
+      "what": "Forward-diffuse each token to its own level, then feed the noisy tokens and levels through a causal net (RNN) that carries latent state $\\mathbf{z}_t$.",
+      "why": "The causal latent lets the net denoise left to right while conditioning on all past tokens.",
+      "title": "Feed the noisy sequence through the causal net"
+    },
+    {
+      "step": 3,
+      "what": "Predict each token's added noise and minimize the MSE against it (Eq. 3.1); this single loss is the entire training loop.",
+      "why": "Theorem 3.1: this objective is a reweighted ELBO covering next-token prediction, full-sequence diffusion, and masking at once.",
+      "title": "Regress the noise (Eq. 3.1)"
+    },
+    {
+      "step": 4,
+      "what": "At sampling, initialize all tokens at level $K$ and walk a 2D grid: rows are noise levels, columns are timesteps.",
+      "why": "The grid makes the denoising order a free design knob - different schedules give different capabilities.",
+      "title": "Walk the 2D grid at sampling"
+    },
+    {
+      "step": 5,
+      "what": "For rollouts, keep past tokens slightly noisy; use a zig-zag schedule so far-future tokens stay uncertain while the near past is denoised.",
+      "why": "Slight noise on the past stops error compounding; an uncertain far future prevents premature commitment.",
+      "title": "Pick a schedule per task"
+    },
+    {
+      "step": 6,
+      "what": "Apply guidance: add the gradient $\\nabla_{\\mathbf{x}} \\log c$ of a reward or goal to tokens; Monte Carlo guidance averages that gradient over several sampled futures.",
+      "why": "Causality lets gradients flow backward in time, enabling long-horizon reward steering and MPC-style planning.",
+      "title": "Steer with guidance"
+    }
+  ],
+  "pseudocode": [
+    "# Training (Algorithm 1)",
+    "sample trajectory x_1..x_T",
+    "for t in 1..T:                                  # step 1: independent per-token level",
+    "    k_t ~ Uniform{0..K}",
+    "    x_$t^{k}$ = ForwardDiffuse(x_t, k_t)",
+    "    z_t = CausalNet(z_{t-1}, x_$t^{k}$, k_t)        # step 2: causal latent",
+    "    loss += ||eps_t - eps_theta(z_{t-1}, x_$t^{k}$, k_t)||^2   # step 3: Eq. 3.1",
+    "backpropagate(loss)",
+    "",
+    "# Sampling (Algorithm 2)",
+    "x_1..x_T ~ N(0, sigma_$K^{2}$ I)",
+    "for m in M-1..0:                                # step 4: grid rows = levels",
+    "    for t in 1..T:                              #        grid columns = time",
+    "        x_t = DenoiseStep(x_t, level K[m,t], z) # steps 4-5: schedule chooses K",
+    "    x_{1:H} = AddGuidance(x_{1:H}, grad_x log c(x_{1:H}))  # step 6: guidance",
+    "    # Monte Carlo guidance: average grad over sampled futures (Sec. 3.4)",
+    "return x_1..x_T"
+  ],
+  "results_tables": [
+    {
+      "caption": "Real-robot fruit-swap success rates (Sec. 4.4). The task is non-Markovian - the robot must remember each fruit's initial configuration. 'Perturbed' adds a distractor bag and camera occlusion; DF prompts with $k>0$ to treat the perturbed observations as corrupted.",
+      "columns": [
+        "method",
+        "setting",
+        "success rate"
+      ],
+      "rows": [
+        [
+          "Diffusion Forcing",
+          "clean observations",
+          "80%"
+        ],
+        [
+          "Diffusion Forcing (prompt $k>0$)",
+          "perturbed observations",
+          "76%"
+        ],
+        [
+          "next-frame diffusion baseline",
+          "perturbed observations",
+          "48%"
+        ],
+        [
+          "diffusion policy (memoryless)",
+          "fruit-swap",
+          "fails"
+        ]
+      ]
+    },
+    {
+      "caption": "Video rollout length vs training horizon (Sec. 4.1; App. E.3). Baselines are teacher-forced next-frame diffusion and causal full-sequence diffusion, which diverge on long rollouts.",
+      "columns": [
+        "setting",
+        "trained on",
+        "DF rollout length"
+      ],
+      "rows": [
+        [
+          "Minecraft video",
+          "up to 72 frames",
+          "180 frames (2x-5x training horizon), no sliding window"
+        ],
+        [
+          "DMLab video",
+          "up to 36 frames",
+          "180 frames without divergence"
+        ],
+        [
+          "long video rollouts",
+          "-",
+          "about 2000 frames 'without seeing the model blowing up'"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Task success rate",
+      "meaning": "Percentage of episodes that complete the task, on the real robot (fruit swap) and in maze environments.",
+      "better": "higher",
+      "context": "DF 80% clean / 76% perturbed on the robot task (Sec. 4.4); beats all baselines on all 6 D4RL mazes (Sec. 4.2)."
+    },
+    {
+      "name": "Rollout length (frames)",
+      "meaning": "How many frames the causal model can generate coherently past its training horizon.",
+      "better": "higher",
+      "context": "DF: 180 frames from 72 (Minecraft) / 36 (DMLab) training frames; baselines diverge (Sec. 4.1; App. E.3)."
+    },
+    {
+      "name": "CRPS",
+      "meaning": "Continuous Ranked Probability Score; accuracy of predictive distributions for time-series forecasting.",
+      "better": "lower",
+      "context": "Used as the early-stopping metric on Solar, Electricity, Traffic, Taxi, Wikipedia (Sec. 4.5); DF is competitive with prior baselines."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Diffusion Forcing rolls out 180 frames from 72-frame (Minecraft) / 36-frame (DMLab) training horizons without divergence.",
+      "evidence": "Sec. 4.1 & App. E.3: 2x-5x the training horizon without a sliding window, and about 2000 frames 'without seeing the model blowing up'; teacher-forced next-frame diffusion and causal full-sequence diffusion baselines diverge.",
+      "source": "Sec. 4.1; App. E.3"
+    },
+    {
+      "claim": "Robot fruit-swap: DF reaches 80% success and 76% under visual perturbation; next-frame diffusion baseline gets 48%.",
+      "evidence": "Sec. 4.4: prompting with $k>0$ treats perturbed observations as corrupted; the task is non-Markovian and the memoryless diffusion policy fails.",
+      "source": "Sec. 4.4"
+    },
+    {
+      "claim": "DF outperforms Diffuser and all offline-RL baselines across all 6 D4RL maze environments.",
+      "evidence": "Sec. 4.2: umaze/medium/large, single- and multi-goal; removing Monte Carlo Guidance degrades but stays competitive; Diffuser needs a hand-crafted PD controller and drops dramatically when executing generated actions.",
+      "source": "Sec. 4.2"
+    }
+  ],
+  "remember": [
+    "Per-token noise levels: one training run covers every prefix and sub-sequence.",
+    "Sampling walks a 2D grid of levels; schedules become design knobs (zig-zag, near-past noise).",
+    "Guidance gradients flow backward through causal nets; MCG averages over sampled futures."
+  ],
+  "self_check": [
+    {
+      "q": "What is the one change Diffusion Forcing makes to standard diffusion training?",
+      "a": "The noise level is sampled independently per token instead of shared across the sequence, and the network receives $k_t$ as an extra input; everything else (forward process, noise-prediction MSE, Eq. 3.1) is standard DDPM."
+    },
+    {
+      "q": "How can one model do both next-token prediction and full-sequence diffusion?",
+      "a": "Training exposes it to every level combination: all tokens at $k=0$ is full-sequence diffusion, a clean prefix with noisy future is next-token prediction, and intermediate combinations are arbitrary sub-sequence masking (Theorem 3.1)."
+    },
+    {
+      "q": "Why does Monte Carlo Guidance need the zig-zag schedule?",
+      "a": "MCG averages the guidance gradient over several sampled futures, which requires far-future tokens to still be uncertain; the zig-zag keeps the far future noisy while denoising the near past."
+    }
+  ],
+  "method": "THE MASKING VIEW (Sec. 3.1). A next-token prediction (NTP) model conditions on ground-truth prefixes and generates tokens one at a time, so it naturally produces variable-length sequences; a full-sequence diffusion model denoises every token of a fixed-length sequence from one shared noise level, which makes guidance and parallel denoising easy but ties the model to a fixed length. The paper's unifying observation is that both are special cases of a masked diffusion model over subsequences: if you allow each token its own noise level $k_t$, then $k_t = 0$ means 'token is clean and given' while $k_t = K$ means 'token must be generated,' and every intermediate level is a soft version of the same idea. Training over all level combinations therefore covers every prefix (NTP), the all-noisy case (full-sequence diffusion), and every sub-sequence in between (inpainting/masking). Appendix B.7 sharpens this: a token at $k=0$ is a posterior (Bayes filter given observations) and $k=K$ is the prior, so per-token levels interpolate continuously between the two.\n\nTRAINING (Sec. 3.2, Algorithm 1). One trajectory $\\mathbf{x}_{1:T}$ is sampled. For each timestep $t$, an independent level $k_t \\in \\{1, \\ldots, K\\}$ is drawn uniformly; the token is forward-diffused to exactly that level, and the noise actually added, $\\epsilon_t$, is computed in closed form from $\\mathbf{x}_t$ and $\\mathbf{x}_t^{k_t}$. A causal network (the paper calls it a causal diffusion function, CDF - implemented as an RNN) walks the sequence, receiving each noisy token together with its level, and maintains a latent state $\\mathbf{z}_t$; in the implementation $\\mathbf{z}_t$ is deterministic, so it serves as the belief state. The model predicts the noise at each token and the objective is a single MSE (Eq. 3.1) summed over timesteps and averaged over the independently sampled levels. There are no separate heads, no auxiliary losses, and no length-dependent machinery.\n\nWHY IT WORKS (Theorem 3.1). The training loss equals a reweighted evidence lower bound on the expected log-likelihoods of the data across all noise levels. Setting all $k_t = 0$ recovers the posterior, all $k_t = K$ recovers the prior, and the special cases with $k_t \\in \\{0, K\\}$ correspond to masking - so a single training run provably learns to model every sub-sequence of the data distribution.\n\nSAMPLING (Algorithm 2). Generation is a walk over a 2D grid: rows are noise levels $k \\in [K]$ and columns are timesteps $1..T$, giving a schedule matrix $\\mathbf{K} \\in [K]^{M \\times T}$. All tokens start at level $K$ (pure noise); each row applies a standard reverse-diffusion update to every token at that token's own level, then an AddGuidance step nudges the tokens along $\\nabla_{\\mathbf{x}} \\log c$ of a guidance objective. When the last row reaches level 0, the tokens are clean. Because the schedule is free, it becomes a design knob rather than an implementation detail.\n\nTHREE NEW CAPABILITIES FROM THE SCHEDULE (Sec. 3.3). First, stabilized autoregressive rollout: when generating frame by frame, the recent past is kept slightly noisy ($0 < k \\ll K$) instead of exactly clean, which stops the error compounding that makes continuous-data AR models diverge. Second, the zig-zag schedule: alternate denoising so that far-future tokens remain uncertain while the near past is resolved, keeping the model from committing prematurely. Third, long-horizon guidance: because the causal net processes timesteps in order, a gradient injected at a late token flows backward through the network and shapes earlier tokens too - impossible in a non-causal full-sequence model where tokens are conditionally independent given the noise.\n\nDECISION SEQUENCE MODELS AND MONTE CARLO GUIDANCE (Sec. 3.4). The same machinery plans: tokens become $\\mathbf{x}_t = [\\mathbf{a}_t, r_t, \\mathbf{o}_{t+1}]$ (action, reward, next observation), the model is trained on logged trajectories (offline RL data), and planning optimizes a lookahead window of $H$ future tokens against a reward, MPC-style. The horizon $H$ is flexible, and rewards can be dense ($\\sum_t r_t$), lookahead-shaped ($\\sum_{t'} r_{t'}$ over a window), or sparse goals ($-\\lVert \\mathbf{o}_T - \\mathbf{g}\\rVert^2$). Monte Carlo Guidance (MCG) improves this: instead of guiding one sampled future, draw several futures, compute the guidance gradient for each, and average - an MPPI-like move that requires the zig-zag schedule so far futures are still noisy when guidance is applied.\n\nIMPLEMENTATION. Video and robotics use the convolutional-RNN CDF; training uses $K = 1000$ diffusion steps and DDIM sampling (100 steps for video, 50 otherwise). Video training runs 8 A100 GPUs, batch $8 \\times 16$, 50K steps, about 12 hours, converging around 40K. Time-series forecasting uses 1 MLP plus 4 GRUs per dataset with batch 32 and early stopping after 6 epochs on summed CRPS.",
+  "paper_figures": [
+    {
+      "file": "assets/figs/diffusion-forcing-neurips2024/overview.png",
+      "label": "Per-token noise levels: Diffusion Forcing vs Teacher Forcing vs Full-Seq. Diffusion",
+      "section": "idea",
+      "what_to_see": "Left: the noise-as-masking view, a time x noise-level grid where each frame carries its own noise. Diffusion Forcing column: training noises each token independently, sampling denoises the whole 2D grid. Teacher Forcing only conditions on the clean past; Full-Seq. Diffusion denoises all tokens at one shared noise level, non-causally.",
+      "caption": "Figure 2: Method Overview. Diffusion Forcing trains causal sequence neural networks (such as an RNN or a masked transformer) to denoise flexible-length sequences where each frame of the sequence can have a different noise level. In contrast, next-token prediction models, common in language modeling, are trained to predict a single next token from a ground-truth sequence (teacher forcing [65]), and full-sequence diffusion, common in video generation, train non-causal architectures to denoise all frames in a sequence at once with the same noise level. Diffusion Forcing thus interleaves the time axis of the sequence and the noise axis of diffusion, unifying strengths of both alternatives and enabling completely new capabilities (see Secs. 3.2, 3.4)."
+    },
+    {
+      "file": "assets/figs/diffusion-forcing-neurips2024/capabilities.png",
+      "label": "Capability checklist: the only row with all five checkmarks",
+      "section": "idea",
+      "what_to_see": "Five capability columns (guidance, tree search, compositionality, causal uncertainty, flexible horizon) above a check/cross grid. Teacher Forcing misses guidance; Full-Seq. Diffusion misses tree search, compositionality, causal uncertainty and flexible horizon; Diffusion Forcing is green everywhere.",
+      "caption": "Figure 1: Diffusion Forcing capabilities. Today, different applications such as language modeling [6], planning [37], or video generation [32, 70] rely on either auto-regressive next-token prediction or full-sequence diffusion, according to their respective unique capabilities. The proposed Diffusion Forcing is a novel sequence generative model that enjoys key strengths of both model types."
+    },
+    {
+      "file": "assets/figs/diffusion-forcing-neurips2024/video.png",
+      "label": "Video rollouts far past the training horizon",
+      "section": "results",
+      "what_to_see": "DMLab and Minecraft rollouts from a red-boxed input frame out to frame 1000, though training used at most 36 (DMLab) and 72 (Minecraft) frames. Diffusion Forcing rows stay scene-consistent; Causal Full-Seq. drifts; Teacher Forcing degenerates into noise by frame 500.",
+      "caption": "Figure 3: Video Generation. Among tested methods, Diffusion Forcing generations are uniquely temporally consistent and do not diverge even when rolling out well past the training horizon. Please see the project website for video results."
+    },
+    {
+      "file": "assets/figs/diffusion-forcing-neurips2024/robot.png",
+      "label": "Real-robot fruit swap needs memory of the initial state",
+      "section": "results",
+      "what_to_see": "Left: two stateful cases where the same wristcam observation calls for different actions depending on where the fruits started. Right: generated video from a single frame, rolling from frame 120 to 480 as the arm swaps the two fruits through the third slot.",
+      "caption": "Figure 4: In our real robot task, a robot arm is asked to swap the slots of two fruits using a third slot. Since the fruits are input in random slots at the beginning, one cannot determine the next steps from a single observation without knowledge of the initial placement of the fruits. As illustrated in (a) and (b), the upper observation is the same but the desired outcome illustrated below can vary—the task thus requires remembering the initial configuration. In addition, as shown in (c), the same model that generates actions also synthesizes realistic video from just a single frame."
+    },
+    {
+      "file": "assets/figs/diffusion-forcing-neurips2024/levels.png",
+      "label": "Choosing a noise-level schedule at sampling time",
+      "section": "method",
+      "what_to_see": "One callout per region of the sequence: history at k = 0 is trusted as ground truth; the near future is denoised as predictions; the far future stays noisier than the near future; sampled futures let guidance gradients plan for expected reward; classifier guidance on the not-yet-fully-diffused future propagates through the trajectory.",
+      "caption": "Figure 5: Diffusion Forcing is trained on independent level of noises at different timesteps. As a result, we can control the noise level $k$ to achieve different effects on conditioning and prediction."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/diffusion-forcing-neurips2024/overview.png",
+    "source": "Figure 2 of the paper",
+    "arrows": [],
+    "steps": [
+      {
+        "caption": "Diffusion Forcing trains a causal network to denoise sequences in which each frame carries its own noise level — interleaving the sequence's time axis with diffusion's noise axis, between next-token prediction and full-sequence diffusion.",
+        "focus": null
+      },
+      {
+        "caption": "Diffusion Forcing training: each frame of the sequence is masked at an independently sampled noise level, and the causal model predicts the clean frame at every position from its noisy past. A single model thus learns to denoise at every noise level and every sequence length.",
+        "focus": [[0.2197, 0.010, 0.5038, 0.5472]]
+      },
+      {
+        "caption": "Teacher forcing, as in language modeling: the model predicts a single next token from a ground-truth prefix. Only one position is trained per step, and the architecture consumes clean history rather than noisy history.",
+        "focus": [[0.5606, 0.010, 0.7424, 0.5472]]
+      },
+      {
+        "caption": "Full-sequence diffusion, as in video generation: a non-causal architecture denoises all frames at once, with every frame sharing the same noise level. Training is not causal, so the model cannot generate frame by frame.",
+        "focus": [[0.7955, 0.010, 1.0, 0.5472]]
+      },
+      {
+        "caption": "At sampling time, Diffusion Forcing starts from pure noise and denoises frames one at a time, keeping a running latent state; each new frame is generated conditioned on the noisy past, enabling streaming, variable-length generation.",
+        "focus": [[0.2197, 0.5601, 1.0, 1.0]]
+      }
+    ]
+  }
+}

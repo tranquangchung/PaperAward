@@ -27,15 +27,15 @@
   "arxiv_id": "1506.07503",
   "pdf_url": "https://arxiv.org/pdf/1506.07503",
   "code_url": null,
-  "tldr": "The first purely attention-based speech recognizer: a decoder looks at audio frames while spelling phonemes, and uses its previous alignment so it also works on long utterances. 17.6% phoneme error rate on TIMIT.",
+  "tldr": "A purely neural, attention-based speech recognizer: a decoder looks at audio frames while spelling phonemes, and uses its previous alignment so it also works on long utterances. 17.6% phoneme error rate on TIMIT.",
   "why_it_matters": "This paper proved that attention — then a niche trick for machine translation — could replace the entire classical ASR pipeline (acoustic model + HMM + pronunciation dictionary + n-gram language model) with a single neural network trained end to end. It introduced two ideas that outlived the model itself: location-aware attention (convolving the previous alignment into the attention scores) and smooth focus (sigmoid instead of softmax normalization). Both reappear throughout the field: location-aware convolution features became the standard 'location-based attention' of Listen-Attend-and-Spell and Transformer-era decoders, and the O(L·T) complexity discussion here is an early ancestor of the linear-attention and monotonic-attention lines (Chan et al. 2016, Inline Attention). With ~2,800 citations it is one of the most-cited speech papers of the decade, and the TIMIT attention baseline it defined is still a common reference point.",
   "prerequisites": "## Background needed\n\n- **Seq2seq / attention for NMT**: the baseline model is Bahdanau attention (Eq. 5–7 of this paper = the NMT scoring function). If you know how an attention decoder looks at source words while generating a translation, you know 80% of this paper.\n- **RNNs and GRU/LSTM**: the encoder is a bidirectional RNN; the generator is a GRU. You only need the idea of a hidden state updated per step.\n- **Phonemes and TIMIT**: a phoneme is the smallest sound unit of a language; TIMIT is a small read-speech corpus (50 speakers per sentence) with phoneme-level time alignments. PER (phoneme error rate) is the metric.\n- **Mel filterbank features**: 40 mel-scale bands per 20 ms frame, plus energy and temporal differences → 123 dimensions per frame.\n- **CTC / RNN-Transducer (optional)**: the two competing end-to-end methods the paper compares against; you only need to know they treat alignment as a latent variable, while attention aligns deterministically.",
   "problem": "Before 2015, every accurate speech recognizer was a hybrid system: a deep acoustic model, a triphone HMM, a pronunciation lexicon, and an n-gram language model, trained in multiple stages. End-to-end alternatives existed (CTC, RNN-Transducer) but either needed a separately trained language model or constrained the alignment to be monotonic. Attention-based sequence generation was working well in machine translation (Bahdanau et al.) — could the same trick recognize speech? Two obstacles made this non-trivial. (1) **Similar speech fragments**: speech has thousands of nearly identical 20 ms frames, and content-based attention scores identical content identically regardless of position — unlike a handful of unique words in a sentence. (2) **Length**: a TIMIT utterance already has hundreds of frames, and real ones have thousands; the authors found that the plain attention model only works on utterances about as long as its training data, silently memorizing absolute positions.",
-  "method": "## Architecture overview\n\nThe model is an **attention-based recurrent sequence generator (ARSG)**: a bidirectional RNN encoder plus a recurrent decoder that emits one phoneme per step, each step looking ('glimpsing') at the encoder's frames through an attention mechanism.\n\n**Input features.** Audio is cut into small overlapping windows; each window becomes 123 dimensions: 40 mel-scale filterbank features, the frame energy, and first and second temporal differences. Every dimension is rescaled to zero mean and unit variance over the training set. An all-zero frame is appended to mark the end of the utterance.\n\n**Encoder.** A 3-layer bidirectional RNN with 256 GRU units in each direction. The 512 top-layer units (both directions concatenated) form the representation h = (h_1, …, h_L), one vector per frame. Bidirectionality lets each h_j carry context from both sides, which partially disambiguates similar sounds.\n\n**Attention step.** To emit output phoneme i, the model does four things:\n\n1. **Score** every frame: e_{i,j} = w^T tanh(W s_{i-1} + V h_j + U f_{i,j} + b), where s_{i-1} is the generator state, h_j the frame representation, and f_{i,j} the new location feature.\n2. **Location features**: the previous alignment α_{i-1} (a length-L vector of weights) is convolved with a trainable filter matrix F ∈ R^{k×r} with k = 10 filters and r = 201 taps: f_i = F * α_{i-1}. This produces a smooth description of *where* attention was last step, independent of sequence length — convolution is translation-invariant, so a model trained on 5-second utterances still aligns 50-second ones.\n3. **Normalize with smooth focus**: instead of softmax's unbounded exp, pass each score through the bounded logistic sigmoid and divide by the sum: a_{i,j} = σ(e_{i,j}) / Σ_j σ(e_{i,j}). Because no single score can blow up, the weights spread over several good frames instead of collapsing onto one.\n4. **Glimpse and emit**: g_i = Σ_j a_{i,j} h_j (the weighted sum of frames), then y_i ~ Generate(s_{i-1}, g_i) — a 256-unit GRU with a 64-unit maxout hidden layer — and the state updates: s_i = Recurrency(s_{i-1}, g_i, y_i).\n\nThe decoder emits an end-of-sequence token (appended to every training target) to stop; decoding uses a left-to-right beam search starting at width 10, widened to 40 only if no ⟨eos⟩ was produced.\n\n## Why location-awareness matters (the paper's key discovery)\n\nThe authors first tested the plain content-based NMT attention as a baseline. Surprisingly, on the standard TIMIT test set it was competitive: **18.7% PER** (dev 15.9%). But when they stress-tested it with artificially concatenated utterances — the same sentence repeated up to 10+ times, or several different sentences glued together — it collapsed: the force-aligned attention plots show it always aligns about 50 phones and then loses track. The qualitative explanation: with short, fixed-length training utterances, the model can cheat by memorizing *absolute positions* ('phoneme 12 lives near frame 300'). That strategy is unscalable — it cannot transfer to inputs longer than training.\n\nThe fix is the hybrid mechanism above: convolutional features of the previous alignment (k = 10, r = 201). Two effects: (a) identical content at two positions now gets different scores, because the location features differ; (b) the bump of features moves smoothly with the alignment, giving a strong left-to-right prior without hard-constraining monotonicity (unlike CTC). Result: the conv-feature model stays **below 20% PER even at 10× length** (18.0% on single utterances, vs 18.7% for the baseline), and 3.7% relative improvement over baseline from convolutional features alone.\n\n## Sharpening vs smoothing\n\nSoftmax over thousands of frames has two problems: the glimpse collects noise from many irrelevant frames (all weights are positive), and computing scores for all L frames at each of T steps costs O(L·T). The paper studies three 'sharpening' fixes: inverse temperature β > 1 in softmax, keeping only the top-k frames, and **windowing** — score only a window of width w centered on the median of the previous alignment, dropping complexity to O(L + T). All of them help long utterances but *hurt* the standard short-utterance dev/test set: sharp focus means each glimpse sees ~one frame, losing 'effective training examples'. So the authors instead **smooth** the focus with the sigmoid normalization, which aggregates several top-scored frames per glimpse. On top of convolutional features, smoothing brings test PER from 18.0% to **17.6%** — the paper's best result. (In Table 2, sharpening with β = 2 actually raises test PER to 18.7%.)\n\n## Training\n\nTraining uses AdaDelta (needed because parameter reuse counts vary wildly: encoder parameters are reused L times, attention weights L·T times), weights initialized Gaussian with std 0.01 and orthogonalized recurrent weights, batch size 1, adaptive weight noise as the main regularizer (applied after an initial phase with column-norm constraint max 1), and early stopping on the 50-speaker dev set. Data: Kaldi's s5 TIMIT split — 462 training speakers (SA sentences removed), 50 dev, 24 core test. Training targets the full 61-phone set plus ⟨eos⟩; scoring is done on the reduced 39-phone set.",
+  "method": "## Architecture overview\n\nThe model is an **attention-based recurrent sequence generator (ARSG)**: a bidirectional RNN encoder plus a recurrent decoder that emits one phoneme per step, each step looking ('glimpsing') at the encoder's frames through an attention mechanism.\n\n**Input features.** Audio is cut into small overlapping windows; each window becomes 123 dimensions: 40 mel-scale filterbank features, the frame energy, and first and second temporal differences. Every dimension is rescaled to zero mean and unit variance over the training set. An all-zero frame is appended to mark the end of the utterance.\n\n**Encoder.** A 3-layer bidirectional RNN with 256 GRU units in each direction. The 512 top-layer units (both directions concatenated) form the representation $h = (h_1, \\dots, h_L)$, one vector per frame. Bidirectionality lets each $h_j$ carry context from both sides, which partially disambiguates similar sounds.\n\n**Attention step.** To emit output phoneme i, the model does four things:\n\n1. **Score** every frame: $e_{i,j} = w^\\top \\tanh(W s_{i-1} + V h_j + U f_{i,j} + b)$, where $s_{i-1}$ is the generator state, $h_j$ the frame representation, and $f_{i,j}$ the new location feature.\n2. **Location features**: the previous alignment $\\alpha_{i-1}$ (a length-$L$ vector of weights) is convolved with a trainable filter matrix $F \\in R^{k\\times r}$ with $k = 10$ filters and $r = 201$ taps: $f_i = F * \\alpha_{i-1}$. This produces a smooth description of *where* attention was last step, independent of sequence length — convolution is translation-invariant, so a model trained on 5-second utterances still aligns 50-second ones.\n3. **Normalize with smooth focus**: instead of softmax's unbounded exp, pass each score through the bounded logistic sigmoid and divide by the sum: $a_{i,j} = \\sigma(e_{i,j}) / \\sum_j \\sigma(e_{i,j})$. Because no single score can blow up, the weights spread over several good frames instead of collapsing onto one.\n4. **Glimpse and emit**: $g_i = \\sum_j a_{i,j} h_j$ (the weighted sum of frames), then $y_i \\sim \\mathrm{Generate}(s_{i-1}, g_i)$ — a 256-unit GRU with a 64-unit maxout hidden layer — and the state updates: $s_i = \\mathrm{Recurrency}(s_{i-1}, g_i, y_i)$.\n\nThe decoder emits an end-of-sequence token (appended to every training target) to stop; decoding uses a left-to-right beam search starting at width 10, widened to 40 only if no ⟨eos⟩ was produced.\n\n## Why location-awareness matters (the paper's key discovery)\n\nThe authors first tested the plain content-based NMT attention as a baseline. Surprisingly, on the standard TIMIT test set it was competitive: **18.7% PER** (dev 15.9%). But when they stress-tested it with artificially concatenated utterances — the same sentence repeated up to 10+ times, or several different sentences glued together — it collapsed: the force-aligned attention plots show it always aligns about 50 phones and then loses track. The qualitative explanation: with short, fixed-length training utterances, the model can cheat by memorizing *absolute positions* ('phoneme 12 lives near frame 300'). That strategy is unscalable — it cannot transfer to inputs longer than training.\n\nThe fix is the hybrid mechanism above: convolutional features of the previous alignment ($k = 10$, $r = 201$). Two effects: (a) identical content at two positions now gets different scores, because the location features differ; (b) the bump of features moves smoothly with the alignment, giving a strong left-to-right prior without hard-constraining monotonicity (unlike CTC). Result: the conv-feature model stays **below 20% PER even at $10\\times$ length** (18.0% on single utterances, vs 18.7% for the baseline), and 3.7% relative improvement over baseline from convolutional features alone.\n\n## Sharpening vs smoothing\n\nSoftmax over thousands of frames has two problems: the glimpse collects noise from many irrelevant frames (all weights are positive), and computing scores for all $L$ frames at each of $T$ steps costs $O(L \\cdot T)$. The paper studies three 'sharpening' fixes: inverse temperature $\\beta > 1$ in softmax, keeping only the top-$k$ frames, and **windowing** — score only a window of width $w$ centered on the median of the previous alignment, dropping complexity to $O(L + T)$. All of them help long utterances but *hurt* the standard short-utterance dev/test set: sharp focus means each glimpse sees ~one frame, losing 'effective training examples'. So the authors instead **smooth** the focus with the sigmoid normalization, which aggregates several top-scored frames per glimpse. On top of convolutional features, smoothing brings test PER from 18.0% to **17.6%** — the paper's best result. (In Table 2, sharpening with $\\beta = 2$ actually raises test PER to 18.7%.)\n\n## Training\n\nTraining uses AdaDelta (needed because parameter reuse counts vary wildly: encoder parameters are reused $L$ times, attention weights $L \\cdot T$ times), weights initialized Gaussian with std 0.01 and orthogonalized recurrent weights, batch size 1, adaptive weight noise as the main regularizer (applied after an initial phase with column-norm constraint max 1), and early stopping on the 50-speaker dev set. Data: Kaldi's s5 TIMIT split — 462 training speakers (SA sentences removed), 50 dev, 24 core test. Training targets the full 61-phone set plus ⟨eos⟩; scoring is done on the reduced 39-phone set.",
   "key_equations": [
     {
       "latex": "e_{i,j} = w^{\\top}\\tanh(W s_{i-1} + V h_j + U f_{i,j} + b)",
-      "explanation": "The score for frame j when emitting phoneme i. It combines three signals: s_{i-1} is the generator state (what the decoder just did), h_j is the encoder's representation of frame j (what the frame contains), and f_{i,j} is a location feature extracted by convolving the previous alignment with a trainable filter. w, W, V, U, b are learned parameters; tanh keeps scores bounded.",
+      "explanation": "The score for frame $j$ when emitting phoneme $i$. It combines three signals: $s_{i-1}$ is the generator state (what the decoder just did), $h_j$ is the encoder's representation of frame $j$ (what the frame contains), and $f_{i,j}$ is a location feature extracted by convolving the previous alignment with a trainable filter. $w, W, V, U, b$ are learned parameters; $\\tanh$ keeps scores bounded.",
       "intuition": "Score every frame using what was just emitted, what the frame contains, and where the focus was last step.",
       "symbols": [
         {
@@ -58,7 +58,7 @@
     },
     {
       "latex": "a_{i,j} = \\sigma(e_{i,j}) \\,/\\, \\sum_{j=1}^{L} \\sigma(e_{i,j})",
-      "explanation": "Smooth-focus normalization of the scores. Instead of the unbounded exponential of softmax, each score is passed through the bounded logistic sigmoid \\sigma, then the results are divided by their sum so all weights a_{i,j} are positive and add to 1. Because sigmoid saturates, one huge score cannot dominate: the weights stay spread over several good frames.",
+      "explanation": "Smooth-focus normalization of the scores. Instead of the unbounded exponential of softmax, each score is passed through the bounded logistic sigmoid $\\sigma$, then the results are divided by their sum so all weights $a_{i,j}$ are positive and add to 1. Because sigmoid saturates, one huge score cannot dominate: the weights stay spread over several good frames.",
       "intuition": "Replace exp with sigmoid so no single frame hogs all attention; the glimpse then averages several good frames.",
       "symbols": [
         {
@@ -158,8 +158,8 @@
       "a": "Identical sounds get identical scores no matter where they occur, so the decoder cannot tell which copy of a repeated phoneme it should align to. In practice the baseline always aligns about 50 phones and then stops making sense. Location features break the tie by telling the scorer where the previous step focused."
     },
     {
-      "q": "What exactly are the convolutional location features f_{i,j}?",
-      "a": "The previous step's alignment vector α_{i-1} is convolved with a trainable filter matrix F (k = 10 filters, width r = 201). The result is a smooth 'bump' describing where attention was last step, which is added to the score of every frame. Because convolution is relative, the model still works on inputs longer than those seen in training."
+      "q": "What exactly are the convolutional location features $f_{i,j}$?",
+      "a": "The previous step's alignment vector $\\alpha_{i-1}$ is convolved with a trainable filter matrix F (k = 10 filters, width r = 201). The result is a smooth 'bump' describing where attention was last step, which is added to the score of every frame. Because convolution is relative, the model still works on inputs longer than those seen in training."
     },
     {
       "q": "Why does replacing softmax with sigmoid ('smooth focus') lower PER?",
@@ -167,6 +167,17 @@
     }
   ],
   "one_liner": "Spell out phonemes by looking at speech frames one at a time, and remember where you looked last: attention enters speech recognition.",
+  "figure_anim": {
+    "figure": "assets/figs/attention-speech-neurips2015/fig7.png",
+    "source": "Figure 7 of the paper",
+    "steps": [
+      {"caption": "Overview: the same utterance under three attention variants; the upper rows show the frames each model looked at, the lower strip is the spectrogram.", "focus": []},
+      {"caption": "Baseline: each row of the upper image marks the frames selected by the attention mechanism to emit one phone symbol, ordered left to right.", "focus": [[0.01, 0.015, 0.99, 0.335]]},
+      {"caption": "Convolutional features: the hybrid attention reads the previous alignment through a convolution, adding location memory on top of content.", "focus": [[0.01, 0.345, 0.99, 0.665]]},
+      {"caption": "Smooth focus: smoothing spreads attention over neighboring frames, so each glimpse draws on several frames instead of one peak.", "focus": [[0.01, 0.66, 0.99, 0.995]]},
+      {"caption": "Takeaway: attention aligns phones left-to-right by looking at frames; adding location memory keeps that alignment on long utterances.", "focus": []}
+    ]
+  },
   "keywords": [
     {
       "term": "attention-based ASR",
@@ -185,7 +196,8 @@
     },
     {
       "term": "smooth focus",
-      "meaning": "sigmoid normalization that spreads attention over several frames"
+      "meaning": "sigmoid normalization that spreads attention over several frames",
+      "foundation": "attention-asr"
     },
     {
       "term": "phoneme error rate",
@@ -261,7 +273,7 @@
   ],
   "idea_in_5": "Speech recognition used to need HMMs and hand-crafted pronunciation dictionaries. This paper replaces the whole pipeline with one attention model: an encoder reads the audio, and a decoder spells phonemes while looking at frames. Pure attention fails on long inputs because identical sounds confuse it. The fix: feed the previous alignment, smoothed by a convolution, into the attention scores — location-aware attention. Result: 17.6% phoneme error on TIMIT and under 20% even on utterances 10× longer.",
   "analogy": "Reading a long menu: if you remember roughly where your finger was on the previous line, you find the next dish quickly even when many dishes look alike. Without that memory, identical dishes confuse you. The break: attention also re-reads the content, not just the position.",
-  "toy_example": "## Emitting one phoneme: \"k\"\n\nThe encoder outputs 6 frames (toy numbers; real TIMIT utterances have hundreds of frames).\n\n1. Score each frame for the current phoneme: e = [2.0, 1.0, 0.0, 0.5, 0.0, 0.0].\n2. Softmax weights: [0.50, 0.18, 0.07, 0.11, 0.07, 0.07] — half the focus goes to one frame.\n3. Smooth focus (sigmoid, then normalize): [0.24, 0.20, 0.13, 0.17, 0.13, 0.13] — the top frame gets only 24%, so several frames feed the glimpse.\n4. Location features: the previous alignment peaked at frame 2; convolving it with the toy kernel [0.25, 0.5, 0.25] gives [0, 0, 0.25, 0.5, 0.25, 0] — a smooth bump saying \"look near frames 2–3\".\n\nThe glimpse is the weighted sum of frames; the GRU then emits \"k\".",
+  "toy_example": "## Emitting one phoneme: \"k\"\n\nThe encoder outputs 6 frames (toy numbers; real TIMIT utterances have hundreds of frames).\n\n1. Score each frame for the current phoneme: e = [2.0, 1.0, 0.0, 0.5, 0.0, 0.0].\n2. Softmax weights: [0.50, 0.18, 0.07, 0.11, 0.07, 0.07] — half the focus goes to one frame.\n3. Smooth focus (sigmoid, then normalize): [0.24, 0.20, 0.13, 0.17, 0.13, 0.13] — the top frame gets only 24%, so several frames feed the glimpse.\n4. Location features: the previous alignment peaked at frame 4; convolving it with the toy kernel [0.25, 0.5, 0.25] gives [0, 0, 0.25, 0.5, 0.25, 0] — a smooth bump saying \"look near frames 3–5\".\n\nThe glimpse is the weighted sum of frames; the GRU then emits \"k\".",
   "walkthrough": [
     {
       "title": "Frame the audio",
@@ -272,7 +284,7 @@
     },
     {
       "title": "Encode both directions",
-      "what": "A 3-layer bidirectional RNN with 256 GRU units per direction turns the frames into context vectors h_j.",
+      "what": "A 3-layer bidirectional RNN with 256 GRU units per direction turns the frames into context vectors $h_j$.",
       "why": "Context helps a little, but encoder capacity is limited for similar sounds.",
       "input": "L × 123 features",
       "output": "L × 512 context vectors h"
@@ -281,15 +293,15 @@
       "title": "Attend with location memory",
       "what": "To emit each phoneme, score all frames using the previous alignment convolved with trainable filters (k = 10, r = 201).",
       "why": "Location memory stops identical fragments from confusing the decoder.",
-      "input": "h, previous alignment α_{i-1}, state s_{i-1}",
-      "output": "scores e_{i,j} for all L frames"
+      "input": "$h$, previous alignment $\\alpha_{i-1}$, state $s_{i-1}$",
+      "output": "scores $e_{i,j}$ for all $L$ frames"
     },
     {
       "title": "Smooth, glimpse, emit",
       "what": "Normalize scores with a sigmoid, take the weighted sum of frames (the glimpse), and emit one phoneme with a 256-unit GRU.",
       "why": "Aggregating several top frames lowers PER to 17.6% on TIMIT test.",
       "input": "scores + h",
-      "output": "one phoneme y_i"
+      "output": "one phoneme $y_i$"
     }
   ],
   "pseudocode": {
@@ -320,11 +332,11 @@
     },
     {
       "term": "Glimpse",
-      "explanation": "The weighted sum of encoder frames (g_i = Σ a_{i,j} h_j) that the decoder reads at one generation step — a 'quick look' at the input."
+      "explanation": "The weighted sum of encoder frames ($g_i = \\sum a_{i,j} h_j$) that the decoder reads at one generation step — a 'quick look' at the input."
     },
     {
       "term": "Location-aware (hybrid) attention",
-      "explanation": "Attention that uses both content (h_j) and location (the previous alignment, convolved into features f_{i,j}) to score frames."
+      "explanation": "Attention that uses both content ($h_j$) and location (the previous alignment, convolved into features $f_{i,j}$) to score frames."
     },
     {
       "term": "Smooth focus",
@@ -349,3 +361,4 @@
   ],
   "verified": true
 }
+

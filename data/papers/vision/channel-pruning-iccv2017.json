@@ -1,0 +1,551 @@
+{
+  "id": "channel-pruning-iccv2017",
+  "title": "Channel Pruning for Accelerating Very Deep Neural Networks",
+  "authors": [
+    "Yihui He",
+    "Xiangyu Zhang",
+    "Jian Sun"
+  ],
+  "year": 2017,
+  "conference": "ICCV",
+  "venue": "ICCV 2017",
+  "domain": "vision",
+  "arxiv_id": "1707.06168",
+  "pdf_url": "https://arxiv.org/pdf/1707.06168",
+  "code_url": "https://github.com/yihui-he/channel-pruning",
+  "award": null,
+  "verified": true,
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "tags": [
+    "pruning",
+    "model-compression",
+    "VGG",
+    "ResNet",
+    "ImageNet",
+    "efficiency"
+  ],
+  "one_liner": "Prunes whole convolution channels by solving a per-layer LASSO reconstruction problem, turning VGG-16 2.5x faster on GPU with ~1% extra top-5 error after fine-tuning.",
+  "tldr": "Very deep CNNs are accurate but too slow. This paper prunes whole convolution channels via per-layer LASSO reconstruction against the original model's feature maps, getting 2-5x speedups at about 1% extra top-5 error after fine-tuning.",
+  "idea_in_5": "1) A conv layer's output is a sum over input channels; pruning a channel = zeroing its $\\beta_i$ while reconstructing $Y$. 2) Relax the NP-hard $\\ell_0$ selection to LASSO, alternating: LASSO for $\\beta$, least squares for $W$. 3) Prune sequentially against the ORIGINAL model's outputs, so each layer sees accumulated error. 4) Residual blocks: sample the first conv's channels and approximate $Y_1 - Y_1' + Y_2$ at the last conv. 5) Fine-tuning restores accuracy - a real 2.50x speedup on VGG-16.",
+  "analogy": "Editing a film crew down to size: instead of firing individual tasks (weights), you cut whole camera crews (channels); the LASSO accountant decides which crews go, then the least-squares director re-shoots with the survivors so the final cut (the output feature map) still tells the same story.",
+  "toy_example": "Take a conv layer with $c = 8$ input channels and $n = 4$ output channels, and ask for $c' = 4$. Feed $N = 100$ calibration images, compute each channel's contribution $Z_i = X_i W_i^T$, and run LASSO: channels whose filters duplicate others get $\\beta_i = 0$. If channels 2 and 7 vanish, delete those slices of the input feature map, the matching filter rows, AND the corresponding filters of the previous layer - 25% of that layer's compute disappears with the output still matching the original within the reconstruction error.",
+  "keywords": [
+    {
+      "term": "channel pruning",
+      "meaning": "Remove whole input channels, not individual weights, so the layer stays rectangular and fast.",
+      "foundation": "pruning-sparsity"
+    },
+    {
+      "term": "reconstruction error",
+      "meaning": "The gap between original and pruned layer outputs - the quantity every pruning decision minimizes."
+    },
+    {
+      "term": "LASSO",
+      "meaning": "Regression with an $\\ell_1$ penalty; it selects which channel weights $\\beta_i$ stay nonzero."
+    },
+    {
+      "term": "BN folding",
+      "meaning": "Merging BN into the preceding conv before pruning keeps the layer a pure conv."
+    },
+    {
+      "term": "channel sampler",
+      "meaning": "The residual branch's first conv takes a sampled subset of input channels, shrinking its cost."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Convolutional layer as channel-sum",
+      "why_it_matters": "The whole method is 'drop terms of a sum'; you must see $Y = \\sum_i X_i W_i^T$ as a sum over input channels first",
+      "one_line": "A conv output is the sum of per-input-channel convolutions, each an independent term."
+    },
+    {
+      "concept": "Batch normalization folding",
+      "why_it_matters": "Pruning is posed on pure convs; BN's affine parameters must be absorbed into conv weights first",
+      "one_line": "Fold BN's $\\gamma, \\beta$ into the conv's weights and bias so the layer is a plain conv."
+    },
+    {
+      "concept": "Residual blocks",
+      "why_it_matters": "Section 3.3's two enhancements exist only because shortcut connections share feature maps that channel pruning cannot touch",
+      "one_line": "A residual block adds a prunable branch output to an unprunable shortcut output."
+    },
+    {
+      "concept": "LASSO / l1 regularization",
+      "why_it_matters": "The channel-selection step is literally a LASSO regression solve",
+      "one_line": "Linear regression with an $\\ell_1$ penalty that drives unimportant coefficients exactly to zero."
+    }
+  ],
+  "prerequisites": "Plain convolutional networks (VGG, ResNet), batch normalization and how to fold it into convolutions, least-squares regression, and the idea of l1/LASSO regularization.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Pose pruning as reconstruction",
+      "what": "Write the layer output as $Y = \\sum_{i=1}^{c} X_i W_i^T$ over input channels and minimize $\\frac{1}{2N}\\|Y' - \\sum_i \\beta_i X_i W_i^T\\|_F^2$ subject to keeping at most $c'$ channels ($\\|\\beta\\|_0 \\le c'$), where $Y'$ comes from the original network.",
+      "why": "A channel is a term of the sum; zeroing its $\\beta_i$ removes it exactly, and the Frobenius norm measures how much signal is lost."
+    },
+    {
+      "step": 2,
+      "title": "Relax to LASSO and select channels",
+      "what": "Replace $\\ell_0$ by $\\lambda\\|\\beta\\|_1$ (Eqn 2-3), add $\\|W_i\\|_F = 1$ to block the trivial all-zero solution, and solve the $\\beta$ subproblem with LASSO on $Z_i = X_i W_i^T$ from a few thousand calibration images.",
+      "why": "The $\\ell_0$ problem is NP-hard; LASSO both approximates it and zeroes out redundant channels, and increasing $\\lambda$ drives more channels to zero until $\\|\\beta\\|_0 \\le c'$."
+    },
+    {
+      "step": 3,
+      "title": "Re-fit kept filters by least squares",
+      "what": "With $\\beta$ fixed, solve $\\arg\\min_{W'}\\|Y - X'(W')^T\\|_F^2$ where $X' = [\\beta_1 X_1, \\ldots, \\beta_c X_c]$ (Eqn 4), then rescale $\\beta_i \\leftarrow \\beta_i\\|W_i\\|_F$, $W_i \\leftarrow W_i/\\|W_i\\|_F$.",
+      "why": "Dropping channels changes the layer; least squares lets the surviving filters absorb the removed ones' contribution, and the rescaling restores the unit-norm constraint."
+    },
+    {
+      "step": 4,
+      "title": "Prune the whole model sequentially",
+      "what": "Repeat steps 2-3 layer by layer against the ORIGINAL model's feature maps $Y'$ (Eqn 5), so targets include earlier layers' errors; drop the previous layer's filters too.",
+      "why": "Independent per-layer pruning ignores accumulated error; sequential targets make each decision aware of what earlier prunings left behind."
+    },
+    {
+      "step": 5,
+      "title": "Fix residual blocks, then fine-tune",
+      "what": "Sample $c_0'$ shared input channels at the branch's first conv; at the last conv, approximate $Y_1 - Y_1' + Y_2$; then fine-tune 10 epochs.",
+      "why": "The shortcut stays wide, so sampling shrinks the input instead; re-aiming at the block's total output removes the split's extra error."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "for layer in conv_layers(model):            # sequential, Eqn 5\n    Y = original_model.features(layer)      # targets from UNPRUNED model\n    W = fold_bn(layer); norm_rows(W)        # ||W_i||_F = 1\n    beta = lasso(beta, Z=X(W).T, lam=0)     # Eqn 3, lam grows\n    while count_nonzero(beta) > c_prime:    # c' from per-layer speedup plan\n        beta = lasso(beta, Z, lam *= 1.5)\n    beta, W = least_squares(beta, X, Y)     # Eqn 4\n    beta *= norm(W); W /= norm(W)           # restore constraint\n    layer.filters = W[beta != 0]            # prune this layer...\n    prev_layer.filters = prev[beta != 0]    # ...and previous layer's\nif is_residual_first_conv(layer):           # Sec 3.3 enhancements\n    layer.input = sample_channels(layer.input, c0_prime)\nif is_residual_last_conv(layer):            # approximate Y1 - Y1' + Y2\n    Y = shortcut_out - pruned_shortcut_out + branch_out\nfine_tune(model, epochs=10, lr=1e-5)        # recovers accuracy"
+  },
+  "key_equations": [
+    {
+      "name": "Layer-wise pruning objective (Eqn 1)",
+      "latex": "\\min_{\\beta,\\,W}\\ \\frac{1}{2N}\\left\\|Y - \\sum_{i=1}^{c}\\beta_i X_i W_i^{\\top}\\right\\|_F^2 \\quad \\text{s.t.}\\ \\ \\|\\beta\\|_0 \\le c'",
+      "intuition": "The layer's output is a sum of per-channel contributions; keep only $c'$ of them and make the survivors reproduce the original output as closely as possible.",
+      "explanation": "$\\beta_i$ is a scalar gate on input channel $i$: $\\beta_i = 0$ deletes that channel and its filter entirely. $\\|\\beta\\|_0 \\le c'$ caps how many channels survive. Minimizing the Frobenius distance to $Y$ makes the pruned layer a best-approximation of the original layer's behavior, which is exactly what keeps accuracy high.",
+      "symbols": [
+        {
+          "symbol": "$Y$",
+          "meaning": "original layer output feature maps, size $N \\times n$"
+        },
+        {
+          "symbol": "$X_i$",
+          "meaning": "input volume of channel $i$, size $N \\times k_h k_w$"
+        },
+        {
+          "symbol": "$W_i$",
+          "meaning": "filter of channel $i$, size $n \\times k_h k_w$"
+        },
+        {
+          "symbol": "$\\beta_i$",
+          "meaning": "scalar weight/gate of channel $i$; zero means pruned"
+        },
+        {
+          "symbol": "$c$",
+          "meaning": "number of input channels before pruning"
+        },
+        {
+          "symbol": "$c'$",
+          "meaning": "number of input channels kept after pruning"
+        },
+        {
+          "symbol": "$N$",
+          "meaning": "number of calibration samples"
+        },
+        {
+          "symbol": "$n$",
+          "meaning": "number of output channels"
+        }
+      ]
+    },
+    {
+      "name": "LASSO relaxation (Eqn 2)",
+      "latex": "\\min_{\\beta,\\,W}\\ \\frac{1}{2N}\\left\\|Y - \\sum_{i=1}^{c}\\beta_i X_i W_i^{\\top}\\right\\|_F^2 + \\lambda\\|\\beta\\|_1 \\quad \\text{s.t.}\\ \\ \\|\\beta\\|_0 \\le c',\\ \\forall i\\ \\|W_i\\|_F = 1",
+      "intuition": "Trade the impossible 'count nonzero channels' constraint for a price per unit of $\\beta$: pay $\\lambda$ for every unit of coefficient, and redundant channels pay themselves out of existence.",
+      "explanation": "The $\\ell_0$ constraint makes Eqn 1 NP-hard; the $\\ell_1$ penalty makes the problem convex in $\\beta$ and sparse. The constraint $\\|W_i\\|_F = 1$ prevents the trivial solution where all filters shrink to zero and the error term vanishes; $\\lambda$ is raised until $\\|\\beta\\|_0 \\le c'$.",
+      "symbols": [
+        {
+          "symbol": "$\\lambda$",
+          "meaning": "LASSO penalty coefficient; larger $\\lambda$ zeroes more channels"
+        },
+        {
+          "symbol": "$\\|\\beta\\|_1$",
+          "meaning": "sum of absolute channel gates; the sparsity penalty"
+        },
+        {
+          "symbol": "$\\|W_i\\|_F = 1$",
+          "meaning": "unit Frobenius norm per filter, blocks the all-zero trivial solution"
+        }
+      ]
+    },
+    {
+      "name": "Channel-selection subproblem (Eqn 3)",
+      "latex": "\\hat{\\beta}^{LASSO}(\\lambda) = \\arg\\min_{\\beta}\\ \\frac{1}{2N}\\left\\|Y - \\sum_{i=1}^{c}\\beta_i Z_i\\right\\|_F^2 + \\lambda\\|\\beta\\|_1 \\quad \\text{s.t.}\\ \\ \\|\\beta\\|_0 \\le c'",
+      "intuition": "With filters fixed, each channel's contribution to the output is precomputable ($Z_i$), so choosing channels is one ordinary LASSO regression with $c$ candidate regressors.",
+      "explanation": "$Z_i = X_i W_i^T$ is the output feature map channel $i$ alone would produce. Regressing $Y$ on the $Z_i$'s with an $\\ell_1$ penalty yields $\\hat\\beta$: channels with $\\hat\\beta_i = 0$ contribute nothing new and are dropped. In practice the solve runs until $\\|\\beta\\|_0 \\le c'$, then the $W$ subproblem is run once.",
+      "symbols": [
+        {
+          "symbol": "$Z_i$",
+          "meaning": "output feature map of channel $i$ alone, $Z_i = X_i W_i^T$, size $N \\times n$"
+        },
+        {
+          "symbol": "$\\hat{\\beta}^{LASSO}$",
+          "meaning": "LASSO solution for the channel gates at penalty $\\lambda$"
+        }
+      ]
+    },
+    {
+      "name": "Least-squares re-fit (Eqn 4)",
+      "latex": "\\arg\\min_{W'}\\ \\left\\|Y - X'(W')^{\\top}\\right\\|_F^2,\\qquad X' = [\\beta_1 X_1\\ \\ \\beta_2 X_2\\ \\ \\cdots\\ \\ \\beta_c X_c]",
+      "intuition": "Once the channel set is chosen, let the surviving filters re-fit the output so the removed channels' signal is absorbed by their neighbors.",
+      "explanation": "With $\\beta$ fixed this is a plain linear least-squares problem in the reshaped filter matrix $W'$ (size $n \\times ck_hk_w$); it has a closed-form solution. Afterwards the gates and filters are rescaled, $\\beta_i \\leftarrow \\beta_i\\|W_i\\|_F$ and $W_i \\leftarrow W_i/\\|W_i\\|_F$, which moves the scale back into $\\beta$ and restores $\\|W_i\\|_F = 1$ for the next alternation.",
+      "symbols": [
+        {
+          "symbol": "$W'$",
+          "meaning": "reshaped filter matrix, $n \\times ck_hk_w$, the least-squares unknown"
+        },
+        {
+          "symbol": "$X'$",
+          "meaning": "concatenation of gated input volumes $\\beta_i X_i$, size $N \\times ck_hk_w$"
+        }
+      ]
+    },
+    {
+      "name": "Whole-model sequential objective (Eqn 5)",
+      "latex": "\\min_{\\beta,\\,W}\\ \\frac{1}{2N}\\left\\|Y' - \\sum_{i=1}^{c}\\beta_i X_i W_i^{\\top}\\right\\|_F^2 \\quad \\text{s.t.}\\ \\ \\|\\beta\\|_0 \\le c'",
+      "intuition": "Prune against what the network ACTUALLY outputs once earlier layers are already pruned, not against an idealized unpruned world.",
+      "explanation": "$Y'$ is the output feature map of the ORIGINAL (unpruned) model propagated through the already-pruned prefix. Because errors accumulate layer by layer, targeting $Y'$ makes each layer's reconstruction compensate for the damage upstream prunings left, which is why the paper's sequential scheme beats per-layer-independent pruning.",
+      "symbols": [
+        {
+          "symbol": "$Y'$",
+          "meaning": "output feature maps of the original model, used as targets for every layer"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-5 error increase (points)",
+      "meaning": "how much ImageNet top-5 error grows after pruning, versus the unpruned baseline; the paper's headline quality metric",
+      "better": "lower",
+      "context": "VGG-16 baseline top-5 error 89.9% accuracy; Ours (FT) adds 0.0 / 1.0 / 1.7 points at 2x / 4x / 5x"
+    },
+    {
+      "name": "GPU forward time (ms/image)",
+      "meaning": "measured speed on GTX TITAN X, batch 32, averaged over 50 runs",
+      "better": "lower",
+      "context": "VGG-16 8.144 ms; pruned+FT 3.264 ms = 2.50x"
+    },
+    {
+      "name": "mAP / mmAP (Faster R-CNN)",
+      "meaning": "detection quality when the pruned VGG-16 replaces the baseline backbone",
+      "better": "higher",
+      "context": "baseline 68.7/36.7; 4x-pruned 66.9/35.1 while runtime drops 220 ms to 94 ms per image"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1: VGG-16 on ImageNet - increase of top-5 error (baseline 89.9% accuracy) at three speed-up ratios, versus prior structured-simplification methods.",
+      "columns": [
+        "Method",
+        "2x",
+        "4x",
+        "5x"
+      ],
+      "rows": [
+        [
+          "Jaderberg et al.",
+          "-",
+          "9.7",
+          "29.7"
+        ],
+        [
+          "Asym. (filter pruning)",
+          "0.28",
+          "3.84",
+          "-"
+        ],
+        [
+          "Filter pruning (with FT)",
+          "0.8",
+          "8.6",
+          "14.6"
+        ],
+        [
+          "Ours",
+          "2.7",
+          "7.9",
+          "22.0"
+        ],
+        [
+          "Ours (with FT)",
+          "0",
+          "1.0",
+          "1.7"
+        ]
+      ],
+      "takeaway": "After fine-tuning the pruned model costs at most 1.7 error points even at 5x fewer channels, where filter-pruning methods lose 8.6-29.7 points."
+    },
+    {
+      "caption": "Table 3: Measured forward time per image on GTX TITAN X (batch 32, 50 runs) for VGG-16 variants.",
+      "columns": [
+        "Method",
+        "Time (ms)",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "VGG-16 (baseline)",
+          "8.144",
+          "1.00x"
+        ],
+        [
+          "Jaderberg et al.",
+          "8.051",
+          "1.01x"
+        ],
+        [
+          "Asym.",
+          "5.244",
+          "1.55x"
+        ],
+        [
+          "Asym.3D",
+          "8.503",
+          "0.96x"
+        ],
+        [
+          "Ours (with FT)",
+          "3.264",
+          "2.50x"
+        ]
+      ],
+      "takeaway": "Channel pruning is the only method here that converts its compression into real wall-clock speed: 2.50x faster while the 3D-factorization method is actually slower than baseline."
+    },
+    {
+      "caption": "Table 4: VGG-16 pruned 4x, compared against models trained from scratch at matched scale (top-5 error increase, with/without fine-tuning).",
+      "columns": [
+        "Method",
+        "Without FT",
+        "With FT"
+      ],
+      "rows": [
+        [
+          "From scratch",
+          "11.9",
+          "1.8"
+        ],
+        [
+          "From scratch uniformed",
+          "12.5",
+          "2.4"
+        ],
+        [
+          "Ours",
+          "18.0",
+          "7.9"
+        ],
+        [
+          "Ours (FT)",
+          "11.1",
+          "1.0"
+        ]
+      ],
+      "takeaway": "Pruning-then-fine-tuning a trained model (1.0) beats training a small model from scratch at the same budget (1.8-2.4): the pretrained weights carry information a fresh small net cannot learn from scratch."
+    },
+    {
+      "caption": "Table 5: Faster R-CNN detection with pruned VGG-16 as the initialization/backbone (PASCAL VOC).",
+      "columns": [
+        "Model",
+        "mAP",
+        "mmAP",
+        "Runtime (ms/image)"
+      ],
+      "rows": [
+        [
+          "Baseline VGG-16",
+          "68.7",
+          "36.7",
+          "220"
+        ],
+        [
+          "2x pruned",
+          "68.3",
+          "36.7",
+          "-"
+        ],
+        [
+          "4x pruned",
+          "66.9",
+          "35.1",
+          "94"
+        ]
+      ],
+      "takeaway": "The compression transfers: at 4x the detector keeps 66.9 mAP (vs 68.7) while running 220 ms to 94 ms per image, because convolutions are 64% of detection time."
+    },
+    {
+      "caption": "Table 6: ResNet-50 on ImageNet at 2x speedup (baseline top-5 accuracy 92.2%), with and without the multi-branch enhancements of Sec 3.3.",
+      "columns": [
+        "Method",
+        "Top-5 error increase"
+      ],
+      "rows": [
+        [
+          "Ours",
+          "8.0"
+        ],
+        [
+          "Ours (enhanced)",
+          "4.0"
+        ],
+        [
+          "Ours (enhanced, FT)",
+          "1.4"
+        ]
+      ],
+      "takeaway": "On residual nets the two Sec-3.3 enhancements halve the error (8.0 to 4.0) before fine-tuning, and fine-tuning lands at 1.4 - the enhancements are what make channel pruning work on ResNets at all."
+    },
+    {
+      "caption": "Table 7: Xception-50 on ImageNet at 2x speedup (baseline top-5 accuracy 92.8%).",
+      "columns": [
+        "Method",
+        "Top-5 error increase"
+      ],
+      "rows": [
+        [
+          "Filter pruning (our impl.)",
+          "92.8"
+        ],
+        [
+          "Filter pruning (FT)",
+          "4.3"
+        ],
+        [
+          "Ours",
+          "2.9"
+        ],
+        [
+          "Ours (FT)",
+          "1.0"
+        ]
+      ],
+      "takeaway": "On Xception, where BN sits between every pair of convs, naive filter pruning collapses (92.8 = total failure) unless BN is maintained during pruning; channel pruning with BN handled reaches 1.0 after fine-tuning."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Channel pruning is the first structured-simplification method whose compression shows up as measured speed.",
+      "evidence": "2.50x on VGG-16 GPU forward time (3.264 ms vs 8.144 ms), versus 1.01x for tensor-factorization baselines that compress on paper.",
+      "source": "Tables 1 and 3"
+    },
+    {
+      "claim": "Fine-tuning is the difference between a research curve and a usable model.",
+      "evidence": "7.9 to 1.0 error points at 4x on VGG-16, 4.0 to 1.4 at 2x on ResNet-50.",
+      "source": "Tables 1 and 6"
+    },
+    {
+      "claim": "Pruning a trained model beats training small from scratch at equal budget, so compression should reuse pretrained weights.",
+      "evidence": "1.0 vs 1.8-2.4 error points at 4x on VGG-16.",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "Prune whole channels: rectangular layers stay fast; sparse weight pruning does not speed up.",
+    "Each layer reconstructs the ORIGINAL model's feature maps, so accumulated error is priced in.",
+    "LASSO picks which channels die; least squares re-fits the survivors; rescaling $\\beta_i\\|W_i\\|_F$ keeps the alternation consistent."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Eqn 2 add the constraint $\\|W_i\\|_F = 1$?",
+      "a": "Without it the optimizer could shrink all filters toward zero, making the reconstruction error term vanish while destroying the network - the trivial solution. Unit-norm filters force the error term to stay meaningful so $\\lambda\\|\\beta\\|_1$ alone decides which channels to zero."
+    },
+    {
+      "q": "Why target $Y'$ from the original model instead of the pruned model's own previous-layer output?",
+      "a": "Errors accumulate: if layer $l$ is asked to reproduce what the ALREADY-PRUNED layer $l-1$ outputs, it inherits and hides upstream damage instead of compensating for it. Targets from the unpruned model (Eqn 5) make each layer's reconstruction account for everything before it."
+    },
+    {
+      "q": "What breaks when BN is not folded (or maintained) before pruning, as on Xception?",
+      "a": "Pruned channels change the statistics BN expects; if BN layers keep referring to deleted channels (or are folded away incorrectly between depthwise and pointwise convs), the pruned net's outputs diverge - Table 7 shows filter pruning failing completely (92.8) in that regime."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Structured sparsity",
+      "explanation": "Removing whole groups of weights (channels, filters, layers) so the remaining network stays regular and fast, as opposed to unstructured weight pruning that leaves sparse matrices libraries cannot exploit."
+    },
+    {
+      "term": "Calibration set",
+      "explanation": "The small dataset (here 5000 images x 10 samples) used to compute feature maps and run the LASSO/least-squares solves; pruning takes minutes on a CPU because of it."
+    },
+    {
+      "term": "Speed-up ratio assignment",
+      "explanation": "Choosing per-layer $c'$ from a global ratio; the paper uses shallow:deep = 1:1.5 for VGG-16 and leaves conv5_x untouched (only 9% of compute)."
+    },
+    {
+      "term": "Multi-branch enhancement",
+      "explanation": "The pair of Sec-3.3 fixes for residual nets: input-channel sampling on the branch's first conv and direct approximation of the block output at the last conv."
+    }
+  ],
+  "discussion_questions": [
+    "The LASSO solve treats channels as independent regressors, yet channels are correlated; would a group-lasso or orthogonal-matching-pruning style solve pick better channel sets?",
+    "Eqn 5 prices accumulated error by targeting original-model outputs; what would an end-to-end differentiable pruning objective (cf. later network slimming work) give up and gain here?",
+    "Fine-tuning recovers most accuracy - how much of the 'pruning quality' measured without FT actually matters for the final model?"
+  ],
+  "sources": [
+    "arXiv:1707.06168 - He, Zhang, Sun, 'Channel Pruning for Accelerating Very Deep Neural Networks', ICCV 2017"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"original model: feature maps Y per layer\"] --> B[\"LASSO on Z_i = X_i W_i^T picks channels (beta)\"]\n  B --> C[\"least squares re-fits kept filters (Eqn 4)\"]\n  C --> D[\"drop channels of this layer AND previous layer's matching filters\"]\n  D --> E{\"residual block?\"}\n  E -- first conv --> F[\"sample c0' input channels\"]\n  E -- last conv --> G[\"approximate Y1 - Y1' + Y2\"]\n  E -- no --> H[\"next layer, targets still from original model (Eqn 5)\"]\n  F --> H\n  G --> H\n  H --> I[\"fine-tune 10 epochs -> 2.5x faster, +1.0 top-5 err\"]"
+  },
+  "animation": {
+    "src": "assets/anim/channel-pruning-iccv2017.js",
+    "caption": "Walk one conv layer through pruning: watch the output $Y$ decompose into per-channel contributions, see LASSO zero redundant gates, the least-squares re-fit absorb the removed signal, and the residual-block fixes sample and re-target - ending on the measured 2.50x speedup at +1.0 error points."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/channel-pruning-iccv2017/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      { "caption": "An overview of channel pruning: some channels of a convolutional layer are removed entirely, and the rest are re-fit so the layer's output stays close to the original.", "focus": [] },
+      { "caption": "The input feature map A enters the layer. Each thin slab in the stack is one output channel, computed by its own set of filters.", "focus": [[0.02, 0.14, 0.335, 0.88]] },
+      { "caption": "Channels drawn with dashed outlines are the removal candidates. Pruning sets a channel's scale $\\beta$ to zero, deleting that channel and its filters altogether.", "focus": [[0.175, 0.44, 0.34, 0.78]] },
+      { "caption": "The surviving channels form feature map B, which is narrower than the original: with fewer channels $c$, the convolutions cost less to compute.", "focus": [[0.365, 0.07, 0.93, 0.93]] },
+      { "caption": "The filters $W$ are then solved for, so the output $C$ matches what the unpruned network would have produced: a per-layer reconstruction problem.", "focus": [[0.6, 0.22, 0.91, 0.9]] },
+      { "caption": "Applied to VGG-16, this recipe makes inference 2.5x faster on the GPU, with only about 1% extra top-5 error after fine-tuning.", "focus": [[0.02, 0.07, 0.935, 0.93]] }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/channel-pruning-iccv2017/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The four families of structured simplification side by side; only (d) channel pruning keeps layers rectangular, which is why it is the only one that reliably speeds networks up.",
+      "caption": "Structured simplification methods that accelerate CNNs: (a) a network with 3 conv layers. (b) sparse connection deactivates some connections between channels. (c) tensor factorization factorizes a convolutional layer into several pieces. (d) channel pruning reduces number of channels in each layer (focus of this paper)."
+    },
+    {
+      "file": "assets/figs/channel-pruning-iccv2017/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The pruning geometry: slices of feature map B (dotted) are removed, their filters W vanish, and - not optimized directly but free - the matching filters of the previous layer disappear too.",
+      "caption": "Channel pruning for accelerating a convolutional layer. We aim to reduce the number of channels of feature map B, while minimizing the reconstruction error on feature map C. Our optimization algorithm (Sec. 3.1) performs within the dotted box, which does not involve nonlinearity. This figure illustrates the situation that two channels are pruned for feature map B. Thus corresponding channels of filters W can be removed. Furthermore, even though not directly optimized by our algorithm, the corresponding filters in the previous layer can also be removed (marked by dotted filters). c, n: number of channels for feature maps B and C, k_h x k_w: kernel size."
+    },
+    {
+      "file": "assets/figs/channel-pruning-iccv2017/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Left: plain residual block. Right: enhanced version - a channel sampler feeds the first conv only c0' of the shared input channels, and the last conv targets the block's total output Y1 + Y2 rather than Y2 alone.",
+      "caption": "Illustration of multi-branch enhancement for residual block. Left: original residual block. Right: pruned residual block with enhancement, c_x denotes the feature map width. Input channels of the first convolutional layer are sampled, so that the large input feature map width could be reduced. As for the last layer, rather than approximate Y_2, we try to approximate Y_1+Y_2 directly (Sec. 3.3 Last layer of residual branch)."
+    },
+    {
+      "file": "assets/figs/channel-pruning-iccv2017/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Error increase vs speed-up ratio for three channel-selection rules on single layers: 'ours' (LASSO) stays flat while first-k and max-response rules climb, and max-response is sometimes worse than naive first-k because it ignores filter correlation.",
+      "caption": "Single layer performance analysis under different speed-up ratios (without fine-tuning), measured by increase of error. To verify the importance of channel selection refered in Sec. 3.1, we considered two naive baselines. first k selects the first k feature maps. max response selects channels based on absolute sum of corresponding weights filter [31]. Our approach is consistently better (smaller is better)."
+    }
+  ],
+  "problem": "Very deep CNNs (VGG-16, ResNet) reach superhuman ImageNet accuracy but their cost - hundreds of millions of FLOPs per image - rules them out of mobile and embedded deployment. Unstructured weight pruning compresses on paper yet leaves sparse, irregular matrices that GPUs and conv libraries cannot execute faster, so compression has not translated into speed.",
+  "why_it_matters": "This paper made 'compressed' and 'faster' the same thing: whole-channel removal keeps every layer a regular convolution, so a 2x-5x channel cut becomes a measured 2.50x GPU speedup at ~1% extra top-5 error after fine-tuning. Its sequential-reconstruction objective, LASSO channel selection, and residual-block fixes became the template for the structured-pruning literature that followed (network slimming, ThiNet, ISC pruning all cite and compare against it), and its fine-tuning recipe established that pruning is best seen as initialization for retraining rather than a one-shot surgery.",
+  "method": "Section 3 poses pruning of one conv layer as minimizing reconstruction error on its output feature maps subject to keeping $c'$ channels (Eqn 1), relaxes the $\\ell_0$ constraint to a LASSO $\\ell_1$ penalty with unit-norm filters (Eqn 2), and solves it by alternation: a LASSO regression for the channel gates $\\beta$ on precomputed per-channel outputs $Z_i = X_i W_i^T$ (Eqn 3), then a closed-form least-squares re-fit of the kept filters with a rescaling step that restores the norm constraint (Eqn 4). For the whole network (Sec 3.2, Eqn 5) layers are pruned sequentially against feature maps of the original unpruned model so accumulated error is included in every target, and pruned channels' filters are removed from the previous layer as well. Section 3.3 handles residual blocks: the branch's first conv receives a sampled subset of the (unprunable, shortcut-shared) input channels, and the last conv approximates $Y_1 - Y_1' + Y_2$ - the block's total output - instead of the residual branch alone. Batch normalization is folded into convolutions first; everything runs on 5000 images x 10 samples in minutes on a CPU, followed by a 10-epoch fine-tune at lr $10^{-5}$. Each choice in the pipeline has a reason grounded in the structure of the problem. A channel is a single term of the sum that forms the layer's output, so zeroing its gate $\\beta_i$ removes that channel exactly, and the Frobenius norm of the reconstruction error measures how much signal is lost - which is why pruning is posed as minimizing reconstruction error rather than as weight magnitude. The strict $\\ell_0$ version of this problem is NP-hard; LASSO relaxes both at once, approximating the combinatorial constraint while simultaneously driving redundant channels to zero, and raising $\\lambda$ until $\\|\\beta\\|_0 \\le c'$ selects progressively smaller layers. Dropping channels changes the layer, so the surviving filters are then re-fit by least squares to absorb the removed ones' contribution, with a rescaling step restoring the unit-norm constraint that LASSO's solution violates. Independent per-layer pruning ignores accumulated error, so the whole-network pass targets the feature maps of the original unpruned model, making each decision aware of what earlier prunings left behind. The residual case is where the shortcut breaks the per-layer objective: the wide feature map feeding the shortcut cannot be pruned by the layer's own error, so the branch's first conv samples a subset of the input channels and its last conv approximates the block's total output $Y_1 - Y_1' + Y_2$ instead of the residual alone, removing the extra error the split would otherwise add. The payoff shows up as measured latency rather than parameter counts alone. Top-5 error increases stay at 0, 1.0 and 1.7 points for 2x, 4x and 5x compression with fine-tuning, versus 9.7-29.7 for tensor factorization without fine-tuning, and the recipe transfers: a 4x-pruned VGG-16 keeps 66.9 mAP in Faster R-CNN detection at 94 ms per image against 220 ms, while Xception-50 and ResNet-56 on CIFAR-10 show the same 2x pattern. An ablation isolates the selection rule - LASSO beats first-k and max-response choices at every speed-up ratio - and because the whole pipeline runs on 5000 images x 10 samples in minutes on a CPU, the only substantial training step is the fine-tune that recovers the last 1-2% of accuracy. The protocol that exposes these numbers is deliberately ordinary: ImageNet top-5 single-view accuracy with images resized to 256 and center crops of 224, reported as the increase over each baseline's top-5 error so that 2x, 4x and 5x budgets are compared on the same curve. On ResNet-50 at 2x the pruned model costs 8.0 error points unaided, 4.0 with the method's enhancements and 1.4 once fine-tuned - the same ordering that Xception-50 and ResNet-56 on CIFAR-10 reproduce. In short, it is a principled yet ordinary recipe, which is why the measured speedups are believable across networks, tasks, and hardware.",
+  "experiments": "ImageNet top-5 single-view (resize 256, center crop 224) on VGG-16, ResNet-50, Xception-50 and ResNet-56/CIFAR-10, plus PASCAL VOC detection with Faster R-CNN. Table 1: VGG-16 error increase 0/1.0/1.7 at 2x/4x/5x with fine-tuning versus 9.7-29.7 for tensor factorization without. Table 3: 3.264 ms vs 8.144 ms baseline = 2.50x on GTX TITAN X. Table 4: pruned+fine-tuned (1.0) beats from-scratch small models (1.8-2.4) at 4x. Table 5: 4x-pruned VGG-16 in Faster R-CNN keeps 66.9 mAP at 94 ms/image vs 220 ms. Table 6: ResNet-50 2x with enhancements 4.0 (1.4 with FT) vs 8.0 without. Table 7: Xception 2x, 1.0 with FT after BN handling. Table 8: ResNet-56 on CIFAR-10, 1.0 with FT at 2x. Figure 4 isolates the channel-selection rule: LASSO beats first-k and max-response at every speed-up ratio.",
+  "limitations": "The method is per-layer greedy: each layer is optimized for reconstruction, not end-to-end accuracy, so very aggressive ratios still need fine-tuning to close multi-point gaps. The LASSO solve treats channels as independent regressors and ignores correlations between them (the paper's own filter-wise variant, which would capture this, costs +0.5% top-5 but produces irregular layers and was not adopted). Residual blocks need the two hand-designed enhancements of Sec 3.3 rather than the plain objective, and per-layer speed-up ratios must be assigned by hand (shallow:deep = 1:1.5 for VGG-16, sensitive ResNet blocks kept at 70% channels). Speedups are measured on one GPU (GTX TITAN X); channel-count cuts do not automatically translate on every hardware.",
+  "impact": "The reference structured-pruning baseline: network slimming (Liu et al. 2017, concurrent), ThiNet, ISC pruning and the compression literature of 2018-2020 all position against 'He et al. ICCV 2017'. Its core ideas - reconstruct the original model's activations layer by layer, select with LASSO, fine-tune afterwards - remain the default recipe taught for channel-level compression, and its finding that pruning-plus-fine-tuning beats training-small-from-scratch shaped how pretrained-model compression is evaluated.",
+  "reading_guide": "Read Section 3.1 with Eqns 1-4 and Figure 2 together - the whole method is those four equations on that picture. Then Section 3.2 (Eqn 5) for the sequential whole-model scheme and Section 3.3 with Figure 3 for the residual fixes. Tables 1 and 3 are the headline evidence; Table 4 answers 'why not just train small'; Tables 6-7 show the method on ResNets and Xception. Figure 4 is the one plot that validates the LASSO selection rule itself."
+}

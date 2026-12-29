@@ -1,0 +1,98 @@
+{
+  "id": "distributed-training",
+  "title": "Data / tensor / pipeline parallelism",
+  "group": "Efficiency",
+  "one_liner": "Split one training run across many GPUs: along the batch, along weight matrices, or along layers.",
+  "keywords": [
+    { "term": "data parallelism", "meaning": "every GPU holds the full model and trains on a different slice of the batch" },
+    { "term": "tensor parallelism", "meaning": "one big weight matrix is split across GPUs, which multiply their slices" },
+    { "term": "pipeline parallelism", "meaning": "consecutive layers live on different GPUs; micro-batches flow through stages" },
+    { "term": "all-reduce", "meaning": "collective that gives every GPU the averaged gradient or summed activation" },
+    { "term": "pipeline bubble", "meaning": "idle GPU time while the first stage warms up and the last drains" },
+    { "term": "ZeRO sharding", "meaning": "shard optimizer states, gradients and parameters to cut memory per GPU" }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  D[data parallel: split batch] --> A[all-reduce gradients]\n  T[tensor parallel: split matrices] --> C[all-reduce activations]\n  P[pipeline parallel: split layers] --> B[micro-batch bubble]\n  A --> W[one synced weight]\n  C --> W\n  B --> W",
+    "caption": "Three ways to split one training run; all three end at the same synchronized weights."
+  },
+  "key_idea": "A model that does not fit on one GPU can still be trained by spreading the work. Data parallelism copies the whole model to every GPU and splits the batch; an all-reduce averages the local gradients, so one step stays mathematically one step. Tensor parallelism splits individual weight matrices so huge layers fit. Pipeline parallelism assigns layer blocks to stages, kept busy with micro-batches. Real runs combine all three: data-parallel replicas, tensor parallelism inside a node, pipeline stages across layers.",
+  "toy_example": "(toy numbers) **Toy numbers** (4 GPUs, 300M-parameter model, fp16 = 2 bytes/param).\n\n**Data parallel:** global batch $1024$ becomes $1024/4 = 256$ per GPU. After the backward pass the ring all-reduce moves $V = 2(4-1)/4 \\cdot 600\\,\\text{MB} = 900\\,\\text{MB}$ per GPU.\n\n**Tensor parallel:** a $4096 \\times 4096$ matrix split 4 ways becomes $4096 \\times 1024$ per GPU; one all-reduce sums the partial products.\n\n**Pipeline:** $p = 4$ stages, $m = 8$ micro-batches: the bubble fraction is $(p-1)/(m+p-1) = 3/11 \\approx 27\\%$.\n\n**ZeRO-1 memory:** plain mixed-precision Adam costs $16$ bytes/param ($16$ GB for $1$B params). Sharding the $12$ optimizer bytes over $4$ GPUs gives $4 + 12/4 = 7$ GB per GPU.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: shard the global batch across N ranks\nlocal = shard(global_batch, rank, N)\n# Step 2: forward and backward on the local shard\nloss = model(local)\nmodel.backward(loss)\n# Step 3: ring all-reduce turns local grads into the mean\nall_reduce_mean(grads)\n# Step 4: every rank applies the identical update\nfor t in params:\n    t -= lr * grads[t]\nsync_barrier()",
+    "caption": "One data-parallel step: shard the batch, backward, all-reduce the gradients, update everywhere identically."
+  },
+  "key_equations": [
+    {
+      "latex": "\\bar{g} = \\frac{1}{N} \\sum_{i=1}^{N} g_i",
+      "intuition": "Each GPU computes a gradient on its own batch slice; the all-reduce averages them, so the synchronized step equals one step on the full batch.",
+      "symbols": [
+        { "symbol": "\\bar{g}", "meaning": "averaged gradient applied identically on every rank" },
+        { "symbol": "g_i", "meaning": "gradient computed on the local slice of rank i" },
+        { "symbol": "N", "meaning": "number of data-parallel GPUs" },
+        { "symbol": "i", "meaning": "index over the N ranks" }
+      ]
+    },
+    {
+      "latex": "V = \\frac{2(N-1)}{N} M",
+      "intuition": "Ring all-reduce moves about twice the model bytes per GPU no matter how large N gets, so gradient sync scales gently with cluster size.",
+      "symbols": [
+        { "symbol": "V", "meaning": "bytes sent (and received) per GPU per step" },
+        { "symbol": "N", "meaning": "number of GPUs in the ring" },
+        { "symbol": "M", "meaning": "size of the gradient tensor in bytes" }
+      ]
+    },
+    {
+      "latex": "Y = \\sum_{i=1}^{N} X_i W_i",
+      "intuition": "Row-parallel split: each GPU multiplies its slice of the input by its slice of the weight, then one all-reduce adds the partial products into Y.",
+      "symbols": [
+        { "symbol": "Y", "meaning": "output of the parallelized layer, identical on all GPUs" },
+        { "symbol": "X_i", "meaning": "local slice of the input held by GPU i" },
+        { "symbol": "W_i", "meaning": "local slice of the weight matrix held by GPU i" },
+        { "symbol": "N", "meaning": "number of GPUs sharing the matrix" }
+      ]
+    },
+    {
+      "latex": "b = \\frac{p-1}{m+p-1}",
+      "intuition": "While early stages warm up and late stages drain, the rest idle; raising the micro-batch count m shrinks the wasted fraction b.",
+      "symbols": [
+        { "symbol": "b", "meaning": "fraction of pipeline time lost to the bubble" },
+        { "symbol": "p", "meaning": "number of pipeline stages" },
+        { "symbol": "m", "meaning": "number of micro-batches per step" }
+      ]
+    },
+    {
+      "latex": "M_{\\text{ZeRO-1}} = 4P + \\frac{12P}{N}",
+      "intuition": "Mixed-precision Adam keeps parameters and gradients replicated (4 bytes each), while the 12 optimizer bytes are sharded across the N ranks.",
+      "symbols": [
+        { "symbol": "M_{\\text{ZeRO-1}}", "meaning": "model-state memory per GPU in bytes" },
+        { "symbol": "P", "meaning": "number of parameters" },
+        { "symbol": "N", "meaning": "number of GPUs sharing optimizer states" },
+        { "symbol": "4", "meaning": "bytes per param for fp16 weights plus fp16 gradients" },
+        { "symbol": "12", "meaning": "bytes per param for fp32 master copy and Adam m, v" }
+      ]
+    }
+  ],
+  "remember": [
+    "Data parallel copies the model and splits the batch.",
+    "Tensor parallel splits matrices; pipeline splits layers.",
+    "All-reduce is the bill: roughly twice the model bytes per GPU."
+  ],
+  "pitfalls": [
+    "Pipeline bubbles waste GPU time unless micro-batch count is large.",
+    "Tensor and pipeline parallelism only pay off on fast interconnects.",
+    "Naive data parallelism replicates optimizer states; shard them with ZeRO."
+  ],
+  "origin": {
+    "paper": "Dean, Corrado, Agrawal et al., 2012 — Large Scale Distributed Deep Networks (data parallelism); Shoeybi et al., 2019 — Megatron-LM (tensor parallelism); Huang et al., 2019 — GPipe (pipeline parallelism)",
+    "url": "https://arxiv.org/abs/1205.4723"
+  },
+  "learn_more": [
+    { "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models (Rajbhandari et al., 2020)", "url": "https://arxiv.org/abs/1910.02054", "type": "article" },
+    { "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM (Narayanan et al., 2021)", "url": "https://arxiv.org/abs/2104.04473", "type": "article" }
+  ],
+  "animation": {
+    "src": "assets/anim/f-distributed-training.js",
+    "caption": "Four scenes: the all-reduce syncing data-parallel replicas, a matrix split four ways, the pipeline bubble schedule, and ZeRO-1's memory bar."
+  }
+}

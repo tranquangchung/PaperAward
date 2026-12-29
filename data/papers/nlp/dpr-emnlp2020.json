@@ -1,0 +1,734 @@
+{
+  "id": "dpr-emnlp2020",
+  "title": "Dense Passage Retrieval for Open-Domain Question Answering",
+  "authors": [
+    "Vladimir Karpukhin",
+    "Barlas Oğuz",
+    "Sewon Min",
+    "Patrick Lewis",
+    "Ledell Wu",
+    "Sergey Edunov",
+    "Danqi Chen",
+    "Wen-tau Yih"
+  ],
+  "year": 2020,
+  "conference": "EMNLP",
+  "venue": "EMNLP 2020",
+  "award": null,
+  "tags": [
+    "retrieval",
+    "dense retrieval",
+    "open-domain QA",
+    "dual encoder",
+    "embeddings",
+    "contrastive learning"
+  ],
+  "difficulty": 2,
+  "domain": "nlp",
+  "arxiv_id": "2004.04906",
+  "pdf_url": "https://arxiv.org/pdf/2004.04906",
+  "code_url": "https://github.com/facebookresearch/DPR",
+  "tldr": "Two BERT encoders map questions and passages into one 768-d space; trained with in-batch and BM25 negatives on a small number of question-passage pairs, DPR beats BM25 by 9-19% top-20 accuracy and powers state-of-the-art open-domain QA.",
+  "why_it_matters": "The paper shows that a dual encoder (two BERT encoders, one for questions and one for passages, in one 768-d space) trained on question-passage pairs with in-batch and BM25 negatives beats BM25 on top-20 retrieval by 9 to 19 points (Section 1, Table 2). It reports that 1,000 training questions already outperform BM25 (Section 5.1).",
+  "prerequisites": "## Background needed\n\n- **Transformers / BERT**: DPR is two independent BERT-base encoders read at the [CLS] token; see the `attention` and `transformer` foundations and `bert-naacl2019`.\n- **Softmax cross-entropy**: the training loss is a 1-vs-n softmax over one positive and several negative passages.\n\nNo information-retrieval background (BM25, inverted indexes) is required - Section 2 of the paper and the glossary below cover it.",
+  "problem": "Open-domain question answering must pick ~20 passages containing the answer from a corpus of 21 million passages. The de facto retriever, BM25, matches keywords in an inverted index and fails whenever the answer paraphrases the question: \"bad guy in lord of the rings\" must match a passage saying \"villain Sauron\". Dense retrieval was believed to need huge labeled sets or expensive pretraining (ORQA's inverse-cloze task). The paper asks: can a good dense retriever be trained with only question-passage pairs?",
+  "method": "DPR is a dual encoder. A passage encoder $E_{P}$ maps every one of the $M = 21{,}015{,}324$ passages (100-word blocks of the Dec 20, 2018 English Wikipedia dump, each prepended with its article title) to a $d = 768$-dimensional vector, taken as the BERT-base-uncased [CLS] representation. A separate question encoder $E_{Q}$, also a BERT-base-uncased network, maps the question to a vector in the same space. Similarity is the plain inner product $\\mathrm{sim}(q,p) = E_{Q}(q)^{\\intercal} E_{P}(p)$ (Eq. 1). The inner product is not chosen for expressiveness - the ablations show cosine and L2 do comparably - but because it is decomposable: passage vectors can be computed once, offline, and indexed with FAISS (HNSW on CPU) for maximum inner product search, so a query costs one $E_Q$ call plus a nearest-neighbour lookup.\n\nTraining is metric learning. Each training instance is a question $q_i$, its positive passage $p_i^{+}$ (the gold context, or for answer-only datasets the top BM25 passage containing the answer), and $n$ negatives. The loss (Eq. 2) is the negative log-likelihood of the positive under a softmax over the positive and the negatives: it pushes $\\mathrm{sim}(q_i, p_i^{+})$ above $\\mathrm{sim}(q_i, p^{-}_{i,j})$ for every $j$. The paper compares three negative sources: random corpus passages, BM25 hard negatives (high lexical overlap but no answer), and gold passages belonging to other questions.\n\nThe decisive trick is in-batch negatives. With a batch of $B$ questions and their positives, the score matrix $\\mathbf{S} = \\mathbf{Q}\\mathbf{P}^{T}$ is $B \\times B$: the diagonal is positive, every off-diagonal entry is a negative for free. One batch of $B = 128$ therefore trains on $B^{2} = 16{,}384$ question-passage pairs, giving each question $B-1$ negatives at no extra encoding cost. On top of this, the final model adds a single BM25 hard-negative passage shared by the whole batch (the same vector column for all questions). Table 3 shows why this combination wins: switching from sampled gold negatives to in-batch gold negatives lifts NQ dev top-5 from 42.6 to 51.1, growing the batch to 128 reaches 55.8, and adding one BM25 negative jumps it to 65.8; a second BM25 negative does not help further (64.5).\n\nOptimization: Adam, learning rate $10^{-5}$, linear schedule with warm-up, dropout 0.1, batch 128; up to 40 epochs for the large datasets (NQ, TriviaQA, SQuAD) and 100 epochs for the small ones (TREC, WQ). A multi-dataset variant pools every dataset except SQuAD, whose 500+ source articles would bias the retriever.\n\nRetrieval alone is not the product: a BERT-base reader consumes the top-$k$ passages (up to 100, $k=50$ optimal for NQ) and cross-attends question against passage to score spans and passage selection (Eqs. 3-5): $P_{\\mathrm{start},i}(s)$ and $P_{\\mathrm{end},i}(t)$ are softmaxes over start/end positions, $P_{\\mathrm{selected}}(i)$ over the $k$ passages' [CLS] vectors. The best span in the highest-scoring passage is the answer. The reader trains on 24 sampled passages per question ($\\tilde{m} = 24$: 1 positive + 23 negatives from the top 100). Because the retriever and reader never share gradients, a strong retriever plus a strong reader beats joint training (41.5 vs 39.8 EM on NQ).\n\nFinally, scores can be hybridised: take the top 2000 passages from BM25 and from DPR and rerank the union with $\\mathrm{BM25}(q,p) + \\lambda \\cdot \\mathrm{sim}(q,p)$, $\\lambda = 1.1$. This helps on SQuAD and TREC, where lexical overlap matters, and costs nothing at retrieval time beyond merging two ranked lists.\n\nTwo further properties complete the picture. First, efficiency: with the HNSW index in memory, DPR answers 995.0 questions per second while returning top-100 passages on a single CPU server, versus 23.7 questions/s per thread for Lucene BM25 - the dense index is about 42x faster at query time, paid for by an expensive one-off index build (8.8 GPU-hours to embed 21M passages, 8.5 hours to build FAISS, against ~30 minutes for an inverted index). Second, the retriever transfers: trained on NQ only and applied unchanged, it reaches 69.9/86.3 top-20 on WebQuestions/TREC against 55.0/70.9 for BM25, only 3-5 points below the fine-tuned models - discriminative training on question-passage pairs learns a representation, not a dataset. Qualitatively (Appendix C), BM25 returns keyword-saturated but irrelevant passages while DPR matches \"body of water\" to \"Irish Sea\" with zero lexical overlap; conversely DPR can miss a salient rare name such as \"Thoros of Myr\" that BM25 catches exactly.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{sim}(q,p) = E_{Q}(q)^{\\intercal} E_{P}(p)",
+      "explanation": "Eq. 1 of the paper: the entire scoring function. Question and passage are each mapped by their own BERT tower to a 768-d vector; similarity is the dot product. Being decomposable, it lets all passage vectors be precomputed and indexed once (FAISS), so retrieval is a nearest-neighbour search.",
+      "intuition": "Meaning becomes geometry: a question is a point, passages are points, and the answer passage is the nearest one.",
+      "symbols": [
+        {
+          "symbol": "q",
+          "meaning": "the input question"
+        },
+        {
+          "symbol": "p",
+          "meaning": "a candidate passage from the corpus"
+        },
+        {
+          "symbol": "E_Q",
+          "meaning": "question encoder, BERT-base-uncased, read at [CLS]"
+        },
+        {
+          "symbol": "E_P",
+          "meaning": "passage encoder, a second independent BERT"
+        },
+        {
+          "symbol": "d",
+          "meaning": "embedding dimension, 768"
+        },
+        {
+          "symbol": "(\\cdot)^{\\intercal}",
+          "meaning": "transpose, turning the product into a dot product"
+        }
+      ]
+    },
+    {
+      "latex": "L(q_i, p_i^{+}, p^{-}_{i,1}, \\dots, p^{-}_{i,n}) = -\\log \\frac{e^{\\mathrm{sim}(q_i, p_i^{+})}}{e^{\\mathrm{sim}(q_i, p_i^{+})} + \\sum_{j=1}^{n} e^{\\mathrm{sim}(q_i, p^{-}_{i,j})}}",
+      "explanation": "Eq. 2: the training objective, a 1-vs-n softmax cross-entropy. One positive passage competes against n negatives; the loss falls as the positive's inner product rises relative to all negatives. With in-batch negatives the n negatives come for free from the other questions' passages in the batch.",
+      "intuition": "A classification problem per question: 'which of these passages is mine?' - the right one must win the softmax.",
+      "symbols": [
+        {
+          "symbol": "q_i",
+          "meaning": "question i in the training set"
+        },
+        {
+          "symbol": "p_i^{+}",
+          "meaning": "the positive passage for question i"
+        },
+        {
+          "symbol": "p^{-}_{i,j}",
+          "meaning": "the j-th negative passage for question i"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of negatives (B-1 in-batch, plus shared BM25 ones)"
+        },
+        {
+          "symbol": "\\mathrm{sim}",
+          "meaning": "the inner-product similarity of Eq. 1"
+        },
+        {
+          "symbol": "L",
+          "meaning": "negative log-likelihood to minimize"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathbf{S} = \\mathbf{Q}\\mathbf{P}^{T} \\in \\mathbb{R}^{B \\times B}",
+      "explanation": "The in-batch negative trick: stacking B question vectors and B passage vectors of a mini-batch and multiplying gives every question scored against every passage. The diagonal entries (i = j) are the positives, the $B^2 - B$ off-diagonal entries are negatives, so one batch of B = 128 yields 16,384 training pairs.",
+      "intuition": "The batch itself is the negative pool - no extra encoding, and bigger batches mean more negatives and better retrievers.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{Q}",
+          "meaning": "B x d matrix of question embeddings in the batch"
+        },
+        {
+          "symbol": "\\mathbf{P}",
+          "meaning": "B x d matrix of passage embeddings in the batch"
+        },
+        {
+          "symbol": "\\mathbf{S}",
+          "meaning": "B x B matrix of inner-product scores"
+        },
+        {
+          "symbol": "B",
+          "meaning": "batch size, 128 in the main model"
+        }
+      ]
+    },
+    {
+      "latex": "P_{\\mathrm{start},i}(s) = \\mathrm{softmax}(\\mathbf{P}_i \\mathbf{w}_{\\mathrm{start}})_s, \\quad P_{\\mathrm{end},i}(t) = \\mathrm{softmax}(\\mathbf{P}_i \\mathbf{w}_{\\mathrm{end}})_t",
+      "explanation": "Eqs. 3-4: the reader's span head. For retrieved passage i, a linear layer plus softmax over its L token positions gives the probability that the answer starts at word s and ends at word t; the span score is the product of the two.",
+      "intuition": "The reader is where expressive cross-attention lives - too slow to retrieve with, cheap enough to rerank 24-100 candidates.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{P}_i",
+          "meaning": "L x h BERT representation of passage i (h = 768)"
+        },
+        {
+          "symbol": "\\mathbf{w}_{\\mathrm{start}}, \\mathbf{w}_{\\mathrm{end}}",
+          "meaning": "learnable h-d vectors for start/end heads"
+        },
+        {
+          "symbol": "s, t",
+          "meaning": "candidate start and end token positions"
+        },
+        {
+          "symbol": "L",
+          "meaning": "maximum passage length in tokens"
+        }
+      ]
+    },
+    {
+      "latex": "P_{\\mathrm{selected}}(i) = \\mathrm{softmax}(\\hat{\\mathbf{P}}^{\\intercal} \\mathbf{w}_{\\mathrm{selected}})_i",
+      "explanation": "Eq. 5: the passage-selection head. The k retrieved passages' [CLS] vectors are stacked into a matrix and scored against a learnable vector, so the reader also learns which retrieved passage to trust; training maximizes the marginal log-likelihood of correct spans and of the positive passage being selected.",
+      "intuition": "Retrieval proposes candidates; the reader picks the one passage it believes and extracts the span from it.",
+      "symbols": [
+        {
+          "symbol": "\\hat{\\mathbf{P}}",
+          "meaning": "h x k matrix of the k passages' [CLS] vectors"
+        },
+        {
+          "symbol": "\\mathbf{w}_{\\mathrm{selected}}",
+          "meaning": "learnable h-d selection vector"
+        },
+        {
+          "symbol": "i",
+          "meaning": "index of a retrieved passage among the k candidates"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of retrieved passages (up to 100; 50 optimal on NQ)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{rank}(q,p) = \\mathrm{BM25}(q,p) + \\lambda \\cdot \\mathrm{sim}(q,p), \\quad \\lambda = 1.1",
+      "explanation": "The hybrid ranking used in the BM25+DPR rows: take the top 2000 passages from each system and rerank their union by the sum of the BM25 score and 1.1 times the dense similarity. Keywords and semantics each contribute; the dense term rescues paraphrases, the sparse term rescues rare salient phrases.",
+      "intuition": "Two witnesses are better than one - the lexical and the semantic vote on every candidate passage.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{BM25}(q,p)",
+          "meaning": "sparse keyword score of Lucene BM25"
+        },
+        {
+          "symbol": "\\mathrm{sim}(q,p)",
+          "meaning": "dense inner product of Eq. 1"
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "blend weight, 1.1 chosen on the dev set"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Benchmarks\n\n- **Passage retrieval (Table 2)**: top-20/top-100 accuracy on NQ, TriviaQA, WebQuestions, CuratedTREC and SQuAD test sets; DPR-Single, DPR-Multi and BM25+DPR vs Lucene BM25 (b=0.4, k1=0.9).\n- **End-to-end QA (Table 4)**: exact match of a BERT reader on the retrieved passages, vs ORQA, REALM, GraphRetriever, PathRetriever and BM25+reader.\n- **Sample efficiency (Figure 1)**: top-k accuracy vs 1k/10k/20k/40k/59k NQ training questions.\n- **Run-time (Section 5.4)**: 995.0 questions/s with top-100 on one CPU vs 23.7 q/s for Lucene; index build 8.8 GPU-hours for embeddings + 8.5 h FAISS vs ~30 min for Lucene.\n\n## Ablations\n\n- **Training scheme (Table 3)**: negative type (random/BM25/gold), in-batch on/off, batch size 7/31/127, plus 1 or 2 shared BM25 negatives.\n- **Similarity and loss (Table 6)**: dot product vs L2, NLL vs triplet margin loss.\n- **Gold vs distantly-supervised positives (Table 5)** and **joint vs separate retriever-reader training (Appendix D: 39.8 vs 41.5 EM)**.\n- **Cross-dataset generalization**: NQ-only DPR reaches 69.9/86.3 top-20 on WQ/TREC vs 75.0/89.1 fine-tuned and 55.0/70.9 for BM25.",
+  "limitations": "SQuAD is DPR's one regression in Table 2: top-20 63.2 vs BM25's 68.8 (Single). Indexing is expensive up front: 8.8 hours on 8 GPUs to embed 21M passages, plus 8.5 hours to build the FAISS index on one server (Section 5). The single-vector inner product is less expressive than cross-attention, and one 768-d vector per 100-word passage can miss salient rare phrases (the 'Thoros of Myr' example in the paper's error analysis). The main numbers use per-dataset fine-tuning; the Multi retriever trades SQuAD accuracy (51.6 top-20) for breadth.",
+  "impact": "The paper's results are Table 2 (top-20 retrieval on NQ, TriviaQA, WQ, TREC and SQuAD), Table 3 (training-scheme ablation), Table 4 (end-to-end QA exact match) and the timing numbers in Section 5 (8.8 hours on 8 GPUs; 995 questions per second on CPU). Later retrievers and RAG systems are outside this paper's scope and are not claimed here.",
+  "reading_guide": "## Order\n\n1. Figure 1 (sample efficiency) and Table 2 - the headline: 1k pairs already beat BM25.\n2. Section 3 + Eq. 1-2 - the dual encoder and the softmax loss.\n3. Table 3 - the ablation that explains every design choice (in-batch + BM25 negatives).\n4. Table 4 - retrieval accuracy turning into QA accuracy.\n5. Appendix C (Table 7) - what dense vs sparse retrieval actually fetches.",
+  "discussion_questions": [
+    "Why does re-using in-batch passages as negatives beat sampling the same number of gold negatives from the whole training set?",
+    "The paper finds cosine and L2 comparably good to the inner product - what does that say about which part of the recipe really matters?",
+    "BM25+DPR hybrid wins on SQuAD and TREC. What property of a dataset decides whether lexical or semantic matching should dominate?",
+    "DPR trains retriever and reader separately and beats joint training (41.5 vs 39.8 EM). When would joint end-to-end training be worth its complexity?",
+    "If passage vectors are frozen after indexing, how can the corpus be updated without re-embedding everything?"
+  ],
+  "glossary": [
+    {
+      "term": "Dense retrieval",
+      "explanation": "Ranking by distance between learned continuous vectors instead of keyword overlap; every passage becomes one point in a shared space."
+    },
+    {
+      "term": "Dual encoder",
+      "explanation": "Two separate networks - one for the question, one for the passage - whose outputs are compared by a simple score, so passages can be indexed offline."
+    },
+    {
+      "term": "In-batch negatives",
+      "explanation": "Using the other questions' passages in the same mini-batch as negatives, turning one batch of B into $B^2$ training pairs for free."
+    },
+    {
+      "term": "Hard negatives",
+      "explanation": "Negatives chosen to be confusable - here BM25's top passages without the answer - which force the encoder to separate near misses."
+    },
+    {
+      "term": "MIPS / FAISS",
+      "explanation": "Maximum inner product search over millions of vectors; FAISS's HNSW index answers top-k queries in milliseconds on CPU."
+    },
+    {
+      "term": "Top-k accuracy",
+      "explanation": "Share of questions whose answer appears among the k retrieved passages; the standard retrieval metric before any reader runs."
+    },
+    {
+      "term": "BM25",
+      "explanation": "The classic sparse keyword-ranking function (Lucene); strong on lexical overlap, blind to paraphrases."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2004.04906",
+    "https://arxiv.org/pdf/2004.04906",
+    "https://github.com/facebookresearch/DPR"
+  ],
+  "verified": true,
+  "one_liner": "A dual BERT encoder trained with in-batch and BM25 negatives beats BM25 retrieval by 9-19% and lifts open-domain QA to state of the art.",
+  "keywords": [
+    {
+      "term": "dense retrieval",
+      "meaning": "rank passages by learned vector distance, not keyword overlap",
+      "foundation": "rag-retrieval"
+    },
+    {
+      "term": "dual encoder",
+      "meaning": "separate question and passage towers compared by dot product"
+    },
+    {
+      "term": "in-batch negatives",
+      "meaning": "other questions' passages in the batch serve as negatives",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "hard negatives",
+      "meaning": "BM25 top passages without the answer, added as negatives",
+      "foundation": "rag-retrieval"
+    },
+    {
+      "term": "MIPS",
+      "meaning": "maximum inner product search over indexed passage vectors"
+    },
+    {
+      "term": "top-k accuracy",
+      "meaning": "share of questions whose answer is in the top k passages",
+      "foundation": "rag-retrieval"
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 25
+  },
+  "read_first": [
+    "bert-naacl2019",
+    "attention"
+  ],
+  "read_next": [
+    "rag-neurips2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  W[Wikipedia Dec 2018\\n21,015,324 passages] -->|E_P BERT| PV[768-d vectors]\n  PV -->|offline| IX[FAISS HNSW index]\n  Q[question] -->|E_Q BERT| VQ[768-d vector]\n  VQ -->|inner product MIPS| IX\n  IX -->|top-k| RD[reader: cross-attention BERT\\nspan + passage selection]\n  RD --> A[answer span]",
+    "caption": "Offline: every passage is embedded once and indexed. Online: one question encoding plus a nearest-neighbour lookup returns the top-k, which the reader reranks."
+  },
+  "idea_in_5": "Keyword retrieval fails when the answer paraphrases the question. Encode questions and passages with two BERT towers into one 768-d space. Train with a softmax loss separating positives from in-batch and BM25 negatives. Only 1,000 question-passage pairs already beat BM25. The retriever feeds a reader, lifting QA accuracy to state of the art.",
+  "analogy": "BM25 is a librarian matching exact keywords; DPR is a librarian who understands meaning. Ask for the \"bad guy\" and it hands you the page about \"villain Sauron\" - because questions and answers live as points in one map, and neighbors are found by distance, not spelling.",
+  "toy_example": "Illustrative (a hypothetical batch of B = 3, with invented scores; the loss and the 21,015,324-passage index are the paper's setting). Take a batch of $B=3$ questions with their gold passages. The score matrix $\\mathbf{S}=\\mathbf{Q}\\mathbf{P}^{T}$ has row 1 $=[8.1, 5.0, 4.0]$: the diagonal is the positive, the rest in-batch negatives. Its loss term $-\\log \\frac{e^{8.1}}{e^{8.1}+e^{5.0}+e^{4.0}} \\approx 0.06$ pushes the diagonal up. Add one BM25 hard negative shared by the batch and NQ dev top-5 accuracy jumps from $55.8$ to $65.8$ (Table 3). At query time the same inner product over $21{,}015{,}324$ indexed passages puts the answer in the top-20 $78.4\\%$ of the time vs $59.1\\%$ for BM25 (Table 2).",
+  "walkthrough": [
+    {
+      "title": "Cut the corpus into passages",
+      "what": "Split the Dec 20, 2018 English Wikipedia dump into disjoint 100-word blocks, each prepended with its article title: 21,015,324 retrieval units.",
+      "why": "100 words is the granularity at which a 768-d vector can still hold the facts an answer needs."
+    },
+    {
+      "title": "Embed and index all passages offline",
+      "what": "Run the passage encoder $E_P$ (BERT-base, [CLS]) over every passage and store the vectors in a FAISS HNSW index.",
+      "why": "Decomposable scoring means passage vectors never depend on the question, so they are computed once."
+    },
+    {
+      "title": "Encode the question",
+      "what": "At query time the second tower $E_Q$ maps the question to one 768-d vector $v_q$.",
+      "why": "Only the question side is on the critical path; its cost is a single BERT forward pass."
+    },
+    {
+      "title": "Search for neighbours",
+      "what": "Maximum inner product search returns the $k$ passage vectors closest to $v_q$ (top-20 in most experiments, up to 100 for the reader).",
+      "why": "FAISS answers 995 questions/s with top-100 on one CPU - 42x BM25's 23.7 q/s per thread."
+    },
+    {
+      "title": "Collect training pairs",
+      "what": "Each instance is a question plus its positive passage: the gold context, or for answer-only datasets the top BM25 passage containing the answer.",
+      "why": "Distant supervision is nearly as good as gold contexts (1 point top-k, Table 5), so any QA dataset works."
+    },
+    {
+      "title": "Mine negatives from the batch",
+      "what": "Score all $B \\times B$ question-passage pairs of the mini-batch ($B=128$); the diagonal is positive, the $B-1$ off-diagonal entries per row are negatives.",
+      "why": "16,384 training pairs per batch for free, and accuracy grows with batch size (Table 3)."
+    },
+    {
+      "title": "Add one BM25 hard negative",
+      "what": "Append a single BM25 top passage without the answer, shared by every question in the batch.",
+      "why": "Forces separation of confusable near misses: NQ dev top-5 55.8 to 65.8; a second one does not help."
+    },
+    {
+      "title": "Optimize the softmax loss",
+      "what": "Minimize the negative log-likelihood (Eq. 2) of the positive under softmax over positive + negatives, Adam at $10^{-5}$ for up to 40-100 epochs.",
+      "why": "Metric learning on question-passage pairs alone is enough - no ICT-style pretraining needed."
+    },
+    {
+      "title": "Rerank with a cross-attention reader",
+      "what": "A BERT reader scores spans and passage selection (Eqs. 3-5) over the top-$k$ candidates and extracts the best span as the answer.",
+      "why": "Cross-attention is too slow to retrieve with but cheap to rerank 24-100 candidates; separate training beats joint (41.5 vs 39.8 EM)."
+    }
+  ],
+  "pseudocode": [
+    "# Step 1: corpus = 21,015,324 passages of 100 words, title prepended",
+    "passages = split_wikipedia(dump)",
+    "# Step 2: offline - embed all passages, build FAISS HNSW index",
+    "index = faiss.HNSW([E_P(p) for p in passages])",
+    "# Step 3: at query time, encode the question with the other tower",
+    "v_q = E_Q(question)",
+    "# Step 4: MIPS search returns the k closest passages",
+    "cands = index.top_k(v_q, k=20)",
+    "# Step 5: training pair = question + positive (gold or answer-bearing)",
+    "q, p_pos = sample_pair(dataset)",
+    "# Step 6: in-batch negatives - B x B score matrix, B = 128",
+    "S = E_Q(qs) @ E_P(ps).T",
+    "# Step 7: one BM25 hard negative shared by the whole batch",
+    "S = concat(S, sim(qs, bm25_neg))",
+    "# Step 8: NLL loss lifts the diagonal above all negatives",
+    "loss = nll(S.diagonal(), S)",
+    "# Step 9: reader cross-attends over top-k, extracts the span",
+    "answer = reader(question, cands)"
+  ],
+  "results_tables": [
+    {
+      "caption": "Top-20 retrieval accuracy on test sets (% of questions whose top-20 passages contain the answer). Single = trained on one dataset; Multi = all datasets except SQuAD combined.",
+      "columns": [
+        "Retriever",
+        "NQ",
+        "TriviaQA",
+        "WQ",
+        "TREC",
+        "SQuAD"
+      ],
+      "rows": [
+        [
+          "BM25",
+          "59.1",
+          "66.9",
+          "55.0",
+          "70.9",
+          "68.8"
+        ],
+        [
+          "DPR (Single)",
+          "78.4",
+          "79.4",
+          "73.2",
+          "79.8",
+          "63.2"
+        ],
+        [
+          "BM25+DPR (Single)",
+          "76.6",
+          "79.8",
+          "71.0",
+          "85.2",
+          "71.5"
+        ],
+        [
+          "DPR (Multi)",
+          "79.4",
+          "78.8",
+          "75.0",
+          "89.1",
+          "51.6"
+        ],
+        [
+          "BM25+DPR (Multi)",
+          "78.0",
+          "79.9",
+          "74.7",
+          "88.5",
+          "66.2"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Training-scheme ablation on NQ dev: type of negatives, number per question (#N), in-batch (IB), and top-5/20/100 accuracy. G.+BM25(k) = in-batch gold negatives plus k shared BM25 hard negatives.",
+      "columns": [
+        "Negatives",
+        "#N",
+        "IB",
+        "Top-5",
+        "Top-20",
+        "Top-100"
+      ],
+      "rows": [
+        [
+          "Random",
+          "7",
+          "no",
+          "47.0",
+          "64.3",
+          "77.8"
+        ],
+        [
+          "BM25",
+          "7",
+          "no",
+          "50.0",
+          "63.3",
+          "74.8"
+        ],
+        [
+          "Gold",
+          "7",
+          "no",
+          "42.6",
+          "63.1",
+          "78.3"
+        ],
+        [
+          "Gold",
+          "7",
+          "yes",
+          "51.1",
+          "69.1",
+          "80.8"
+        ],
+        [
+          "Gold",
+          "31",
+          "yes",
+          "52.1",
+          "70.8",
+          "82.1"
+        ],
+        [
+          "Gold",
+          "127",
+          "yes",
+          "55.8",
+          "73.0",
+          "83.1"
+        ],
+        [
+          "G.+BM25(1)",
+          "31+32",
+          "yes",
+          "65.0",
+          "77.3",
+          "84.4"
+        ],
+        [
+          "G.+BM25(2)",
+          "31+64",
+          "yes",
+          "64.5",
+          "76.4",
+          "84.0"
+        ],
+        [
+          "G.+BM25(1)",
+          "127+128",
+          "yes",
+          "65.8",
+          "78.0",
+          "84.9"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Similarity and loss ablation on NQ dev (retrieval top-k accuracy, %). Dot product with NLL loss is the baseline; L2 and triplet loss do not beat it.",
+      "columns": [
+        "Sim",
+        "Loss",
+        "Top-1",
+        "Top-5",
+        "Top-20",
+        "Top-100"
+      ],
+      "rows": [
+        [
+          "DP",
+          "NLL",
+          "44.9",
+          "66.8",
+          "78.1",
+          "85.0"
+        ],
+        [
+          "DP",
+          "Triplet",
+          "41.6",
+          "65.0",
+          "77.2",
+          "84.5"
+        ],
+        [
+          "L2",
+          "NLL",
+          "43.5",
+          "64.7",
+          "76.1",
+          "83.1"
+        ],
+        [
+          "L2",
+          "Triplet",
+          "42.2",
+          "66.0",
+          "78.1",
+          "84.9"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "End-to-end open-domain QA exact match (%). Single/Multi = retriever training data; in Multi, WQ and TREC fine-tune the NQ-trained reader. Baseline block copied from cited papers.",
+      "columns": [
+        "System",
+        "NQ",
+        "TriviaQA",
+        "WQ",
+        "TREC",
+        "SQuAD"
+      ],
+      "rows": [
+        [
+          "ORQA",
+          "33.3",
+          "45.0",
+          "36.4",
+          "30.1",
+          "20.2"
+        ],
+        [
+          "REALM (News)",
+          "40.4",
+          "-",
+          "40.7",
+          "42.9",
+          "-"
+        ],
+        [
+          "BM25 + reader",
+          "32.6",
+          "52.4",
+          "29.9",
+          "24.9",
+          "38.1"
+        ],
+        [
+          "DPR (Single)",
+          "41.5",
+          "56.8",
+          "34.6",
+          "25.9",
+          "29.8"
+        ],
+        [
+          "DPR (Multi)",
+          "41.5",
+          "56.8",
+          "42.4",
+          "49.4",
+          "24.1"
+        ],
+        [
+          "BM25+DPR (Multi)",
+          "38.8",
+          "57.9",
+          "41.1",
+          "50.6",
+          "35.8"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-20 retrieval accuracy",
+      "meaning": "Share of questions whose top-20 retrieved passages contain the answer.",
+      "better": "higher",
+      "context": "NQ test: DPR 78.4 vs BM25 59.1."
+    },
+    {
+      "name": "Exact Match (EM)",
+      "meaning": "Fraction of end-to-end answers exactly matching the reference after normalization.",
+      "better": "higher",
+      "context": "NQ: DPR+reader 41.5 vs ORQA 33.3, REALM 40.4."
+    },
+    {
+      "name": "Retrieval throughput",
+      "meaning": "Questions per second answered with top-100 passages on one CPU server.",
+      "better": "higher",
+      "context": "DPR+FAISS 995.0 q/s vs BM25/Lucene 23.7 q/s per thread."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Dense retrieval beats BM25 by a wide margin with very little supervision.",
+      "evidence": "Top-20 on NQ test 78.4 vs 59.1; 1,000 training questions already outperform BM25, and 1k to 59k improves consistently.",
+      "source": "Table 2, Figure 1"
+    },
+    {
+      "claim": "The training scheme, not the similarity function, is what makes dense retrieval work.",
+      "evidence": "NQ dev top-5: 42.6 with sampled gold negatives, 51.1 in-batch, 55.8 at batch 128, 65.8 with one BM25 hard negative; L2 and triplet loss stay at 41.6-43.5.",
+      "source": "Tables 3, 6"
+    },
+    {
+      "claim": "Retrieval precision converts one-for-one into end-to-end answer accuracy.",
+      "evidence": "NQ exact match 41.5 vs BM25+reader 32.6, ORQA 33.3 and REALM 40.4; separate retriever-reader training beats joint training 41.5 vs 39.8.",
+      "source": "Table 4, Appendix D"
+    }
+  ],
+  "remember": [
+    "Two BERT towers, one 768-d space, inner product as the score.",
+    "In-batch negatives plus one BM25 hard negative per batch win the ablation.",
+    "1k question-passage pairs beat BM25; 995 questions per second on CPU."
+  ],
+  "self_check": [
+    {
+      "q": "Why must the similarity function be a decomposable inner product?",
+      "a": "Only decomposable scores let passage vectors be precomputed and indexed once in FAISS; cross-attention would force the reader to touch all 21M passages per query."
+    },
+    {
+      "q": "What makes in-batch negatives different from sampling gold negatives from the whole training set?",
+      "a": "In-batch reuses vectors already computed for the batch: B questions give $B^2$ scored pairs for free, and accuracy rises with batch size (top-5 51.1 to 55.8 as B grows, Table 3)."
+    },
+    {
+      "q": "Why does BM25 still win on SQuAD?",
+      "a": "SQuAD annotators wrote questions after reading the passage, so lexical overlap is high, and the data spans only 500+ articles - keyword matching exploits exactly that bias."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "BERT [CLS] embedding",
+      "one_line": "One sentence vector from the first token; DPR stacks two of these as towers.",
+      "learn": "bert-naacl2019"
+    },
+    {
+      "concept": "Softmax cross-entropy",
+      "one_line": "The loss that lifts the correct class score above all others.",
+      "learn": null
+    },
+    {
+      "concept": "Approximate nearest neighbour search",
+      "one_line": "FAISS HNSW finds top-k inner products among millions of vectors.",
+      "learn": null
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/dpr-emnlp2020.js",
+    "caption": "Six steps: the lexical gap between \"bad guy\" and \"villain Sauron\", the dual-encoder + FAISS pipeline over 21M passages, the in-batch negative matrix (127 free negatives per question), the shared BM25 hard negative that lifts NQ top-5 to 65.8, the 42x speed edge over Lucene, and the headline 78.4 top-20 / 41.5 EM on NQ."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/dpr-emnlp2020/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Every learned curve (1k to 59k training questions) sits above the BM25 line at every k - the crossover is already below 1k examples, while BM25 needs far more data it does not have.",
+      "caption": "Figure 1: Retriever top-k accuracy with different numbers of training examples used in our dense passage retriever vs BM25. The results are measured on the development set of Natural Questions. Our DPR trained using 1,000 examples already outperforms BM25."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/dpr-emnlp2020/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Retriever top-k accuracy on Natural Questions: the keyword baseline BM25 versus a dense retriever trained with 1k to 59k questions, as more passages are retrieved.",
+        "focus": null
+      },
+      {
+        "caption": "The baseline BM25 (blue) is weakest at small k, starting near 43% top-1 accuracy and climbing slowly.",
+        "focus": [
+          [
+            0.13,
+            0.74,
+            0.89,
+            0.885
+          ]
+        ]
+      },
+      {
+        "caption": "Even with only 1,000 training questions (orange), DPR already sits above BM25 — the gap opens immediately, with no crossover.",
+        "focus": [
+          [
+            0.13,
+            0.55,
+            0.5,
+            0.85
+          ]
+        ]
+      },
+      {
+        "caption": "More data helps: with 10k to 59k questions the DPR curves rise to the top band, near 85% top-100 accuracy.",
+        "focus": [
+          [
+            0.13,
+            0.13,
+            0.89,
+            0.35
+          ]
+        ]
+      },
+      {
+        "caption": "Takeaway: dense retrieval is data-efficient — 1k labeled questions beat the keyword baseline, and 59k widen the lead at every k.",
+        "focus": null
+      }
+    ]
+  }
+}

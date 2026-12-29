@@ -1,0 +1,674 @@
+{
+ "id": "gptq-iclr2023",
+ "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+ "authors": [
+  "Elias Frantar",
+  "Saleh Ashkboos",
+  "Torsten Hoefler",
+  "Dan Alistarh"
+ ],
+ "year": 2023,
+ "conference": "ICLR",
+ "venue": "ICLR 2023",
+ "domain": "nlp",
+ "award": null,
+ "tags": [
+  "quantization",
+  "compression",
+  "inference",
+  "llm"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2210.17323",
+ "pdf_url": "https://arxiv.org/pdf/2210.17323",
+ "code_url": "https://github.com/IST-DASLab/gptq",
+ "tldr": "GPTQ compresses billion-parameter transformers to 3-4 bits per weight by solving a least-squares problem: quantize columns in fixed order, compensate errors on remaining weights via inverse-Hessian information from a Cholesky factor; near-lossless, hours on one GPU.",
+ "why_it_matters": "A 175B-parameter model at 4 bits fits in the memory of a fraction of the GPUs needed at FP16, and GPTQ does the whole conversion in about four GPU hours without retraining. At 3 bits, the paper runs OPT-175B on a single 80 GB A100 for the first time.",
+ "problem": "Round-to-nearest quantization destroys large language models: at 3 bits the WikiText2 perplexity of OPT-175B explodes from 8.34 to 7.3e3, and even at 4 bits RTN loses 2.2 perplexity points. Prior accurate methods were either training-based (weeks of compute, small models) or greedy layer-wise solvers like OBQ whose cubic runtime means weeks for 175B. The open question was whether a one-shot, post-training rule could reach near-lossless 3-4 bit quality at billion-parameter scale.",
+ "one_liner": "Quantize each layer's weights by compensating every rounding error on the weights that are not quantized yet.",
+ "analogy": "Like re-shelving a library after pulling one book: every time a weight is rounded to the grid, the remaining weights are nudged so the layer's output still lands where the original placed it.",
+ "idea_in_5": "Quantization fails on huge models because rounding every weight independently ignores how errors interact. Treat each layer as a regression: find integer weights whose output matches the original on calibration inputs. Quantize columns in a fixed order and let remaining weights absorb each rounding error. Store the needed inverse-Hessian rows from one Cholesky factorization, updating weights in blocks of 128. The result compresses OPT-175B to 4 bits in 4.2 GPU hours at almost zero perplexity loss.",
+ "keywords": [
+  {
+   "term": "post-training quantization",
+   "meaning": "compressing a trained model's weights without retraining; GPTQ needs only calibration inputs",
+   "foundation": "quantization"
+  },
+  {
+   "term": "inverse Hessian",
+   "meaning": "matrix $2XX^{ᵀ}$ of layer-input covariances; its inverse prices each rounding error"
+  },
+  {
+   "term": "Cholesky decomposition",
+   "meaning": "stable factorization used to store inverse-Hessian rows once, up front"
+  },
+  {
+   "term": "error compensation",
+   "meaning": "updating not-yet-quantized weights to cancel a rounding error just made",
+   "foundation": "quantization"
+  },
+  {
+   "term": "lazy batch updates",
+   "meaning": "blocking columns so GPU updates stay compute-bound instead of memory-bound"
+  },
+  {
+   "term": "grouping",
+   "meaning": "independent scales and zero-points per group of weights, decided during quantization",
+   "foundation": "quantization"
+  }
+ ],
+ "prerequisites": "Linear algebra at the level of matrix inverses and quadratic forms (what a Hessian is, why positive-definiteness matters). Basic familiarity with transformer layers and with weight quantization grids (int4/int8 values plus a scale and zero-point) helps but is summarized here.",
+ "method": "Quantization replaces each 16-bit weight by a small integer on a shared grid (a 4-bit grid has 16 levels) and stores one scale and zero-point per channel or per group. The naive rule, round to nearest (RTN), fails on billion-parameter models: at 3 bits the WikiText2 perplexity of OPT-175B explodes from 8.34 to 7.3e3, and even at 4 bits RTN loses 2.2 perplexity points, performing worse than the 10x smaller full-precision 13B model. GPTQ's reframing is that quantization should be solved per layer as a regression problem, not per weight as a rounding problem. Given a small set of calibration inputs X captured from the already-trained model, we seek integer weights Q whose layer outputs match the original weights' outputs on that data, measured by the squared error of the layer output. Because a transformer layer acts linearly on its inputs, this error is a quadratic form in the weights, and its curvature is governed by the Hessian built from the calibration inputs restricted to the weights that are still full precision. The objective therefore has a closed-form optimum for any fixed subset of already-quantized weights, which is exactly the structure GPTQ exploits.\n\nThe starting point is OBQ, the earlier optimal-brain-surgery-style solver for the same objective. OBQ quantizes one weight at a time: it picks the weight whose rounding error is cheapest when discounted by the matching diagonal of the inverse Hessian, then updates every remaining weight to compensate for that rounding. It maintains the inverse by deleting one row and column at a time through a rank-one update, so no full re-inversion is ever needed. The catch is cost: OBQ touches the inverse once per weight, giving cubic runtime in the column count, about an hour for ResNet-50, and far too expensive for billion-parameter models. GPTQ makes three changes that turn this into a hours-scale algorithm.\n\nThe first change is an insight about order: quantize all rows of the weight matrix in the same arbitrary, fixed column order. Greedy ordering does perform well, but on large heavily-parametrized layers its advantage over an arbitrary order is small, because weights quantized late have few partners left to compensate them anyway. Sharing one order across rows has a powerful consequence: the set of unquantized columns, and hence the Hessian over them, depends only on the calibration inputs and not on the row being quantized. It is therefore identical for every row, and the inverse-Hessian update is needed once per column rather than once per weight. Runtime drops from cubic-in-columns-with-rows to max of row-times-column-squared and column-cubed, a factor of min(row, column), which for wide billion-parameter layers is several orders of magnitude.\n\nThe second change is about the machine: lazy batch updates. Applying the rank-one update directly modifies every entry of a potentially huge inverse matrix using only a few floating-point operations per entry, so the GPU spends its time moving memory rather than computing. GPTQ observes that the rounding decision for a given column is only affected by updates to that same column and to earlier columns, so later updates can be deferred. The algorithm therefore processes B = 128 consecutive columns as one block: inside the block, all updates stay local to those columns and to the corresponding block-by-block corner of the inverse, and only when the block is finished are the multi-weight versions of the compensation and removal formulas applied globally to the weights and the inverse. The arithmetic is the same, but the memory traffic pattern becomes dense matrix operations the GPU handles at full rate, worth roughly an order of magnitude on very large models.\n\nThe third change is about numerical stability. Repeated rank-one removals accumulate error, and on models above a few billion parameters the inverse over the remaining weights becomes indefinite with near-certainty; once that happens the compensation pushes remaining weights in wrong directions and some layers quantize arbitrarily badly. Dampening, adding a small constant to the diagonal of the Hessian, rescues small models, but GPTQ instead reformulates the algorithm around a Cholesky decomposition of the inverse of the damped Hessian. The only information the algorithm ever needs from the inverse over remaining weights is the row of that inverse starting at the diagonal, and row deletion in the inverse corresponds, up to a per-row scaling, to taking a Cholesky factor of it. So one upfront, numerically stable Cholesky pass supplies every compensation the sweep will need, at no extra memory, and reusing an optimized Cholesky kernel adds further speed. Mild dampening on top makes the whole procedure robust at 175B scale.\n\nPutting the three together gives the published algorithm: given the damped inverse Hessian and a block size, sweep column blocks from left to right; inside a block quantize the current column to the grid and compensate all unquantized columns with the stored Cholesky row; at block boundaries apply the global multi-weight updates; process all rows of the weight matrix simultaneously because they share the order and the Hessian; and finally emit the integer weights together with scales and zero-points. Grouping, independent scales per group of consecutive weights, plugs in directly because a group's scale can be chosen from the most recently updated weights during the same sweep.\n\nThe evaluation confirms the design. On a single NVIDIA A100, GPTQ quantizes the full OPT-175B in 4.2 hours and BLOOM-176B in 3.8 hours, where the straight-through baseline ZeroQuant-LKD reports 3 hours for just 1.3B and would extrapolate to weeks. At 4 bits the quantized perplexity stays within 0.25 of full precision on both model families, with GPTQ losing only 0.03 points on OPT-175B WikiText2 while RTN loses 2.2; at 3 bits RTN collapses completely while GPTQ remains within 0.3 to 0.6 points for more than 5x compression. Grouping, whose scales are determined during quantization, buys back more: group size 1024 improves 3-bit perplexity by about 0.2 on average and group size 128 by another 0.1, and at roughly 2.2 effective bits the largest models stay within 1.5 points of full precision. Zero-shot behavior is preserved as well: on the 175B models 4-bit GPTQ matches or beats FP16 on LAMBADA. A consistent trend runs through all tables: larger models are generally easier to quantize (OPT-66B is an exception), so the models that need compression most are the ones that compress best.",
+ "key_equations": [
+  {
+   "name": "Per-layer least-squares objective (Eq. 1)",
+   "latex": "\\hat{W} = \\arg\\min_{Q} \\; \\| W X - Q X \\|_F^2",
+   "intuition": "Do not ask the integer weights to be close to the real ones; ask their layer outputs to match on real data. Weights the data never reads round freely.",
+   "symbols": [
+    {
+     "symbol": "W",
+     "meaning": "original FP16 weight matrix of one layer"
+    },
+    {
+     "symbol": "Q",
+     "meaning": "quantized integer weight matrix being searched for"
+    },
+    {
+     "symbol": "X",
+     "meaning": "calibration inputs collected from the trained model on a small text set"
+    },
+    {
+     "symbol": "\\| \\cdot \\|_F^2",
+     "meaning": "squared Frobenius norm: sum of squared output errors over all rows and tokens"
+    }
+   ],
+   "explanation": "Equation (1) is the definition of the layer-wise quantization problem. Expanding it shows the error is a sum of squared errors over each row of $W$, which is what lets OBQ and GPTQ solve rows (or columns of rows) one at a time. The calibration set $X$ is small - 128 segments of 2048 tokens from C4 - but because the layers are overparametrized it constrains the outputs well enough that 4-bit quality is nearly free."
+  },
+  {
+   "name": "Hessian of the quantization error",
+   "latex": "H_F = 2 X_F X_F^{\\top}",
+   "intuition": "Curvature of the least-squares error over still-full-precision weights. Weight directions the data never exercises have near-zero curvature and round at no cost.",
+   "symbols": [
+    {
+     "symbol": "H_F",
+     "meaning": "Hessian of the objective over the set F of remaining full-precision weights"
+    },
+    {
+     "symbol": "X_F",
+     "meaning": "calibration inputs restricted to the columns in F"
+    },
+    {
+     "symbol": "^{\\top}",
+     "meaning": "matrix transpose"
+    }
+   ],
+   "explanation": "For a quadratic least-squares objective the Hessian is constant and equals $2X_FX_F^{\\top}$. It depends only on the inputs, not on any weight value, which is the fact that makes GPTQ's shared column order work: every row of the weight matrix sees the same $H_F$ as long as the same columns remain."
+  },
+  {
+   "name": "Optimal weight to quantize and compensation (Eq. 2)",
+   "latex": "w_q = \\arg\\min_{w_q} \\frac{(\\text{quant}(w_q) - w_q)^2}{[H_F^{-1}]_{qq}}, \\qquad \\delta_F = -\\frac{w_q - \\text{quant}(w_q)}{[H_F^{-1}]_{qq}} \\cdot (H_F^{-1})_{:,q}",
+   "intuition": "Round the weight whose rounding is cheapest relative to how much the data cares, then push remaining weights along the direction that cancels the output error.",
+   "symbols": [
+    {
+     "symbol": "w_q",
+     "meaning": "the weight chosen to be quantized next"
+    },
+    {
+     "symbol": "\\text{quant}(\\cdot)",
+     "meaning": "rounding to the nearest value on the quantization grid"
+    },
+    {
+     "symbol": "H_F^{-1}",
+     "meaning": "inverse Hessian over remaining weights; [H_F⁻¹]_qq is its q-th diagonal entry"
+    },
+    {
+     "symbol": "\\delta_F",
+     "meaning": "vector of compensating updates added to all remaining weights"
+    },
+    {
+     "symbol": "(H_F^{-1})_{:,q}",
+     "meaning": "q-th column of the inverse Hessian: the compensation direction for rounding weight q"
+    }
+   ],
+   "explanation": "The first formula scores each candidate by its squared rounding error divided by the inverse-Hessian diagonal: a large diagonal entry means the data strongly constrains that weight, so rounding it is expensive. The second formula is the compensation: the output error of rounding is proportional to $w_q - \\text{quant}(w_q)$, and multiplying by the normalized column of the inverse Hessian gives the update that cancels it to first order. OBQ used these per weight; GPTQ keeps them but in block form."
+  },
+  {
+   "name": "Rank-one removal of a quantized weight (Eq. 3)",
+   "latex": "H_{-q}^{-1} = \\Big( H^{-1} - \\frac{1}{[H^{-1}]_{qq}} H^{-1}_{:,q} H^{-1}_{q,:} \\Big)_{-p}",
+   "intuition": "After quantizing weight q, it leaves the remaining set F; instead of re-inverting the Hessian from scratch, delete its row and column from the inverse with one rank-one correction.",
+   "symbols": [
+    {
+     "symbol": "H^{-1}",
+     "meaning": "current inverse Hessian over remaining weights"
+    },
+    {
+     "symbol": "H_{-q}^{-1}",
+     "meaning": "inverse after removing weight q from the remaining set"
+    },
+    {
+     "symbol": "H^{-1}_{:,q}, H^{-1}_{q,:}",
+     "meaning": "q-th column and row of the inverse"
+    },
+    {
+     "symbol": "-p",
+     "meaning": "deletion of row and column q after the rank-one correction"
+    }
+   ],
+   "explanation": "This is the efficiency trick inherited from OBQ: the inverse shrinks by one dimension per quantized weight with a cheap outer-product update instead of a cubic re-inversion. Repeated application is also where numerical error accumulates, which motivates the Cholesky reformulation."
+  },
+  {
+   "name": "Block (multi-weight) updates, Eqs. 4-5",
+   "latex": "\\delta_F = -(w_Q - \\text{quant}(w_Q)) \\big( [H_F^{-1}]_{QQ} \\big)^{-1} (H_F^{-1})_{:,Q}, \\qquad H_{-Q}^{-1} = \\Big( H^{-1} - H^{-1}_{:,Q} \\big( [H^{-1}]_{QQ} \\big)^{-1} H^{-1}_{Q,:} \\Big)_{-Q}",
+   "intuition": "Quantize a block of B = 128 columns against each other in one small dense solve, then one global update per block. Same math as Eqs. (2)-(3), GPU-shaped.",
+   "symbols": [
+    {
+     "symbol": "Q",
+     "meaning": "set of column indices handled in the current block"
+    },
+    {
+     "symbol": "B",
+     "meaning": "block size in columns, fixed to 128"
+    },
+    {
+     "symbol": "[H_F^{-1}]_{QQ}",
+     "meaning": "B × B corner of the inverse Hessian for the block's columns"
+    },
+    {
+     "symbol": "(\\cdot)^{-1} on a block",
+     "meaning": "inverse of that small corner matrix, solved densely inside the block"
+    },
+    {
+     "symbol": "H_{-Q}^{-1}",
+     "meaning": "inverse after the whole block has been quantized"
+    }
+   ],
+   "explanation": "Inside a block the updates touch only the block's columns and its $B \\times B$ corner, so the GPU performs dense operations instead of scattered rank-one writes; at the block boundary Eqs. (4) and (5) apply everything globally at once. This lazy batching is what turns a memory-bandwidth-bound algorithm into a compute-bound one and contributes roughly an order of magnitude of the speedup."
+  },
+  {
+   "name": "Damped Hessian and Cholesky form",
+   "latex": "H^{-1} = (2 X X^{\\top} + \\lambda I)^{-1}, \\qquad \\lambda = 0.01 \\cdot \\text{mean}(\\text{diag}(2 X X^{\\top}))",
+   "intuition": "Add a sliver of identity to the Hessian and take a Cholesky factor of its inverse once: it supplies every compensation row the sweep needs, stably, with no extra memory.",
+   "symbols": [
+    {
+     "symbol": "\\lambda",
+     "meaning": "dampening constant, 1% of the mean diagonal of $2XX^{ᵀ}$"
+    },
+    {
+     "symbol": "I",
+     "meaning": "identity matrix"
+    },
+    {
+     "symbol": "Cholesky factor",
+     "meaning": "triangular factor of the inverse damped Hessian; its rows give the needed inverse rows up to scaling"
+    }
+   ],
+   "explanation": "Without dampening and Cholesky, repeated rank-one removals make the inverse indefinite on models above a few billion parameters, and indefinite corrections push remaining weights in wrong directions, arbitrarily ruining layers. The Cholesky decomposition of the inverse damped Hessian is numerically stable, needs no extra memory because only the diagonal-onward entries of each inverse row are ever used, and rides on a highly optimized kernel for extra speed."
+  }
+ ],
+ "experiments": "The authors evaluate GPTQ on the OPT and BLOOM families, from 125M up to 175B parameters (OPT-175B, BLOOM-176B), at 4-, 3-, and 2-bit precision, and report perplexity on WikiText2, PTB, C4, and LAMBADA accuracy plus quantization wall-clock time. Table 3 sweeps 125M-175B at 4 and 3 bits: at 4 bits GPTQ is within 0.03 perplexity of FP16 on OPT-175B (8.37 vs 8.34) while RTN loses 2.2 points (10.54), and at 3 bits RTN collapses (7.3e3) while GPTQ holds to 8.68. Table 5 extends to BLOOM-176B and adds grouping: GPTQ-4 beats FP16 on LAMBADA (76.80 vs 75.59), and GPTQ-3 with group size 1024 recovers most of the 3-bit gap (8.45 vs 8.34 on OPT WikiText2). Table 7 shows the 2-bit frontier: group size 128 gets OPT-175B to 9.58 WikiText2 perplexity, about 1.2 points above FP16 at 8x compression; the paper notes roughly 2.2 effective bits stay within 1.5 points for the largest models. Table 2 times the pipeline on a single A100: 4.2 hours for OPT-175B, 3.8 for BLOOM-176B, versus weeks extrapolated for the previous state of the art (ZeroQuant-LKD needed 3 hours at 1.3B). Ablations isolate each design choice: arbitrary shared column order costs little versus greedy but enables the shared-Hessian speedup; lazy batch updates (B = 128) convert memory-bound rank-one updates into dense kernels; dampening plus Cholesky is what prevents indefinite Hessians from arbitrarily ruining layers above a few billion parameters.",
+ "limitations": "Quantization is calibrated on a fixed input set: if a deployment uses data far outside the calibration distribution, the layer outputs the Hessian protects may not be the ones that matter. Grouping is the main quality lever and it costs memory and bandwidth for per-group scales, which is why the paper treats group size as a trade-off dial rather than a free win. The sweep is still a one-time hours-long GPU job at 175B scale (4.2 hours on an A100), which matters for fast model refresh cycles. The 2-bit results, while strong for their size, are visibly worse than FP16 (9.58 vs 8.34 on OPT-175B), so very aggressive compression still trades quality; OPT-66B is harder to compress, apparently because of dead units in its early layers. The paper also notes that the speedups come only from less memory movement (no computation reduction), and that activations are not quantized.",
+ "impact": "GPTQ showed that one-shot 3-4 bit quantization works for 175B models. Its hours-long recipe with a fixed column order has been widely adopted: it underpins the weight-only quantization used by mainstream serving frameworks and LLM compression toolkits, sits next to AWQ and SmoothQuant as a standard baseline, and enables consumer- and single-GPU-scale serving of models that would otherwise need clusters. The Hessian-based error-compensation view of quantization as regression also informed follow-up work on group sizes and low-bit formats.",
+ "reading_guide": "Read Section 1-2 for the setup and the OBQ recap, then Section 3 for the three changes (shared order, lazy batches, Cholesky) - Equations 2-5 are the core and Table 3 is the headline quality result. If you only have fifteen minutes, read the algorithm box and Table 5.",
+ "discussion_questions": [
+  "Why does quantizing all rows in the same arbitrary column order cost so little quality even though greedy order is theoretically better?",
+  "What exactly breaks numerically when the Hessian over remaining weights becomes indefinite, and how does dampening plus Cholesky hide that?",
+  "Why is the block size 128 a reasonable default, and what happens to quality or speed at B = 1 or B = the full width?",
+  "Would GPTQ's calibration set transfer to a domain-shifted deployment, and how would you detect the failure?"
+ ],
+ "glossary": [
+  {
+   "term": "Post-training quantization",
+   "explanation": "Compressing an already-trained model's weights to low bit-widths without retraining."
+  },
+  {
+   "term": "Round-to-nearest (RTN)",
+   "explanation": "Baseline that rounds each weight to the nearest grid value independently; fails at 3 bits on large models."
+  },
+  {
+   "term": "Calibration set",
+   "explanation": "Small sample of inputs run through the real model to measure how much each weight matters."
+  },
+  {
+   "term": "Hessian / inverse Hessian",
+   "explanation": "Curvature of the layer-output error; the inverse weights rounding costs and gives compensation directions."
+  },
+  {
+   "term": "Cholesky decomposition",
+   "explanation": "Stable factorization, applied to the inverse damped Hessian, that supplies all compensation rows in one upfront pass."
+  },
+  {
+   "term": "Dampening",
+   "explanation": "Adding a small constant to the Hessian diagonal to keep it positive definite during the sweep."
+  },
+  {
+   "term": "Grouping",
+   "explanation": "Independent scale and zero-point per group of consecutive weights; the main quality lever at low bits."
+  },
+  {
+   "term": "LAMBADA",
+   "explanation": "Zero-shot cloze benchmark of long-range narrative prediction, used to test task ability after compression."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2210.17323",
+  "https://github.com/IST-DASLab/gptq",
+  "https://ar5iv.labs.arxiv.org/html/2210.17323"
+ ],
+ "verified": true,
+ "time_to_read": {
+  "quick": 15,
+  "full": 60
+ },
+ "read_first": [
+  "llama-arxiv2023"
+ ],
+ "read_next": [
+  "llama2-arxiv2023"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  X[Calibration inputs X] --> H[Damped Hessian 2XX^T + lam I]\n  H --> C[Invert, then Cholesky factor once]\n  W[FP16 weights W] --> S[Sweep column blocks of B=128, same order for all rows]\n  C --> S\n  S --> Q[Quantize column to grid]\n  Q --> D[Compensate unquantized columns via Cholesky rows]\n  D --> S\n  S --> G[Per-block global update of W and inverse]\n  G --> OUT[4-bit weights + scales + zero-points]",
+  "caption": "GPTQ: one Cholesky pass, then a shared-order block sweep that quantizes and compensates in the same loop."
+ },
+ "animation": {
+  "src": "assets/anim/gptq-iclr2023.js",
+  "caption": "5 animated steps: Naive quantization rounds each weight alone. RTN looks fine per weight - until billions of errors pile up. ... The bigger the model, the better it quantizes: GPTQ tracks FP16 from 125M to 175B, in hours."
+},
+ "toy_example": "Two weights, one grid of step 1, and a Hessian telling us which weight the data cares about more. Let the inverse Hessian over the two columns be $H^{-1} = \\begin{pmatrix} 1 & 0.5 \\\\ 0.5 & 1 \\end{pmatrix}$ and $w = (0.52,\\, 1.48)$. Round-to-nearest sends both to $(1,\\,1)$: the first weight moved by $e_1 = 0.52 - 1 = -0.48$. GPTQ goes column by column in a fixed order; say column 2 comes first ($w_2 = 1.48 \\to 1$, $e_2 = 0.48$). The compensation (here $[H^{-1}]_{22} = 1$) is $\\delta = -e_2 \\cdot H^{-1}_{:,2} = -0.48 \\cdot (0.5,\\,1)^{\\top} = (-0.24,\\,-0.48)$, so weight 1 becomes $0.52 - 0.24 = 0.28 \\to 0$ on the grid. The final $(0,\\,1)$ has quadratic output error $e^{\\top} H e \\approx 0.34$, against $\\approx 0.92$ for round-to-nearest $(1,\\,1)$.",
+ "walkthrough": [
+  {
+   "title": "Collect calibration inputs",
+   "what": "Run 128 segments of 2048 tokens through the model, block by block; each layer's inputs $X$ come via the already-quantized earlier blocks.",
+   "why": "The Hessian must reflect what the data actually reads, so error control is placed where outputs matter."
+  },
+  {
+   "title": "Build the damped Hessian",
+   "what": "Form $2XX^{\\top}$ per layer and add $\\lambda I$ with $\\lambda$ set to 1% of the mean diagonal.",
+   "why": "Curvature of the layer-output error, damped to keep numerics stable."
+  },
+  {
+   "title": "Cholesky factor once",
+   "what": "Invert the damped Hessian and compute the Cholesky decomposition of the inverse before the sweep starts.",
+   "why": "Its rows supply every compensation direction later, stably, with no extra memory."
+  },
+  {
+   "title": "Fix one column order",
+   "what": "Choose an arbitrary order of columns and use the same order for every row of the weight matrix.",
+   "why": "All rows then share one Hessian, so inverse-Hessian work happens once per column instead of once per weight."
+  },
+  {
+   "title": "Take a block of 128 columns",
+   "what": "Process $B = 128$ consecutive columns as one lazy-batch block; updates inside stay local to the block.",
+   "why": "Turns scattered rank-one memory writes into dense GPU-friendly operations."
+  },
+  {
+   "title": "Quantize and compensate",
+   "what": "Quantize the current column to the grid, then add $\\delta$ from the stored Cholesky row to all unquantized columns.",
+   "why": "Each rounding error is cancelled on the weights that have not been rounded yet."
+  },
+  {
+   "title": "Global block update",
+   "what": "At block end, apply the multi-weight compensation and inverse-removal formulas once for all 128 columns.",
+   "why": "One batched correction keeps the global state consistent after the local phase."
+  },
+  {
+   "title": "Sweep all rows in parallel",
+   "what": "Repeat the block sweep for every row of the matrix at once, since the order and Hessian are shared.",
+   "why": "Rows are independent, so GPU width does the multiplication for free."
+  },
+  {
+   "title": "Emit quantized layer",
+   "what": "Write out 4-bit (or 3-bit) integers plus per-channel or per-group scales and zero-points.",
+   "why": "The runtime can now dequantize and serve the layer at a quarter of the memory footprint."
+  }
+ ],
+ "pseudocode": {"lang": "python", "code": "# GPTQ, per layer (Algorithm 1): weights W (d_row x d_col), calibration inputs X\nH = 2 * X @ X.T\nH += 0.01 * mean(diag(H)) * I                  # dampening\nHinv = cholesky(inverse(H)).T                  # upper factor, computed once\nQ = zeros_like(W)\nE = zeros(d_row, B)                            # B = 128\nfor i in range(0, d_col, B):\n    for j in range(i, i + B):                  # inside the block\n        Q[:, j] = quant(W[:, j])\n        E[:, j-i] = (W[:, j] - Q[:, j]) / Hinv[j, j]\n        W[:, j:i+B] -= outer(E[:, j-i], Hinv[j, j:i+B])\n    # block finished: update all remaining columns at once\n    W[:, i+B:] -= E @ Hinv[i:i+B, i+B:]\nreturn Q                                       # plus scales and zero-points", "caption": "All rows are processed at once because they share the column order and the Hessian."},
+ "results_tables": [
+  {
+   "caption": "Table 3: OPT perplexity results on WikiText2.",
+   "columns": [
+    "Method",
+    "Bits",
+    "125M",
+    "350M",
+    "1.3B",
+    "2.7B",
+    "6.7B",
+    "13B",
+    "30B",
+    "66B",
+    "175B"
+   ],
+   "rows": [
+    [
+     "FP16",
+     "16",
+     "27.65",
+     "22.00",
+     "14.63",
+     "12.47",
+     "10.86",
+     "10.13",
+     "9.56",
+     "9.34",
+     "8.34"
+    ],
+    [
+     "RTN",
+     "4",
+     "37.28",
+     "25.94",
+     "48.17",
+     "16.92",
+     "12.10",
+     "11.32",
+     "10.98",
+     "110",
+     "10.54"
+    ],
+    [
+     "GPTQ",
+     "4",
+     "31.12",
+     "24.24",
+     "15.47",
+     "12.87",
+     "11.39",
+     "10.31",
+     "9.63",
+     "9.55",
+     "8.37"
+    ],
+    [
+     "RTN",
+     "3",
+     "1.3e3",
+     "64.57",
+     "1.3e4",
+     "1.6e4",
+     "5.8e3",
+     "3.4e3",
+     "1.6e3",
+     "6.1e3",
+     "7.3e3"
+    ],
+    [
+     "GPTQ",
+     "3",
+     "53.85",
+     "33.79",
+     "20.97",
+     "16.88",
+     "14.86",
+     "11.61",
+     "10.27",
+     "14.16",
+     "8.68"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "Table 5: Results summary for OPT-175B and BLOOM-176B. \"g1024\" and \"g128\" denote results with groupings of size 1024 and 128, respectively.",
+   "columns": [
+    "Method",
+    "Bits",
+    "OPT Wiki2",
+    "OPT PTB",
+    "OPT C4",
+    "OPT LAMB.",
+    "BLOOM Wiki2",
+    "BLOOM PTB",
+    "BLOOM C4",
+    "BLOOM LAMB."
+   ],
+   "rows": [
+    [
+     "Baseline",
+     "16",
+     "8.34",
+     "12.01",
+     "10.13",
+     "75.59",
+     "8.11",
+     "14.59",
+     "11.71",
+     "67.40"
+    ],
+    [
+     "RTN",
+     "4",
+     "10.54",
+     "14.22",
+     "11.61",
+     "71.34",
+     "8.37",
+     "15.00",
+     "12.04",
+     "66.70"
+    ],
+    [
+     "GPTQ",
+     "4",
+     "8.37",
+     "12.26",
+     "10.28",
+     "76.80",
+     "8.21",
+     "14.75",
+     "11.81",
+     "67.71"
+    ],
+    [
+     "RTN",
+     "3",
+     "7.3e3",
+     "8.0e3",
+     "4.6e3",
+     "0",
+     "571.",
+     "107.",
+     "598.",
+     "0.17"
+    ],
+    [
+     "GPTQ",
+     "3",
+     "8.68",
+     "12.68",
+     "10.67",
+     "76.19",
+     "8.64",
+     "15.57",
+     "12.27",
+     "65.10"
+    ],
+    [
+     "GPTQ g1024",
+     "3",
+     "8.45",
+     "12.48",
+     "10.47",
+     "77.39",
+     "8.35",
+     "15.01",
+     "11.98",
+     "67.47"
+    ], ["GPTQ g128", "3", "8.45", "12.37", "10.36", "76.42", "8.26", "14.89", "11.85", "67.86"]
+   ],
+   "source": "Table 5"
+  },
+  {
+   "caption": "Table 7: 2-bit GPTQ quantization results with varying group-sizes; perplexity on WikiText2.",
+   "columns": [
+    "Model",
+    "FP16",
+    "g128",
+    "g64",
+    "g32",
+    "3-bit"
+   ],
+   "rows": [
+    [
+     "OPT-175B",
+     "8.34",
+     "9.58",
+     "9.18",
+     "8.94",
+     "8.68"
+    ],
+    [
+     "BLOOM-176B",
+     "8.11",
+     "9.55",
+     "9.17",
+     "8.83",
+     "8.64"
+    ]
+   ],
+   "source": "Table 7"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Perplexity (WikiText2)",
+   "meaning": "Language-model quality after compression; lower is better.",
+   "better": "lower",
+   "context": "GPTQ-4 stays within 0.25 of FP16 on both 175B models."
+  },
+  {
+   "name": "LAMBADA accuracy",
+   "meaning": "Zero-shot long-range cloze task accuracy; tests whether task ability survives quantization.",
+   "better": "higher",
+   "context": "4-bit GPTQ matches or beats FP16 on the 175B models of both families."
+  },
+  {
+   "name": "Quantization time",
+   "meaning": "Wall-clock GPU time to compress one model on a single A100.",
+   "better": "lower",
+   "context": "4.2 hours for OPT-175B, 3.8 for BLOOM-176B."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "4-bit GPTQ loses only 0.03 perplexity on OPT-175B versus FP16; RTN loses 2.2.",
+   "evidence": "WikiText2 8.37 vs 8.34 FP16, 10.54 RTN-4.",
+   "source": "Table 3"
+  },
+  {
+   "claim": "Round-to-nearest collapses at 3-bit (7.3e3 perplexity); GPTQ still holds up.",
+   "evidence": "GPTQ-3 reaches 8.68, within 0.3-0.6 of FP16, over 5x compression.",
+   "source": "Tables 3 and 5"
+  },
+  {
+   "claim": "One A100 quantizes OPT-175B in 4.2 GPU hours.",
+   "evidence": "Versus weeks extrapolated for ZeroQuant-LKD, which needed 3h at 1.3B.",
+   "source": "Table 2"
+  }
+ ],
+ "remember": [
+  "Quantize as layer-output regression, not per-weight rounding.",
+  "Same column order for all rows shares one Hessian - the speedup.",
+  "Blocks of 128 columns plus Cholesky make 175B stable and fast."
+ ],
+ "self_check": [
+  {
+   "q": "Why is an arbitrary fixed column order acceptable when greedy ordering is theoretically better?",
+   "a": "Late-quantized weights have few partners left to compensate them, so greedy gains are small on wide layers; the shared order makes the Hessian row-independent, cutting runtime by several orders of magnitude."
+  },
+  {
+   "q": "What breaks without dampening and Cholesky on billion-parameter models?",
+   "a": "Repeated rank-one removals make the inverse over remaining weights indefinite; compensation then pushes weights in wrong directions and some layers quantize arbitrarily badly."
+  },
+  {
+   "q": "Why process columns in blocks of 128 instead of one at a time?",
+   "a": "Per-column rank-one updates are memory-bound - few flops per element moved. Blocks keep updates local inside a dense 128-column corner and apply one batched global update, roughly an order of magnitude faster."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Weight quantization",
+   "one_line": "Storing weights as small integers on a shared grid with scales and zero-points.",
+   "learn": null
+  },
+  {
+   "concept": "Least squares / normal equations",
+   "one_line": "Fitting outputs on data by minimizing squared error, with a closed-form optimum.",
+   "learn": null
+  },
+  {
+   "concept": "Cholesky decomposition",
+   "one_line": "Stable triangular factorization of a positive-definite matrix.",
+   "learn": null
+  },
+  {
+   "concept": "GPU memory hierarchy",
+   "one_line": "Compute is cheap; moving data is expensive - why batched dense updates win.",
+   "learn": null
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/gptq-iclr2023/fig2.png",
+  "source": "Figure 2 of the paper",
+  "steps": [
+   {
+    "caption": "GPTQ quantizes a layer's weight matrix column by column, block by block. A precomputed inverse Hessian, stored in Cholesky form, supplies the rows that fix each rounding error as it happens.",
+    "focus": [],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "Before quantization starts, the inverse Hessian of the layer is computed once and stored in Cholesky form: a triangular matrix. Its rows later tell each column how much to compensate for the rounding errors of the columns quantized before it.",
+    "focus": [[0.06, 0.185, 0.465, 0.685]],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "On the right, the weight matrix is split into blocks of consecutive columns, bolded here. Quantization runs recursively inside the current block, starting with its leftmost column.",
+    "focus": [[0.565, 0.13, 0.985, 0.8]],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "Inside the current step, the bolded columns are being quantized: the white column is the one being rounded right now. Its rounding error is pushed onto the blue columns, the weights not yet quantized, using the inverse-Hessian rows.",
+    "focus": [[0.695, 0.18, 0.855, 0.665]],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "The legend keeps the colors straight: orange marks quantized weights, blue marks the unquantized weights that are updated at the end of each step to absorb the errors produced so far.",
+    "focus": [[0.095, 0.83, 0.935, 0.975]],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "At the end of a block, every column has been quantized and its errors already compensated on the columns to the right; the same procedure then repeats on the next block. This makes quantization of billion-parameter models practical on a single GPU.",
+    "focus": [],
+    "arrows": [],
+    "labels": []
+   }
+  ]
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/gptq-iclr2023/fig1.png",
+   "label": "Figure 1",
+   "section": "results",
+   "what_to_see": "OPT at 4 bits (left) and BLOOM at 3 bits (right): GPTQ tracks FP16, with a gap that shrinks as models grow, while RTN is erratic and much worse.",
+   "caption": "Figure 1: Quantizing OPT models to 4 and BLOOM models to 3 bit precision, comparing GPTQ with the FP16 baseline and round-to-nearest (RTN) (Yao et al., 2022; Dettmers et al., 2022)."
+  },
+  {
+   "file": "assets/figs/gptq-iclr2023/fig2.png",
+   "label": "Figure 2",
+   "section": "method",
+   "what_to_see": "The sweep: bolded blocks of columns are quantized one at a time inside each step, using inverse-Hessian rows from the Cholesky factor, and remaining (blue) weights are corrected at block end.",
+   "caption": "Figure 2: GPTQ quantization procedure. Blocks of consecutive columns (bolded) are quantized at a given step, using the inverse Hessian information stored in the Cholesky decomposition, and the remaining weights (blue) are updated at the end of the step. The quantization procedure is applied recursively inside each block: the white middle column is currently being quantized."
+  },
+  {
+   "file": "assets/figs/gptq-iclr2023/fig3.png",
+   "label": "Figure 3",
+   "section": "results",
+   "what_to_see": "LAMBADA accuracy after quantization: 4-bit GPTQ stays close to FP16 across sizes and matches it at 175B, while 3-bit RTN fails.",
+   "caption": "Figure 3: The accuracy of OPT and BLOOM models post-GPTQ, measured on LAMBADA."
+  }
+ ]
+}

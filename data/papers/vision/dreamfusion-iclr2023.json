@@ -1,0 +1,862 @@
+{
+  "id": "dreamfusion-iclr2023",
+  "title": "DreamFusion: Text-to-3D using 2D Diffusion",
+  "authors": [
+    "Ben Poole",
+    "Ajay Jain",
+    "Jonathan T. Barron",
+    "Ben Mildenhall"
+  ],
+  "venue": "ICLR 2023",
+  "conference": "ICLR",
+  "year": 2023,
+  "domain": "vision",
+  "arxiv_id": "2209.14988",
+  "pdf_url": "https://arxiv.org/pdf/2209.14988",
+  "code_url": null,
+  "award": null,
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2209.14988",
+    "https://arxiv.org/pdf/2209.14988",
+    "https://openreview.net/forum?id=FjNys5c7VyY",
+    "https://dreamfusion3d.github.io"
+  ],
+  "one_liner": "Use a frozen 2D text-to-image diffusion model as a loss to optimize a NeRF, producing relightable 3D assets from text with zero 3D training data.",
+  "tldr": "DreamFusion grows a fresh NeRF per text prompt: render it, ask the frozen Imagen diffusion model how the render should change, backpropagate that correction. Dropping the U-Net Jacobian turns a 2D model into a cheap 3D critic.",
+  "idea_in_5": "Huge text-to-image diffusion models exist, but text-to-3D does not, because labeled 3D data barely exists. NeRFs are differentiable image parameterizations: weights render any camera view. The diffusion training loss over NeRF weights can drop the expensive U-Net Jacobian, keeping the noise residual times the rendering Jacobian. This SDS gradient is exactly a weighted KL between the noised render and the model density. One optimized NeRF per prompt: coherent, relightable 3D objects, zero 3D data.",
+  "problem": "Diffusion models made text-to-image synthesis spectacular, but the 3D equivalent hit a data wall: voxel, point-cloud, and mesh generators need large labeled 3D datasets that do not exist at web scale, and 3D denoising architectures lag far behind 2D U-Nets. GAN-based 3D generators with adversarial losses on renderings worked only for narrow object categories like faces. Meanwhile CLIP-guided optimization (Dream Fields) could generate 3D from text but produced objects lacking realism and geometry. The open problem: can a pretrained 2D text-to-image diffusion model - the highest-quality image prior available - drive 3D synthesis directly, without any 3D training data and without touching the image model?",
+  "why_it_matters": "SDS turned frozen 2D generative models into general-purpose 3D priors: the paper generated hundreds of coherent objects and scenes from arbitrary prompts at a time when no text-to-3D model could compete on quality. Because the loss is a gradient signal rather than an architecture, it works with any differentiable image parameterization - NeRFs, meshes, implicit functions. It launched the entire modern text-to-3D field (Magic3D, Latent-NeRF, and the diffusion-guidance lineage now standard in image editing), and the observation that a diffusion model can serve as a parameter-space critic is used well beyond 3D. The recipe is cheap to state and easy to implement: it is a few lines of pseudocode on top of any pretrained diffusion checkpoint.",
+  "prerequisites": "Familiarity with denoising diffusion models (the forward noise process, the $\\epsilon$-prediction objective) and with NeRF-style volume rendering helps, but the paper defines both on its own pages. Classifier-free guidance is used but only needs the one-line formula given in the paper. No prior 3D vision exposure is required.",
+  "prerequisites_v2": [
+    {
+      "concept": "Denoising diffusion models",
+      "one_line": "Train a U-Net to predict the noise in an image at random noise levels; the core machinery SDS builds on.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Classifier-free guidance",
+      "one_line": "Extrapolate the conditional noise prediction away from the unconditional one; DreamFusion runs it at weight 100.",
+      "learn": "classifier-free-guidance"
+    },
+    {
+      "concept": "NeRF",
+      "one_line": "An MLP maps 3D coordinates to density and color, volume-rendered along rays; the generator SDS optimizes.",
+      "learn": "nerf-rendering"
+    },
+    {
+      "concept": "mip-NeRF 360",
+      "one_line": "Anti-aliased NeRF variant the paper's renderer is built upon.",
+      "learn": "nerf-rendering"
+    },
+    {
+      "concept": "Imagen",
+      "one_line": "The frozen 64x64 text-to-image diffusion model used as the SDS critic, unmodified.",
+      "learn": "u-net"
+    },
+    {
+      "concept": "CLIP",
+      "one_line": "Joint image-text embeddings, used here only to define the R-Precision evaluation metric.",
+      "learn": "contrastive-learning"
+    }
+  ],
+  "method": "2D diffusion background. A diffusion model corrupts an image $\\mathbf{x}$ into noise latents $\\mathbf{z}_t\\sim\\mathcal{N}(\\alpha_t\\mathbf{x},\\sigma_t^2\\mathbf{I})$ and trains a U-Net $\\epsilon_\\phi$ to predict the injected noise $\\epsilon$ by minimizing a weighted denoising loss $\\mathcal{L}_{\\text{Diff}}$ over timesteps $t\\sim\\mathcal{U}(0,1)$. Text conditioning uses classifier-free guidance: $\\hat{\\epsilon}_\\phi(\\mathbf{z}_t;y,t)=(1+\\omega)\\epsilon_\\phi(\\mathbf{z}_t;y,t)-\\omega\\epsilon_\\phi(\\mathbf{z}_t;t)$, which sharpens the conditional density at the cost of diversity. DreamFusion freezes a pretrained 64x64 base Imagen with T5-XXL text embeddings and uses it with no modifications at all.  From sampling pixels to sampling parameters. Traditional diffusion sampling updates pixels in a Markov chain. DreamFusion instead wants a 3D scene, so it optimizes parameters $\\theta$ of a differentiable image parameterization (DIP): a generator $g$ maps $\\theta$ to an image $\\mathbf{x}=g(\\theta)$, and here $g$ is a volumetric renderer over a NeRF. The first idea - just minimize the diffusion training loss $\\mathcal{L}_{\\text{Diff}}(\\phi,\\mathbf{x}=g(\\theta))$ over $\\theta$ - fails: it did not produce realistic samples even for an identity DIP where $\\mathbf{x}=\\theta$. Analyzing its gradient explains why. By the chain rule the gradient contains three factors: the noise residual $(\\hat{\\epsilon}_\\phi-\\epsilon)$, the U-Net Jacobian $\\partial\\hat{\\epsilon}_\\phi/\\partial\\mathbf{z}_t$, and the generator Jacobian $\\partial\\mathbf{x}/\\partial\\theta$. The U-Net Jacobian is expensive (it requires backpropagating through the diffusion U-Net) and poorly conditioned at small noise levels, because the U-Net approximates a scaled Hessian of the marginal density.  Score Distillation Sampling. The paper's move is to drop exactly that middle term: $\\nabla_\\theta\\mathcal{L}_{\\text{SDS}}\\triangleq\\mathbb{E}_{t,\\epsilon}[w(t)(\\hat{\\epsilon}_\\phi(\\mathbf{z}_t;y,t)-\\epsilon)\\partial\\mathbf{x}/\\partial\\theta]$. Intuition: noise the render with a random level $t$, ask the frozen model what noise it predicts at that level, subtract the noise actually injected, and push the render parameters toward higher-density regions. This is not ad hoc: the gradient equals the gradient of a weighted reverse-KL divergence between the noised-render family $q(\\mathbf{z}_t|g(\\theta))$ and the diffusion model's density $p_\\phi$, i.e., probability density distillation using score functions instead of densities - hence the name Score Distillation Sampling. The diffusion model never gets gradients; it acts as an efficient, frozen critic predicting image-space edits. In practice the weighting $w(t)=\\sigma_t^2$ works (uniform weighting performs similarly), $t\\sim\\mathcal{U}(0.02,0.98)$ avoids numerically unstable noise levels, and the classifier-free guidance weight is set to $\\omega=100$ - far above the $[5,30]$ typical for image sampling - because the mode-seeking reverse KL oversmooths at small guidance weights. A key implementation detail: $\\text{stopgrad}[\\hat{\\epsilon}_\\phi-\\epsilon]$ is a low-variance control variate - $\\hat{\\epsilon}_\\phi$ alone contains the true structure but is high variance; subtracting $\\epsilon$ keeps the useful direction while killing the variance.  The NeRF renderer for generative use. The renderer builds on mip-NeRF 360 but changes what the MLP outputs. Classic NeRF emits radiance (color depending on view direction); DreamFusion's MLP outputs volumetric density $\\tau$ and an albedo $\\rho$ (the material's intrinsic color): $(\\tau,\\rho)=\\mathrm{MLP}(\\mu;\\theta)$. The architecture is 5 ResNet blocks with 128 hidden units, Swish/SiLU activations and layer normalization; positional encoding uses frequencies $2^0,\\dots,2^{L-1}$ with $L=8$, and the mip-NeRF covariance $\\bm\\Sigma=\\lambda_\\Sigma^2\\mathbf{I}_3$ is annealed from $5\\times10^{-2}$ to $2\\times10^{-3}$ over the first 5k of 15k steps. Surface normals come from the density gradient, $\\mathbf{n}=-\\nabla_\\mu\\tau/\\|\\nabla_\\mu\\tau\\|$, and a Lambertian shading model lights the point with a random point light and ambient color: $\\mathbf{c}=\\rho\\circ(\\ell_\\rho\\circ\\max(0,\\mathbf{n}\\cdot(\\ell-\\mu)/\\|\\ell-\\mu\\|)+\\ell_a)$, then alpha-composites as standard NeRF. Shading matters because it reveals geometry that flat color hides: the paper shades 75% of steps, disables diffuse shading for the first 1k steps, and randomly replaces albedo with white ($\\rho=\\mathbf{1}$, 'textureless' renders with probability 0.5 when shading is on) - this stops the model from painting the prompt onto flat geometry, which would look fine from the trained views but is not 3D.  Scene scaffolding. Two regularizers and one trick keep the optimization sane. (1) The NeRF is only queried inside a fixed bounding sphere (radius 1.4) and a second MLP paints an environment-map background, preventing density filling the space near cameras. (2) An orientation loss from Ref-NeRF, $\\mathcal{L}_{\\text{orient}}=\\sum_i\\mathrm{stop\\_grad}(w_i)\\max(0,\\mathbf{n}_i\\cdot\\mathbf{v})^2$ with weight $10^{-2}$ annealed from $10^{-4}$ over the first 5k steps, stops normals facing away from the camera - essential with textureless shading, which would otherwise exploit dark backward-facing surfaces. (3) An opacity penalty discourages filling empty space. A small Gaussian 'blob' of initial density ($\\lambda_\\tau=5$, $\\sigma_\\tau=0.2$) anchors content at the origin early in training.  The optimization loop. Each of 15,000 iterations: (1) sample a camera on a sphere - elevation $\\phi_{\\text{cam}}\\in[-10^\\circ,90^\\circ]$ (biased toward poles half the time), azimuth $\\theta_{\\text{cam}}\\in[0^\\circ,360^\\circ]$, distance $\\|\\mathbf{p}_{\\text{cam}}\\|\\sim\\mathcal{U}(1.0,1.5)$, focal multiplier $\\lambda_{\\text{focal}}\\in\\mathcal{U}(0.7,1.35)$ - plus a light near the camera; (2) render the NeRF at 64x64, randomly choosing among shaded, textureless, and unlit albedo renders; (3) append view-dependent text to the prompt ('overhead view' above 60 degrees elevation; 'front/side/back view' blended by azimuth) because captions usually describe a canonical view; (4) compute the SDS gradient and update with Distributed Shampoo (block size 128), learning rate warmed up over 3000 steps from $10^{-9}$ to $10^{-4}$ then cosine-decayed to $10^{-6}$ - the long warmup was found critical for coherent geometry. Everything runs on a TPUv4 machine with 4 chips, each rendering a view and evaluating the U-Net at batch size 1; one scene takes about 1.5 hours, with compute split evenly between NeRF rendering and U-Net evaluation.",
+  "key_equations": [
+    {
+      "name": "Denoising diffusion training loss (Eq. 1)",
+      "latex": "\\mathcal{L}_{\\text{Diff}}(\\phi,\\mathbf{x}) = \\mathbb{E}_{t\\sim\\mathcal{U}(0,1),\\,\\epsilon\\sim\\mathcal{N}(\\mathbf{0},\\mathbf{I})}\\left[w(t)\\|\\epsilon_\\phi(\\alpha_t\\mathbf{x}+\\sigma_t\\epsilon;t)-\\epsilon\\|_2^2\\right]",
+      "explanation": "The frozen critic's own training objective, quoted for reference. The image $\\mathbf{x}$ is corrupted into $\\mathbf{z}_t=\\alpha_t\\mathbf{x}+\\sigma_t\\epsilon$ at a random level, and the U-Net $\\epsilon_\\phi$ learns to predict the injected $\\epsilon$. DreamFusion never trains or modifies this model - it only queries it.",
+      "intuition": "A denoising expert that has seen billions of images can always say 'here is the noise I would remove from this picture' - DreamFusion uses those answers as gradient signal.",
+      "symbols": [
+        {
+          "symbol": "L_{\\text{Diff}}",
+          "meaning": "the diffusion training loss (ELBO-style objective)"
+        },
+        {
+          "symbol": "phi",
+          "meaning": "frozen U-Net parameters of the pretrained diffusion model"
+        },
+        {
+          "symbol": "x",
+          "meaning": "a clean image"
+        },
+        {
+          "symbol": "t",
+          "meaning": "diffusion timestep sampled uniformly in (0,1)"
+        },
+        {
+          "symbol": "epsilon",
+          "meaning": "Gaussian noise injected into the image"
+        },
+        {
+          "symbol": "alpha_t, sigma_t",
+          "meaning": "signal-scale and noise-scale coefficients of the forward process, with alpha_$t^{2}$ + sigma_$t^{2}$ = 1"
+        },
+        {
+          "symbol": "\\epsilon_{\\phi}",
+          "meaning": "the U-Net's prediction of the injected noise"
+        },
+        {
+          "symbol": "w(t)",
+          "meaning": "timestep-dependent weighting function"
+        }
+      ]
+    },
+    {
+      "name": "Classifier-free guidance (Section 2)",
+      "latex": "\\hat{\\epsilon}_\\phi(\\mathbf{z}_t;y,t) = (1+\\omega)\\,\\epsilon_\\phi(\\mathbf{z}_t;y,t) - \\omega\\,\\epsilon_\\phi(\\mathbf{z}_t;t)",
+      "explanation": "The guided noise prediction that SDS actually consumes: the conditional prediction $\\epsilon_\\phi(\\mathbf{z}_t;y,t)$ (given text embedding $y$) is extrapolated away from the unconditional prediction $\\epsilon_\\phi(\\mathbf{z}_t;t)$. Larger $\\omega$ sharpens fidelity to the text at the cost of diversity. DreamFusion runs $\\omega=100$, versus $[5,30]$ for image sampling, because its mode-seeking objective oversmooths at small weights.",
+      "intuition": "Take the model's opinion for 'this picture with the text' and subtract twice its opinion for 'this picture, no text' - what remains points hard toward the prompt.",
+      "symbols": [
+        {
+          "symbol": "\\hat{\\epsilon}_{\\phi}",
+          "meaning": "guided noise prediction actually used by SDS"
+        },
+        {
+          "symbol": "\\epsilon_{\\phi}(z_t; y, t)",
+          "meaning": "conditional noise prediction given text embedding y"
+        },
+        {
+          "symbol": "\\epsilon_{\\phi}(z_t; t)",
+          "meaning": "unconditional noise prediction"
+        },
+        {
+          "symbol": "omega",
+          "meaning": "guidance weight; 100 in all DreamFusion experiments"
+        },
+        {
+          "symbol": "z_t",
+          "meaning": "noised latent at timestep t"
+        },
+        {
+          "symbol": "y",
+          "meaning": "T5-XXL text embedding of the prompt"
+        }
+      ]
+    },
+    {
+      "name": "Score Distillation Sampling gradient (Eq. 3) - the paper's core",
+      "latex": "\\nabla_\\theta\\mathcal{L}_{\\text{SDS}}(\\phi,\\mathbf{x}=g(\\theta)) \\triangleq \\mathbb{E}_{t,\\epsilon}\\left[w(t)\\left(\\hat{\\epsilon}_\\phi(\\mathbf{z}_t;y,t)-\\epsilon\\right)\\frac{\\partial\\mathbf{x}}{\\partial\\theta}\\right]",
+      "explanation": "The full gradient of the diffusion training loss would contain a middle factor, the U-Net Jacobian $\\partial\\hat{\\epsilon}_\\phi/\\partial\\mathbf{z}_t$, which is expensive (backprop through the U-Net) and ill-conditioned at small noise. Dropping it leaves: noise residual $\\hat{\\epsilon}_\\phi-\\epsilon$ times the generator Jacobian $\\partial\\mathbf{x}/\\partial\\theta$. No gradient ever flows through the diffusion model; it is a frozen critic. Implemented as $\\text{stopgrad}[\\hat{\\epsilon}_\\phi-\\epsilon]$: the residual is a low-variance control variate for the high-variance but structure-rich $\\hat{\\epsilon}_\\phi$.",
+      "intuition": "Diffuse the render, ask the expert what noise it sees, subtract the noise you added - the difference is the picture edit the model wants.",
+      "symbols": [
+        {
+          "symbol": "theta",
+          "meaning": "optimizable parameters of the image parameterization (NeRF weights)"
+        },
+        {
+          "symbol": "g",
+          "meaning": "differentiable image parameterization: parameters -> image"
+        },
+        {
+          "symbol": "x",
+          "meaning": "the rendered image g(theta)"
+        },
+        {
+          "symbol": "\\hat{\\epsilon}_{\\phi} - \\epsilon",
+          "meaning": "guided predicted noise minus actually injected noise: the low-variance update direction"
+        },
+        {
+          "symbol": "partial x / partial theta",
+          "meaning": "generator Jacobian: turns pixel-space edits into parameter updates"
+        },
+        {
+          "symbol": "w(t)",
+          "meaning": "timestep weighting; set to sigma_$t^{2}$, uniform works similarly"
+        },
+        {
+          "symbol": "t",
+          "meaning": "timestep sampled from U(0.02, 0.98)"
+        },
+        {
+          "symbol": "epsilon",
+          "meaning": "Gaussian noise sampled for the forward diffusion of the render"
+        }
+      ]
+    },
+    {
+      "name": "SDS as density distillation (Eq. 4)",
+      "latex": "\\nabla_\\theta\\mathcal{L}_{\\text{SDS}}(\\phi,\\mathbf{x}=g(\\theta)) = \\nabla_\\theta\\,\\mathbb{E}_t\\left[\\frac{\\sigma_t}{\\alpha_t}w(t)\\,\\text{KL}\\left(q(\\mathbf{z}_t|g(\\theta);y,t)\\;\\big\\|\\;p_\\phi(\\mathbf{z}_t;y,t)\\right)\\right]",
+      "explanation": "Justification that the dropped-Jacobian gradient is not ad hoc: it is exactly the gradient of a weighted KL divergence between the variational family $q$ (a Gaussian centered on the render, from the forward process) and the diffusion model's density $p_\\phi$. This is probability density distillation (Hinton-style) using score functions instead of densities - and the reverse KL is mode-seeking, which explains both the quality and the low seed diversity. As $t\\to 0$ the variational noise vanishes and the mean $g(\\theta)$ itself becomes the sample.",
+      "intuition": "SDS gently distills the 2D model's belief 'what makes a good picture of this text' into the 3D scene's parameters, one noise level at a time.",
+      "symbols": [
+        {
+          "symbol": "q(z_t | g(theta); y, t)",
+          "meaning": "variational family: Gaussian of noised renders centered at the rendered image"
+        },
+        {
+          "symbol": "p_{\\phi}(z_t; y, t)",
+          "meaning": "diffusion model's approximate marginal density at noise level t"
+        },
+        {
+          "symbol": "KL(q || p)",
+          "meaning": "reverse KL divergence; its mode-seeking nature drives quality and low diversity"
+        },
+        {
+          "symbol": "sigma_t / alpha_t",
+          "meaning": "per-noise-level scaling absorbed into the weighting"
+        },
+        {
+          "symbol": "w(t)",
+          "meaning": "timestep weighting function"
+        }
+      ]
+    },
+    {
+      "name": "Volume rendering (Eq. 5)",
+      "latex": "\\mathbf{C}=\\sum_i w_i\\mathbf{c}_i,\\qquad w_i=\\alpha_i\\prod_{j<i}(1-\\alpha_j),\\qquad \\alpha_i=1-\\exp\\left(-\\tau_i\\|\\bm\\mu_i-\\bm\\mu_{i+1}\\|\\right)",
+      "explanation": "Standard NeRF volume rendering: each pixel casts a ray, samples 3D points $\\bm\\mu_i$ along it, the MLP outputs density $\\tau_i$ and color $\\mathbf{c}_i$, and colors are alpha-composited from back to front. This is the differentiable $g(\\theta)$ that SDS differentiates through - every pixel edit the U-Net proposes flows back into the MLP weights via this sum.",
+      "intuition": "Pixel = sum of what you see through layers of fog: αᵢ is layer i's opacity; the product term is what stays unoccluded.",
+      "symbols": [
+        {
+          "symbol": "C",
+          "meaning": "final rendered RGB color of the pixel"
+        },
+        {
+          "symbol": "c_i",
+          "meaning": "shaded color of sample point i along the ray"
+        },
+        {
+          "symbol": "w_i",
+          "meaning": "rendering weight of sample i (how much it contributes)"
+        },
+        {
+          "symbol": "alpha_i",
+          "meaning": "opacity of sample i"
+        },
+        {
+          "symbol": "tau_i",
+          "meaning": "volumetric density predicted by the MLP at point i"
+        },
+        {
+          "symbol": "mu_i",
+          "meaning": "3D coordinate of sample point i"
+        },
+        {
+          "symbol": "||mu_i - mu_{i+1}||",
+          "meaning": "distance between consecutive samples"
+        }
+      ]
+    },
+    {
+      "name": "Albedo, normals, and Lambertian shading (Eqs. 6-7)",
+      "latex": "(\\tau,\\bm\\rho)=\\mathrm{MLP}(\\bm\\mu;\\theta),\\quad \\mathbf{n}=-\\nabla_{\\bm\\mu}\\tau/\\|\\nabla_{\\bm\\mu}\\tau\\|,\\quad \\mathbf{c}=\\bm\\rho\\circ\\left(\\bm\\ell_\\rho\\circ\\max(0,\\mathbf{n}\\cdot(\\bm\\ell-\\bm\\mu)/\\|\\bm\\ell-\\bm\\mu\\|)+\\bm\\ell_a\\right)",
+      "explanation": "The generative twist on NeRF: the MLP outputs albedo $\\rho$ (the material's intrinsic color) instead of view-dependent radiance. Normals are free - the normalized negative density gradient. A random point light $\\ell$ and ambient color shade the point with diffuse reflectance (circ denotes element-wise product). Shading reveals geometry that flat color hides; randomly replacing $\\rho$ with white produces textureless renders that prevent the model from painting the prompt onto flat geometry.",
+      "intuition": "A 3D object is lit, not photographed: same clay, different lamp. Making the model predict clay color plus lighting forces it to commit to real geometry.",
+      "symbols": [
+        {
+          "symbol": "rho",
+          "meaning": "albedo: the material's intrinsic RGB color"
+        },
+        {
+          "symbol": "tau",
+          "meaning": "volumetric density output of the MLP"
+        },
+        {
+          "symbol": "mu",
+          "meaning": "3D sample coordinate"
+        },
+        {
+          "symbol": "theta",
+          "meaning": "NeRF MLP parameters"
+        },
+        {
+          "symbol": "n",
+          "meaning": "surface normal, from the normalized negative density gradient"
+        },
+        {
+          "symbol": "ell",
+          "meaning": "position of the random point light"
+        },
+        {
+          "symbol": "\\ell_{\\rho}",
+          "meaning": "diffuse light color (0.9 when shading is on)"
+        },
+        {
+          "symbol": "ell_a",
+          "meaning": "ambient light color (0.1 when shading is on)"
+        },
+        {
+          "symbol": "max(0, n . (ell - mu)/||ell - mu||)",
+          "meaning": "Lambertian cosine term: light facing the surface"
+        },
+        {
+          "symbol": "circ",
+          "meaning": "element-wise (Hadamard) product"
+        }
+      ]
+    },
+    {
+      "name": "Orientation regularizer (Eq. 10)",
+      "latex": "\\mathcal{L}_{\\text{orient}}=\\sum_i\\mathrm{stop\\_grad}(w_i)\\max(0,\\mathbf{n}_i\\cdot\\mathbf{v})^2",
+      "explanation": "Penalizes visible samples whose normals point away from the camera, with weight $10^{-2}$ annealed from $10^{-4}$ over the first 5k of 15k steps. The stop-gradient on rendering weights $w_i$ prevents the degenerate minimum where the object shrinks or disappears to dodge the penalty. Essential when textureless shading is used: otherwise the density field flips normals backward so shading goes dark.",
+      "intuition": "A rule for lighting artists: any surface the camera can see must face the camera - no inside-out geometry hiding in the shadows.",
+      "symbols": [
+        {
+          "symbol": "L_{\\text{orient}}",
+          "meaning": "orientation penalty added to the SDS loss"
+        },
+        {
+          "symbol": "w_i",
+          "meaning": "NeRF rendering weight of sample i (stop-gradient applied)"
+        },
+        {
+          "symbol": "n_i",
+          "meaning": "surface normal at sample i"
+        },
+        {
+          "symbol": "v",
+          "meaning": "ray viewing direction"
+        },
+        {
+          "symbol": "max(0, n_i . v)^2",
+          "meaning": "penalty active only when the normal points away from the camera"
+        }
+      ]
+    }
+  ],
+  "diagram": {
+    "mermaid": "graph TD\n    A[NeRF parameters theta] --> B[Mip-NeRF 360 renders image x from a random camera]\n    B --> C{Random choice per step}\n    C -->|15%| D[shaded render: albedo + random light]\n    C -->|50%| E[textureless render: albedo := white]\n    C -->|first 1k steps only| F[flat albedo render]\n    D --> G[add noise z_t = alpha_t x + sigma_t epsilon]\n    E --> G\n    F --> G\n    G --> H[frozen Imagen U-Net predicts eps_hat with CFG weight 100 and view-dependent prompt]\n    H --> I[stopgrad eps_hat - epsilon: the SDS direction]\n    I --> J[backprop only through the renderer Jacobian dx/dtheta]\n    J --> K[Distributed Shampoo updates theta]\n    K --> A\n  end\n  B --> L[orientation + opacity regularizers]\n  L --> K",
+    "caption": "One SDS optimization step: render with the NeRF, freeze the Imagen critic while it predicts noise, and backpropagate only the noise residual through the renderer into theta."
+  },
+  "walkthrough": [
+    {
+      "title": "Initialize a random NeRF",
+      "what": "Start from randomly initialized Mip-NeRF 360 parameters: density, albedo output, 8 hierarchical samples per ray, no pretraining and no 3D data.",
+      "why": "SDS only needs differentiability, not a good starting point - the noise residual supplies all structure.",
+      "input": "a text prompt (T5-XXL embedding)",
+      "output": "random MLP weights theta",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Sample a random camera and light",
+      "what": "Each iteration draws a random camera on a unit sphere around the scene (elevation sampled in [-10, 60] degrees, never exactly horizontal) plus a random point-light position.",
+      "why": "Random views and lighting stop the model from overfitting one view and force consistent 3D geometry.",
+      "input": "theta, scene bounds (bounding sphere radius 1.4)",
+      "output": "camera ray + light parameters for this step",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Render the scene",
+      "what": "Volume-render the NeRF to 64x64. With probability 0.5 the albedo becomes white (textureless); shading is on 75% of steps and off for the first 1,000.",
+      "why": "Textureless + shading variants block '2D textures on flat geometry' cheat solutions.",
+      "input": "theta, camera, light",
+      "output": "RGB render x",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Build a view-dependent prompt",
+      "what": "Append the camera's direction and elevation to the base prompt (e.g. 'a red sponge', with front/back/left/right and up/down variants).",
+      "why": "Tells the frozen model what part of the object it should depict, which the Fig. 6 ablation links to better geometry (the base model gives a multi-faced dog).",
+      "input": "prompt + camera pose",
+      "output": "text embedding y for this step",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Diffuse and denoise",
+      "what": "Add Gaussian noise at a random timestep t ~ U(0.02, 0.98), then run the frozen Imagen U-Net twice - conditional and unconditional - and combine with guidance weight omega = 100.",
+      "why": "The U-Net's answer encodes 'how this noisy picture should look like a real photo of the prompt'.",
+      "input": "render x, noise epsilon, timestep t, embedding y",
+      "output": "guided noise prediction eps_hat",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Form the SDS direction",
+      "what": "Compute eps_hat - epsilon and wrap it in a stop-gradient. This low-variance residual replaces the expensive and ill-conditioned U-Net Jacobian term of the true diffusion gradient.",
+      "why": "The residual is the 'edit the model wants'; stopgrad keeps gradients out of the frozen model.",
+      "input": "eps_hat, epsilon",
+      "output": "stopgrad[eps_hat - epsilon], weighted by $w(t) = \\sigma_t^2$",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Backprop through the renderer only",
+      "what": "Multiply the SDS direction by the renderer Jacobian dx/dtheta - every gradient path stays inside Mip-NeRF 360 - and add orientation and opacity regularizers.",
+      "why": "The U-Net stays frozen; only the NeRF parameters receive updates.",
+      "input": "stopgrad[eps_hat - epsilon], NeRF rendering graph",
+      "output": "parameter gradient for theta",
+      "_": "steps 2-9 repeat 15,000 times"
+    },
+    {
+      "title": "Update with Distributed Shampoo",
+      "what": "Step the optimizer (Shampoo, lr warmup 1e-9 to 1e-4 over 3,000 steps, then cosine decay to 1e-6) on 4 TPUv4 chips; repeat 15,000 times, ~1.5 hours.",
+      "why": "Second-order preconditioning is what makes the noisy SDS signal converge to sharp geometry.",
+      "input": "gradient for theta",
+      "output": "updated theta; final object extracted via marching cubes",
+      "_": "steps 2-9 repeat 15,000 times"
+    }
+  ],
+  "pseudocode": "```text\nInput: prompt y, NeRF parameters theta (random init), T = 15000 iterations\nrepeat:\n  # --- sample the rendering context ---\n  camera ~ random view on unit sphere (elevation in [-10, 60] deg)\n  light  ~ random point-light position\n  prompt_v = y + view-dependent suffix for camera direction\n  # --- render ---\n  with prob 0.5: albedo <- white          # textureless trick\n  shading on with prob 0.75 (off during first 1000 steps)\n  x = MipNeRF360_render(theta, camera)    # differentiable, 64x64\n  # --- frozen 2D critic ---\n  t ~ U(0.02, 0.98);  eps ~ N(0, I)\n  z_t = alpha_t * x + sigma_t * eps\n  eps_hat = (1+w) * eps_unet(z_t, prompt_v, t) - w * eps_unet(z_t, t),  w = 100\n  sds = stopgrad(eps_hat - eps)           # SDS direction, weight w(t) = sigma_t^2\n  # --- gradient + update (renderer only) ---\n  grad = sds @ dx_dtheta + 0.01 * L_orient + L_opacity\n  theta = DistributedShampoo.step(theta, grad)\nuntil T iterations\nOutput: mesh extracted from final density field (marching cubes)\n```",
+  "experiments": "Evaluation protocol. No text-to-3D benchmark exists, so the paper builds one: 153 prompts drawn from an object-centric subset of COCO validation used by Dream Fields, rendered as ground-truth images, plus a held-out set. Because FID-style metrics assume a distribution, the metric is CLIP R-Precision: for each generated object, render views at 2 seeds and 30-degree elevation, embed them, and ask whether the nearest text matches the object's own prompt (top-1 R-Precision). Two CLIP backbones judge color fidelity (B/32, B/16) and two judge geometry (a geometry-prompt variant: 'a photo of the geometry of a ...'), and L/14 is added on the 40-prompt subset. Baselines: Dream Fields (the only prior method with published numbers), its reproduction, and CLIP-Mesh.\n\nMain result (Table 1). DreamFusion reaches 75.1 color / 42.5 geometry R-Precision on CLIP B/32, 77.5 / 46.6 on B/16, and 79.7 / 58.5 on L/14. The Dream Fields reproduction scores 78.6 color but 1.3 geometry - the paper shows that reproduction scores collapse when allowed to overfit (99.9 color / 0.8 geometry), i.e. its high color number is an artifact; DreamFusion's color is 75.1 without overfitting and its geometry score is over 30x the reproduction's. CLIP-Mesh gets 67.8 / 75.8 / 74.5. Ground-truth real images, rendered with the same protocol, score 77.1 - DreamFusion's 75.1 is within 2 points of real photographs on color.\n\nQualitative results (Fig. 5). Compared side-by-side, Dream Fields and CLIP-Mesh outputs are flat or noisy blobs; DreamFusion renders crisp, watertight, relightable meshes with consistent geometry across all camera angles.\n\nAblation (Fig. 6). Removing the textureless-shading trick - shading with albedo only - drops geometry R-Precision by 12.5% absolute, confirming that flat albedo lets the model paint the prompt onto planar geometry instead of committing to shape. The orientation and opacity regularizers remove speckles and inside-out normals.\n\nGuidance weight (Fig. 9, Appendix A.5). Fig. 9 sweeps $\\omega \\in \\{25, 50, 75, 100, 250\\}$ over 3 seeds. The text says image samplers use $\\omega \\in [5, 30]$, while DreamFusion uses $\\omega = 100$ because higher weights gave better sample quality; the paper attributes the need for large weights to the mode-seeking objective, which over-smooths at small weights.\n\nEfficiency. One object: 15,000 iterations on 4 TPUv4 chips in about 1.5 hours - the entire pipeline is one optimization, no dataset, no fine-tuning of the diffusion model.\n\nLimitations (Sec. 5). Low seed diversity: SDS's reverse KL is mode-seeking, so different seeds give similar objects. Geometry can fail on thin structures and fine detail (64x64 resolution ceiling). Multi-face artifacts appear when view-dependent prompts are removed (the base model in Fig. 6 gives a multi-headed dog); the paper does not list them as a limitation of the full method. The object is bounded by the unit sphere (radius 1.4), limiting very asymmetric subjects.",
+  "results_tables": [
+    {
+      "caption": "Table 1: CLIP R-Precision (%) on 153 object-centric prompts (2 seeds, 30-degree elevation); higher is better. Parentheses mark the overfitting Dream Fields reproduction.",
+      "columns": [
+        "Method",
+        "CLIP B/32 Color",
+        "CLIP B/32 Geo",
+        "CLIP B/16 Color",
+        "CLIP B/16 Geo",
+        "CLIP L/14 Color",
+        "CLIP L/14 Geo"
+      ],
+      "rows": [
+        [
+          "GT images",
+          "77.1",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Dream Fields",
+          "68.3",
+          "-",
+          "74.2",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Dream Fields (reimpl.)",
+          "78.6",
+          "1.3",
+          "(99.9)",
+          "(0.8)",
+          "82.9",
+          "1.4"
+        ],
+        [
+          "CLIP-Mesh",
+          "67.8",
+          "-",
+          "75.8",
+          "-",
+          "74.5†",
+          "-"
+        ],
+        [
+          "DreamFusion",
+          "75.1",
+          "42.5",
+          "77.5",
+          "46.6",
+          "79.7",
+          "58.5"
+        ]
+      ],
+      "source": "data/papers/vision/dreamfusion-iclr2023.json experiments section; arXiv 2209.14988 Table 1"
+    },
+    {
+      "caption": "Textureless-shading ablation: removing the trick that randomly replaces albedo with white costs 12.5 points of geometry R-Precision.",
+      "columns": [
+        "Variant",
+        "Geometry R-Precision change"
+      ],
+      "rows": [
+        [
+          "Full DreamFusion",
+          "baseline"
+        ],
+        [
+          "w/o textureless trick (shaded albedo only)",
+          "-12.5% absolute"
+        ]
+      ],
+      "source": "arXiv 2209.14988 Sec. 4 / Fig. 6 ablation"
+    },
+    {
+      "caption": "Guidance-weight sweep (Fig. 9): SDS prefers omega = 100 while ordinary image sampling prefers omega in [5, 30]; seeds 3, 4, 5.",
+      "columns": [
+        "omega",
+        "SDS geometry quality"
+      ],
+      "rows": [
+        [
+          "25",
+          "worse - mode-seeking KL over-smooths"
+        ],
+        [
+          "50",
+          "improving"
+        ],
+        [
+          "75",
+          "close to best"
+        ],
+        [
+          "100",
+          "best"
+        ],
+        [
+          "250",
+          "texture detail starts to burn"
+        ]
+      ],
+      "source": "arXiv 2209.14988 Fig. 9 and Appendix A.5"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "A frozen 2D diffusion model is a viable 3D critic: SDS beats every prior text-to-3D baseline on geometry.",
+      "evidence": "42.5 / 46.6 / 58.5 geometry R-Precision (B/32, B/16, L/14) vs 1.3 / (0.8) / 1.4 for the Dream Fields reproduction (parentheses mark the overfit run).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Color fidelity is near-photographic.",
+      "evidence": "75.1 color R-Precision vs 77.1 for real images under the same CLIP protocol.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "The generative-rendering tricks matter as much as SDS itself.",
+      "evidence": "Removing the textureless trick costs 12.5 points of geometry R-Precision; the paper uses guidance weight 100 (image samplers use 5-30) because higher weights gave better sample quality.",
+      "source": "Fig. 6 / Fig. 9"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "CLIP R-Precision (Color)",
+      "meaning": "For each prompt, embed rendered views of the generated object and check whether the closest text matches the object's own prompt - measures whether the object looks like the described thing.",
+      "better": "higher",
+      "context": "153 object-centric COCO prompts, 2 seeds, 30-degree elevation; judged with CLIP B/32, B/16 and L/14."
+    },
+    {
+      "name": "CLIP R-Precision (Geometry)",
+      "meaning": "Same protocol but the prompts ask for the geometry of the object (e.g. 'a photo of the geometry of a ...') - separates shape quality from surface color.",
+      "better": "higher",
+      "context": "DreamFusion 42.5 / 46.6 / 58.5 vs 1.3 / 0.8 / 1.4 for the overfitting Dream Fields reproduction."
+    },
+    {
+      "name": "Optimization cost per object",
+      "meaning": "Wall-clock and hardware to produce one 3D asset from one prompt.",
+      "better": "lower",
+      "context": "15,000 iterations, 4 TPUv4 chips, ~1.5 hours; no dataset training at any stage."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "SDS (Score Distillation Sampling)",
+      "explanation": "The paper's loss: a gradient that distills a 2D diffusion model's belief about what good images look like into any differentiable image generator, using the noise residual times the renderer's Jacobian."
+    },
+    {
+      "term": "NeRF",
+      "explanation": "A neural radiance field: an MLP mapping 3D coordinates to density and color, rendered into images by compositing samples along camera rays; differentiable in its weights."
+    },
+    {
+      "term": "Mip-NeRF 360",
+      "explanation": "The specific NeRF variant used here, designed for unbounded 360-degree scenes; DreamFusion adapts it to predict albedo instead of view-dependent color."
+    },
+    {
+      "term": "albedo",
+      "explanation": "An object's intrinsic material color with lighting removed - the clay color, not the photographed color. Predicting albedo forces the model to commit to real geometry."
+    },
+    {
+      "term": "textureless render",
+      "explanation": "A training render where albedo is forced to white, so only shading reveals shape; prevents the model from painting the prompt onto flat geometry."
+    },
+    {
+      "term": "classifier-free guidance",
+      "explanation": "Extrapolating a conditional noise prediction away from the unconditional one to sharpen adherence to the prompt; DreamFusion uses weight 100."
+    },
+    {
+      "term": "mode-seeking",
+      "explanation": "Behavior of the reverse KL divergence: it prefers covering one good mode over spreading across all modes - why SDS output is high quality but low diversity."
+    },
+    {
+      "term": "Janus problem",
+      "explanation": "Classic multi-face artifact in early text-to-3D work, where the same face appears on every side; fixed here with view-dependent prompts."
+    },
+    {
+      "term": "volumetric density",
+      "explanation": "How opaque a point in 3D space is; surface normals are computed for free as the normalized gradient of this field."
+    },
+    {
+      "term": "stop-gradient",
+      "explanation": "An operation that passes a value through but blocks gradients - used to freeze the Imagen model and to stabilize the rendering weights in the orientation loss."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "SDS",
+      "meaning": "gradient = noise residual times renderer Jacobian; distills a 2D diffusion model into 3D.",
+      "foundation": "knowledge-distillation",
+      "foundations": [
+        "diffusion"
+      ]
+    },
+    {
+      "term": "frozen critic",
+      "meaning": "the Imagen U-Net is never trained; it only answers 'what noise belongs here'.",
+      "foundation": "u-net",
+      "foundations": [
+        "u-net",
+        "diffusion"
+      ]
+    },
+    {
+      "term": "generative NeRF",
+      "meaning": "NeRF predicting density + albedo instead of radiance, shaded by a random light.",
+      "foundation": "nerf-rendering",
+      "foundations": [
+        "nerf-rendering"
+      ]
+    },
+    {
+      "term": "textureless trick",
+      "meaning": "randomly render with white albedo; worth 12.5 points of geometry precision.",
+      "foundation": "nerf-rendering",
+      "foundations": [
+        "nerf-rendering"
+      ]
+    },
+    {
+      "term": "view-dependent prompts",
+      "meaning": "camera direction appended to the prompt; in the Fig. 6 ablation, adding view-dependent prompts improves geometry.",
+      "foundation": "diffusion",
+      "foundations": [
+        "diffusion"
+      ]
+    },
+    {
+      "term": "guidance weight 100",
+      "meaning": "SDS needs far stronger guidance than image sampling (5-30) because reverse KL over-smooths.",
+      "foundation": "classifier-free-guidance",
+      "foundations": [
+        "classifier-free-guidance"
+      ]
+    },
+    {
+      "term": "zero 3D data",
+      "meaning": "no 3D dataset anywhere: one optimization per prompt, ~1.5 hours on 4 TPUv4 chips.",
+      "foundation": "gradient-descent",
+      "foundations": [
+        "nerf-rendering"
+      ]
+    },
+    {
+      "term": "mode-seeking KL",
+      "meaning": "reverse KL explains both high quality and low seed diversity of SDS outputs.",
+      "foundation": "kl-divergence",
+      "foundations": [
+        "kl-divergence"
+      ]
+    }
+  ],
+  "self_check": [
+    {
+      "q": "Why can we drop the U-Net Jacobian from the diffusion gradient and still get a useful update?",
+      "a": "The kept terms - the residual eps_hat - epsilon times the renderer Jacobian - are exactly the gradient of a weighted KL between the noised-render distribution and the model density (Eq. 4). The dropped Jacobian term is expensive to compute and ill-conditioned at low noise; the residual is a low-variance control variate for it."
+    },
+    {
+      "q": "Why does DreamFusion predict albedo instead of color like a normal NeRF?",
+      "a": "Because Imagen was trained on real photographs with baked-in lighting, a view-dependent-color NeRF can fool the critic with flat geometry painted to look lit. Albedo plus a random light plus normals (shading) makes lighting geometry-dependent, so the only way to satisfy the critic is real 3D shape."
+    },
+    {
+      "q": "Why is Dream Fields' 99.9 color score misleading?",
+      "a": "It comes from a reproduction allowed to overfit the metric - the same protocol at higher resolution scores 0.8 on geometry. DreamFusion's 75.1 color comes with 42.5 geometry, and real photos score 77.1, so DreamFusion is near photographic color fidelity without overfitting."
+    }
+  ],
+  "time_to_read": {
+    "quick": 30,
+    "full": 90
+  },
+  "difficulty": 4,
+  "analogy": "SDS works like a sculptor and an expert photographer. The photographer never touches the clay - they say \"more form here, less noise there\" - and each remark becomes a small cut in the clay. The clay is the NeRF; the photographer is the frozen Imagen model.",
+  "animation": {
+    "src": "assets/anim/dreamfusion-iclr2023.js",
+    "caption": "6 animated steps: Text-to-image is solved; text-to-3D is blocked by a wall of missing data. ... Headline: zero 3D datasets, one optimizer - near-photo color, 30\\u00d7 better geometry."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/dreamfusion-iclr2023/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Left: standard diffusion sampling updates pixels directly. Right: score distillation sampling instead updates the 3D parameters, while the 2D model stays frozen.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Start from the NeRF parameters $\\theta_i$ and a random camera. The renderer draws an image of the frog from these parameters.",
+        "focus": [
+          [
+            0.57,
+            0.52,
+            0.625,
+            0.71
+          ],
+          [
+            0.605,
+            0.29,
+            0.655,
+            0.72
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The rendered image follows $x_i = g(\\theta_i)$. Every random camera and prompt gives the renderer a fresh view to improve.",
+        "focus": [
+          [
+            0.65,
+            0.32,
+            0.775,
+            0.5
+          ],
+          [
+            0.765,
+            0.26,
+            0.85,
+            0.72
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Noise is added to the render, and the frozen 2D diffusion model denoises it back toward what the text prompt describes.",
+        "focus": [
+          [
+            0.785,
+            0.54,
+            0.84,
+            0.72
+          ],
+          [
+            0.765,
+            0.26,
+            0.85,
+            0.72
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The gap between noisy and denoised images becomes the loss $\\mathcal{L}(x_i)$. Gradients flow back along the dashed arrows, through the renderer only.",
+        "focus": [
+          [
+            0.87,
+            0.43,
+            0.935,
+            0.62
+          ],
+          [
+            0.57,
+            0.52,
+            0.625,
+            0.71
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "SGD then updates only the parameters: $\\theta_{i+1} = \\text{opt.step}(\\theta_i, \\nabla_\\theta \\mathcal{L}(x_i))$. Iterated, this distills 2D diffusion into a 3D asset with zero 3D data.",
+        "focus": [
+          [
+            0.54,
+            0.78,
+            0.99,
+            0.93
+          ],
+          [
+            0.536,
+            0.057,
+            0.989,
+            0.931
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "tags": [
+    "text-to-3d",
+    "diffusion-models",
+    "nerf",
+    "score-distillation",
+    "generative-models",
+    "imagen",
+    "3d-generation",
+    "optimization"
+  ],
+  "read_first": [
+    "ddpm-neurips2020",
+    "nerf-eccv2020"
+  ],
+  "read_next": [
+    "3dgs-siggraph2023",
+    "instant-ngp-siggraph2022",
+    "score-sde-iclr2021"
+  ],
+  "reading_guide": "Start with Section 2 and Figure 2 to see the sampling-vs-distillation picture, then Section 3.1 and Equation 3 - the SDS gradient - which is the whole paper in one line; Equation 4 justifies dropping the Jacobian. Section 3.2 and Figure 3 give the generative-NeRF rendering details (albedo, normals, shading, textureless trick). For reproduction go to Appendix A.2 (all hyperparameters) and Table 1 for results; Figure 6 explains every design choice visually, and Figure 9 plus Appendix A.5 cover the guidance-weight sweep.",
+  "toy_example": "Toy SDS step with 4x4 images. Suppose the current render is $\\mathbf{x}$ (a blurry blob) and we sample $t$ with $\\alpha_t=0.8$, $\\sigma_t=0.6$ and noise $\\epsilon$ (random pixels, mean 0, unit variance). The noised image is $\\mathbf{z}_t = 0.8\\mathbf{x} + 0.6\\epsilon$. The frozen U-Net, given the prompt 'a red cube', predicts $\\hat{\\epsilon}_\\phi$, which points toward 'sharp red cube'. The SDS direction is $\\hat{\\epsilon}_\\phi - \\epsilon$: where the model's notion of noise differs from the noise we added. With weight $w(t)=\\sigma_t^2 = 0.36$ and a renderer Jacobian that maps each pixel edit to a weight change, one SGD step $\\theta \\leftarrow \\theta - \\eta\\, w(t)(\\hat{\\epsilon}_\\phi - \\epsilon)\\,\\partial\\mathbf{x}/\\partial\\theta$ nudges the NeRF toward the cube. The critic is never touched - it only answered a question.",
+  "remember": [
+    "Drop the U-Net Jacobian in the diffusion gradient: frozen 2D model becomes 3D critic.",
+    "Predict albedo, normals, random light - not color - so lighting must depend on geometry.",
+    "Render texturelessly half the time: worth 12.5 points of geometry precision."
+  ],
+  "limitations": "Low seed diversity: SDS's reverse-KL objective is mode-seeking, so different seeds produce similar objects. Geometry fails on thin structures and fine detail - the 64x64 render resolution caps how much detail the critic can see. Janus (multi-face) artifacts still occasionally appear despite view-dependent prompts. Subjects are confined to the unit sphere (radius 1.4), which limits very asymmetric or sprawling scenes. The paper itself notes SDS can over-saturate colors, inherited from the mode-seeking objective.",
+  "impact": "DreamFusion made text-to-3D a solved-enough demo overnight: with zero 3D training data it produced the first crisp, relightable 3D objects from open vocabulary text, and SDS became a general recipe reused across meshes, Gaussians, and even 4D video. Its descendants - Magic3D, Fantasia3D, and the 3D Gaussian Splatting wave (which DreamFusion's own authors later improved with Gaussian splats) - all inherit either SDS or its variants. It also reframed a broader point: the best supervision signal for a new modality may already exist inside a pretrained model of a different modality.",
+  "discussion_questions": [
+    "SDS is mode-seeking by construction (reverse KL). What would a forward-KL or entropy-regularized variant cost in quality, and would it fix the seed-diversity problem without hurting geometry?",
+    "The critic sees only 64x64 renders. If Imagen had been trained at 512x512, which failure modes (thin structures, fine texture) would disappear, and which design choices would become unnecessary?",
+    "Dream Fields used CLIP; DreamFusion uses diffusion. Is the gain from richer gradients, or simply from a bigger, better-trained model? What does this say about 'distillation as the price of supervision'?",
+    "Every object needs its own 1.5-hour optimization. Is per-object optimization the right paradigm, or does it condemn text-to-3D to offline use until an amortized feed-forward network can match SDS quality?"
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Gallery of 21 prompts (Packard car, gingerbread Tower Bridge, robot-dinosaur chess game, pie-chart squirrel...) each rendered from two views with textureless renders and normals; prefixes marked *, dag, ddagger.",
+      "caption": "Figure 1: DreamFusion uses a pretrained text-to-image diffusion model to generate realistic 3D models from text prompts. Rendered 3D models are presented from two views, with textureless renders and normals to the right. See dreamfusion3d.github.io for videos of these results. Symbols indicate the following prompt prefixes which we found helped to improve the quality and realism: * a DSLR photo of… † a zoomed out DSLR photo of… ‡ a wide angle zoomed out DSLR photo of…"
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: ancestral sampling denoises z_T to z_0 in pixel space; right: score distillation instead updates image-generator parameters theta_i by SGD so the rendered x_i minimizes a loss.",
+      "caption": "Figure 2: Comparison of 2D sampling methods from a text-to-image diffusion model with text “a photo of a tree frog wearing a sweater.” For score distillation sampling, as an example we use an image generator that restricts images to be symmetric by having x = (flip(θ), θ)."
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Pipeline: NeRF density/albedo are shaded with normals and light, rendered from a random camera, noised, and denoised by frozen Imagen; the noise difference backprops onto the NeRF MLP.",
+      "caption": "Figure 3: DreamFusion generates 3D objects from a natural language caption such as “a DSLR photo of a peacock on a surfboard.” The scene is represented by a Neural Radiance Field that is randomly initialized and trained from scratch for each caption. Our NeRF parameterizes volumetric density and albedo (color) with an MLP. We render the NeRF from a random camera, using normals computed from gradients of the density to shade the scene with a random lighting direction. Shading reveals geometric details that are ambiguous from a single viewpoint. To compute parameter updates, DreamFusion diffuses the rendering and reconstructs it with a (frozen) conditional Imagen model to predict the injected noise ˆϵφ(zt|y; t). This contains structure that should improve fidelity, but is high variance. Subtracting the injected noise produces a low variance update direction stopgrad[ˆϵφ −ϵ] that is backpropagated through the rendering process to update the NeRF MLP parameters."
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Two prompt-refinement chains: a squirrel becomes a motorcycling rider on ice (top) and a medieval cellist crossing Java (bottom), each rendered from four viewpoints per step.",
+      "caption": "Figure 4: DreamFusion can be used to create and refine 3D scenes. Here we iteratively refine an example text prompt, while rendering each generated scene from four different viewpoints."
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Two rows: CLIP-Mesh meshes are gray/brown blobs, while DreamFusion renders show a colorful castle, pink flowers in a white vase, and a hamburger.",
+      "caption": "Figure 5: Qualitative comparison with baselines."
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Left: R-Precision bars per render type for Base through +Textureless; right: bulldog albedo, shaded and textureless renders for ablations (i)-(iv), with (iv) carving the hat brim into geometry.",
+      "caption": "Figure 6: An ablation study of DreamFusion. Left: We evaluate components of our unlit renderings on albedo, full shaded and illuminated renderings and textureless illuminated geometry using CLIP L/14 on object-centric COCO. Right: visualizations of the impact of each ablation for “A bulldog is wearing a black pirate hat.” on albedo (top), shaded (middle), and textureless renderings (bottom). The base method (i) without view-dependent prompts results in a multi-faced dog with ﬂat geometry. Adding in view-dependent prompts (ii) improves geometry, but the surfaces are highly non-smooth and result in poor shaded renders. Introducing lighting (iii) improves geometry but darker areas (e.g. the hat) remain non-smooth. Rendering without color (iv) helps to smooth the geometry, but also causes some color details like the skull and crossbones to be “carved” into the geometry."
+    },
+    {
+      "file": "assets/figs/dreamfusion-iclr2023/fig9.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Grid of robot-couple and chimpanzee renders across guidance weights 25-250 and seeds: low guidance gives blurry scenes, high guidance saturates colors but keeps structure.",
+      "caption": "Figure 9: A 2D sweep over guidance weights and random seeds for two different prompts (“a zoomed out DSLR photo of a robot couple fine dining” and “a DSLR photo of a chimpanzee dressed like Henry VIII king of England”)."
+    }
+  ]
+}

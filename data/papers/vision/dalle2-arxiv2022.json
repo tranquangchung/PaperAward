@@ -1,0 +1,507 @@
+{
+ "id": "dalle2-arxiv2022",
+ "title": "Hierarchical Text-Conditional Image Generation with CLIP Latents",
+ "authors": [
+  "Aditya Ramesh",
+  "Prafulla Dhariwal",
+  "Alex Nichol",
+  "Casey Chu",
+  "Mark Chen"
+ ],
+ "year": 2022,
+ "conference": "arXiv",
+ "venue": "arXiv 2022",
+ "domain": "vision",
+ "award": null,
+ "tags": [
+  "diffusion models",
+  "CLIP",
+  "text-to-image",
+  "unCLIP",
+  "classifier-free guidance",
+  "latent priors",
+  "upsampling"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2204.06125",
+ "pdf_url": "https://arxiv.org/pdf/2204.06125",
+ "code_url": null,
+ "tldr": "unCLIP splits text-to-image into two models: a prior predicts CLIP image embeddings from captions, and a diffusion decoder paints those embeddings into 1024×1024 pixels — new zero-shot state of the art.",
+ "why_it_matters": "This is the architecture paper behind DALL-E 2, and its prior-decoder split became the template for modern text-to-image systems. By generating in a frozen CLIP embedding space first, it decouples 'what the scene is' from 'how it is rendered': diversity survives high guidance scales, zero-shot FID on MS-COCO drops to 10.39, and the same embedding space enables variations, interpolation, and text-driven edits that direct text-to-pixel models cannot offer.",
+ "prerequisites": "## Background needed\n\n- **CLIP**: a contrastive model that maps captions and images into one embedding space; you should know what a joint image/text embedding is ([clip-icml2021](/paper/clip-icml2021)).\n- **Denoising diffusion models**: forward corruption, reverse denoising, DDIM sampling ([ddpm-neurips2020](/paper/ddpm-neurips2020)).\n- **DALL-E**: the earlier autoregressive text-to-image model over VQVAE tokens ([dalle-icml2021](/paper/dalle-icml2021)).\n- **Classifier-free guidance**: conditioning dropped during training so guidance can be applied at sampling (foundation: classifier-free-guidance).",
+ "problem": "Text-to-image models had to trade diversity against photorealism. Autoregressive models like DALL-E produced varied samples but blurry 256×256 images; diffusion models like GLIDE produced sharp images but collapsed toward one dominant interpretation per caption as guidance scale rose — and raising guidance, which sharpens samples, further destroyed diversity. Feeding the text embedding straight into a diffusion decoder does not fix it: the decoder must simultaneously understand the caption and render it. The paper asks whether an intermediate representation — a CLIP image embedding that captures semantics and style but not pixels — can let a small model handle meaning while a strong diffusion model handles rendering.",
+ "method": "## One model becomes two\n\nunCLIP generates an image $x$ from a caption $y$ by splitting the conditional distribution in two,\nthrough a frozen CLIP image embedding $z_i$: $P(x \\mid y) = P(x \\mid z_i, y)\\, P(z_i \\mid y)$. This\nis exact — $z_i$ is a deterministic function of $x$, so the chain rule loses nothing — but it lets\neach half do what it is good at. The prior $P(z_i \\mid y)$ works in a compact 1,024-dimensional\nembedding space where CLIP has already organized semantics; the decoder $P(x \\mid z_i, y)$ never\nhas to decide *what* the scene is, only *how* to render it. Both halves see the original caption,\nbut the prior gets to choose the scene.\n\n## The decoder: a conditioned GLIDE\n\nThe decoder is a 3.5B-parameter diffusion model derived from GLIDE, modified in three ways. First,\nthe CLIP image embedding $z_i$ is linearly projected and **added to the diffusion timestep\nembedding**, and additionally projected into **4 extra context tokens** concatenated after the\nGLIDE text encoder's outputs. Second, GLIDE's text-conditioning pathway is kept intact, so the\ndecoder is conditioned on both the caption and the embedding. Third, **classifier-free guidance**\nis trained by randomly dropping the CLIP embedding 10% of the time and the caption 50% of the time.\nSampling uses a learned-variance schedule with 250 strided steps and produces a $64\\times64$ base\nimage.\n\n## Two convolutional upsamplers\n\nTwo unconditional diffusion upsamplers (no attention layers, no guidance) take the base image to\nfull resolution. $64\\times64 \\to 256\\times256$ corrupts the input with a gaussian blur kernel\n(3 pixels wide, $\\sigma = 0.6$), uses a cosine noise schedule, 320 channels, 3 residual blocks, and\n27 DDIM steps. $256\\times256 \\to 1024\\times1024$ corrupts with BSR degradation, uses a linear noise\nschedule, 192 channels, 2 residual blocks, and 15 DDIM steps. Both are trained on random crops at\n$1/4$ of the target resolution.\n\n## The prior: two designs\n\nThe paper builds autoregressive and diffusion priors for $P(z_i \\mid y)$. Both start by compressing\n$z_i$: PCA to the top 319 of 1,024 principal components (under 1% average reconstruction MSE),\nordered by decreasing eigenvalue, with each dimension quantized into 1,024 buckets. The\n**autoregressive prior** is a causal Transformer — a text encoder of width 2048 with 24 blocks and\na causal decoder of width 1664 with 24 blocks — that predicts the quantized dimensions one at a\ntime; it prepends a dot-product token $z_i \\cdot z_t$ sampled from the top half of its distribution\n(sweeping 50/70/85/95 percentiles, the 50th is best), which cuts predicted tokens 3×. The\n**diffusion prior** is a decoder-only Transformer (width 2048, 24 blocks) that predicts the un-noised\n$z_i$ directly under MSE loss, sampled with Analytic DPM in 64 strided steps; CLIP embeddings are\nscaled by $17.2\\times$ to match the empirical variance of ImageNet RGB pixels in $[-1,1]$. At sample\ntime it draws two candidates and keeps the one with higher $z_i \\cdot z_t$. The diffusion prior\nbeats the autoregressive one at lower compute, so it is the default.\n\n## Frozen CLIP, and editing\n\nCLIP itself is trained jointly: a ViT-H/16 image encoder (256×256 input, width 1280, 32 blocks) and\na causal text Transformer (width 1024, 24 blocks), optimized with SAM ($\\rho = 0.1$), learning rate\n$3\\times10^{-4}$, and batch size 64 per replica; it is frozen for all prior and decoder training.\nThe embedding space also enables editing: DDIM inversion produces a pair $(z_i, x_T)$; running DDIM\nwith $\\eta > 0$ from there yields faithful **variations** ($\\eta = 0$ reconstructs exactly);\nslerping two image embeddings **interpolates** between scenes; and the text-diff direction\n$z_d = \\mathrm{norm}(z_t - z_{t_0})$ steers an existing image toward a new caption at strength\n$\\theta \\in [0, 0.5]$.\n\n## What the probe revealed\n\nProbing the decoder clarifies the division of labor. In a \"typographic attack\" where the CLIP\nembedding is replaced toward other captions, the decoder still draws Granny Smith apples even when\nCLIP says \"iPod\" with 99.98% confidence — the pixel-level detail of $z_i$ dominates. And decoding\nPCA reconstructions from 20 to 320 dimensions shows early principal components carry coarse\nsemantics while later ones carry fine detail.",
+ "key_equations": [
+  {
+   "latex": "P(x \\mid y) \\;=\\; P(x \\mid z_i, y)\\, P(z_i \\mid y)",
+   "explanation": "The core unCLIP factorization. $x$ is the final image's pixels; $y$ is the caption; $z_i$ is the CLIP image embedding (a deterministic function of $x$); $P(z_i \\mid y)$ is the **prior**, which turns the caption into an embedding; $P(x \\mid z_i, y)$ is the **diffusion decoder**, which paints pixels from embedding plus caption.",
+   "intuition": "The chain rule splits one hard problem — text to pixels — into an easy semantic problem and an easy rendering problem."
+  },
+  {
+   "latex": "P(z_i \\mid y) \\;=\\; \\prod_{k=1}^{319} P\\big(z_i^{(k)} \\mid z_i^{(<k)},\\, y\\big)",
+   "explanation": "Autoregressive-prior factorization over quantized PCA coordinates. $k$ indexes one of the 319 retained principal components (of the original 1,024); $z_i^{(k)}$ is its quantized bucket (one of 1,024 values); $z_i^{(<k)}$ are the preceding buckets; $y$ conditions every prediction; a causal Transformer evaluates the product left to right.",
+   "intuition": "Predicting eigenvalue-ordered coordinates lets the first tokens fix coarse semantics and later tokens add detail."
+  },
+  {
+   "latex": "\\mathcal{L}_{\\text{prior}} \\;=\\; \\mathbb{E}_{t \\sim [1,T],\\; z_i^{(t)} \\sim q_t}\\left[ \\left\\| f_\\theta\\big(z_i^{(t)}, t, y\\big) - z_i \\right\\|^2 \\right]",
+   "explanation": "Diffusion-prior training loss, verbatim from the paper. $t \\sim [1,T]$ is a sampled diffusion timestep; $z_i^{(t)} \\sim q_t$ is the noised embedding at that step; $f_\\theta$ is the Transformer prior; $z_i$ is the clean CLIP embedding being targeted; $y$ is the caption conditioning. The prior predicts the **clean** embedding, not the noise.",
+   "intuition": "Plain MSE on clean embeddings trains fast: 64 Analytic DPM sampling steps suffice, with best-of-2 selection."
+  },
+  {
+   "latex": "z_d \\;=\\; \\mathrm{norm}(z_t - z_{t_0}), \\qquad z_\\theta \\;=\\; \\mathrm{slerp}(z_i, z_d,\\, \\theta)",
+   "explanation": "Text-diff editing. $z_t$ is the CLIP text embedding of the target caption; $z_{t_0}$ that of a reference caption; $z_d$ is their normalized difference — the semantic delta; $z_i$ is the generated image embedding; $\\theta \\in [0, 0.5]$ is edit strength; $\\mathrm{slerp}$ moves from $z_i$ toward $z_d$ along the sphere.",
+   "intuition": "Subtracting text embeddings isolates 'what changes', so the edit transfers across unrelated captions."
+  },
+  {
+   "latex": "\\mathrm{slerp}(a, b, \\theta) \\;=\\; \\frac{\\sin((1-\\theta)\\Omega)\\, a + \\sin(\\theta \\Omega)\\, b}{\\sin \\Omega}, \\qquad \\Omega = \\arccos\\!\\left(\\frac{a \\cdot b}{\\lVert a\\,\\rVert\\, \\lVert b\\,\\rVert}\\right)",
+   "explanation": "Spherical linear interpolation, used for scene interpolation and edits. $a, b$ are the two CLIP embeddings being blended; $\\theta \\in [0,1]$ is the mixing fraction; $\\Omega$ is the angle between them; slerp traverses the great circle at constant angular speed.",
+   "intuition": "CLIP embeddings live near a sphere; slerp preserves norm, so every intermediate stays a valid embedding."
+  }
+ ],
+ "experiments": "Evaluation spans: (1) human evaluations of unCLIP vs GLIDE on photorealism, caption similarity, and diversity (Table 1); (2) an ablation isolating why the prior matters, comparing a text-embedding-conditioned decoder, the full unCLIP stack, and feeding text embeddings to the unCLIP decoder zero-shot (Section 5.1); (3) guidance-scale sweeps showing unCLIP's FID degrades much more slowly under guidance than GLIDE's (Figure 11); (4) zero-shot MS-COCO 256×256 FID against supervised and zero-shot baselines (Table 2); (5) an aesthetic-quality probe on GPT-3-written artistic captions; and (6) qualitative probes — typographic attacks and PCA reconstructions — that reveal what the decoder takes from $z_i$.",
+ "limitations": "**Attribute binding is weaker than GLIDE**: the CLIP embedding does not reliably bind colors to objects, and reconstructions from $z_i$ mix up attributes ('a red cube on top of a blue cube' can swap colors). **Rendered text is incoherent** — BPE tokenization obscures spelling, so signs and letters come out garbled. **Complex scenes lose detail** because the base image is only $64\\times64$ and everything else is upsampled. The paper also flags **deceptive-content risk**: realistic synthetic images can be misused, which motivated staged release.",
+ "impact": "unCLIP's two-stage design — a cheap prior in a frozen embedding space plus a strong embedding-conditioned decoder — is the architectural ancestor of essentially every modern text-to-image system, including Stable Diffusion's text encoder feeding a latent diffusion decoder. It established that generating *representations* before pixels buys diversity, editability, and zero-shot generalization at once, and its upsampler cascade remains a standard recipe for high-resolution generation.",
+ "reading_guide": "Read Section 2 first — the chain-rule factorization $P(x \\mid y) = P(x \\mid z_i, y) P(z_i \\mid y)$ is the whole paper in one line. Then Section 3 (decoder: 4 context tokens + timestep-embedding injection) and Section 4 (the two priors). Section 5's human evals (Table 1) and MS-COCO table (Table 2) carry the evidence; Section 5.1's FIDs 9.16 / 7.99 / 16.55 are the cleanest ablation. Section 6's manipulations show the payoff of the embedding interface. Skim training details (appendices) unless reproducing.",
+ "discussion_questions": [
+  "Why does routing generation through $z_i$ preserve diversity under high guidance, while guidance applied directly to a text-conditioned diffusion model collapses it?",
+  "The diffusion prior beat the autoregressive prior at lower compute — what about predicting a continuous embedding is easier than predicting 319 quantized buckets?",
+  "If $z_i$ is a deterministic function of $x$, what exactly does the prior add that feeding text embeddings directly to the decoder cannot?",
+  "Why might attribute binding (red cube, blue sphere) be harder for a CLIP-embedding interface than for a text-conditioned decoder?"
+ ],
+ "glossary": [
+  {
+   "term": "unCLIP",
+   "explanation": "The paper's name for the CLIP-latent architecture: a prior generating CLIP image embeddings from text, plus a decoder generating images from those embeddings."
+  },
+  {
+   "term": "CLIP embedding zᵢ",
+   "explanation": "The 1,024-dimensional vector CLIP assigns to an image; captures semantics and style but not pixels."
+  },
+  {
+   "term": "Prior P(zᵢ ∣ y)",
+   "explanation": "The first-stage model that turns a caption into a distribution over CLIP image embeddings; built as autoregressive or diffusion Transformer."
+  },
+  {
+   "term": "Classifier-free guidance",
+   "explanation": "Training trick that randomly drops conditioning so the sampler can extrapolate toward it; embedding dropped 10%, caption 50% here."
+  },
+  {
+   "term": "Upsampler",
+   "explanation": "An unconditional diffusion model that takes a low-resolution image and a degraded copy of a higher-resolution target, and reconstructs the high-resolution one; two cascades reach 1024×1024."
+  },
+  {
+   "term": "DDIM inversion",
+   "explanation": "Running a DDIM sampler backwards to find the noise $x_T$ that regenerates a given image; paired with $z_i$ it forms a bipartite latent for edits."
+  },
+  {
+   "term": "Typographic attack",
+   "explanation": "Probing experiment replacing the CLIP image embedding toward another caption to see which one the decoder actually follows."
+  },
+  {
+   "term": "PCA quantization",
+   "explanation": "Compressing $z_i$ to its top 319 principal components and discretizing each into 1,024 buckets so a causal Transformer can predict them as tokens."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2204.06125",
+  "https://ar5iv.labs.arxiv.org/html/2204.06125",
+  "https://api.openalex.org/works/https://doi.org/10.48550/arXiv.2204.06125?select=cited_by_count"
+ ],
+ "one_liner": "Generate diverse, photorealistic images by first predicting CLIP image embeddings from text, then decoding them into pixels.",
+ "figure_anim": {
+  "figure": "assets/figs/dalle2-arxiv2022/fig2.png",
+  "source": "Figure 2 of the paper",
+  "steps": [
+   {"caption": "unCLIP in one picture: CLIP is trained first (top), then frozen; afterwards a text embedding passes through a prior to an image embedding, and a diffusion decoder turns that into pixels.", "focus": []},
+   {"caption": "Above the dotted line, CLIP learns a joint space for text and images: text and image encoders are trained to align the embeddings of matching pairs.", "focus": [[0.34, 0.02, 1.0, 0.42]]},
+   {"caption": "Generation begins with the caption: CLIP's text encoder - frozen by now - turns it into a text embedding.", "focus": [[0.03, 0.19, 0.31, 0.76]]},
+   {"caption": "The prior predicts the CLIP image embedding from the text embedding: an autoregressive Transformer (top) or a diffusion model (bottom) - the diffusion prior wins and is the default.", "focus": [[0.38, 0.48, 0.63, 0.98]]},
+   {"caption": "The embedding, together with the original caption, conditions a GLIDE-based diffusion decoder that renders the final image: the prior picks 'what', the decoder 'how'.", "focus": [[0.66, 0.46, 1.0, 0.97]]},
+   {"caption": "The split is the exact chain rule $P(x \\mid y) = P(x \\mid z_i, y)\\, P(z_i \\mid y)$: zero-shot FID 10.39 on MS-COCO while keeping diversity at high guidance.", "focus": []}
+  ]
+ },
+ "keywords": [
+  {
+   "term": "diffusion prior",
+   "meaning": "Transformer predicting un-noised CLIP embeddings from a caption under MSE.",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "CLIP embedding",
+   "meaning": "Frozen joint text-image vector that becomes the generation interface.",
+   "foundation": "contrastive-learning"
+  },
+  {
+   "term": "latent space",
+   "meaning": "The 1,024-dim embedding space where the prior does all deciding.",
+   "foundation": "latent-space"
+  },
+  {
+   "term": "classifier-free guidance",
+   "meaning": "Drop conditioning in training; extrapolate toward it at sampling.",
+   "foundation": "classifier-free-guidance"
+  },
+  {
+   "term": "autoregressive prior",
+   "meaning": "Causal Transformer predicting quantized PCA coordinates of zᵢ.",
+   "foundation": "autoregressive-generation"
+  },
+  {
+   "term": "FID",
+   "meaning": "Frechet distance between real and generated image feature distributions.",
+   "foundation": "image-generation-metrics"
+  },
+  {
+   "term": "embeddings",
+   "meaning": "Dense vectors where semantic similarity becomes vector geometry.",
+   "foundation": "embeddings"
+  }
+ ],
+ "time_to_read": {
+  "quick": 8,
+  "full": 40
+ },
+ "read_first": [
+  "clip-icml2021",
+  "ddpm-neurips2020"
+ ],
+ "read_next": [
+  "dalle-icml2021",
+  "latent-diffusion-cvpr2022"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  y[Caption y] --> TE[CLIP text encoder, frozen]\n  TE -->|z_t| P[Prior: diffusion Transformer]\n  P -->|z_i, 1024-dim| D[GLIDE decoder 3.5B + 4 context tokens]\n  y --> D\n  D -->|64x64| U1[Upsampler: blur degradation, 27 DDIM steps]\n  U1 -->|256x256| U2[Upsampler: BSR degradation, 15 DDIM steps]\n  U2 -->|1024x1024| x[Image x]\n  P -.->|best of 2 by z_i dot z_t| P"
+ },
+ "idea_in_5": "Text-to-image models had to choose between diverse samples and photorealism. unCLIP inserts a frozen CLIP image-embedding space between text and pixels. A small prior predicts the embedding from the caption, so one caption can map to many embeddings. A diffusion decoder then paints a high-resolution image from each embedding. The split keeps diversity and quality high together — zero-shot FID 10.39 on MS-COCO.",
+ "analogy": "unCLIP is like commissioning art: the client (the caption) first approves a mood board (the CLIP embedding), and several painters (the decoder) each paint from that board. The board fixes what the picture must convey, while every painting can still differ — and editing the board edits the picture.",
+ "toy_example": "Toy unCLIP in 2D. Caption embedding $z_t = [1,\\, 0]$. The prior samples two candidate image embeddings: $z_A = [0.6,\\, 0.8]$ and $z_B = [0.98,\\, 0.2]$. Their dot products with $z_t$ are $0.60$ and $0.98$, so best-of-2 keeps $z_B$; the decoder then paints an image conditioned on $z_B$. For a text edit, take $z_{t_0} = [1,\\, 0]$ ('photo') and $z_t = [0.6,\\, 0.8]$ ('sunset photo'): $z_d = \\mathrm{norm}(z_t - z_{t_0}) = [-0.447,\\, 0.894]$. Slerping halfway gives $z_\\theta = \\mathrm{slerp}(z_B, z_d, 0.5) = [0.438,\\, 0.899]$ — still unit norm, so it is a valid embedding.",
+ "walkthrough": [
+  {
+   "title": "Encode the caption",
+   "what": "The frozen CLIP text encoder turns the caption $y$ into the embedding $z_t$; nothing is trained here.",
+   "why": "CLIP's joint space lets text and images live in the same 1,024-dim geometry."
+  },
+  {
+   "title": "Prior predicts the embedding",
+   "what": "The diffusion prior denoises $z_i^{(t)}$ toward a clean $z_i$ with MSE, conditioned on $z_t$, in 64 Analytic DPM steps.",
+   "why": "The prior is small; all scene-level ambiguity gets resolved here, not in pixels."
+  },
+  {
+   "title": "Best-of-2 selection",
+   "what": "Two independent prior samples are drawn; the one with larger $z_i \\cdot z_t$ wins.",
+   "why": "Cheap rejection keeps the embedding faithful to the caption without extra training."
+  },
+  {
+   "title": "Inject into the GLIDE decoder",
+   "what": "$z_i$ is projected and added to the timestep embedding, and appended as 4 context tokens to the caption tokens.",
+   "why": "The 3.5B decoder stays a standard GLIDE architecture; $z_i$ rides along both injection points."
+  },
+  {
+   "title": "Denoise 64×64 with guidance",
+   "what": "250 strided diffusion steps generate the base image; during training CLIP embedding dropped 10%, caption 50%.",
+   "why": "Classifier-free guidance on both conditionings sharpens fidelity without another model."
+  },
+  {
+   "title": "Upsample 64 → 256",
+   "what": "An unconditional convolutional diffusion model reconstructs 256×256 from a Gaussian-blurred 64×64 ($\\sigma = 0.6$) in 27 DDIM steps.",
+   "why": "Blur-degradation training teaches the upsampler to invent plausible detail at 4× scale."
+  },
+  {
+   "title": "Upsample 256 → 1024",
+   "what": "A second cascade with BSR-style degradation (192 channels, 2 residual blocks) reaches 1024×1024 in 15 DDIM steps.",
+   "why": "Training on quarter-size crops lets conv-only upsamplers hallucinate real high-frequency detail."
+  },
+  {
+   "title": "Guidance barely hurts diversity",
+   "what": "Sweeping guidance scales shows unCLIP's FID degrades far more slowly than GLIDE's (Figure 11).",
+   "why": "Diversity is stored in sampled $z_i$ values, so sharpening text-conditioning cannot collapse it."
+  },
+  {
+   "title": "Edit in embedding space",
+   "what": "DDIM inversion gives $(z_i, x_T)$; variations re-noise with $\\eta > 0$, interpolations slerp embeddings, edits add $z_d$.",
+   "why": "Because $z_i$ is a CLIP embedding, every manipulation becomes vector arithmetic."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "code": "# Step 1: frozen CLIP text encoder\nz_t = clip_text(y)                       # caption -> 1024-dim embedding\n# Step 2: diffusion prior, predict clean z_i\nfor i, t in enumerate(dpm_steps(64)):\n    z_hat = prior(z_t_state, t, y)\n    z_t_state = dpm_update(z_t_state, z_hat, t)\n# Step 3: best-of-2 by dot(z_i, z_t)\nz_i = max([z1, z2], key=lambda z: z @ z_t)\n# Step 4: inject z_i into GLIDE decoder\nctx = concat(glide_text_tokens(y), 4 * project(z_i))\n# Step 5: 250 strided diffusion steps at 64x64\nimg64 = glide_decode(z_i, ctx, steps=250, guidance=1.25)\n# Steps 6-7: unconditional upsampler cascade\nimg256 = upsample_blur(img64, sigma=0.6, steps=27)   # 64 -> 256\nimg1024 = upsample_bsr(img256, steps=15)              # 256 -> 1024\n# Step 8: guidance sharpens unCLIP, diversity survives\nnote = 'FID penalty under guidance much smaller than GLIDE'\n# Step 9: manipulations via DDIM inversion + slerp\nz_d = norm(clip_text(y2) - clip_text(y1)); z_new = slerp(z_i, z_d, 0.5)",
+  "caption": "One caption flows through text encoder, prior, best-of-2, GLIDE decoder, and two upsampler cascades to 1024×1024."
+ },
+ "results_tables": [
+  {
+   "caption": "Human evaluations: probability that unCLIP is rated better than GLIDE (95% CI in parentheses).",
+   "columns": [
+    "Prior",
+    "Photorealism",
+    "Caption similarity",
+    "Diversity"
+   ],
+   "rows": [
+    [
+     "unCLIP (AR prior)",
+     "47.1% (±3.1%)",
+     "41.1% (±3.0%)",
+     "62.6% (±3.0%)"
+    ],
+    [
+     "unCLIP (Diffusion prior)",
+     "48.9% (±3.1%)",
+     "45.3% (±3.0%)",
+     "70.5% (±2.8%)"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "MS-COCO 256×256 zero-shot and standard FID against GAN and diffusion baselines (decoder guidance scale 1.25).",
+   "columns": [
+    "Model",
+    "FID",
+    "Zero-shot FID",
+    "Zero-shot FID (filt)"
+   ],
+   "rows": [
+    [
+     "AttnGAN",
+     "35.49",
+     "—",
+     "—"
+    ],
+    [
+     "DM-GAN",
+     "32.64",
+     "—",
+     "—"
+    ],
+    [
+     "DF-GAN",
+     "21.42",
+     "—",
+     "—"
+    ],
+    [
+     "DM-GAN + CL",
+     "20.79",
+     "—",
+     "—"
+    ],
+    [
+     "XMC-GAN",
+     "9.33",
+     "—",
+     "—"
+    ],
+    [
+     "LAFITE",
+     "8.12",
+     "26.94",
+     "—"
+    ],
+    [
+     "Make-A-Scene",
+     "7.55",
+     "11.84",
+     "—"
+    ],
+    [
+     "DALL-E",
+     "~28",
+     "—",
+     "—"
+    ],
+    [
+     "GLIDE",
+     "12.24",
+     "12.89",
+     "—"
+    ],
+    [
+     "unCLIP (AR prior)",
+     "10.63",
+     "11.08",
+     "—"
+    ],
+    [
+     "unCLIP (Diffusion prior)",
+     "10.39",
+     "10.87",
+     "—"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Why the prior matters: FIDs of three decoder variants, plus human preference for the full unCLIP stack.",
+   "columns": [
+    "Variant",
+    "FID",
+    "Human rating"
+   ],
+   "rows": [
+    [
+     "Decoder conditioned directly on text embedding",
+     "9.16",
+     "—"
+    ],
+    [
+     "Full unCLIP stack (prior + decoder)",
+     "7.99",
+     "57.0% (±3.1%) photorealism"
+    ],
+    [
+     "unCLIP decoder fed text embeddings zero-shot",
+     "16.55",
+     "53.1% (±3.1%) caption similarity"
+    ]
+   ],
+   "source": "Section 5.1"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "FID",
+   "meaning": "Fréchet distance between feature distributions of real and generated images",
+   "better": "lower",
+   "context": "MS-COCO 256×256, zero-shot split; unCLIP 10.39 vs GLIDE 12.24 (Table 2)."
+  },
+  {
+   "name": "Human preference rate",
+   "meaning": "Probability evaluators rate unCLIP better than GLIDE on one axis",
+   "better": "higher",
+   "context": "Photorealism 48.9%, caption similarity 45.3%, diversity 70.5% (Table 1)."
+  },
+  {
+   "name": "FID under guidance",
+   "meaning": "How fast FID degrades as the classifier-free guidance scale grows",
+   "better": "lower",
+   "context": "unCLIP degrades far more slowly than GLIDE across the sweep (Figure 11)."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "The diffusion prior beats the autoregressive prior on every human metric at less compute.",
+   "evidence": "Diffusion vs AR prior wins on photorealism, caption similarity and diversity (Table 1: 48.9/45.3/70.5 vs 47.1/41.1/62.6); against GLIDE the photorealism and caption wins stay near 50%.",
+   "source": "Table 1"
+  },
+  {
+   "claim": "This proves diversity can survive strong guidance.",
+   "evidence": "unCLIP's FID degrades far more slowly than GLIDE's as guidance grows, because diversity lives in sampled $z_i$.",
+   "source": "Figure 11, Section 5.2"
+  },
+  {
+   "claim": "This proves zero-shot generation reached state-of-the-art FID.",
+   "evidence": "MS-COCO 256×256 zero-shot FID 10.87 / standard FID 10.39 with no COCO images in training.",
+   "source": "Table 2"
+  }
+ ],
+ "remember": [
+  "Generate embeddings first, pixels later: the prior decides the scene, the decoder paints.",
+  "The diffusion prior beat the autoregressive prior at lower compute.",
+  "Semantics live in $z_i$, so guidance sharpens unCLIP without collapsing diversity."
+ ],
+ "self_check": [
+  {
+   "q": "Why generate $z_i$ before any pixels?",
+   "a": "It concentrates scene-level ambiguity in a small, cheap model and gives the interface that enables editing and diversity."
+  },
+  {
+   "q": "Why does the decoder also see the caption?",
+   "a": "Text tokens carry fine detail CLIP embeddings lose; $z_i$ and $y$ are complementary conditions injected separately."
+  },
+  {
+   "q": "Why does unCLIP resist guidance-induced diversity collapse?",
+   "a": "Diversity is sampled in $z_i$ upstream; guidance only sharpens text-conditioning inside the decoder."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "CLIP contrastive embeddings",
+   "one_line": "Text and images mapped into one shared vector space.",
+   "learn": "clip-icml2021"
+  },
+  {
+   "concept": "Diffusion models & DDIM",
+   "one_line": "Denoising generation with a fast deterministic sampler.",
+   "learn": "ddpm-neurips2020"
+  },
+  {
+   "concept": "Autoregressive text-to-image",
+   "one_line": "DALL-E 1's token-based predecessor this paper improves on.",
+   "learn": "dalle-icml2021"
+  },
+  {
+   "concept": "U-Net decoders",
+   "one_line": "Convolutional encoder-decoder inside GLIDE's decoder.",
+   "learn": "unet-miccai2015"
+  }
+ ],
+ "must_read": {
+  "reason": "Introduced the prior-decoder split that made latent diffusion and Stable Diffusion possible; the blueprint for every modern T2I stack.",
+  "citations": 11483,
+  "citations_source": "https://api.openalex.org/works/https://doi.org/10.48550/arXiv.2204.06125?select=cited_by_count",
+  "checked": "2026-12-24"
+ },
+ "animation": {
+  "src": "assets/anim/dalle2-arxiv2022.js",
+  "caption": "unCLIP: caption to CLIP text embedding, diffusion prior samples image embeddings, GLIDE decoder paints 64×64, two upsampler cascades reach 1024×1024."
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig2.png",
+   "label": "Figure 2",
+   "section": "idea",
+   "what_to_see": "The whole recipe: a frozen CLIP text encoder feeds a prior that produces an image embedding (AR or diffusion), which conditions a diffusion decoder; the image encoder only appears in CLIP training.",
+   "caption": "Figure 2: A high-level overview of unCLIP. Above the dotted line, we depict the CLIP training process, through which we learn a joint representation space for text and images. Below the dotted line, we depict our text-to-image generation process: a CLIP text embedding is ﬁrst fed to an autoregressive or diffusion prior to produce an image embedding, and then this embedding is used to condition a diffusion decoder which produces a ﬁnal image. Note that the CLIP model is frozen during training of the prior and decoder."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "Encode an image with CLIP, decode with the diffusion model: the variations keep the clock, the surrealist style, and the logo strokes, while changing everything non-essential.",
+   "caption": "Figure 3: Variations of an input image by encoding with CLIP and then decoding with a diffusion model. The variations preserve both semantic information like presence of a clock in the painting and the overlapping strokes in the logo, as well as stylistic elements like the surrealism in the painting and the color gradients in the logo, while varying the non-essential details."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig4.png",
+   "label": "Figure 4",
+   "section": "method",
+   "what_to_see": "Each row interpolates the CLIP embeddings of the two images at the ends; the decoder seeds are fixed per row, so the middle frames naturally blend content and style (Starry Night into a corgi).",
+   "caption": "Figure 4: Variations between two images by interpolating their CLIP image embedding and then decoding with a diffusion model. We ﬁx the decoder seed across each row. The intermediate variations naturally blend the content and style from both input images."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig7.png",
+   "label": "Figure 7",
+   "section": "method",
+   "what_to_see": "Decoding the CLIP latent through PCA truncations: 20-40 dims already capture the dish, city, or pasture; each added block of dims refines object shape toward the original on the far right.",
+   "caption": "Figure 7: Visualization of reconstructions of CLIP latents from progressively more PCA dimensions (20, 30, 40, 80, 120, 160, 200, 320 dimensions), with the original source image on the far right. The lower dimensions preserve coarse-grained semantic information, whereas the higher dimensions encode ﬁner-grained details about the exact form of the objects in the scene."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig11.png",
+   "label": "Figure 11",
+   "section": "results",
+   "what_to_see": "Both unCLIP priors sit near FID 10-11 across guidance scales 1-4; GLIDE's FID climbs steeply past 2.5, hitting ~19 at guidance 4 — the paper's operating point is 1.25.",
+   "caption": "Figure 11: FID versus guidance scale for unCLIP and GLIDE. For the unCLIP priors, we swept over sampling hyperparameters and ﬁxed to the settings with the best minimum FID."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig13.png",
+   "label": "Figure 13",
+   "section": "results",
+   "what_to_see": "Left: all three models gain aesthetic score with guidance. Right: GLIDE trades recall for aesthetics (falling curve), while both unCLIP priors hold recall ~0.55-0.58.",
+   "caption": "Figure 13: Aesthetic quality evaluations comparing GLIDE and unCLIP using 512 auto-generated artistic prompts. We ﬁnd that both models beneﬁt from guidance, but unCLIP does not sacriﬁce recall for aesthetic quality."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig14.png",
+   "label": "Figure 14",
+   "section": "results",
+   "what_to_see": "\"A red cube on top of a blue cube\": unCLIP (left 4 columns) mostly obeys the relation and colors; GLIDE (right 4) drifts into dice, Rubik cubes, and merged blocks.",
+   "caption": "Figure 14: Samples from unCLIP and GLIDE for the prompt “a red cube on top of a blue cube”."
+  },
+  {
+   "file": "assets/figs/dalle2-arxiv2022/fig1.png",
+   "label": "Figure 1",
+   "section": "story",
+   "what_to_see": "The headline capability: 1024×1024 photoreal and painterly generations from bare captions — dolphin astronaut by Saturn, Napoleon cat, teddy bear on a skateboard in Times Square.",
+   "caption": "Figure 1: Selected 1024 × 1024 samples from a production version of our model."
+  }
+ ],
+ "verified": true
+}

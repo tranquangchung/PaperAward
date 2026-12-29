@@ -1,0 +1,678 @@
+{
+  "id": "prompt-tuning-emnlp2021",
+  "title": "The Power of Scale for Parameter-Efficient Prompt Tuning",
+  "authors": [
+    "Brian Lester",
+    "Rami Al-Rfou",
+    "Noah Constant"
+  ],
+  "year": 2021,
+  "conference": "EMNLP",
+  "venue": "EMNLP 2021",
+  "domain": "nlp",
+  "award": "",
+  "tags": [
+    "prompt tuning",
+    "soft prompts",
+    "parameter-efficient adaptation",
+    "frozen language models",
+    "T5",
+    "transfer learning",
+    "domain shift",
+    "prompt ensembling",
+    "interpretability",
+    "scaling"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2104.08691",
+  "pdf_url": "https://arxiv.org/abs/2104.08691",
+  "code_url": "https://github.com/google-research/text-to-text-transfer-transformer/blob/main/released_checkpoints.md",
+  "tldr": "Freeze T5 and learn only a few hundred continuous soft-prompt embeddings per task: at XXL scale, prompt tuning matches full fine-tuning on SuperGLUE with over 20,000x fewer task-specific parameters, and transfers better across domains.",
+  "why_it_matters": "Fine-tuning means shipping an 11-billion-parameter copy of the model for every task - storage, serving, and ensembling all scale with the number of tasks. Lester et al. show that if the model is big enough you can freeze all of it and learn just a few hundred continuous prompt embeddings per task: T5-XXL prompt tuning matches multi-task fine-tuning on SuperGLUE while touching only 20,480 task-specific parameters (5 tokens x 4096), a reduction of over five orders of magnitude, and beats GPT-3 few-shot prompting by a large margin. The same frozen model then serves every task in mixed batches, can ensemble five prompts for a SuperGLUE average of 91.3, and is more robust to domain shift (+12.5 F1 on TextbookQA). The paper is the empirical foundation of the soft-prompt literature and of every one-model-many-lightweight-adapters serving design that followed.",
+  "prerequisites": "You should be comfortable with the encoder-decoder Transformer (T5's text-to-text framing), token embeddings, and maximum-likelihood training. Helpful but not required: GPT-3-style few-shot prompting, prefix tuning (Li & Liang 2021), and the idea of zero-shot domain-shift evaluation.",
+  "problem": "Adapting a pre-trained language model to a new task normally means fine-tuning every parameter - for T5-XXL that is a separate 11-billion-parameter model per task, both to store and to serve (Figure 2). Frozen-model alternatives exist but are weak: GPT-3 175B few-shot prompt design sits 17.5 points below fine-tuned T5-XXL on SuperGLUE (71.8 vs 89.3) despite using 16 times more parameters, because hand-written text prompts carry little signal and cannot be optimized against labeled examples. The question: can a frozen model be adapted as effectively as fine-tuning, using only a tiny, differentiable, task-specific parameter set - and what does it take to make that work?",
+  "method": "## Soft prompts: a differentiable prefix\n\nFollowing T5's text-to-text recipe, every task is cast as conditional generation of a target sequence $Y$ given input tokens $X$, scored as $\\Pr_{\\theta}(Y|X)$ with frozen weights $\\theta$. Prompting prepends a sequence $P$ so the model maximizes $\\Pr_{\\theta}(Y|[P;X])$ with $\\theta$ fixed. In GPT-3-style prompt design the representations of $P = \\{p_1, \\dots, p_n\\}$ come from the model's frozen embedding table, so finding a good prompt requires manual or non-differentiable search over tokens. Prompt tuning removes that restriction: the prompt gets its own dedicated parameters $\\theta_P$, and the objective becomes\n\n$$\\Pr_{\\theta;\\theta_P}(Y|[P;X])$$\n\ntrained by maximizing the likelihood of $Y$ via backpropagation while applying gradient updates **only** to $\\theta_P$. Concretely, the input tokens are embedded into $X_e \\in \\mathbb{R}^{n \\times e}$ ($n$ tokens, embedding dimension $e$), and the soft prompt is a learnable matrix $P_e \\in \\mathbb{R}^{p \\times e}$ of $p$ continuous vectors. The two are concatenated, $[P_e; X_e] \\in \\mathbb{R}^{(p+n) \\times e}$, and flow through the encoder-decoder as if they were ordinary embedded tokens. At T5-XXL a 5-token prompt therefore costs $5 \\times 4096 = 20{,}480$ numbers per task instead of 11 billion.\n\n## Training recipe\n\nThe default configuration uses an **LM-adapted** T5 (100K extra steps of language-model pre-training, about 10% of T5's pre-training compute), **class-label initialization**, and a prompt length of 100. Prompts train for 30,000 steps with T5's cross-entropy loss, constant learning rate 0.3, batch size 32, and Adafactor with weight decay $10^{-5}$, $\\beta_2$ decay 0.8 and parameter scaling off (JAX/Flax); checkpoints are early-stopped on the development set, and headline numbers are means over 3 runs. Small/Base prompts ran on 4 TPU v2 chips, larger ones on 16 TPU v3. The model-tuning baseline uses T5's default fine-tuning hyperparameters (learning rate 0.001, Adafactor with pre-training parameter states restored, $2^{16}$ tokens per batch), plus a stronger multi-task tuning baseline.\n\n## Design decision 1: prompt length\n\nSweeping lengths $\\{1, 5, 20, 100, 150\\}$ shows that going beyond a single token is critical for most sizes - but the XXL model is strong even with a one-token prompt, and beyond 20 tokens the gains are marginal. Larger models simply need less conditioning signal to reach a target behavior, which is why the 20,480-parameter headline uses 5 tokens.\n\n## Design decision 2: initialization\n\nThree initializations are ablated: random uniform in $[-0.5, 0.5]$; **sampled vocab**, drawing from the 5,000 most common SentencePiece tokens; and **class label**, initializing prompt tokens with the embeddings of the task's output-class strings (multi-token labels averaged, remaining slots filled from sampled vocab). Class-label init is best at small sizes because it primes the decoder to emit legal output classes; the gap vanishes at XXL.\n\n## Design decision 3: unlearning span corruption\n\nT5.1.1 pre-trains on span corruption: targets are sentinel-delimited reconstructions and *every* target begins with a sentinel, so the decoder never produces natural text and never sees natural targets. A prompt cannot rewrite those decoder priors. The fix is LM adaptation - 100K steps of ordinary language modeling that makes T5 GPT-3-like. Without it, prompt tuning is unstable: only 2 of 5 model sizes train properly; Small beats Base/Large/XL, which collapse to 0% on many tasks by copying sub-spans or emitting empty strings, with low variance across 3 runs - deterministic failure, not noise. With LM adaptation, longer adaptation (0/10/50/100K steps) helps up to 100K, and XXL is robust to even short adaptation.\n\n## Why it is the most parameter-efficient option\n\nAgainst prefix tuning (prepends learned activations at *every* layer, 0.1-1% of parameters at inference and more at training, plus a reparameterization), WARP (input+output layers, MLM-only, under 0.1%), P-tuning (interleaved prompts, anchor tokens, and joint model tuning), and adapters (2-4% extra parameters, with Houlsby et al. reaching near-full-tuning GLUE performance on frozen BERT-Large), prompt tuning touches only the input embedding layer: under 0.01% of parameters for models over a billion (Figure 4). Adapters take a philosophically different route - small bottleneck layers that rewrite activations *inside* the frozen network - whereas prompt tuning leaves the network function itself untouched and changes only the input representation it receives.",
+  "key_equations": [
+    {
+      "latex": "\\Pr_{\\theta;\\theta_P}(Y|[P;X])",
+      "explanation": "The whole method in one expression: the frozen model $\\theta$ is conditioned on the input $X$ *plus* a prompt $P$ whose dedicated parameters $\\theta_P$ are the only things backpropagation updates. GPT-3-style prompt design instead uses $\\Pr_{\\theta}(Y|[P;X])$ with $P$ constrained to frozen vocabulary embeddings, which is why it needs discrete search.",
+      "intuition": "The machine is sealed; all the task knowledge lives in the little knob-set in front of its sensor.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "frozen pre-trained model weights (never updated)"
+        },
+        {
+          "symbol": "\\theta_P",
+          "meaning": "soft-prompt parameters, the only trainable quantities"
+        },
+        {
+          "symbol": "P",
+          "meaning": "prompt sequence prepended to the input"
+        },
+        {
+          "symbol": "X",
+          "meaning": "input token sequence"
+        },
+        {
+          "symbol": "Y",
+          "meaning": "target output sequence (e.g. a class label as text)"
+        }
+      ]
+    },
+    {
+      "latex": "X_e \\in \\mathbb{R}^{n \\times e}, \\quad P_e \\in \\mathbb{R}^{p \\times e}, \\quad [P_e; X_e] \\in \\mathbb{R}^{(p+n) \\times e}",
+      "explanation": "The soft prompt is not text: it is $p$ free continuous vectors in embedding space, concatenated in front of the embedded input $X_e$ so the encoder-decoder sees one longer matrix. Training cost and storage are exactly $p \\times e$ - 20,480 numbers for a 5-token T5-XXL prompt.",
+      "intuition": "Instead of choosing words from the dictionary, you invent p whole new 'words' whose meanings are learned directly.",
+      "symbols": [
+        {
+          "symbol": "X_e",
+          "meaning": "embedded input tokens, n tokens by e dimensions"
+        },
+        {
+          "symbol": "P_e",
+          "meaning": "learnable soft-prompt embedding matrix"
+        },
+        {
+          "symbol": "p",
+          "meaning": "prompt length in tokens (100 by default, 5 in the headline)"
+        },
+        {
+          "symbol": "e",
+          "meaning": "embedding dimension (4096 at T5-XXL)"
+        },
+        {
+          "symbol": "n",
+          "meaning": "input sequence length"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{task params} = p \\cdot e = 5 \\times 4096 = 20{,}480 \\ \\ll\\ 11 \\times 10^9",
+      "explanation": "The parameter accounting that motivates the paper: a tuned XXL copy for every task costs 11 billion parameters each; a prompt costs $p \\cdot e$. Over five orders of magnitude cheaper, which is what makes one-frozen-model-many-tasks serving and ensembling practical.",
+      "intuition": "Per-task 'models' shrink from warehouses to keychains.",
+      "symbols": [
+        {
+          "symbol": "p \\cdot e",
+          "meaning": "prompt parameters: length times embedding dimension"
+        },
+        {
+          "symbol": "11 \\times 10^9",
+          "meaning": "T5-XXL parameter count, the fine-tuning baseline cost"
+        }
+      ]
+    }
+  ],
+  "experiments": "## SuperGLUE vs scale (Figure 1)\n\nPrompt tuning's quality rises steeply with model size: at Small it trails model tuning by several points, but at XXL (11B) it matches even the stronger multi-task model-tuning baseline despite over 20,000x fewer task-specific parameters. Against frozen-model prompt design it dominates everywhere: prompt-tuned T5-Small matches GPT-3 XL (over 16x larger) and prompt-tuned T5-Large beats GPT-3 175B (over 220x larger); GPT-3 175B few-shot reaches only 71.8 on SuperGLUE dev vs 89.3 for fine-tuned T5-XXL. All tuning curves show mean and stddev over 3 runs.\n\n## Ablations (Figure 3)\n\nFour knobs, each swept across all five T5 sizes: (a) prompt length - 20+ tokens helps most sizes, XXL works with one token, >100 mildly detrimental; (b) initialization - class label and sampled vocab beat random uniform at small sizes, gap vanishes at XXL; (c) pre-training method - LM adaptation (100K) beats span corruption and span-corruption+sentinel, but XXL works with any; (d) LM-adaptation length - 0/10/50/100K steps, longer is better up to 100K, XXL robust to short adaptation. The XXL curve is the most robust in every panel: scale buys freedom from hyperparameter choice.\n\n## Domain shift (Tables 1-2)\n\nTrain on SQuAD, evaluate zero-shot on MRQA 2019 sets (F1, mean over 3 runs): prompt tuning beats model tuning on most out-of-domain sets - TextbookQA 66.8 vs 54.3 (+12.5), BioASQ 79.1 vs 77.9 (+1.2), RACE 60.7 vs 59.8 (+0.9), RE 88.8 vs 88.4 (+0.4) - while model tuning wins only where the shift is smallest or shared (SQuAD itself -0.1, DuoRC -1.2, DROP -1.8). Paraphrase transfer (Table 2): training on QQP and evaluating on MRPC gives 76.3 accuracy / 84.3 F1 with prompts vs 73.1 / 81.2 with model tuning (+3.2 / +3.1); the reverse direction is nearly a tie (75.4 / 69.7 vs 74.9 / 70.9). Frozen weights cannot overfit lexical cues, which is exactly what domain shift punishes.\n\n## Prompt ensembling (Table 3)\n\nFive prompts per SuperGLUE task on one frozen T5-XXL, combined by majority vote in a single batch-$N$ forward pass: the ensemble beats the single-prompt average (91.3 vs 90.5 SuperGLUE dev) and beats or matches the best individual prompt (91.0) on every task - BoolQ 91.1 to 91.7, CB 99.3/99.0 to 100/100, COPA 98.8 to 100, MultiRC 65.7/88.7 to 67.1/89.4, ReCoRD 92.7/93.4 to 93.2/93.9, RTE 92.6 to 93.5, WiC 76.2 to 77.4, WSC 95.8 to 96.2. Storage-wise this is five keychains, not five 42 GiB model copies.\n\n## Interpretability (Section 7)\n\nNearest-neighbor analysis (cosine distance over the frozen vocabulary) shows prompt tokens form tight semantic clusters - {Technology / technology / Technologies / technological} and {entirely / completely / totally / altogether} - while random vectors show none; class-label initializations often persist after training; BoolQ prompts carry science/technology/engineering neighbors, consistent with ~20% of its questions being Nature/Science category. Prompts learn word-like representations without being readable text.",
+  "limitations": "The headline parity holds only at the top of the scale curve: at Small and Base sizes prompt tuning trails model tuning by several points on SuperGLUE (Figure 1), so small-model deployments still need adapters or fine-tuning. Everything is validated on T5.1.1 encoder-decoders and SuperGLUE/MRQA-style classification-extraction tasks; autoregressive decoders and open-ended generation were not tested. The method does not transfer to arbitrary checkpoints: span-corruption-only T5 actively breaks it (3 of 5 sizes collapse) unless 100K steps of LM adaptation are performed first. Soft prompts are opaque - nearest-neighbor clusters are suggestive but no readable task description exists - and 100-token prompts contain redundant tokens whose nearest neighbors duplicate, hinting at excess capacity. Parity with multi-task tuning is shown on the dev split; no test-set numbers are reported, and the ensembling gains come with the usual cost of $N$ training runs and $N$-wide inference batches.",
+  "impact": "This paper is the standard reference for continuous (soft) prompts and, with prefix tuning and adapters, launched the parameter-efficient fine-tuning wave: the finding that scale closes the fine-tuning gap motivated the PEFT tooling era, one-foundation-model-many-adapters serving designs, and 'prompt as adapter' architectures in production. The LM-adaptation result - span-corruption pre-training is not prompt-friendly - shaped pre-training choices for promptable models. The ensembling trick (N prompts on one frozen model, majority vote) and the domain-shift robustness result are cited wherever lightweight multi-task serving is discussed, and the 20,480-parameters-vs-11-billion comparison became the canonical illustration of task-specific parameter efficiency.",
+  "reading_guide": "Read Section 2 (about two pages) for the method and the three design decisions; Figure 1 is the paper's whole claim. Figure 3's ablations tell you which knobs matter and where the method breaks (panel c is the surprise). Sections 5-6 (domain shift, ensembling) are the practical payoffs and are short; Section 7's interpretability analysis is fun and worth skimming. The appendix matters only if reimplementing - though Table 4's per-size parameter counts are a useful quick reference.",
+  "discussion_questions": [
+    "Prompt tuning wins at XXL but loses at Small. For a team that must serve hundreds of tasks from 100M-300M-parameter models, what adaptation method do you pick, and what would it take to move the crossover point down in scale?",
+    "Span-corruption-only T5 collapses to copying sub-spans or empty strings under prompt tuning, while LM-adapted T5 works. What does that say about which pre-training objectives produce 'promptable' models, and should pre-training now be evaluated by prompt-tunability?",
+    "A five-prompt ensemble on one frozen model beats the best single prompt. If prompts cost 20,480 parameters each, when is a classical ensemble of independently fine-tuned models still worth its storage?"
+  ],
+  "glossary": [
+    {
+      "term": "soft prompt",
+      "explanation": "A learnable matrix of continuous embedding vectors prepended to the input; the only task-specific parameters in prompt tuning."
+    },
+    {
+      "term": "prompt tuning",
+      "explanation": "Freezing the entire pre-trained model and training only the soft-prompt embeddings by backpropagation."
+    },
+    {
+      "term": "prompt design (priming)",
+      "explanation": "GPT-3-style discrete text prompts on a frozen model, found by manual or non-differentiable search over tokens."
+    },
+    {
+      "term": "LM adaptation",
+      "explanation": "100K extra steps of ordinary language-model pre-training that makes a span-corruption T5 behave like a promptable GPT-3-style model."
+    },
+    {
+      "term": "span corruption",
+      "explanation": "T5's pre-training objective of reconstructing sentinel-marked masked spans; every target begins with a sentinel."
+    },
+    {
+      "term": "class-label initialization",
+      "explanation": "Initializing prompt tokens with the embeddings of the task's output-class strings to prime legal outputs."
+    },
+    {
+      "term": "sampled-vocab initialization",
+      "explanation": "Initializing prompt tokens from the 5,000 most common SentencePiece tokens instead of random noise."
+    },
+    {
+      "term": "prefix tuning",
+      "explanation": "Li & Liang (2021): learned prefixes prepended at every transformer layer, with a reparameterization; 0.1-1% of parameters at inference."
+    },
+    {
+      "term": "prompt ensembling",
+      "explanation": "Training N prompts on one frozen model and majority-voting, in a single batch-N forward pass."
+    },
+    {
+      "term": "model tuning",
+      "explanation": "Standard fine-tuning of all pre-trained parameters; one full model copy per task."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2104.08691",
+    "https://aclanthology.org/2021.emnlp-main.243/",
+    "https://github.com/google-research/text-to-text-transfer-transformer/blob/main/released_checkpoints.md"
+  ],
+  "verified": true,
+  "one_liner": "Freeze T5, learn a few hundred soft-prompt embeddings per task: at XXL scale it matches full fine-tuning with 20,000x fewer task parameters.",
+  "keywords": [
+    {
+      "term": "soft prompt",
+      "meaning": "learnable continuous embeddings prepended to the input; the only task-specific parameters",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "prompt tuning",
+      "meaning": "freeze the whole model and backprop only into the prompt embeddings",
+      "foundation": "peft-lora"
+    },
+    {
+      "term": "prompt design",
+      "meaning": "hand-written or searched discrete text prompts on a frozen model, GPT-3 style",
+      "foundation": "in-context-learning"
+    },
+    {
+      "term": "LM adaptation",
+      "meaning": "extra 100K language-modeling steps that make span-corruption T5 promptable",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "class-label init",
+      "meaning": "start prompt tokens at the embeddings of the task's output classes",
+      "foundation": "transfer-learning"
+    },
+    {
+      "term": "prompt ensembling",
+      "meaning": "N prompts on one frozen model, majority vote in one batched pass",
+      "foundation": "fine-tuning"
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 18
+  },
+  "read_first": [],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[task: input tokens X, target Y] --> B[embed X to X_e, n x e]\n  P[soft prompt P_e, p x e, class-label init] --> C[concatenate P_e ; X_e]\n  B --> C\n  C --> D[frozen T5 encoder-decoder, 11B params]\n  D --> E[Pr Y | P; X ]\n  E --> F[cross-entropy on target Y]\n  F --> G[backprop ONLY into P_e]\n  G --> H[Adafactor: lr 0.3, batch 32, wd 1e-5]\n  H --> I[store P_e: 20,480 params per task]\n  I --> J[serve: one frozen model, mixed-task batches]"
+  },
+  "idea_in_5": "Fine-tuning ships a full model copy per task. GPT-3-style prompting keeps one model but its text prompts carry too little signal. Prompt tuning splits the difference: prepend $p$ learnable embedding vectors to the input and backprop only into them. At Small/Base sizes it trails fine-tuning, but the gap closes with scale. At T5-XXL it matches multi-task tuning on SuperGLUE with 20,480 task parameters - over five orders of magnitude fewer.",
+  "analogy": "Fine-tuning is buying a new machine for every recipe; GPT-3 prompting is giving every cook the same handwritten sticky note. Prompt tuning hands the cook a small dial-set (the soft prompt) they practice at home: the machine is never touched, and the dial-set fits in a pocket.",
+  "toy_example": "Take a T5-XXL BoolQ prompt of 5 tokens: $\\theta_P$ is a $5 \\times 4096$ matrix, 20,480 numbers, initialized at the 'true'/'false' class embeddings. During training, BoolQ examples stream in; the 11-billion-parameter encoder-decoder is frozen, gradients flow only back to $P_e$, and Adafactor (lr 0.3, batch 32) nudges the 5 vectors for 30,000 steps until the frozen decoder reliably emits the right class. Serving BoolQ then means swapping one tiny matrix while the 42 GiB model stays resident - and ensembling means five matrices in one batched pass.",
+  "walkthrough": [
+    {
+      "title": "Embed the task input",
+      "what": "The input tokens $\\{x_1, \\dots, x_n\\}$ go through the frozen embedding table to form $X_e \\in \\mathbb{R}^{n \\times e}$; nothing in the model is modified.",
+      "input": "raw tokens of one downstream example",
+      "output": "embedded input matrix $X_e$",
+      "why": "Starting from the embedding matrix is what lets a prompt be prepended without touching any weights."
+    },
+    {
+      "title": "Initialize the soft prompt",
+      "what": "Create $P_e \\in \\mathbb{R}^{p \\times e}$ (100 tokens by default) initialized from the task's class-label embeddings, filling leftover slots from the 5,000 most common SentencePiece tokens.",
+      "input": "output-class strings of the task; vocab list",
+      "output": "prompt matrix $P_e$ with word-like starting points",
+      "why": "Class-label init primes the frozen decoder to emit legal output classes; random init works but is worse at small sizes."
+    },
+    {
+      "title": "Prepend and run the frozen model",
+      "what": "Concatenate to get $[P_e; X_e] \\in \\mathbb{R}^{(p+n) \\times e}$ and run the frozen encoder-decoder forward pass to score $\\Pr_{\\theta;\\theta_P}(Y|[P;X])$.",
+      "input": "$[P_e; X_e]$ and frozen weights $\\theta$",
+      "output": "likelihood of the target sequence $Y$",
+      "why": "The prompt is consumed exactly like real tokens, so no architectural change is needed anywhere in the model."
+    },
+    {
+      "title": "Backprop into the prompt only",
+      "what": "Compute cross-entropy on $Y$ and backpropagate, but apply gradient updates only to $P_e$; every $\\theta$ stays frozen.",
+      "input": "loss on target $Y$",
+      "output": "gradients $\\partial \\mathcal{L} / \\partial P_e$",
+      "why": "This is the whole parameter-efficiency bet: the task signal is compressed into $p \\times e$ numbers instead of 11 billion."
+    },
+    {
+      "title": "Update with Adafactor",
+      "what": "Take 30,000 steps at constant learning rate 0.3, batch size 32, Adafactor with weight decay $10^{-5}$ and $\\beta_2$ decay 0.8, early-stopping on the development split.",
+      "input": "prompt gradients and labeled examples",
+      "output": "trained prompt matrix $P_e$",
+      "why": "A high constant learning rate is fine because the optimization landscape is just the embedding table, not a deep network."
+    },
+    {
+      "title": "Serve by swapping prompts",
+      "what": "Store only $P_e$ per task (20,480 numbers at 5 tokens on XXL); serve many tasks by batching examples with different prompts through the one resident frozen model.",
+      "input": "trained prompt matrices",
+      "output": "task predictions from a single shared model",
+      "why": "This is the Figure 2 win: no per-task 11B copies, no separate inference pipelines, and ensembling is one batch-$N$ pass."
+    }
+  ],
+  "pseudocode": "# One task on a frozen T5.1.1 (theta); soft prompt P_e (p x e)\nX_e = embed(x_tokens)                          # step 1: embedded input, n x e\nP_e = class_label_init(p)                      # step 2: prompt init (5K-vocab fill)\nloss = cross_entropy(frozen_model(concat(P_e, X_e)), Y)  # step 3: prepend + forward + likelihood\nloss.backward()                                # step 4: gradients only wrt P_e\nadafactor_step(P_e, lr=0.3, batch=32, wd=1e-5) # step 5: 30k steps, dev early-stop\nreturn P_e                                     # step 6: per-task model = 20,480 params; serve by swapping",
+  "results_tables": [
+    {
+      "caption": "Zero-shot domain transfer: models trained on SQuAD, evaluated on MRQA 2019 out-of-domain sets (F1, mean and stddev over 3 runs)",
+      "columns": [
+        "Dataset",
+        "Domain",
+        "Model tuning",
+        "Prompt tuning",
+        "Delta"
+      ],
+      "rows": [
+        [
+          "SQuAD",
+          "Wiki",
+          "94.9 ± 0.2",
+          "94.8 ± 0.1",
+          "-0.1"
+        ],
+        [
+          "TextbookQA",
+          "Book",
+          "54.3 ± 3.7",
+          "66.8 ± 2.9",
+          "+12.5"
+        ],
+        [
+          "BioASQ",
+          "Bio",
+          "77.9 ± 0.4",
+          "79.1 ± 0.3",
+          "+1.2"
+        ],
+        [
+          "RACE",
+          "Exam",
+          "59.8 ± 0.6",
+          "60.7 ± 0.5",
+          "+0.9"
+        ],
+        [
+          "RE",
+          "Wiki",
+          "88.4 ± 0.1",
+          "88.8 ± 0.2",
+          "+0.4"
+        ],
+        [
+          "DuoRC",
+          "Movie",
+          "68.9 ± 0.7",
+          "67.7 ± 1.1",
+          "-1.2"
+        ],
+        [
+          "DROP",
+          "Wiki",
+          "68.9 ± 1.7",
+          "67.1 ± 1.9",
+          "-1.8"
+        ]
+      ],
+      "source": "Table 1, Section 5"
+    },
+    {
+      "caption": "Zero-shot transfer between the two GLUE paraphrase detection tasks (mean and stddev over 3 runs)",
+      "columns": [
+        "Train",
+        "Eval",
+        "Tuning",
+        "Accuracy",
+        "F1"
+      ],
+      "rows": [
+        [
+          "QQP",
+          "MRPC",
+          "Model",
+          "73.1 ± 0.9",
+          "81.2 ± 2.1"
+        ],
+        [
+          "QQP",
+          "MRPC",
+          "Prompt",
+          "76.3 ± 0.1",
+          "84.3 ± 0.3"
+        ],
+        [
+          "MRPC",
+          "QQP",
+          "Model",
+          "74.9 ± 1.3",
+          "70.9 ± 1.2"
+        ],
+        [
+          "MRPC",
+          "QQP",
+          "Prompt",
+          "75.4 ± 0.8",
+          "69.7 ± 0.3"
+        ]
+      ],
+      "source": "Table 2, Section 5"
+    },
+    {
+      "caption": "Five-prompt ensemble on a single frozen T5-XXL (majority vote) vs single-prompt average and best; SuperGLUE dev metrics",
+      "columns": [
+        "Dataset",
+        "Metric",
+        "Average",
+        "Best",
+        "Ensemble"
+      ],
+      "rows": [
+        [
+          "BoolQ",
+          "acc.",
+          "91.1",
+          "91.3",
+          "91.7"
+        ],
+        [
+          "CB",
+          "acc./F1",
+          "99.3 / 99.0",
+          "100.00 / 100.00",
+          "100.0 / 100.0"
+        ],
+        [
+          "COPA",
+          "acc.",
+          "98.8",
+          "100.0",
+          "100.0"
+        ],
+        [
+          "MultiRC",
+          "EM/F1",
+          "65.7 / 88.7",
+          "66.3 / 89.0",
+          "67.1 / 89.4"
+        ],
+        [
+          "ReCoRD",
+          "EM/F1",
+          "92.7 / 93.4",
+          "92.9 / 93.5",
+          "93.2 / 93.9"
+        ],
+        [
+          "RTE",
+          "acc.",
+          "92.6",
+          "93.5",
+          "93.5"
+        ],
+        [
+          "WiC",
+          "acc.",
+          "76.2",
+          "76.6",
+          "77.4"
+        ],
+        [
+          "WSC",
+          "acc.",
+          "95.8",
+          "96.2",
+          "96.2"
+        ],
+        [
+          "SuperGLUE (dev)",
+          "-",
+          "90.5",
+          "91.0",
+          "91.3"
+        ]
+      ],
+      "source": "Table 3, Section 6"
+    },
+    {
+      "caption": "Trainable parameters for T5-Small prompts at each length (total includes frozen T5-Small parameters; percent trainable shown)",
+      "columns": [
+        "Prompt length",
+        "Trainable params",
+        "Total params",
+        "% trainable"
+      ],
+      "rows": [
+        [
+          "1",
+          "512",
+          "76,961,664",
+          "0.00067%"
+        ],
+        [
+          "5",
+          "2,560",
+          "76,963,712",
+          "0.00333%"
+        ],
+        [
+          "20",
+          "10,420",
+          "76,971,572",
+          "0.01330%"
+        ],
+        [
+          "50",
+          "25,600",
+          "76,986,752",
+          "0.03325%"
+        ],
+        [
+          "100",
+          "51,200",
+          "77,012,352",
+          "0.06648%"
+        ],
+        [
+          "150",
+          "76,800",
+          "77,037,952",
+          "0.09969%"
+        ]
+      ],
+      "source": "Table 4, Appendix A.2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "SuperGLUE dev score",
+      "meaning": "average over the eight SuperGLUE tasks' dev metrics; the paper's main quality benchmark",
+      "better": "higher",
+      "context": "Prompt tuning climbs from ~59 at Small to ~90 at XXL, matching multi-task model tuning; five-prompt ensemble reaches 91.3 (Table 3); GPT-3 175B few-shot manages only 71.8 vs 89.3 for fine-tuned T5-XXL."
+    },
+    {
+      "name": "Task-specific parameters",
+      "meaning": "parameters stored and trained per downstream task; the paper's efficiency axis",
+      "better": "lower",
+      "context": "20,480 (5 tokens x 4096) vs 11 billion for a tuned XXL copy - over five orders of magnitude, >20,000x fewer (Figure 2, Section 3)."
+    },
+    {
+      "name": "Zero-shot domain-shift F1",
+      "meaning": "F1 when trained on SQuAD and evaluated on out-of-domain MRQA 2019 datasets",
+      "better": "higher",
+      "context": "Prompt tuning wins most sets: TextbookQA 66.8 vs 54.3 (+12.5); model tuning wins only near-domain DROP (-1.8) and DuoRC (-1.2) (Table 1)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Scale is the whole trick: prompt tuning ties multi-task fine-tuning only at the largest size.",
+      "evidence": "At XXL (11B) prompt tuning matches the multi-task model-tuning baseline on SuperGLUE despite over 20,000x fewer task-specific parameters, while at Small/Base it trails by several points; the XXL curve is also the most robust to every hyperparameter ablated.",
+      "source": "Figure 1, Sections 3-3.2"
+    },
+    {
+      "claim": "A frozen generalist plus tiny prompts resists domain shift better than fine-tuning.",
+      "evidence": "Trained on SQuAD and evaluated zero-shot on MRQA, prompt tuning beats model tuning on four of the six out-of-domain sets, by +12.5 F1 on TextbookQA; model tuning keeps small edges on SQuAD (-0.1), DuoRC (-1.2) and DROP (-1.8).",
+      "source": "Table 1, Section 5"
+    },
+    {
+      "claim": "Prompts ensemble like models but cost almost nothing extra to store.",
+      "evidence": "Five prompts on one frozen T5-XXL with majority vote reach 91.3 SuperGLUE dev vs 90.5 average and 91.0 best single prompt, beating or matching the best prompt on every task, in a single batch-N forward pass.",
+      "source": "Table 3, Section 6"
+    }
+  ],
+  "remember": [
+    "Prompt tuning freezes the model and learns only continuous prompt embeddings per task.",
+    "At T5-XXL, prompt tuning matches multi-task fine-tuning on SuperGLUE with 20,480 task parameters.",
+    "Span-corruption-only T5 breaks prompt tuning; 100K steps of LM adaptation fix it."
+  ],
+  "self_check": [
+    {
+      "q": "Why does prompt tuning need LM adaptation when T5 is already pre-trained on span corruption?",
+      "a": "Every span-corruption target begins with a sentinel token and the model has never generated natural text, so a prompt alone cannot override those decoder priors. 100K steps of ordinary language modeling (~10% of pre-training) makes T5 GPT-3-like. Without it, only 2 of 5 model sizes train stably, and the failures - 0% on many tasks from copying sub-spans or emitting empty strings - show low variance across 3 runs, i.e. deterministic collapse, not noise."
+    },
+    {
+      "q": "At which model sizes does prompt tuning match or beat full fine-tuning, and where does it lose?",
+      "a": "On SuperGLUE dev it trails model tuning at Small and Base, catches up with scale, and matches the stronger multi-task tuning baseline at XXL with only 20,480 task parameters. On domain-shift evaluation it actually beats model tuning (TextbookQA +12.5 F1), because frozen weights cannot overfit lexical cues the way fine-tuned models do."
+    },
+    {
+      "q": "Why is serving prompt tuning cheaper than serving an ensemble of fine-tuned models?",
+      "a": "The 11B parameters stay resident once; each task is a small embedding matrix, and a five-prompt ensemble is one forward pass with batch size five over replicated examples - not five 42 GiB model copies with five inference pipelines. Storage per task drops by over five orders of magnitude."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Encoder-decoder Transformer (T5)",
+      "one_line": "Attention-plus-FFN blocks in encoder and decoder; T5 turns every task into text-to-text generation.",
+      "learn": "encoder-decoder"
+    },
+    {
+      "concept": "Token embeddings",
+      "one_line": "Learned vectors per token; prompt tuning treats its prompt as embeddings without tokens.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "Fine-tuning",
+      "one_line": "Updating all pre-trained weights on a downstream task - the expensive baseline here.",
+      "learn": "fine-tuning"
+    },
+    {
+      "concept": "Transfer learning",
+      "one_line": "Reusing a pre-trained model on new tasks; domain-shift robustness is measured here.",
+      "learn": "transfer-learning"
+    },
+    {
+      "concept": "In-context learning",
+      "one_line": "GPT-3-style few-shot prompting of a frozen model; prompt tuning beats it by a large margin.",
+      "learn": "in-context-learning"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/prompt-tuning-emnlp2021/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Left: model tuning copies the whole 11B model for each task. Right: prompt tuning keeps one frozen model and learns only tiny prompts.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "On the left, each task gets its own full copy of the pre-trained model — 11 billion parameters per task — and its inputs run in a separate batch.",
+        "focus": [
+          [
+            0.12,
+            0.24,
+            0.45,
+            0.97
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Zoom in on Task A: its examples go into a dedicated Task A model. Nothing is shared with Tasks B and C, so inference runs in three separate batches.",
+        "focus": [
+          [
+            0.13,
+            0.25,
+            0.45,
+            0.49
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "On the right, the pre-trained model is never copied. Instead, each task learns a small prompt — about 20K parameters, e.g. 5 tokens — stored in place of the model.",
+        "focus": [
+          [
+            0.5,
+            0.34,
+            0.58,
+            0.68
+          ],
+          [
+            0.49,
+            0.68,
+            0.68,
+            0.84
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Because prompts are tiny, examples from different tasks can be packed into one mixed-task batch, each row prefixed with its task's prompt tokens.",
+        "focus": [
+          [
+            0.6,
+            0.26,
+            0.76,
+            0.66
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The single frozen pre-trained model serves every task. Prompts cost 20,480 parameters per task versus 11 billion per tuned copy — over five orders of magnitude smaller.",
+        "focus": [
+          [
+            0.77,
+            0.4,
+            0.98,
+            0.63
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/prompt-tuning-emnlp2021/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "SuperGLUE score vs log model parameters. Red model-tuning and orange multi-task rise to ~90 near $10^{1}$0; green prompt tuning, shaded band, catches up; blue prompt design lags, ending ~73.",
+      "caption": "Figure 1: Standard model tuning of T5 achieves strong performance, but requires storing separate copies of the model for each end task. Our prompt tuning of T5 matches the quality of model tuning as size increases, while enabling the reuse of a single frozen model for all tasks. Our approach significantly outperforms few-shot prompt design using GPT-3. We show mean and standard deviation across 3 runs for tuning methods."
+    },
+    {
+      "file": "assets/figs/prompt-tuning-emnlp2021/fig2.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "Left: three tasks each need their own 11B-parameter tuned copy, inferred in separate batches. Right: one frozen 11B model serves a mixed-task batch where each example carries its own 20K-parameter prompt (A, B, C colors).",
+      "caption": "Figure 2: Model tuning requires making a task-specific copy of the entire pre-trained model for each downstream task and inference must be performed in separate batches. Prompt tuning only requires storing a small task-specific prompt for each task, and enables mixed-task inference using the original pre-trained model. With a T5 \"XXL\" model, each copy of the tuned model requires 11 billion parameters. By contrast, our tuned prompts would only require 20,480 parameters per task—a reduction of over five orders of magnitude—assuming a prompt length of 5 tokens."
+    },
+    {
+      "file": "assets/figs/prompt-tuning-emnlp2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Four ablation panels (prompt length, initialization, pre-training method, LM-adaptation steps). Span corruption alone stays near 9 in (c); 0K adaptation steps collapse in (d); elsewhere curves climb to ~85-90 as size grows.",
+      "caption": "Figure 3: Ablations of various hyperparameters on prompt tuning performance (mean and stddev across 3 runs). In our \"default\" (×) configuration, quality improves stably with model size. Across all ablations, the largest (XXL) model is the most robust to hyperparameter choice."
+    },
+    {
+      "file": "assets/figs/prompt-tuning-emnlp2021/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Log-log task vs model parameters with percent axis on right. Blue Model Tuning climbs steeply to $10^{1}$0; Prefix Tuning train above infer; WARP and Prompt Tuning low; Prompt Design flat at bottom.",
+      "caption": "Figure 4: Parameter usage of various adaptation techniques, fixing architecture to T5.1.1 and prompt/prefix length to 1-100 tokens (bands show mean and stddev). Model Tuning: All parameters are task-specific. Prefix Tuning: Activations are tuned in the prefix of each layer, requiring 0.1-1% task-specific parameters for inference, but more are used for training. WARP: Task parameters are reduced to under 0.1% by only tuning input and output layers. Prompt Tuning: Only prompt embeddings are tuned, reaching under 0.01% for most model sizes. Prompt Design: Only a sequence of prompt IDs (500-2000 tokens) is required."
+    }
+  ]
+}

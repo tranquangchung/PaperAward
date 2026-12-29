@@ -1,0 +1,877 @@
+{
+  "title": "Reasoning with Latent Thoughts: On the Power of Looped Transformers",
+  "one_liner": "Looping a small Transformer block buys depth without new parameters; on reasoning tasks it matches models with many times more parameters.",
+  "tldr": "Google Research shows a $k$-layer Transformer looped $L$ times matches $kL$-layer models on addition, induction, and synthetic math with $L\\times$ fewer parameters. On Pile language modeling, looped models trade perplexity for reasoning; a block-similarity regularizer captures the same bias.",
+  "idea_in_5": "Scaling laws stress parameters and depth, but many reasoning problems need depth, not parameters. A $k$-layer block looped $L$ times, $(k\\otimes L)$, keeps a $k$-layer model's parameters but $kL$-layer compute. On synthetic reasoning and Pile language modeling, looped models match the larger iso-FLOP baseline on reasoning while losing on memorization. Theory: looped Transformers compose iterative algorithms and simulate chain-of-thought; accuracy scales as $\\alpha\\log(D)+\\beta$ in effective depth. A block-similarity regularizer imports the same bias into a normal model at neutral perplexity.",
+  "limitations": "The authors are explicit about several gaps. Only a subset of reasoning problems is tested — multimodal and common-sense reasoning are unexamined, and the paper concedes a succinct formalization of 'reasoning problems' remains an open direction. The inductive bias toward reasoning is demonstrated empirically, but why looping produces it 'is still an open question'. The best looping strategy (plain vs middle looping, where to place shared blocks) is left to future work. Practically, looped models pay on the memorization axis: they consistently lose to iso-FLOP baselines on perplexity and closed-book QA, so the approach trades knowledge capacity for reasoning, which is the wrong trade for knowledge-heavy deployments. The scaling claim rests on a log-linear fit within one family ($k=4$, 1B, 250B tokens), and the CoT connection (Theorem 5.4) is an expressivity result — the paper offers no evidence that latent thoughts beat verbalized CoT in practice.",
+  "problem": "Scaling laws tell us bigger models reason better, but they blur two resources into one: parameters and depth. Is depth for reasoning actually needed, or just a proxy for parameter count? The paper argues many reasoning problems are iterative algorithms — carry the one through columns of numbers, hop backward through a sequence, resolve a chain of arithmetic — and iterative algorithms need repeated application of the same computation, i.e. depth, not fresh parameters at every step. Looped models are the natural testbed: a $k$-layer block applied $L$ times has the parameters of a $k$-layer model but the FLOPs (and effective depth) of a $kL$-layer model. If reasoning only needs depth, the looped model should match the $L\\times$ larger non-looped baseline. The question then becomes whether this holds beyond toy tasks — does it hold for language modeling — and if so, whether the benefit can be had without actually looping at inference, via a regularizer.",
+  "remember": [
+    "Looping a $k$-layer block $L$ times: $k$-layer parameters, $kL$-layer compute, near $kL$-layer reasoning accuracy.",
+    "Loops trade perplexity for reasoning: memorization needs parameters; iterative computation needs depth.",
+    "A cosine regularizer between layer blocks copies the looped bias without any loops at inference."
+  ],
+  "why_it_matters": "It separates depth from parameters as the resource reasoning actually consumes. A 1-layer model looped 12 times solves 32-operand addition at 99.6% with $1/12$ the parameters of a 12-layer baseline, and a 4-layer model looped 6 times beats the 24-layer 1B baseline on reasoning primitives (56.9 vs 47.5) with $6\\times$ fewer parameters. For practitioners, this suggests cheap depth: weight-shared blocks or the cosine regularizer can buy reasoning headroom without growing the parameter count. The paper also hands researchers a conceptual bridge — CoT is a loop that emits one thought token per iteration, while looped models emit multiple latent thoughts per iteration — framing inference-time scaling and latent-thought models (like Coconut) as two points in the same design space.",
+  "analogy": "Looping a $k$-layer block is like one experienced climber repeating the same ten moves on a 120-step wall: far less gear than hiring twelve climbers, and the wall still gets climbed move by move. Each repetition can even settle several positions at once — the latent thoughts.",
+  "reading_guide": "Read Section 2 first for the three synthetic tasks and their tables — they state the core claim with exact numbers. Section 3 is the payoff: Table 3 (LM results with % Gap), the isoplot analysis of inductive bias, and the log-depth scaling law. Section 4 is a practical recipe (regularizer) you could apply today. Section 5's theorems are optional depth — Theorem 5.1 (group composition) and Theorem 5.4 (CoT simulation) carry the conceptual weight; the proofs live in Appendix B. If you only have one figure to study, look at Figure 3 (scaling curves) and Figure 4 (CoT vs latent thoughts).",
+  "prerequisites": "Familiarity with the standard Transformer block (attention + feed-forward, residual connections), pretraining with next-token prediction and perplexity, and chain-of-thought prompting helps. Understanding that adding layers multiplies compute but also parameters is assumed. Weight tying or universal-transformer-style recursion is useful background but not required — the paper's looping is defined plainly as re-applying one block.",
+  "prerequisites_v2": [
+    {
+      "concept": "Chain-of-thought reasoning",
+      "one_line": "Generating intermediate thought tokens step by step; looped models are its parallel, latent-space analogue.",
+      "learn": "chain-of-thought"
+    },
+    {
+      "concept": "Scaling laws",
+      "one_line": "How performance grows with parameters, data, and compute; this paper isolates the depth axis.",
+      "learn": "scaling-laws"
+    },
+    {
+      "concept": "Weight sharing across layers",
+      "one_line": "Reusing one block's parameters $L$ times instead of fresh weights per layer, as in universal transformers.",
+      "learn": null
+    }
+  ],
+  "method": "The looping mechanism. The paper's notation $(k\\otimes L)$ denotes a $k$-layer Transformer block applied $L$ times with the same weights — 'essentially a weighted shared model' in the words of Figure 1. The mechanism is architecture-agnostic: any $k$ layers can form the looped block. Two baselines anchor every comparison. The iso-param baseline $(k\\otimes 1)$ is a $k$-layer model with the same number of distinct parameters as the looped model; the iso-FLOP baseline $(kL\\otimes 1)$ is a $kL$-layer non-looped model with the same effective depth and compute but $L\\times$ more parameters. A third variant, middle looping, keeps the first and last blocks independent and loops only a middle block — inspired by MidAS gradual stacking (Saunshi et al., 2024), which found that duplicating middle layers speeds up pretraining and improves reasoning at the same perplexity.\n\nSynthetic reasoning tasks (Section 2). Three tasks probe iterative computation. (1) n-ary addition: add $n$ numbers with 3 digits each; models train on a uniform mixture of $n\\in\\{2,4,8,16,32\\}$ with operands drawn uniformly from $[0,999]$, on raw input–output pairs with no chain-of-thought supervision (e.g., '315+120+045+824=' $\\to$ '1304'), then evaluate on held-difficulty $n\\in\\{8,16,24,32\\}$. (2) p-hop induction: from Sanford et al. (2024b), a generalization of induction-head retrieval — given a letter sequence, find the penultimate occurrence of the final letter and hop $p$ times; alphabet size 4, sequence length 256, $p\\in\\{16,32\\}$. (3) i-GSM: the authors' synthetic grade-school math, a DAG of arithmetic computations modulo 7 with graph depth capped at 4, kept symbolic rather than mapped to English, admitting over 7 billion unique templates; random guessing scores $\\geq 14\\%$ since answers are mod 7.\n\nLanguage modeling (Section 3). Looping is tested on real pretraining: 24-layer, 1B-parameter GPT2-style models trained on 250B tokens of the Pile with next-token prediction. For each $k\\in\\{4,6,8,12\\}$ the paper trains three models — the $(24\\otimes 1)$ baseline, the iso-param $(k\\otimes 1)$, and the looped $(k\\otimes 24/k)$ — and evaluates validation perplexity plus $k$-shot downstream performance in four task groups: closed-book QA, open-book QA, math word problems, and reasoning primitives (19 tasks total). To compare models of unequal quality, it reports % Gap: the fraction of the iso-param-to-iso-FLOP performance gap on a task group that the looped model covers, $\\%\\,\\text{Gap}=\\frac{\\text{Avg}_G(k\\otimes 24/k)-\\text{Avg}_G(k\\otimes 1)}{\\text{Avg}_G(24\\otimes 1)-\\text{Avg}_G(k\\otimes 1)}$ (Equation 1). Values near $0\\%$ mean parameters dominate; values near or above $100\\%$ mean depth via looping suffices.\n\nInductive bias via isoplots (Section 3.2). Following Saunshi et al. (2022), downstream metrics are plotted against validation log perplexity at every 20k steps from 120k steps, with a linear fit per model. The reasoning claim is thereby tested at matched perplexity rather than matched training length: looped and baseline isoplots align on closed-book QA (memorization tracks perplexity), while looped models sit consistently above baselines on open-book QA, math word problems, and especially reasoning primitives.\n\nScaling behavior (Section 3.4). The authors pretrain $(4\\otimes L)$ models for $L\\in\\{1,2,3,6,9,12\\}$ and iso-FLOP baselines $(4L\\otimes 1)$, plotting average accuracy against effective depth $D=4L$. Both families follow a simple log law $\\text{Acc}=\\alpha\\log(D)+\\beta$, and the ratio $\\alpha_{loop}/\\alpha_{base}$ exceeds 1 on reasoning task groups — reaching $1.19\\times$ on reasoning primitives, where loops help more than fresh parameters.\n\nLooping-inspired regularization (Section 4). To get the reasoning bias without paying FLOPs at inference, the authors partition an $L$-layer model into blocks of $k$ layers, $f_0\\circ f_1\\dots\\circ f_{L/k-1}$, and add a cosine-similarity penalty $\\mathcal{R}_G(k)$ pulling each layer's weights toward the corresponding layer of the next block, for every parameter group $G$ (Attn-Q, Attn-K, …, FFN-W2). The total loss is cross-entropy plus $\\lambda_{reg}$ times the mean regularizer (Equation 4); $\\lambda_{reg}=0$ recovers standard training and $\\lambda_{reg}\\to\\infty$ approaches a fully looped model. Emulating $(4\\otimes 6)$ means $k=4$, $L=24$, $\\lambda_{reg}=10$. Cosine similarity beat $\\ell_2$ alternatives in robustness. Post-training cosine similarities between successive blocks reach $\\approx 0.98$ or higher, confirming the regularizer produces approximately looped weights.\n\nTheory (Section 5). Theorem 5.1 shows a 1-layer Transformer looped $\\lceil\\log_2 n\\rceil$ times composes $n$ elements of any finite group — matching the best-known depth upper bound of Liu et al. (2022) with a far more parameter-efficient, weight-shared construction. Theorem 5.2 shows any $L$-layer Transformer with at most $R$ distinct layers can be simulated by looping a 1-layer block $L$ times with embedding size $d+R+2$; this is used to solve p-hop with a one-layer looped model. Theorem 5.4 shows a looped Transformer with $L$ loops simulates $L$ steps of chain-of-thought reasoning of a similar-sized non-looped model, via masking all-but-one position updates, shifting loop outputs by one position with attention, and simulating token encoding/decoding with ReLU MLPs.",
+  "impact": "An ICLR 2025 poster from Google Research (Saunshi, Dikkala, Li, Kumar, Reddi) that reframes the reasoning-vs-size question: depth, not parameter count, is what iterative reasoning tasks consume. Its cleanest result — a single layer looped twelve times solves 32-operand addition at 99.6% accuracy with one-twelfth the baseline's parameters — became a reference point in the latent-reasoning debate alongside Coconut and soft-thinking work. The % Gap metric and the isoplot analysis gave the community a vocabulary for the perplexity-vs-reasoning trade-off, and the paper's bridge between looping and chain-of-thought ('latent thoughts', Theorem 5.4) directly anticipates research on implicit CoT in latent space.",
+  "id": "looped-transformers-iclr2025",
+  "domain": "ml",
+  "arxiv_id": "2502.17416",
+  "authors": [
+    "Nikunj Saunshi",
+    "Nishanth Dikkala",
+    "Zhiyuan Li",
+    "Sanjiv Kumar",
+    "Sashank J. Reddi"
+  ],
+  "conference": "ICLR",
+  "venue": "ICLR 2025",
+  "year": 2025,
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "code_url": null,
+  "award": null,
+  "pdf_url": "https://arxiv.org/pdf/2502.17416",
+  "verified": true,
+  "read_first": [
+    "coconut-colm2025"
+  ],
+  "read_next": [
+    "soft-thinking-neurips2025",
+    "loopformer-iclr2026"
+  ],
+  "tags": [
+    "reasoning",
+    "looped-models",
+    "weight-sharing",
+    "chain-of-thought",
+    "scaling-laws",
+    "language-modeling"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2502.17416",
+    "https://arxiv.org/html/2502.17416v1",
+    "https://openreview.net/forum?id=din0lGfZFd"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n  A[\"input tokens v1..vn\"] --> B[\"EMBED + dummy token #\"]\n  B --> C[\"shared k-layer block TB_theta\"]\n  C --> D[\"residual + next loop\"]\n  D --> E{\"loops done? t = L\"}\n  E -- \"no: same weights again\" --> C\n  E -- yes --> F[\"OUTPUT head\"]\n  F --> G[\"answer (e.g. 1304)\"]\n  C -. \"iso-param (k x 1): same params, 1 pass\" .-> H[\"baseline A\"]\n  C -. \"iso-FLOP (kL x 1): fresh weights, L passes\" .-> I[\"baseline B\"]"
+  },
+  "key_equations": [
+    {
+      "latex": "$$\\mathsf{TF}_{\\theta,L}(v,\\#) = \\mathsf{OUTPUT} \\circ \\big(\\mathsf{TB}_\\theta\\big)^{\\circ L} \\circ \\mathsf{EMBED}(v,\\#)$$",
+      "explanation": "The looping mechanism itself: one $k$-layer Transformer block $\\mathsf{TB}_\\theta$ (Equation 5 of the paper: alternating $\\mathsf{id}+\\mathsf{MHA}$ and $\\mathsf{id}+\\mathsf{FF}$ residual layers) is composed with itself $L$ times, and the whole stack reads $L$-deep while storing only $k$ layers of weights. The paper writes this model $(k\\otimes L)$.",
+      "intuition": "One block, applied $L$ times: parameters stay at $k$ layers while the network runs $kL$ layers deep. Depth is rented, not bought.",
+      "symbols": [
+        {
+          "symbol": "$\\mathsf{TB}_\\theta$",
+          "meaning": "the shared $k$-layer Transformer block with weights $\\theta$"
+        },
+        {
+          "symbol": "$L$",
+          "meaning": "number of loops (times the block is re-applied)"
+        },
+        {
+          "symbol": "$\\circ$",
+          "meaning": "function composition: $f\\circ g$ means apply $g$ then $f$"
+        },
+        {
+          "symbol": "$\\#$",
+          "meaning": "dummy token prepended to the input (Theorem 5.2 construction)"
+        },
+        {
+          "symbol": "$\\mathsf{EMBED}, \\mathsf{OUTPUT}$",
+          "meaning": "input embedding and output softmax layers"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\%\\,\\mathrm{Gap} = \\frac{\\mathrm{Avg}_{G}(k\\otimes 24/k) - \\mathrm{Avg}_{G}(k\\otimes 1)}{\\mathrm{Avg}_{G}(24\\otimes 1) - \\mathrm{Avg}_{G}(k\\otimes 1)}$$",
+      "explanation": "Equation 1. For each task group $G$, it measures how much of the performance gap between the iso-param model $(k\\otimes 1)$ and the iso-FLOP baseline $(24\\otimes 1)$ the looped model $(k\\otimes 24/k)$ covers. Near $0\\%$ means parameter count is the deciding factor; near or above $100\\%$ means depth via looping suffices or overshoots.",
+      "intuition": "How much of small-to-large model's advantage looping recovers. $100\\%$ means loops fully replace extra parameters; $282\\%$ on math means they beat them.",
+      "symbols": [
+        {
+          "symbol": "$G$",
+          "meaning": "a task group (closed-book QA, open-book QA, math word problems, primitives)"
+        },
+        {
+          "symbol": "$\\mathrm{Avg}_{G}(\\cdot)$",
+          "meaning": "average downstream accuracy over the tasks in group $G$"
+        },
+        {
+          "symbol": "$k\\otimes 24/k$",
+          "meaning": "the looped model: $k$ layers looped $24/k$ times, iso-FLOP with $(24\\otimes 1)$"
+        },
+        {
+          "symbol": "$k\\otimes 1$",
+          "meaning": "iso-param baseline with the same parameter count as the looped model"
+        },
+        {
+          "symbol": "$24\\otimes 1$",
+          "meaning": "iso-FLOP baseline: 24 fresh layers, same compute as the looped model"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\mathrm{Acc} = \\alpha\\log(D) + \\beta$$",
+      "explanation": "Equation 2, fitted to scaling sweeps of $(4\\otimes L)$ looped models and $(4L\\otimes 1)$ baselines: accuracy grows logarithmically in effective depth $D$ for both families. The slope $\\alpha$ measures how strongly depth drives the task; the paper compares $\\alpha_{loop}/\\alpha_{base}$ per task group to weigh looping against fresh parameters.",
+      "intuition": "Depth pays off logarithmically whether rented or bought. On reasoning primitives loops pay $1.19\\times$ more per unit depth than parameters.",
+      "symbols": [
+        {
+          "symbol": "$\\mathrm{Acc}$",
+          "meaning": "average downstream accuracy on a task group"
+        },
+        {
+          "symbol": "$D = 4L$",
+          "meaning": "effective depth: 4 layers per loop, $L$ loops (or $4L$ fresh layers)"
+        },
+        {
+          "symbol": "$\\alpha$",
+          "meaning": "fitted slope: sensitivity of accuracy to log-depth on this task"
+        },
+        {
+          "symbol": "$\\beta$",
+          "meaning": "fitted intercept"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\mathcal{R}_{G}(k) = \\frac{1}{L-k}\\sum_{i=0}^{L/k-2}\\sum_{j=0}^{k-1}\\mathrm{Cosine}\\big(\\theta_{G}^{(ik+j)},\\, \\theta_{G}^{((i+1)k+j)}\\big)$$",
+      "explanation": "Equation 3, the looping-inspired regularizer. The $L$-layer model is cut into $L/k$ blocks; for each parameter group $G$ (Attn-Q, Attn-K, ..., FFN-W2) the cosine similarity between each layer and its counterpart one block later is averaged over all $L-k$ such pairs. Maximizing it grows an 'approximately looped' model whose weights drift toward weight sharing without being forced into it.",
+      "intuition": "A soft pull making every block resemble the next. It breeds the looped inductive bias while leaving parameters free to differ.",
+      "symbols": [
+        {
+          "symbol": "$G$",
+          "meaning": "a parameter group, e.g. the query matrix or first feed-forward layer"
+        },
+        {
+          "symbol": "$k$",
+          "meaning": "block size; blocks of $k$ consecutive layers are compared"
+        },
+        {
+          "symbol": "$L$",
+          "meaning": "total number of layers (24 in the paper's experiments)"
+        },
+        {
+          "symbol": "$i$",
+          "meaning": "block index, running over block pairs"
+        },
+        {
+          "symbol": "$j$",
+          "meaning": "layer index within a block, $0\\le j < k$"
+        },
+        {
+          "symbol": "$\\theta_{G}^{(\\ell)}$",
+          "meaning": "weights of group $G$ in layer $\\ell$"
+        },
+        {
+          "symbol": "$\\mathrm{Cosine}$",
+          "meaning": "cosine similarity; chosen over $\\ell_2$ for robustness"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\mathcal{L} = \\mathcal{L}_{\\mathrm{xent}} + \\lambda_{\\mathrm{reg}}\\,|\\mathcal{G}|^{-1}\\sum_{G\\in\\mathcal{G}}\\mathcal{R}_{G}(k)$$",
+      "explanation": "Equation 4, the full training objective: standard cross-entropy plus the mean regularizer over all parameter groups, scaled by $\\lambda_{\\mathrm{reg}}$. The scalar dial interpolates between regimes: $\\lambda_{\\mathrm{reg}}=0$ recovers standard training, $\\lambda_{\\mathrm{reg}}\\to\\infty$ converges to a fully looped model. Emulating the $(4\\otimes 6)$ setting means $k=4$, $L=24$, $\\lambda_{\\mathrm{reg}}=10$.",
+      "intuition": "One knob between a normal model and a fully looped one. At $\\lambda_{\\mathrm{reg}}=10$ the model reasons like $(4\\otimes 6)$ — with no loops at inference.",
+      "symbols": [
+        {
+          "symbol": "$\\mathcal{L}_{\\mathrm{xent}}$",
+          "meaning": "standard next-token cross-entropy loss"
+        },
+        {
+          "symbol": "$\\lambda_{\\mathrm{reg}}$",
+          "meaning": "regularization strength; 10 emulates $(4\\otimes 6)$, 0 is baseline, $\\infty$ is fully looped"
+        },
+        {
+          "symbol": "$\\mathcal{G}$",
+          "meaning": "the set of all parameter groups {Attn-Q, Attn-K, ..., FFN-W2}"
+        },
+        {
+          "symbol": "$|\\mathcal{G}|^{-1}\\sum_G$",
+          "meaning": "average of the regularizer over all groups"
+        }
+      ]
+    },
+    {
+      "latex": "$$\\mathsf{TF}_{\\theta}\\big(\\#, g_{1},\\dots,g_{n}\\big) = g_{1}\\circ\\cdots\\circ g_{n}, \\qquad T = \\lceil\\log_{2}n\\rceil \\text{ loops}$$",
+      "explanation": "Theorem 5.1 (group composition). For any finite group $G$, a constant-precision 1-layer Transformer looped $T=\\lceil\\log_2 n\\rceil$ times composes $n$ group elements — the generalization of modular addition. The construction (embedding $d=3(\\lceil\\log_2|G|\\rceil+\\lceil\\log_2 n+1\\rceil)$, 2 attention heads) matches the depth upper bound of Liu et al. (2022) while sharing weights across loops.",
+      "intuition": "One layer reusing a pairwise-merge step $\\lceil\\log_2 n\\rceil$ times composes $n$ elements — the doubling trick, now at minimal depth and parameters.",
+      "symbols": [
+        {
+          "symbol": "$g_{1},\\dots,g_{n}$",
+          "meaning": "the $n$ group elements to compose, given as input tokens"
+        },
+        {
+          "symbol": "$\\circ$",
+          "meaning": "the group operation being composed (e.g. addition mod 7)"
+        },
+        {
+          "symbol": "$\\#$",
+          "meaning": "dummy token marking the sequence start"
+        },
+        {
+          "symbol": "$T$",
+          "meaning": "number of loops, $\\lceil\\log_2 n\\rceil$ — logarithmic in problem size"
+        },
+        {
+          "symbol": "$\\lceil\\log_{2}n\\rceil$",
+          "meaning": "ceiling of base-2 log: the number of doubling rounds needed for $n$ elements"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Pick the looped block and loop count",
+      "what": "Choose a $k$-layer Transformer block and a loop count $L$ (e.g. $k=1, L=12$, or $k=4, L=6$); the same block's weights are applied on every pass.",
+      "why": "This rents depth: parameters stay at $k$ layers while effective depth reaches $kL$, matching a $kL$-layer model's compute."
+    },
+    {
+      "title": "Prepend a dummy token",
+      "what": "Feed the sequence as $(\\#, v_{1},\\dots,v_{n})$ — vocabulary $\\mathcal{V}$ plus one dummy token $\\#$, per the Theorem 5.2 simulation construction.",
+      "why": "The dummy token lets the looped stack mark its position in the loop, which the simulations use to update states correctly."
+    },
+    {
+      "title": "Train on raw input-output pairs",
+      "what": "For addition, train directly on pairs like '315+120+045+824=' $\\to$ '1304' with no chain-of-thought supervision, over $n\\in\\{2,4,8,16,32\\}$.",
+      "why": "Without scratchpad supervision the model must build the iterative carry algorithm internally — exactly what depth is for."
+    },
+    {
+      "title": "Compare all three budgets",
+      "what": "Run the looped $(k\\otimes L)$ against the iso-param $(k\\otimes 1)$ and iso-FLOP $(kL\\otimes 1)$ models at equal parameter or equal compute.",
+      "why": "The triple comparison separates the two confounded resources: parameters versus depth/compute."
+    },
+    {
+      "title": "Evaluate on unseen difficulty",
+      "what": "Test each trained model separately on $n\\in\\{8,16,24,32\\}$ operands — including $n=24$, which training never saw.",
+      "why": "A depth-based algorithm should extrapolate across difficulty; memorized solutions would not."
+    },
+    {
+      "title": "Repeat on p-hop and i-GSM",
+      "what": "Run the same triple comparison on p-hop induction (alphabet 4, length 256, $p\\in\\{16,32\\}$) and symbolic i-GSM (mod-7 DAGs, depth 4).",
+      "why": "Checks whether the depth-not-parameters finding survives more complex, realistic-looking reasoning structure."
+    },
+    {
+      "title": "Pretrain language models on the Pile",
+      "what": "Train 1B-parameter GPT2-style models on 250B Pile tokens: $(24\\otimes 1)$ baseline plus $(k\\otimes 1)$ and $(k\\otimes 24/k)$ for $k\\in\\{4,6,8,12\\}$.",
+      "why": "Moves the claim from synthetic tasks to real pretraining, where perplexity and downstream quality can diverge."
+    },
+    {
+      "title": "Measure % Gap and isoplots",
+      "what": "Score closed-book QA, open-book QA, math word problems, and reasoning primitives; compute % Gap per group and plot downstream-vs-log-perplexity isoplots every 20k steps.",
+      "why": "% Gap normalizes for model quality; isoplots compare reasoning at matched perplexity rather than matched steps."
+    },
+    {
+      "title": "Sweep loops, then regularize",
+      "what": "Sweep $(4\\otimes L)$ for $L\\in\\{1,2,3,6,9,12\\}$ against $(4L\\otimes 1)$, fit $\\mathrm{Acc}=\\alpha\\log(D)+\\beta$; optionally replace looping with the cosine regularizer at $\\lambda_{\\mathrm{reg}}=10$.",
+      "why": "The sweep shows loops scale like depth; the regularizer captures the same bias at neutral perplexity with zero inference cost."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: pick looped block and loop count\nblock = TransformerBlock(k=4)      # shared k-layer block; same weights every pass\nL = 6                              # loops -> effective depth k*L = 24\n\n# Step 2: prepend dummy token\nx = embed(['#'] + tokens)          # vocabulary V plus dummy token '#'\n\n# Step 3: train on raw input-output pairs (no CoT supervision)\nfor batch in addition_data:        # e.g. '315+120+045+824=' -> '1304'\n    loss = cross_entropy(model(x), target)\n    loss.backward()\n\n# Step 4: compare three budgets\nlooped   = apply(block, x, times=L)     # (k x L): k-layer params, kL-layer compute\niso_param = apply(k_layers, x, times=1) # (k x 1): same params\niso_flop  = apply(fresh_kL_layers, x)   # (kL x 1): same compute, Lx params\n\n# Step 5: evaluate on unseen difficulty\naccuracy = eval(model, n=[8, 16, 24, 32])   # 24 never seen in training\n\n# Step 6: repeat on p-hop and i-GSM\nfor task in [p_hop(alphabet=4, length=256, p=[16, 32]), i_gsm(mod=7, depth=4)]:\n    compare(task, looped, iso_param, iso_flop)\n\n# Step 7: pretrain LMs on the Pile\nfor k in [4, 6, 8, 12]:\n    train((k, 1), pile_250b)            # iso-param baseline\n    train((k, 24 // k), pile_250b)      # looped, iso-FLOP with 24 layers\ntrain((24, 1), pile_250b)               # 1B, 24-layer reference\n\n# Step 8: measure % Gap and isoplots\ngap = (avg(G, looped) - avg(G, iso_param)) / (avg(G, base24) - avg(G, iso_param))\nisoplots = log_perplexity_vs_downstream(every=20_000, from_step=120_000)\n\n# Step 9: sweep loops, then regularize instead\nfor L in [1, 2, 3, 6, 9, 12]:\n    fit('Acc = alpha * log(4*L) + beta')     # scaling law per task group\nloss = xent + 10.0 * mean(cosine_blocks(k=4))  # regularizer: no loops at inference"
+  },
+  "results_tables": [
+    {
+      "source": "Table 1 (left)",
+      "title": "n-ary addition accuracy: looped models match the 12-layer baseline with far fewer parameters",
+      "columns": [
+        "Model",
+        "Params / FLOPs",
+        "n=8",
+        "n=16",
+        "n=24",
+        "n=32"
+      ],
+      "rows": [
+        [
+          "Base $(12\\otimes 1)$",
+          "12x / 12x",
+          "100.0",
+          "100.0",
+          "100.0",
+          "100.0"
+        ],
+        [
+          "Base $(1\\otimes 1)$",
+          "1x / 1x",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.0"
+        ],
+        [
+          "Loop $(1\\otimes 12)$",
+          "1x / 12x",
+          "99.9",
+          "100.0",
+          "99.9",
+          "99.6"
+        ],
+        [
+          "Base $(2\\otimes 1)$",
+          "2x / 2x",
+          "85.8",
+          "71.5",
+          "49.3",
+          "38.8"
+        ],
+        [
+          "Loop $(2\\otimes 6)$",
+          "2x / 12x",
+          "100.0",
+          "99.8",
+          "99.7",
+          "99.5"
+        ],
+        [
+          "Base $(3\\otimes 1)$",
+          "3x / 3x",
+          "97.2",
+          "78.5",
+          "69.2",
+          "60.7"
+        ],
+        [
+          "Loop $(3\\otimes 4)$",
+          "3x / 12x",
+          "100.0",
+          "99.1",
+          "97.0",
+          "96.6"
+        ]
+      ]
+    },
+    {
+      "source": "Table 1 (right)",
+      "title": "p-hop induction accuracy (alphabet 4, sequence length 256); random guessing gets at least 25%",
+      "columns": [
+        "Model",
+        "Params / FLOPs",
+        "p=16",
+        "p=32"
+      ],
+      "rows": [
+        [
+          "Base $(6\\otimes 1)$",
+          "6x / 6x",
+          "99.9",
+          "99.6"
+        ],
+        [
+          "Base $(1\\otimes 1)$",
+          "1x / 1x",
+          "48.9",
+          "49.0"
+        ],
+        [
+          "Loop $(1\\otimes 6)$",
+          "1x / 6x",
+          "99.9",
+          "99.5"
+        ],
+        [
+          "Base $(2\\otimes 1)$",
+          "2x / 2x",
+          "68.8",
+          "59.4"
+        ],
+        [
+          "Loop $(2\\otimes 3)$",
+          "2x / 6x",
+          "99.9",
+          "99.8"
+        ],
+        [
+          "Base $(3\\otimes 1)$",
+          "3x / 3x",
+          "97.2",
+          "73.0"
+        ],
+        [
+          "Loop $(3\\otimes 2)$",
+          "3x / 6x",
+          "99.9",
+          "99.5"
+        ]
+      ]
+    },
+    {
+      "source": "Table 2 (right)",
+      "title": "i-GSM (symbolic mod-7 grade-school math) accuracy; random guessing gets at least 14%",
+      "columns": [
+        "Model",
+        "Params / FLOPs",
+        "Accuracy"
+      ],
+      "rows": [
+        [
+          "Base $(8\\otimes 1)$",
+          "8x / 8x",
+          "73.2"
+        ],
+        [
+          "Base $(1\\otimes 1)$",
+          "1x / 1x",
+          "24.5"
+        ],
+        [
+          "Loop $(1\\otimes 2)$",
+          "1x / 2x",
+          "52.3"
+        ],
+        [
+          "Loop $(1\\otimes 4)$",
+          "1x / 4x",
+          "69.9"
+        ],
+        [
+          "Loop $(1\\otimes 8)$",
+          "1x / 8x",
+          "73.2"
+        ],
+        [
+          "Base $(2\\otimes 1)$",
+          "2x / 2x",
+          "54.0"
+        ],
+        [
+          "Loop $(2\\otimes 2)$",
+          "2x / 4x",
+          "66.9"
+        ],
+        [
+          "Loop $(2\\otimes 4)$",
+          "2x / 8x",
+          "73.6"
+        ],
+        [
+          "Base $(4\\otimes 1)$",
+          "4x / 4x",
+          "71.3"
+        ],
+        [
+          "Loop $(4\\otimes 2)$",
+          "4x / 8x",
+          "71.6"
+        ]
+      ]
+    },
+    {
+      "source": "Table 3",
+      "title": "1B language models pretrained on 250B Pile tokens: looped models lose perplexity but win reasoning",
+      "columns": [
+        "Model",
+        "Params / FLOPs",
+        "Perplexity (val) $\\downarrow$",
+        "Closed Book QA $\\uparrow$",
+        "Open Book QA $\\uparrow$",
+        "Math Word Problems $\\uparrow$",
+        "All Tasks Avg $\\uparrow$",
+        "Reasoning Primitives $\\uparrow$"
+      ],
+      "rows": [
+        [
+          "Baseline $(24\\otimes 1)$",
+          "24x / 24x",
+          "7.40",
+          "11.2",
+          "33.9",
+          "29.3",
+          "26.0",
+          "47.5"
+        ],
+        [
+          "Base $(12\\otimes 1)$",
+          "12x / 12x",
+          "8.16",
+          "8.2",
+          "26.9",
+          "26.7",
+          "21.8",
+          "35.7"
+        ],
+        [
+          "Loop $(12\\otimes 2)$",
+          "12x / 24x",
+          "7.90",
+          "9.3",
+          "30.8",
+          "34.3",
+          "26.5",
+          "51.2"
+        ],
+        [
+          "Middle Loop $(4\\otimes 1,4,1)$",
+          "12x / 24x",
+          "7.81",
+          "11.0",
+          "32.3",
+          "28.3",
+          "25.0",
+          "56.5"
+        ],
+        [
+          "Base $(8\\otimes 1)$",
+          "8x / 8x",
+          "8.75",
+          "6.3",
+          "22.7",
+          "17.1",
+          "16.1",
+          "33.0"
+        ],
+        [
+          "Loop $(8\\otimes 3)$",
+          "8x / 24x",
+          "8.19",
+          "8.5",
+          "30.8",
+          "28.4",
+          "23.9",
+          "55.3"
+        ],
+        [
+          "Base $(6\\otimes 1)$",
+          "6x / 6x",
+          "9.25",
+          "4.0",
+          "19.3",
+          "17.7",
+          "14.6",
+          "24.1"
+        ],
+        [
+          "Loop $(6\\otimes 4)$",
+          "6x / 24x",
+          "8.42",
+          "8.2",
+          "28.7",
+          "29.8",
+          "23.7",
+          "56.1"
+        ],
+        [
+          "Base $(4\\otimes 1)$",
+          "4x / 4x",
+          "10.12",
+          "1.8",
+          "13.8",
+          "9.7",
+          "9.0",
+          "19.4"
+        ],
+        [
+          "Loop $(4\\otimes 6)$",
+          "4x / 24x",
+          "8.79",
+          "6.7",
+          "26.2",
+          "24.8",
+          "20.4",
+          "56.9"
+        ]
+      ]
+    },
+    {
+      "source": "Table 4",
+      "title": "24-layer 1B model with and without the block-similarity regularizer: reasoning gains at neutral perplexity",
+      "columns": [
+        "Model",
+        "Perplexity (val) $\\downarrow$",
+        "Closed Book QA $\\uparrow$",
+        "Open Book QA $\\uparrow$",
+        "Math Word Problems $\\uparrow$",
+        "All Tasks Avg $\\uparrow$",
+        "Reasoning Primitives $\\uparrow$"
+      ],
+      "rows": [
+        [
+          "Baseline",
+          "7.40",
+          "11.2",
+          "33.9",
+          "29.3",
+          "26.0",
+          "47.5"
+        ],
+        [
+          "Regularized $(k=4,\\lambda_{\\mathrm{reg}}=1)$",
+          "7.41",
+          "11.2",
+          "34.8",
+          "31.6",
+          "27.2",
+          "42.5"
+        ],
+        [
+          "Regularized $(k=4,\\lambda_{\\mathrm{reg}}=10)$",
+          "7.38",
+          "12.5",
+          "36.2",
+          "36.4",
+          "30.0",
+          "57.2"
+        ],
+        [
+          "Regularized $(k=6,\\lambda_{\\mathrm{reg}}=10)$",
+          "7.40",
+          "12.0",
+          "35.8",
+          "31.0",
+          "27.5",
+          "55.8"
+        ],
+        [
+          "Regularized $(k=8,\\lambda_{\\mathrm{reg}}=10)$",
+          "7.43",
+          "11.3",
+          "34.4",
+          "32.8",
+          "27.6",
+          "56.3"
+        ],
+        [
+          "Regularized $(k=12,\\lambda_{\\mathrm{reg}}=10)$",
+          "7.51",
+          "10.1",
+          "34.1",
+          "32.3",
+          "27.0",
+          "50.7"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "A 1-layer model looped 12× solves addition at 99.6% with 1/12 the parameters; iso-param 1-layer gets 0.0%.",
+      "evidence": "Table 1: Loop $(1\\otimes 12)$ scores 99.6 at n=32 with 1/12 the parameters; Base $(1\\otimes 1)$ scores 0.0.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "On Pile, loops lose perplexity but cover 282% of the math-word-problem gap; reasoning primitives beat the 1B baseline.",
+      "evidence": "Table 3: % Gap is 282% on math word problems and 131% on reasoning primitives despite perplexity 7.90 vs 7.40.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Regularizing blocks toward similarity ($\\lambda_{\\mathrm{reg}}=10$) improves reasoning at neutral perplexity — no inference-time loops.",
+      "evidence": "Table 4: Regularized $(k=4, \\lambda_{\\mathrm{reg}}=10)$ keeps perplexity at 7.38 (baseline 7.40) while lifting reasoning primitives 47.5 to 57.2.",
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Exact-match accuracy (synthetic tasks)",
+      "meaning": "fraction of test instances whose final answer exactly matches the ground truth (addition sums, p-hop characters, i-GSM values mod 7)",
+      "better": "higher",
+      "context": "Addition n=32: 99.6 for Loop $(1\\otimes 12)$ vs 0.0 for Base $(1\\otimes 1)$; guessing baselines are $\\geq 25\\%$ for p-hop and $\\geq 14\\%$ for i-GSM"
+    },
+    {
+      "name": "Validation perplexity (Pile)",
+      "meaning": "next-token prediction perplexity on held-out Pile text after 250B training tokens; the memorization-oriented quality measure",
+      "better": "lower",
+      "context": "Baseline $(24\\otimes 1)$: 7.40; looped $(4\\otimes 6)$: 8.79 — looped models are consistently worse here, which is the trade they accept"
+    },
+    {
+      "name": "% Gap",
+      "meaning": "share of the iso-param-to-iso-FLOP accuracy gap on a task group that the looped model covers (Equation 1)",
+      "better": "higher",
+      "context": "12-layer model: 34% on perplexity but 282% on math word problems, 131% on reasoning primitives — the reasoning/memorization dichotomy quantified"
+    }
+  ],
+  "experiments": "Synthetic reasoning (Section 2): (1) n-ary addition — train on $n\\in\\{2,4,8,16,32\\}$ 3-digit operands without CoT supervision, evaluate $n\\in\\{8,16,24,32\\}$; (2) p-hop induction — alphabet 4, length 256, $p\\in\\{16,32\\}$; (3) i-GSM — symbolic mod-7 DAG arithmetic with depth capped at 4, over 7 billion templates. Language modeling (Section 3): (4) 1B GPT2-style models on 250B Pile tokens for $k\\in\\{4,6,8,12\\}$, comparing $(k\\otimes 24/k)$ vs $(k\\otimes 1)$ vs $(24\\otimes 1)$ on perplexity plus 4 task groups (19 tasks); (5) isoplot inductive-bias analysis (every 20k steps from 120k); (6) middle-looping variant $(4\\otimes 1,4,1)$; (7) scaling sweep $(4\\otimes L)$, $L\\in\\{1,2,3,6,9,12\\}$ vs $(4L\\otimes 1)$, fitting $\\mathrm{Acc}=\\alpha\\log(D)+\\beta$. Regularization (Section 4): (8) cosine block-similarity regularizer at $\\lambda_{\\mathrm{reg}}\\in\\{1,10\\}$, $k\\in\\{4,6,8,12\\}$, with post-training cosine-similarity heatmaps (Figure 5: $\\approx 0.98$ between successive blocks).",
+  "paper_figures": [
+    {
+      "file": "assets/figs/looped-transformers-iclr2025/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Four stacks: iso-param baseline (k⊗1), the looped model (k⊗L) reusing one k-layer block L times, iso-FLOP baseline (kL⊗1) with fresh layers, and middle looping.",
+      "caption": "Figure 1: Illustration of the simple and architecture agnostic looping mechanism that we consider. A k-layer block looped L times (middle) is denoted by (k ⊗L), which can essentially be viewed as a weighted shared model. The iso-param baseline, (k ⊗1), is a k-layer model with the same number of distinct parameters. The iso-FLOP baseline, (kL ⊗1), is a kL-layer model with the same depth but L times more parameters. Middle looping is a strategy that is inspired from prior works on model stacking (e.g. (Saunshi et al., 2024))."
+    },
+    {
+      "file": "assets/figs/looped-transformers-iclr2025/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Task accuracy vs log perplexity: looped 12⊗2 beats the 12-layer baseline on Open Book QA, math and reasoning primitives at equal perplexity; regularization (k=4) shows the same gap.",
+      "caption": "Figure 2: Downstream evaluation for various task groups on the x-axis, vs validation log perplexity on the y-axis (reversed), as training proceeds. The top plots compare a 12-layer baseline model (12 ⊗1) and the looped model (12 ⊗2). The second row compares the baseline 24-layer model and the 24-layer model trained with regularization using block size k = 4 and λreg = 10 (See Equation (4)). For both comparisons we have similar observations. For closed book QA (memorization) tasks looping has very similar trends to baseline. For open book QA tasks and math word problems, looping has much better downstream performance at an equivalent log perplexity. This verifies the inductive bias of looping and regularization towards better reasoning abilities."
+    },
+    {
+      "file": "assets/figs/looped-transformers-iclr2025/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Accuracy vs effective depth D: looped 4⊗D/4 trails the fresh-parameter baseline on most tasks but catches up on Reasoning Primitives (crossing near D=40) with 4x fewer parameters.",
+      "caption": "Figure 3: Scaling behavior for various task group as the effective depth increases. The blue curve shows how performance scales as the number of loops increases, without increasing parameters, using models of the form (4⊗D/4) for various values of D. The orange curve visualizes the scaling behavior of (D⊗1) which increases the depth by adding fresh parameters. For reasoning primitives, the looped model scales as well, or even better, than the baseline despite having D/4 fewer parameters."
+    },
+    {
+      "file": "assets/figs/looped-transformers-iclr2025/fig4.png",
+      "label": "Figure 4",
+      "section": "idea",
+      "what_to_see": "Left: CoT emits one new thought token per pass (t1, t2, t3 in red). Right: a looped model can instead produce multiple latent thought tokens in parallel per pass.",
+      "caption": "Figure 4: Left. Chain-of-thought reasoning can be viewed as a looped model, where each iteration produces one new thoughts token. The new tokens are highlighted in red. Right. A looped model can instead generate multiple latent thoughts in parallel and, in theory, can simulate CoT reasoning my masking the updates appropriately (see Theorem 5.4)"
+    },
+    {
+      "file": "assets/figs/looped-transformers-iclr2025/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Same comparison at 8 layers: Pile 8L_Base vs looped 8⊗3 — loops again separate on Open Book QA, math word problems and reasoning primitives at matched perplexity.",
+      "caption": "Figure 7: Downstream evaluation for various task groups on the x-axis, vs validation log perplexity on the y-axis (reversed), as training proceeds. The top plots compare a 8-layer baseline model (8 ⊗1) and the looped model (8 ⊗3). Similarly to Figure 2, for closed book QA (memorization) tasks looping has very similar trends to baseline. For open book QA tasks and math word problems, looping has much better downstream performance at an equivalent log perplexity."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Looped model $(k\\otimes L)$",
+      "explanation": "A $k$-layer Transformer block whose weights are reused for $L$ passes; it has the parameter count of a $k$-layer model and the effective depth and FLOPs of a $kL$-layer model."
+    },
+    {
+      "term": "Iso-param baseline $(k\\otimes 1)$",
+      "explanation": "A non-looped $k$-layer model with the same number of distinct parameters as the looped model — the 'same memory' control."
+    },
+    {
+      "term": "Iso-FLOP baseline $(kL\\otimes 1)$",
+      "explanation": "A non-looped $kL$-layer model with the same effective depth and compute but $L\\times$ the parameters — the 'same work' control."
+    },
+    {
+      "term": "Middle looping",
+      "explanation": "A looping variant that keeps the first and last blocks independent and loops only a middle block, inspired by MidAS gradual stacking; better perplexity and more uniform gains than plain looping."
+    },
+    {
+      "term": "% Gap",
+      "explanation": "The fraction of the iso-param-to-iso-FLOP performance gap on a task group covered by the looped model (Equation 1); above 100% means looping more than compensates for the missing parameters."
+    },
+    {
+      "term": "p-hop induction",
+      "explanation": "A synthetic induction task (Sanford et al., 2024b): find the penultimate occurrence of the last letter, then recursively hop $p$ times; tests recursive backtracking and retrieval."
+    },
+    {
+      "term": "i-GSM",
+      "explanation": "The authors' synthetic grade-school math: a DAG of arithmetic computations modulo 7 with depth capped at 4, kept symbolic, with over 7 billion unique templates."
+    },
+    {
+      "term": "Latent thoughts",
+      "explanation": "Multiple parallel internal state updates per loop iteration, in contrast to chain-of-thought's single emitted thought token per step; Theorem 5.4 shows loops can simulate CoT this way."
+    },
+    {
+      "term": "Isoplot",
+      "explanation": "A scatter of downstream metrics against validation log perplexity across training (Saunshi et al., 2022), used to compare models' inductive bias at matched perplexity."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "Looped transformer",
+      "meaning": "$k$-layer block re-applied $L$ times with shared weights; depth without parameters",
+      "foundation": null
+    },
+    {
+      "term": "Parameter sharing",
+      "meaning": "reusing one block's weights across passes instead of fresh layers",
+      "foundation": null
+    },
+    {
+      "term": "n-ary addition",
+      "meaning": "adding $n$ three-digit numbers; a benchmark for algorithmic reasoning",
+      "foundation": null
+    },
+    {
+      "term": "p-hop induction",
+      "meaning": "recursively hopping back $p$ times to find penultimate pattern occurrences",
+      "foundation": null
+    },
+    {
+      "term": "Chain-of-thought",
+      "meaning": "step-by-step intermediate tokens; provably simulable by loops (Theorem 5.4)",
+      "foundation": "chain-of-thought"
+    },
+    {
+      "term": "Latent thoughts",
+      "meaning": "multiple parallel internal updates per loop instead of one emitted token",
+      "foundation": null
+    },
+    {
+      "term": "Scaling law",
+      "meaning": "$\\mathrm{Acc}=\\alpha\\log(D)+\\beta$ fits both loop and depth sweeps",
+      "foundation": "scaling-laws"
+    },
+    {
+      "term": "Cosine regularizer",
+      "meaning": "penalty pulling successive $k$-layer blocks together; approximates looping",
+      "foundation": null
+    }
+  ],
+  "self_check": [
+    {
+      "q": "Why does the looped $(1\\otimes 12)$ model solve 32-operand addition at 99.6% while the iso-param $(1\\otimes 1)$ model gets 0.0%?",
+      "evidence": null,
+      "a": "Because addition is an iterative algorithm whose missing resource is depth, not capacity: Theorem 5.1 gives a one-layer construction that composes $n$ group elements in $\\lceil\\log_2 n\\rceil$ loops. The iso-param model runs a single pass — no amount of width fixes that — while looping supplies the 12 effective-depth applications at one layer's parameters."
+    },
+    {
+      "q": "How can a looped model beat the 24-layer baseline on reasoning while having worse perplexity?",
+      "evidence": null,
+      "a": "Perplexity tracks memorization, which consumes parameters: $(12\\otimes 2)$ gets 7.90 vs 7.40 and 9.3 vs 11.2 on closed-book QA. But iterative tasks reward effective depth, which looping provides for free: % Gap reaches 282% on math word problems and 131% on reasoning primitives, i.e. the loop covers far more than the whole parameter gap."
+    },
+    {
+      "q": "What is the precise relationship between looping and chain-of-thought in Theorem 5.4?",
+      "evidence": null,
+      "a": "Running an $L$-layer non-looped transformer for $m$ CoT steps equals a looped transformer with $L+\\mathcal{O}(1)$ layers, $\\Omega(\\log(n+m))$ extra embedding dimension, and $m$ loops over $m$ appended dummy tokens. The proof masks all-but-one position updates per loop, shifts loop outputs by one position with attention, and uses ReLU MLPs to encode/decode tokens — CoT is one-token-per-iteration looping; loops can emit many latent thoughts per iteration."
+    }
+  ],
+  "discussion_questions": [
+    "Addition is trained without CoT supervision. Would giving the looped model an explicit scratchpad erase its advantage over the iso-FLOP baseline, or would depth-via-looping still win on parameter efficiency?",
+    "Middle looping beat plain looping on perplexity and uniformity (except math word problems). What architectural prior does this support — that first and last layers are special — and how would you test it at larger scale?",
+    "The slope ratio $\\alpha_{loop}/\\alpha_{base}$ is 1.19 on reasoning primitives. Do you expect looping's per-depth advantage to grow, shrink, or vanish at 100x the compute, and what would change your mind?",
+    "Theorem 5.4 makes loops and CoT two views of one mechanism. Is there empirical evidence that latent thoughts beat verbalized CoT at equal FLOPs — and if not, what does the theorem's masking construction suggest is missing?"
+  ],
+  "toy_example": "Toy walk-through of the composition trick behind Theorem 5.1 (values toy, in $\\mathbb{Z}_7$): to compose elements $(3, 5, 2)$, loop 1 merges adjacent pairs — $3+5=1 \\bmod 7$ — and passes 2 through; loop 2 merges the survivors: $1+2=3$. Two loops $=\\lceil\\log_2 3\\rceil$ suffice, each loop running the same one-layer merge. The paper's real-data example: '315+120+045+824=' $\\to$ '1304'. A looped 1-layer model must internally replicate such carry-chain merges pass after pass — which is exactly what 12 loops of the same block can do, and what a single pass cannot.",
+  "figure_anim": {
+    "figure": "assets/figs/looped-transformers-iclr2025/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Four configurations this paper compares, left to right: an iso-parameter baseline, the looped model, an iso-FLOP baseline, and middle looping.",
+        "focus": []
+      },
+      {
+        "caption": "The looped model $(k \\otimes L)$: one $k$-layer block applied $L$ times with the same weights, so effective depth grows without new parameters.",
+        "focus": [[0.29, 0.015, 0.485, 0.87]]
+      },
+      {
+        "caption": "The iso-param baseline $(k \\otimes 1)$ is a plain $k$-layer model — the same number of distinct parameters as the looped model, applied just once.",
+        "focus": [[0.0, 0.015, 0.28, 0.87]]
+      },
+      {
+        "caption": "The iso-FLOP baseline $(kL \\otimes 1)$ has the same depth and compute as $kL$ layers, but carries $L$ times more distinct parameters.",
+        "focus": [[0.485, 0.015, 0.77, 0.87]]
+      },
+      {
+        "caption": "Middle looping keeps the first and last blocks independent and loops only a middle block, inspired by prior model-stacking work.",
+        "focus": [[0.785, 0.015, 0.955, 0.87]]
+      },
+      {
+        "caption": "Takeaway: if looping truly buys depth, the looped model should match or beat baselines that reach the same depth only by paying more parameters.",
+        "focus": [[0.0, 0.015, 0.995, 0.21]]
+      }
+    ]
+  }
+}

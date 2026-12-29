@@ -1,0 +1,569 @@
+{
+  "id": "orpo-emnlp2024",
+  "title": "ORPO: Monolithic Preference Optimization without Reference Model",
+  "authors": [
+    "Jiwoo Hong",
+    "Noah Lee",
+    "James Thorne"
+  ],
+  "year": 2024,
+  "conference": "EMNLP",
+  "venue": "EMNLP 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "preference-alignment",
+    "instruction-tuning",
+    "llm",
+    "rlhf",
+    "dpo",
+    "fine-tuning"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2403.07691",
+  "pdf_url": "https://arxiv.org/pdf/2403.07691",
+  "code_url": "https://github.com/xfactlab/orpo",
+  "tldr": "A single-stage alignment loss that appends a log-odds-ratio penalty to the SFT negative log-likelihood, aligning preference without a reference model or separate preference phase: Mistral-ORPO-β hits 12.20% AlpacaEval 2.0 and 7.32 MT-Bench.",
+  "why_it_matters": "RLHF and DPO align language models in two stages, and DPO additionally freezes a reference copy of the model, doubling memory and compute per batch. ORPO removes both the second stage and the reference model: preference alignment becomes one training run on top of standard supervised fine-tuning, adding a single log-odds-ratio penalty term. A 7B model aligned this way on UltraFeedback alone surpasses larger RLHF-tuned chat models on AlpacaEval 2.0 and MT-Bench, which makes serious preference alignment affordable for small labs. The paper also explains, with a pilot experiment and a gradient analysis, why the penalty must contrast chosen against rejected responses rather than just push up chosen likelihood.",
+  "prerequisites": "Comfort with language-model training basics: next-token cross-entropy, supervised fine-tuning, and what a policy and reference model are in RLHF/DPO pipelines. Helpful but not required: the DPO paper and the AlpacaEval/MT-Bench benchmarks.",
+  "problem": "Preference alignment after instruction tuning is expensive and fragmented. The RLHF recipe trains a reward model and then runs PPO against a frozen reference model to keep the policy from drifting; DPO folds the reward into a closed form but still needs that reference model and a second training phase after SFT. Beyond cost, SFT itself is subtly broken for alignment: because cross-entropy only rewards tokens of the chosen response, the pilot study on OPT-350M (Figure 3) shows that fine-tuning on chosen responses alone also raises the log-probability of rejected responses, sometimes above the chosen ones - the model learns the dialogue style but never learns which style to avoid. The paper asks whether alignment can happen monolithically: one loss, one stage, one model, no reference.",
+  "method": "ORPO starts from a pilot observation. Fine-tune OPT-350M on the chosen responses of HH-RLHF only and watch what happens to rejected responses: their log-probabilities climb in lockstep (Figure 3), because the negative log-likelihood loss on chosen tokens says nothing about disfavored styles. The fix, per the paper's framing, is not a bigger preference phase but a minor penalty for the disfavored generation style, folded into the same training run.\n\nThe loss has two terms. The first is ordinary supervised fine-tuning: the negative log-likelihood of the chosen response $y_w$ given the instruction $x$, summed over its tokens $y_t$ (Equation 3), which adapts the model to the target domain. The second is the odds ratio loss. For any response $y$, the odds $\\text{odds}_\\theta(y|x)$ are defined as $P_\\theta(y|x)$ divided by $1 - P_\\theta(y|x)$, so odds equal to $k$ means the model finds $y$ exactly $k$ times more likely than not generating it (Equation 4). The odds ratio $\\text{OR}_\\theta(y_w, y_l)$ contrasts the two responses in one number (Equation 5), and the loss wraps its logarithm in a negative log-sigmoid so that minimizing it pushes the log odds ratio up (Equation 7). The full objective is $L_{ORPO} = E[L_{SFT} + \\lambda \\cdot L_{OR}]$ (Equation 6), with a small weight $\\lambda$: 0.25 for Phi-2, 0.2 for Llama-2 (7B), 0.1 for Mistral (7B).\n\nWhy odds instead of the probability ratio used by DPO? The gradient of $L_{OR}$ decomposes into a magnitude $\\delta(d)$ times a contrast direction $h(d)$ (Equations 8-10), where $h(d)$ pushes up chosen likelihood and pushes down rejected likelihood, each divided by its own failure probability. The paper's distribution study (Figure 6) shows log odds ratios spread far wider than log probability ratios, which concentrate near zero: when a response is very unlikely or very likely, the odds remain sensitive to the contrast, whereas probability ratios saturate. Odds therefore keep discriminating favored from disfavored styles exactly where DPO's ratio goes flat.\n\nEverything happens in one stage. There is no reward model, no frozen reference policy, and no separate preference phase: one forward pass per batch produces both the SFT gradient and the odds-ratio penalty, halving the memory footprint relative to DPO-style methods that carry a reference model. Training uses AdamW with linear warmup and cosine decay, a maximum learning rate of 8e-6, and 10 epochs, selecting the checkpoint with the lowest evaluation loss; inputs are padded to 1,024 tokens (HH-RLHF) or 2,048 tokens (UltraFeedback). The headline models fine-tune Mistral (7B) on single-turn UltraFeedback - 61k instances - and a cleaned variant of UltraFeedback for the β model, never seeing multi-turn conversation data. The result, Mistral-ORPO-β, reaches 91.41% AlpacaEval 1.0 and 12.20% AlpacaEval 2.0 win rates, 66.19% IFEval, and 7.32 on MT-Bench, beating the Zephyr models that used SFT on 20K UltraChat plus DPO on full UltraFeedback. Because no stage is missing and no reference drifts, the whole recipe is one script on one set of GPUs: 7B models train on four A100s, 2.7B on two.\n\nA few implementation details sharpen the picture. The penalty weight λ is small and model-dependent - 0.25 for Phi-2, 0.2 for Llama-2, 0.1 for Mistral - and an ablation over λ in {0.1, 0.5, 1.0} confirms performance is stable once λ is small enough not to fight the SFT term; the odds-ratio variant beats the probability-ratio variant for the sensitivity reasons above. The two Mistral checkpoints differ only in data hygiene: α uses the standard UltraFeedback split, while β switches to the cleaned argilla ultrafeedback-binarized-preferences-cleaned variant, and β is the better model. Batch inputs are truncated to 1,024 tokens on HH-RLHF and 2,048 on UltraFeedback; 7B training uses FSDP and the smaller OPT and Phi-2 runs use ZeRO-2. Training runs ten epochs of the combined loss and keeps the checkpoint with the lowest evaluation loss, in contrast to SFT pipelines that typically train one epoch and preference pipelines one to three - the single-stage design has to let both terms converge together, which costs epochs but removes an entire phase. As a reference point for what this replaces, Zephyr's recipe fine-tuned Mistral through SFT on 20K UltraChat then DPO on full UltraFeedback; ORPO skips the UltraChat stage entirely and still wins.",
+  "key_equations": [
+    {
+      "latex": "L_{SFT}(\\theta|x, y_w) = -\\sum_{t=1}^{T} \\log P_\\theta(y_t | x, y_{<t})",
+      "explanation": "Standard causal language-modeling loss on the chosen response only: maximize the likelihood of every token of $y_w$ given the instruction and its prefix.",
+      "intuition": "This is the domain-adaptation half of ORPO - it teaches the model the desired answer style, but by itself it never penalizes the disfavored style.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "language-model parameters being trained"
+        },
+        {
+          "symbol": "x",
+          "meaning": "instruction / input prompt"
+        },
+        {
+          "symbol": "y_w",
+          "meaning": "chosen (preferred) response"
+        },
+        {
+          "symbol": "y_t, y_{<t}",
+          "meaning": "the t-th token of the response and all tokens before it"
+        },
+        {
+          "symbol": "P_\\theta(\\cdot)",
+          "meaning": "model probability of a token given context"
+        },
+        {
+          "symbol": "T",
+          "meaning": "number of tokens in the response"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{odds}_\\theta(y|x) = \\frac{P_\\theta(y|x)}{1 - P_\\theta(y|x)}, \\qquad \\text{OR}_\\theta(y_w, y_l) = \\frac{\\text{odds}_\\theta(y_w|x)}{\\text{odds}_\\theta(y_l|x)}, \\qquad L_{OR} = -\\log \\sigma\\left(\\log \\text{OR}_\\theta(y_w, y_l)\\right)",
+      "explanation": "Odds convert a probability into how many times more likely a response is than not; the odds ratio contrasts chosen $y_w$ against rejected $y_l$; the log-sigmoid wrapper turns 'increase the log odds ratio' into a loss to minimize.",
+      "intuition": "Odds stay sensitive when probabilities approach 0 or 1, so the contrast keeps working exactly where DPO-style probability ratios saturate near zero (Figure 6).",
+      "symbols": [
+        {
+          "symbol": "P_\\theta(y|x)",
+          "meaning": "probability the model assigns to response y for input x"
+        },
+        {
+          "symbol": "\\text{odds}_\\theta(y|x)",
+          "meaning": "k means y is k times more likely than not generated"
+        },
+        {
+          "symbol": "\\text{OR}_\\theta(y_w, y_l)",
+          "meaning": "how much more likely chosen is than rejected"
+        },
+        {
+          "symbol": "\\sigma(\\cdot)",
+          "meaning": "sigmoid function"
+        },
+        {
+          "symbol": "y_l",
+          "meaning": "rejected (disfavored) response"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "model parameters"
+        }
+      ]
+    },
+    {
+      "latex": "L_{ORPO} = E_{(x,y_w,y_l) \\sim D}\\left[L_{SFT} + \\lambda \\cdot L_{OR}\\right], \\qquad \\nabla_\\theta L_{OR} = \\delta(d) \\cdot h(d)",
+      "explanation": "The monolithic objective: SFT plus a small-weight odds-ratio penalty, trained in one stage. Its gradient splits into a magnitude $\\delta(d)$ (which shrinks as the model already prefers the chosen response) times a direction $h(d)$ that raises chosen likelihood and lowers rejected likelihood, each normalized by its own failure probability.",
+      "intuition": "One loss, one pass: the SFT term adapts to the domain while the penalty term quietly damps the disfavored style - no reference model, no second phase.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "dataset of (instruction, chosen, rejected) triples"
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "penalty weight: 0.25 Phi-2, 0.2 Llama-2, 0.1 Mistral"
+        },
+        {
+          "symbol": "\\delta(d)",
+          "meaning": "gradient magnitude, inverse of 1 plus the odds ratio"
+        },
+        {
+          "symbol": "h(d)",
+          "meaning": "contrast direction between chosen and rejected gradients"
+        },
+        {
+          "symbol": "\\nabla_\\theta",
+          "meaning": "gradient with respect to model parameters"
+        }
+      ]
+    }
+  ],
+  "experiments": "Headline evaluation (Table 1) fine-tunes Phi-2 (2.7B), Llama-2 (7B), and Mistral (7B) on UltraFeedback alone and compares against the official AlpacaEval leaderboards: Phi-2 + ORPO reaches 71.80% / 6.35% (AlpacaEval 1.0 / 2.0), above Phi-2 + SFT (48.37% / 0.11%) and Phi-2 + SFT + DPO (50.63% / 0.78%); Llama-2 + ORPO shows 81.26% / 9.44%, beating both Llama-2 Chat 7B (71.34% / 4.96%) and 13B (81.09% / 7.70%); Mistral-ORPO-α scores 87.92% / 11.33%, Mistral-ORPO-β (cleaned UltraFeedback) 91.41% / 12.20%, exceeding Zephyr α (85.76% / 8.35%) and β (90.60% / 10.99%). On multi-turn MT-Bench with GPT-4 as judge, Mistral-ORPO-α and β score 7.23 and 7.32 without any multi-turn training data, comparable to Llama-2-Chat 70B and Claude V1 (Figure 4/12). Reward-model win rates (Tables 2-3, RM-1.3B judge, OPT 125M-1.3B, HH-RLHF and UltraFeedback) show ORPO preferred over SFT up to 84.0% and over PPO up to 85.8%, with win rates over DPO rising with scale (41.7% to 70.9% on HH-RLHF). Figure 5 shows ORPO's reward distribution shifted furthest right at every scale, while RLHF's is unstable from RM mismatch. IFEval: 61.63% and 66.19% for the two Mistral models (Table 6). Ablations vary the penalty weight λ over {0.1, 0.5, 1.0} (Appendix E) and compare lexical diversity via Gemini-Pro embeddings (Table 4).",
+  "limitations": "Mistral-ORPO is weakest on coding and math in MT-Bench, which the authors attribute to UltraFeedback's 61k single-turn instances lacking such data. Win rates over DPO are modest at small scales (41.7% at OPT-125M on HH-RLHF) and only exceed DPO's scale by growing with model size, so ORPO's advantage over DPO is not uniform. Benchmark judgments come from GPT-4 evaluators, which carry known biases toward verbose, style-similar answers - though lexical-diversity checks suggest ORPO does not simply mimic. The λ weight is still a tuned hyperparameter (0.1-0.25 across models), and all headline results use only single-turn UltraFeedback; multi-turn preference alignment with ORPO remains untested in the paper.",
+  "impact": "ORPO made reference-model-free, single-stage preference alignment a standard option: it removed one training phase and one full model copy from the alignment stack, which mattered most for labs aligning 7B-class models on a handful of GPUs. The odds-ratio framing fed directly into the wave of 'SFT + preference term in one loss' methods that followed, and the released Mistral-ORPO-α/β checkpoints became common bases. The pilot finding - that SFT alone raises rejected-response likelihood - is now a commonly cited motivation for monolithic alignment.",
+  "reading_guide": "Read Sections 3-4 first: the Figure 3 pilot study motivates the penalty, and Equations 3-10 define everything else - spend time on the gradient decomposition (Equations 8-10) and Figure 6, which justify odds over probability ratios. Then Table 1 and Figures 4/12 for the headline results. Appendix E (λ ablation) is optional; the win-rate tables and reward distributions corroborate the leaderboard numbers from a different judge.",
+  "discussion_questions": [
+    "The odds ratio stays sensitive when DPO's probability ratio saturates - at what point does that extra sensitivity help or hurt, and could an adaptive weight recover it automatically?",
+    "ORPO's gradient pushes down rejected likelihood directly; does that risk suppressing rare-but-valid styles, and how would you measure that beyond lexical diversity?",
+    "Why might single-stage training need 10 epochs while SFT+DPO pipelines use 1-3, and what does that say about how fast the penalty term converges?",
+    "If preference data were generated by a stronger model, would the odds-ratio contrast still be the right statistic, or would token-level penalties be needed?"
+  ],
+  "glossary": [
+    {
+      "term": "monolithic preference optimization",
+      "explanation": "alignment trained in a single stage and single model, with no separate preference phase"
+    },
+    {
+      "term": "odds ratio",
+      "explanation": "ratio of odds of chosen over rejected response; the contrast statistic ORPO penalizes on"
+    },
+    {
+      "term": "reference model",
+      "explanation": "frozen copy of the initial policy that DPO/PPO keep the trained model close to; ORPO has none"
+    },
+    {
+      "term": "AlpacaEval 2.0",
+      "explanation": "benchmark measuring the win rate of model responses against GPT-4-turbo generations"
+    },
+    {
+      "term": "MT-Bench",
+      "explanation": "multi-turn instruction-following benchmark scored 1-10 by a GPT-4 judge"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2403.07691",
+    "https://aclanthology.org/2024.emnlp-main.626/"
+  ],
+  "verified": true,
+  "one_liner": "One training run, no reference model: the SFT loss plus a small log-odds-ratio penalty aligns preferences in a single stage.",
+  "figure_anim": {
+    "figure": "assets/figs/orpo-emnlp2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Three pipelines for turning a pre-trained model into an aligned one: RLHF, DPO, and ORPO. ORPO drops both the reward model and the reference model.",
+        "focus": []
+      },
+      {
+        "caption": "All three pipelines begin with the same pre-trained model; each arrow leads into one training recipe.",
+        "focus": [
+          [
+            0.05,
+            0.02,
+            0.55,
+            0.5
+          ]
+        ],
+        "labels": [
+          {
+            "x": 0.14,
+            "y": 0.055,
+            "text": "same start"
+          }
+        ]
+      },
+      {
+        "caption": "RLHF: a supervised fine-tuning stage, then a separate reward model, then reinforcement learning of a policy against a frozen copy - three stages, an extra model to train.",
+        "focus": [
+          [
+            0.0,
+            0.26,
+            0.205,
+            0.98
+          ]
+        ]
+      },
+      {
+        "caption": "DPO removes the reward model and optimizes preferences directly, but it still keeps a reference model alongside the policy.",
+        "focus": [
+          [
+            0.21,
+            0.26,
+            0.39,
+            0.98
+          ]
+        ]
+      },
+      {
+        "caption": "ORPO needs no reference model: it folds the preference objective into the supervised fine-tuning loss and trains a single model in one stage.",
+        "focus": [
+          [
+            0.395,
+            0.26,
+            0.59,
+            0.98
+          ]
+        ]
+      },
+      {
+        "caption": "The whole method in one loss: strong adaptation for chosen responses plus a weak penalty on rejected ones, measured by the log odds ratio between them.",
+        "focus": [
+          [
+            0.585,
+            0.23,
+            1.0,
+            0.97
+          ]
+        ]
+      }
+    ]
+  },
+  "keywords": [
+    {
+      "term": "preference alignment",
+      "meaning": "steering a model toward preferred responses using chosen/rejected pairs",
+      "foundation": null
+    },
+    {
+      "term": "odds ratio",
+      "meaning": "chosen odds divided by rejected odds; ORPO's contrast statistic",
+      "foundation": null
+    },
+    {
+      "term": "supervised fine-tuning",
+      "meaning": "next-token training on chosen responses only",
+      "foundation": null
+    },
+    {
+      "term": "reference model",
+      "meaning": "frozen policy copy DPO/PPO constrain drift against; ORPO drops it",
+      "foundation": null
+    },
+    {
+      "term": "AlpacaEval 2.0",
+      "meaning": "GPT-4-judged win-rate benchmark against a fixed baseline",
+      "foundation": null
+    },
+    {
+      "term": "log-sigmoid loss",
+      "meaning": "negative log-sigmoid wrapper turning ratio maximization into a loss",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 30
+  },
+  "read_first": [
+    "The DPO paper, to see what the reference model and separate preference phase are that ORPO removes"
+  ],
+  "read_next": [
+    "Zephyr: direct preference optimization paper, whose SFT+DPO recipe Mistral-ORPO beats using only UltraFeedback"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Instruction x] --> B[Model P]\n  C[Chosen y_w] --> D[L_SFT: NLL on y_w]\n  E[Rejected y_l] --> F[odds ratio OR of y_w over y_l]\n  B --> D\n  B --> F\n  D --> G[L_ORPO = L_SFT + lambda * L_OR]\n  F --> G\n  G --> H[One training run: no reference model, no RM, no second phase]"
+  },
+  "animation": {
+    "src": "assets/anim/orpo-emnlp2024.js",
+    "caption": "Six scenes: why alignment pipelines are heavy, SFT lifting rejected responses too, the ORPO loss and its gradient, odds vs probability ratios, AlpacaEval results, and headline 7B numbers."
+  },
+  "idea_in_5": "Preference alignment usually needs two stages and a frozen reference model. ORPO shows SFT alone already teaches the domain but lifts rejected responses too, so only a small penalty is missing. It appends a log-odds-ratio term to the SFT loss and trains one model in one stage. No reward model, no reference model, no separate phase. Mistral fine-tuned this way scores 12.20% AlpacaEval 2.0 and 7.32 MT-Bench.",
+  "analogy": "Cooking school: instead of teaching recipes first and then grading taste separately with a judge on standby, the school teaches the dish while docking points whenever a plate resembles the rejected version - one class, one instructor, no extra judge.",
+  "walkthrough": [
+    {
+      "title": "Collect preference triples",
+      "what": "Dataset D of (instruction x, chosen y_w, rejected y_l), e.g. 61k single-turn UltraFeedback instances.",
+      "why": "The penalty needs a contrast target; chosen-only data is not enough."
+    },
+    {
+      "title": "Compute the SFT term",
+      "what": "Negative log-likelihood of every chosen-response token, Equation 3.",
+      "why": "Domain adaptation: learn the desired answer style."
+    },
+    {
+      "title": "Compute odds for both responses",
+      "what": "odds(y|x) = P(y|x) / (1 - P(y|x)) for chosen and rejected, Equation 4.",
+      "why": "Odds stay sensitive near probability 0 or 1, unlike probability ratios."
+    },
+    {
+      "title": "Form the odds-ratio penalty",
+      "what": "Take log OR of chosen over rejected, wrap in -log sigmoid, Equation 7.",
+      "why": "Pushing this loss down raises the chosen-over-rejected odds ratio."
+    },
+    {
+      "title": "Train one model",
+      "what": "Minimize L_SFT + lambda * L_OR: AdamW, lr 8e-6, 10 epochs, best checkpoint by eval loss.",
+      "why": "One stage, one model copy - no reference policy in memory, no second phase."
+    },
+    {
+      "title": "Deploy the aligned model",
+      "what": "Mistral-ORPO-beta reaches 91.41% / 12.20% AlpacaEval, 7.32 MT-Bench, 66.19% IFEval.",
+      "why": "Beats Zephyr beta, which used two stages and full UltraFeedback for DPO."
+    }
+  ],
+  "pseudocode": "# ORPO: monolithic preference optimization\n# Step 1: sample batch (x, y_w, y_l) from preference dataset D\n# Step 2: L_SFT = -sum_t log P(y_w_t | x, y_w_<t)   (Eq. 3)\n# Step 3: odds(y) = P(y|x) / (1 - P(y|x)) for y_w and y_l   (Eq. 4)\n# Step 4: d = log( odds(y_w) / odds(y_l) )   (Eq. 5)\n# Step 5: L_OR = -log sigma(d)   (Eq. 7); loss = L_SFT + lambda * L_OR   (Eq. 6)\n# Step 6: backprop once, update theta; repeat 10 epochs; pick best eval-loss checkpoint\n# No reference model, no reward model, no separate preference phase.",
+  "toy_example": "Instruction x, chosen y_w with P = 0.6, rejected y_l with P = 0.2. Odds: 0.6/0.4 = 1.5 and 0.2/0.8 = 0.25, so OR = 6 and log OR = 1.79. The penalty L_OR = -log sigma(1.79) = 0.14. If the model instead prefers the rejected response, P(y_w) = 0.3, P(y_l) = 0.5: OR = 0.5, log OR = -0.69, and L_OR jumps to 0.97. With lambda = 0.1 the penalty stays small against a typical SFT loss around 2, nudging rather than dominating - exactly the 'minor penalty' the pilot study asks for.",
+  "results_tables": [
+    {
+      "title": "AlpacaEval leaderboard: ORPO beats official chat models",
+      "source": "Table 1",
+      "columns": [
+        "Model",
+        "Size",
+        "AlpacaEval 1.0 (%)",
+        "AlpacaEval 2.0 (%)"
+      ],
+      "rows": [
+        [
+          "Phi-2 + SFT",
+          "2.7B",
+          "48.37",
+          "0.11"
+        ],
+        [
+          "Phi-2 + SFT + DPO",
+          "2.7B",
+          "50.63",
+          "0.78"
+        ],
+        [
+          "Phi-2 + ORPO",
+          "2.7B",
+          "71.80",
+          "6.35"
+        ],
+        [
+          "Llama-2 Chat",
+          "7B",
+          "71.34",
+          "4.96"
+        ],
+        [
+          "Llama-2 Chat",
+          "13B",
+          "81.09",
+          "7.70"
+        ],
+        [
+          "Llama-2 + ORPO",
+          "7B",
+          "81.26",
+          "9.44"
+        ],
+        [
+          "Zephyr",
+          "7B (beta)",
+          "90.60",
+          "10.99"
+        ],
+        [
+          "Mistral-ORPO-beta",
+          "7B",
+          "91.41",
+          "12.20"
+        ]
+      ],
+      "takeaway": "A 7B model aligned with ORPO on UltraFeedback alone beats official 7B and 13B RLHF chat models and the two-stage Zephyr recipe."
+    },
+    {
+      "title": "HH-RLHF reward-model win rates (RM-1.3B judge)",
+      "source": "Table 2",
+      "columns": [
+        "Model",
+        "vs SFT (%)",
+        "vs DPO (%)",
+        "vs PPO (%)"
+      ],
+      "rows": [
+        [
+          "OPT-125M",
+          "84.0",
+          "41.7",
+          "66.1"
+        ],
+        [
+          "OPT-350M",
+          "82.7",
+          "49.4",
+          "79.4"
+        ],
+        [
+          "OPT-1.3B",
+          "78.0",
+          "70.9",
+          "65.9"
+        ]
+      ],
+      "takeaway": "ORPO dominates SFT and PPO at every scale; its edge over DPO grows with model size."
+    },
+    {
+      "title": "UltraFeedback reward-model win rates (RM-1.3B judge)",
+      "source": "Table 3",
+      "columns": [
+        "Model",
+        "vs SFT (%)",
+        "vs DPO (%)",
+        "vs PPO (%)"
+      ],
+      "rows": [
+        [
+          "OPT-125M",
+          "73.2",
+          "48.8",
+          "71.4"
+        ],
+        [
+          "OPT-350M",
+          "80.5",
+          "50.5",
+          "85.8"
+        ],
+        [
+          "OPT-1.3B",
+          "69.4",
+          "57.8",
+          "65.7"
+        ]
+      ],
+      "takeaway": "Up to 80.5% over SFT and 85.8% over PPO, with win rates over DPO again rising with scale."
+    },
+    {
+      "title": "Instruction-following: IFEval (loose prompt strictness)",
+      "source": "Table 6",
+      "columns": [
+        "Model",
+        "IFEval (%)"
+      ],
+      "rows": [
+        [
+          "Mistral-ORPO-alpha",
+          "61.63"
+        ],
+        [
+          "Mistral-ORPO-beta",
+          "66.19"
+        ]
+      ],
+      "takeaway": "Single-stage ORPO also improves strict instruction following, not just preference win rates."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "AlpacaEval 2.0 win rate",
+      "meaning": "fraction of GPT-4-judged head-to-head wins against a fixed baseline",
+      "better": "higher",
+      "context": "Mistral-ORPO-beta: 12.20%"
+    },
+    {
+      "name": "MT-Bench score",
+      "meaning": "multi-turn instruction quality rated 1-10 by GPT-4",
+      "better": "higher",
+      "context": "Mistral-ORPO-beta: 7.32"
+    },
+    {
+      "name": "RM win rate",
+      "meaning": "reward-model preference for ORPO over a baseline response",
+      "better": "higher",
+      "context": "up to 85.8% over PPO"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Single-stage ORPO on UltraFeedback alone beats the official 7B and 13B RLHF chat models",
+      "evidence": "Llama-2+ORPO 81.26% / 9.44% vs Llama-2 Chat 13B 81.09% / 7.70%; Mistral-ORPO-beta 91.41% / 12.20% vs Zephyr beta 90.60% / 10.99%",
+      "source": "Table 1"
+    },
+    {
+      "claim": "A 7B ORPO model matches much larger RLHF models on multi-turn conversations without any multi-turn training data",
+      "evidence": "Mistral-ORPO-alpha and beta score 7.23 / 7.32 on MT-Bench trained only on single-turn UltraFeedback",
+      "source": "Figure 4"
+    },
+    {
+      "claim": "ORPO moves the reward distribution furthest right without RLHF-style instability",
+      "evidence": "RM win rates up to 85.8% over PPO; reward histograms rightmost at all three OPT scales",
+      "source": "Figure 5, Table 3"
+    }
+  ],
+  "remember": [
+    "One loss: SFT NLL on chosen plus lambda times a log-odds-ratio penalty on rejected.",
+    "No reference model, no reward model, no separate preference phase - one training run.",
+    "Mistral-ORPO-beta: 12.20% AlpacaEval 2.0, 7.32 MT-Bench, 66.19% IFEval."
+  ],
+  "self_check": [
+    {
+      "q": "What does the OPT-350M pilot study in Figure 3 reveal about SFT on chosen responses alone?",
+      "a": "Rejected-response log-probabilities rise along with chosen ones, sometimes above them - SFT teaches style but never penalizes the disfavored style."
+    },
+    {
+      "q": "Why does ORPO use odds ratios instead of DPO-style probability ratios?",
+      "a": "Probability ratios concentrate near zero and saturate when responses are very likely or unlikely; odds stay sensitive, so the contrast keeps discriminating styles (Figure 6)."
+    },
+    {
+      "q": "What two components does DPO need that ORPO removes?",
+      "a": "A frozen reference model and a separate preference-optimization phase after SFT; ORPO folds both into one loss and one training run."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "supervised fine-tuning",
+      "one_line": "next-token cross-entropy training on demonstrations - ORPO's first loss term",
+      "learn": null
+    },
+    {
+      "concept": "RLHF and PPO",
+      "one_line": "reward-model plus reinforcement pipeline that ORPO's single loss replaces",
+      "learn": null
+    },
+    {
+      "concept": "DPO",
+      "one_line": "closed-form preference loss that still needs a frozen reference model",
+      "learn": null
+    },
+    {
+      "concept": "sigmoid and log-sigmoid",
+      "one_line": "squashing function whose -log form turns ratio increases into minimizable losses",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/orpo-emnlp2024/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "SFT, RLHF, DPO, and ORPO side by side: only ORPO is single-stage with no reference model.",
+      "caption": "Figure 2: Comparison of model alignment techniques. ORPO aligns the language model without a reference model in a single-step manner by assigning a weak penalty to the rejected responses and a strong adaptation signal to the chosen responses with a simple log odds ratio term appended to the negative log-likelihood loss."
+    },
+    {
+      "file": "assets/figs/orpo-emnlp2024/fig3.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "During OPT-350M SFT on chosen responses only, rejected-response log-probabilities climb alongside chosen ones.",
+      "caption": "Figure 3: Log probabilities for chosen and rejected responses during OPT-350M model fine-tuning on HH-RLHF dataset. Despite only chosen responses being used for supervision, rejected responses show a comparable likelihood of generation."
+    },
+    {
+      "file": "assets/figs/orpo-emnlp2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "ORPO (red) sits rightmost of SFT/RLHF/DPO at all three OPT scales under RM-1.3B evaluation.",
+      "caption": "Figure 5: Reward distribution comparison between OPT-125M (left), OPT-350M (middle), and OPT-1.3B (right) trained with SFT (blue), RLHF (green), DPO (orange), and ORPO (red) on the test set of UltraFeedback using the RM-1.3B. While the rewards of the trained models are roughly normal and preference optimization algorithms (RLHF, DPO, and ORPO) tend to move the reward distribution in the positive direction, ORPO is on par or better than RLHF and DPO in increasing the expected reward. The same plot for the HH-RLHF dataset is in Appendix F."
+    },
+    {
+      "file": "assets/figs/orpo-emnlp2024/fig12.png",
+      "label": "Figure 12",
+      "section": "results",
+      "what_to_see": "Radar-style per-category MT-Bench scores: ORPO beats Llama-2-Chat models in most categories, weaker on coding/math.",
+      "caption": "Figure 12: MT-Bench result of Mistral-ORPO-α (7B) and Mistral-ORPO-β (7B) by the category."
+    }
+  ]
+}

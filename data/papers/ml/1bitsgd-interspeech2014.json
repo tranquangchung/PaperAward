@@ -1,0 +1,762 @@
+{
+  "id": "1bitsgd-interspeech2014",
+  "title": "1-Bit Stochastic Gradient Descent and its Application to Data-Parallel Distributed Training of Speech DNNs",
+  "authors": [
+    "Frank Seide",
+    "Hao Fu",
+    "Jasha Droppo",
+    "Gang Li",
+    "Dong Yu"
+  ],
+  "year": 2014,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2014",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "distributed training",
+    "gradient quantization",
+    "communication compression",
+    "speech recognition",
+    "error feedback"
+  ],
+  "difficulty": 3,
+  "arxiv_id": null,
+  "pdf_url": "https://www.isca-archive.org/interspeech_2014/seide14_interspeech.pdf",
+  "code_url": null,
+  "tldr": "Quantize every gradient to one bit before GPUs exchange it, carrying the rounding error into the next minibatch (error feedback). Data-parallel SGD then trains a 46M-parameter speech DNN 3.6-6.3x faster on 8 GPUs with no accuracy loss.",
+  "one_liner": "The paper that made 1-bit gradients work: error feedback turns aggressive quantization into ~32x communication compression for data-parallel training.",
+  "why_it_matters": "Fast GPUs made communication, not computation, the bottleneck of data-parallel training: exchanging full-precision gradients for a 46M-parameter model saturated the interconnect, and a 1,600-core cluster was only marginally faster than one GPU. This paper showed gradients can travel at one bit per value if the rounding error is never thrown away, and that trick - error feedback - became a standard ingredient of modern compressed-communication optimizers (EF-SGD, TernGrad, QSGD, 1-bit Adam) and of federated learning. It also established the practice of applying adaptive optimizers like AdaGrad after gradient aggregation, and showed quantization can even improve them.",
+  "problem": "Data parallelism splits each minibatch across $K$ nodes; every node computes a full-size sub-gradient that must be summed and redistributed. For fully connected speech DNNs with tens of millions of parameters, this exchange dominates: Google's DistBelief needed 1,600 cores for a 42M-parameter speech model to become only marginally faster than a single recent GPU, while the same technique worked well for sparsely connected vision nets. Simply raising the minibatch size hits a convergence ceiling, and naive aggressive quantization of sub-gradients diverges because quantization errors are never corrected. The open question: can gradients be exchanged at a tiny fraction of 32 bits per value without changing convergence?",
+  "analogy": "Roommates split a grocery bill: each round pays only in whole dollars and passes the cents owed into the next round. Everyone ends up paying the exact right total, with far fewer transactions than paying in pennies.",
+  "idea_in_5": "Quantize every sub-gradient to one bit: a sign, with two per-column reconstruction values. Keep the leftover: each value's rounding error is stored and added to the same value in the next minibatch before quantization. Sum the quantized sub-gradients with an O(1) all-reduce, apply momentum and AdaGrad in full precision, re-quantize, and send back. Hide latency with double buffering: communicate one half-minibatch while computing the next. Grow minibatch size automatically and add two-way model parallelism to cut fixed costs.",
+  "keywords": [
+    {
+      "term": "1-bit quantization",
+      "meaning": "Sending each gradient as a single sign bit with per-column reconstruction values.",
+      "foundation": "quantization"
+    },
+    {
+      "term": "error feedback",
+      "meaning": "Carrying the quantization error into the next minibatch's gradient before re-quantizing.",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "data-parallel SGD",
+      "meaning": "Splitting each minibatch across nodes; sub-gradients are summed and redistributed.",
+      "foundation": "distributed-training"
+    },
+    {
+      "term": "double buffering",
+      "meaning": "Communicating one half-minibatch's sub-gradients while computing the next half's.",
+      "foundation": "distributed-training"
+    },
+    {
+      "term": "AdaGrad",
+      "meaning": "Adaptive per-parameter learning rates normalized by gradient standard deviations over time.",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "minibatch-size tuning",
+      "meaning": "Periodic probing for the largest minibatch size that still converges.",
+      "foundation": "learning-rate-schedules"
+    },
+    {
+      "term": "CD-DNN-HMM",
+      "meaning": "Context-dependent DNN acoustic model feeding tied-state HMMs for ASR.",
+      "foundation": "hmm-gmm"
+    },
+    {
+      "term": "word error rate",
+      "meaning": "Percentage of incorrectly recognized words on a test set.",
+      "foundation": "wer"
+    }
+  ],
+  "prerequisites": "Backpropagation and minibatch SGD for fully connected networks; gradient descent and learning rates; what an all-reduce or parameter exchange costs on a network; speech DNN acoustic models (CD-DNN-HMM) at a conceptual level.",
+  "prerequisites_v2": [
+    {
+      "concept": "Stochastic gradient descent",
+      "one_line": "Update model weights by a fraction of the gradient of the loss over a minibatch.",
+      "learn": "gradient-descent"
+    },
+    {
+      "concept": "Quantization",
+      "one_line": "Represent values with fewer bits by mapping them to a small set of reconstruction levels.",
+      "learn": "quantization"
+    },
+    {
+      "concept": "Data parallelism",
+      "one_line": "Split each minibatch across nodes and average their gradients so every node holds the full model.",
+      "learn": "distributed-training"
+    }
+  ],
+  "method": "The paper targets a context-dependent DNN-HMM (CD-DNN-HMM) trained on 309 h of Switchboard: 7 hidden layers of 2048 units and 9,304 tied-senone outputs, $M = 46$M parameters, tested on Hub-5'00 (1,831 utterances). Training follows the standard minibatch SGD update $\\lambda(t+N) = \\lambda(t) + \\epsilon(t)\\, G(t)$, where $\\lambda(t)$ is the model at sample index $t$, $N$ the minibatch size (e.g. 1,024), $\\epsilon(t)$ a variable learning rate, and $G(t)$ the sum of per-sample gradients over the minibatch (Eq. 2).\n\nThe parallelizability framework comes from the authors' companion ICASSP 2014 paper. Optimal data parallelism saturates both the processors and the interconnect at once: $T_{\\mathrm{calc}}(\\hat{K}) = T_{\\mathrm{comm}}(\\hat{K})$ (Eq. 3). Splitting the variable computation (frame processing, three large matrix products per layer) from the memory-bound fixed costs (gradient post-processing with $C$ steps, and the model update) yields the optimal node count (Eq. 4): $\\hat{K} = \\frac{\\frac{N}{2} T^{\\mathrm{frm}}_{\\mathrm{calc}} + C\\, T^{\\mathrm{post}}_{\\mathrm{calc}}}{Z\\, T^{\\mathrm{float}}_{\\mathrm{comm}} - T^{\\mathrm{upd}}_{\\mathrm{calc}}}$. The lever this paper pulls is $Z$, the compression factor: quantizing to one bit means $Z = 32$. The $N/2$ factor comes from double buffering, which splits each minibatch in half and exchanges one half's sub-gradients while computing the next - a delayed update of at most about one minibatch, motivated by earlier layer-parallel work.\n\nThe core contribution is 1-bit quantization with error feedback, inspired by sigma-delta modulation for DACs. Naively quantizing sub-gradients diverges: the rounding error is simply lost, so gradients never reach the model. Instead, when quantizing element $(i, j, \\ell)$ of the gradient at minibatch $t$, the leftover error $\\Delta_{ij\\ell}(t-N)$ from $N$ samples earlier is added first: $G^{\\mathrm{quant}}_{ij\\ell}(t) = Q\\big(G_{ij\\ell}(t) + \\Delta_{ij\\ell}(t-N)\\big)$, and the new error is $\\Delta_{ij\\ell}(t) = G_{ij\\ell}(t) - Q^{-1}\\big(G^{\\mathrm{quant}}_{ij\\ell}(t)\\big)$. Every gradient therefore reaches the model exactly, just split across several minibatches. The 1-bit quantizer $Q$ uses a constant threshold of 0 (a sign), and the two reconstruction values per weight-matrix column $(j, \\ell)$ are recomputed each exchange to minimize squared error and transmitted along with the bits.\n\nAggregation is $O(1)$ in the number of nodes: each node is responsible for one $1/K$-th subset of parameters, receives those elements quantized from all peers, sums them in full precision, post-processes them, and redistributes the updated values - again quantized. Each gradient is thus quantized twice: first on the sub-gradients, where averaging reduces the quantization noise; second after AdaGrad and momentum, where values live in a more homogeneous numeric range.\n\nSystem details that make the numbers work: AdaGrad is applied to the raw gradients after aggregation (not to momentum-smoothed ones, and not locally before quantization) - quantization spreads outliers over minibatches, so AdaGrad's standard-deviation estimates improve, and WER drops a further 0.3 points with a 1.7-point frame-accuracy jump. The minibatch size $N$ is tuned automatically: every 24 h of data (later 72 h), the next ~45 minutes are processed at several $N$ and the largest that does not hurt training-set frame accuracy is kept; a decaying learning-rate profile determined on a cross-validation set keeps large $N$ safe as the model matures. Finally, two-way model parallelism on dual-GPU servers halves the fixed cost $T^{\\mathrm{upd}}_{\\mathrm{calc}}$ and is ~90% efficient for the 160M-parameter production model.\n\nTogether these levers - compression $Z$, minibatch size $N$, and a smaller fixed cost - are exactly the three terms of Eq. 4 that a systems engineer can move.\n\nTwo design choices deserve emphasis. First, the quantizer is deliberately dumb: a constant threshold of 0 needs no calibration, and the only side information is the two reconstruction values per weight-matrix column, recomputed each exchange to minimize squared error - cheap next to the $M$ values themselves, and exact accounting is preserved because $\\Delta$ is tracked per element. Second, the system exchanges gradients, not model parameters, which is what lets every node quantize its own sub-gradient locally and lets the second quantization happen after AdaGrad rather than before.\n\nMeasured costs on the K20X hardware: variable computation $T^{\\mathrm{frm}}_{\\mathrm{calc}}$ falls from 156 to 114 $\\mu$s as sub-batches grow (Table 1); the combined fixed cost $C\\, T^{\\mathrm{post}}_{\\mathrm{calc}} + T^{\\mathrm{upd}}_{\\mathrm{calc}}$ is 18.2 ms; quantized communication $Z^{-1} T^{\\mathrm{float}}_{\\mathrm{comm}}$ is 3-10 ms over InfiniBand/MPI at $Z = 32$; with quantization $T^{\\mathrm{upd}}_{\\mathrm{calc}}$ is ~9 ms.",
+  "key_equations": [
+    {
+      "name": "Minibatch SGD update (Eq. 1)",
+      "latex": "\\lambda(t+N) = \\lambda(t) + \\epsilon(t)\\, G(t)",
+      "explanation": "The model moves from $\\lambda(t)$ forward by $N$ samples using the minibatch gradient $G(t)$ scaled by the learning rate.",
+      "intuition": "Nudge every weight a little downhill of the loss, computed on a batch rather than one example.",
+      "symbols": [
+        {
+          "symbol": "\\lambda(t)",
+          "meaning": "model weights at sample index t"
+        },
+        {
+          "symbol": "N",
+          "meaning": "minibatch size, e.g. 1,024 frames"
+        },
+        {
+          "symbol": "\\epsilon(t)",
+          "meaning": "learning rate at step t (decays during training)"
+        },
+        {
+          "symbol": "G(t)",
+          "meaning": "minibatch gradient of the objective"
+        }
+      ]
+    },
+    {
+      "name": "Minibatch gradient (Eq. 2)",
+      "latex": "G(t) = \\sum_{\\tau=t}^{t+N-1} \\frac{\\partial F_{\\lambda}\\big(o(\\tau)\\big)}{\\partial \\lambda}\\Big|_{\\lambda=\\lambda(t)}",
+      "explanation": "The gradient is the sum of per-sample gradients over the $N$ samples of the current minibatch, evaluated at the current model.",
+      "intuition": "Averaging many examples' opinions beats one example's, at the price of a full model-size exchange per step.",
+      "symbols": [
+        {
+          "symbol": "F_{\\lambda}(o)",
+          "meaning": "objective for observation vector o under model λ"
+        },
+        {
+          "symbol": "o(\\tau)",
+          "meaning": "observation (training sample) at index τ"
+        },
+        {
+          "symbol": "\\partial/\\partial\\lambda",
+          "meaning": "gradient with respect to all M parameters"
+        },
+        {
+          "symbol": "t, \\tau",
+          "meaning": "current minibatch start / individual sample index"
+        }
+      ]
+    },
+    {
+      "name": "Balanced parallelism condition (Eq. 3)",
+      "latex": "T_{\\mathrm{calc}}(\\hat{K}) = T_{\\mathrm{comm}}(\\hat{K})",
+      "explanation": "The optimal number of nodes $\\hat{K}$ is where per-minibatch computation and communication times are equal, so both saturate together.",
+      "intuition": "Add nodes until the network, not the GPUs, becomes the slowest part.",
+      "symbols": [
+        {
+          "symbol": "T_{\\mathrm{calc}}",
+          "meaning": "per-minibatch computation time"
+        },
+        {
+          "symbol": "T_{\\mathrm{comm}}",
+          "meaning": "per-minibatch inter-node communication time"
+        },
+        {
+          "symbol": "\\hat{K}",
+          "meaning": "optimal number of compute nodes"
+        }
+      ]
+    },
+    {
+      "name": "Optimal number of nodes (Eq. 4)",
+      "latex": "\\hat{K} = \\frac{\\frac{N}{2}\\, T^{\\mathrm{frm}}_{\\mathrm{calc}} + C\\, T^{\\mathrm{post}}_{\\mathrm{calc}}}{\\frac{1}{Z}\\, T^{\\mathrm{float}}_{\\mathrm{comm}} - T^{\\mathrm{upd}}_{\\mathrm{calc}}}",
+      "explanation": "Balancing variable and fixed costs over $K$ nodes gives this node count; shrinking communication by the factor $Z$ directly multiplies the achievable $\\hat{K}$.",
+      "intuition": "One bit instead of 32 makes the denominator ~32x smaller, so ~32x more nodes pay off - until the fixed costs cancel the gain.",
+      "symbols": [
+        {
+          "symbol": "\\hat{K}",
+          "meaning": "optimal number of nodes"
+        },
+        {
+          "symbol": "N/2",
+          "meaning": "half-minibatch size, from double buffering"
+        },
+        {
+          "symbol": "T^{\\mathrm{frm}}_{\\mathrm{calc}}",
+          "meaning": "variable cost to process one frame (matrix products)"
+        },
+        {
+          "symbol": "C",
+          "meaning": "number of component-wise post-processing steps (e.g. 3)"
+        },
+        {
+          "symbol": "T^{\\mathrm{post}}_{\\mathrm{calc}}",
+          "meaning": "memory-bound cost of one post-processing step"
+        },
+        {
+          "symbol": "Z",
+          "meaning": "compression factor; Z = 32 for 1-bit gradients"
+        },
+        {
+          "symbol": "T^{\\mathrm{float}}_{\\mathrm{comm}}",
+          "meaning": "communication cost per parameter as a float"
+        },
+        {
+          "symbol": "T^{\\mathrm{upd}}_{\\mathrm{calc}}",
+          "meaning": "fixed, non-parallel model-update cost"
+        }
+      ]
+    },
+    {
+      "name": "1-bit quantization with error feedback",
+      "latex": "G^{\\mathrm{quant}}_{ij\\ell}(t) = Q\\big(G_{ij\\ell}(t) + \\Delta_{ij\\ell}(t-N)\\big)",
+      "explanation": "Before quantizing gradient element $(i, j, \\ell)$ of minibatch $t$, the leftover error from $N$ samples earlier is added in; $Q$ outputs the packed 1-bit code.",
+      "intuition": "Round now, settle up later: nothing is discarded, the bill is just spread over minibatches.",
+      "symbols": [
+        {
+          "symbol": "G_{ij\\ell}(t)",
+          "meaning": "gradient element at minibatch t"
+        },
+        {
+          "symbol": "\\Delta_{ij\\ell}(t-N)",
+          "meaning": "carried quantization error from N samples ago"
+        },
+        {
+          "symbol": "Q(\\cdot)",
+          "meaning": "quantizer: constant threshold 0, one bit"
+        },
+        {
+          "symbol": "G^{\\mathrm{quant}}_{ij\\ell}(t)",
+          "meaning": "packed integer actually transmitted"
+        },
+        {
+          "symbol": "i, j, \\ell",
+          "meaning": "input/output index and weight-matrix column"
+        }
+      ]
+    },
+    {
+      "name": "Error carried forward",
+      "latex": "\\Delta_{ij\\ell}(t) = G_{ij\\ell}(t) - Q^{-1}\\big(G^{\\mathrm{quant}}_{ij\\ell}(t)\\big)",
+      "explanation": "The new leftover is the true value minus what the quantizer's reconstruction levels produced; it joins the same element's gradient in the next minibatch.",
+      "intuition": "Whatever rounding shaved off this round is repaid with interest next round, so totals stay exact.",
+      "symbols": [
+        {
+          "symbol": "\\Delta_{ij\\ell}(t)",
+          "meaning": "quantization error stored for the next minibatch"
+        },
+        {
+          "symbol": "Q^{-1}(\\cdot)",
+          "meaning": "unquantizer mapping the bit to its reconstruction value"
+        },
+        {
+          "symbol": "G^{\\mathrm{quant}}_{ij\\ell}(t)",
+          "meaning": "transmitted 1-bit code"
+        },
+        {
+          "symbol": "N",
+          "meaning": "delay in samples before the error is repaid"
+        }
+      ]
+    }
+  ],
+  "experiments": "Quantization ablation (Table 2): on the main setup, 1-bit quantization with data parallelism ($K = 4$, after a 24 h unquantized cold start) gives WER 16.3 vs 16.5 for the non-parallel baseline (frame accuracy 55.5 vs 55.6); ReLU and SVD-LL setups lose at most 0.1-0.2 points; double buffering changes accuracy by at most 0.3 points; without error feedback training diverges quickly. AdaGrad placement and speed (Table 3): moving AdaGrad from momentum-smoothed gradients (16.5 WER, 41 h) to the raw gradient on one GPU (16.2, 35 h) and then to aggregated gradients on 4x2 GPUs (15.8, frame accuracy jumps 1.7 points, 8.1 h); automatic minibatch tuning every 72 h and half-batch double buffering (disabled during size selection) bring the 7-pass run to 6.3 h - a 5.5x speed-up over one GPU. Throughput (Table 4): 4x2 GPUs reach 34-47 kfps across minibatch sizes 4k-32k, with double buffering up to 21% faster at $N = 32$k. Data x model parallelism (Table 5): 8x2 GPUs hit 34.8 kfps at $N = 2{,}880$ and 72.5 kfps at $N = 16{,}384$ on the farm; model parallelism only pays off in the communication-bound small-batch regime. Production scale (Table 6): a 160M-parameter model over 3,300 h of multi-bandwidth data trains two passes in 157 h single-node versus 15.6 h with 20x2 GPUs (over 10x speed-up) at a small accuracy cost (Hub-5'00 14.3 vs 14.5). Headline: 27k fps at $N = 2{,}880$ and 51k fps at $N = 16$k on one 8-GPU server (3.6x and 6.3x); 7 passes over 309 h complete in under 7 h.",
+  "limitations": "The evidence is empirical: no convergence proof for error-feedback SGD existed yet (theory arrived later, e.g. EF-SGD and STORM). Gains are demonstrated at speech-DNN scale (46M-160M dense parameters); sparse vision models already parallelized well via Hogwild-style methods, so the niche is fully connected nets. The most aggressive configuration (20x2 GPUs, over 10x speed-up) costs visible accuracy; the free speed-ups need careful minibatch-size control, which itself burns training time. On modern hardware with NVLink and optimized all-reduce, the communication bottleneck shifted, and today's answer for this paper's problem is usually mixed-precision compute plus compression rather than literal 1 bit - but the error-feedback idea itself survived everywhere.",
+  "impact": "The reference point for the whole compressed-communication literature: error feedback became a standard tool of distributed and federated optimizers (EF-SGD, STORM, TernGrad, QSGD, 1-bit Adam, EF21), and the finding that quantization can improve adaptive methods shaped later 1-bit optimizers. It also anchored the systems view of parallelizability (Eq. 4) that practitioners still use when sizing GPU clusters, and it was among the first results showing deep learning training can be compressed to the extreme without losing accuracy.",
+  "reading_guide": "Read Section 3 first - the two error-feedback equations are the whole paper. Sections 2 and 4 give the parallelizability model (Eqs. 3-4) and the system (double buffering, AdaGrad placement, minibatch tuning, model parallelism); skim their prose but keep Eq. 4. In Section 5, Tables 2 and 3 are the money tables (accuracy is preserved; where AdaGrad goes matters); Tables 4-6 are speed engineering for three hardware scales.",
+  "discussion_questions": [
+    "Why does quantizing gradients without error feedback diverge, while quantizing weights for inference usually does not?",
+    "The paper applies AdaGrad after aggregation; what breaks if each node runs its own AdaGrad on its local sub-gradients?",
+    "With modern NVLink bandwidth, would you still quantize to 1 bit, or is fp16/bf16 the better trade today?"
+  ],
+  "glossary": [
+    {
+      "term": "error feedback",
+      "explanation": "Storing each quantization's leftover $\\Delta$ and adding it to the same value's gradient in a later minibatch, so no rounding error is ever lost."
+    },
+    {
+      "term": "data parallelism",
+      "explanation": "Splitting each minibatch across $K$ nodes; each computes a sub-gradient of the full model, and they are summed and redistributed."
+    },
+    {
+      "term": "model parallelism",
+      "explanation": "Splitting the model's parameters across GPUs so component-wise costs parallelize; here used two-way to halve the fixed update cost."
+    },
+    {
+      "term": "double buffering",
+      "explanation": "Processing a minibatch in halves: exchange one half's sub-gradients while computing the other half's, hiding communication latency."
+    },
+    {
+      "term": "all-reduce (O(1))",
+      "explanation": "Aggregation where each node sums only a $1/K$ subset of parameters from all peers, so per-node work is constant in $K$."
+    },
+    {
+      "term": "AdaGrad",
+      "explanation": "Per-parameter learning-rate normalization by accumulated gradient standard deviations; applied here after aggregation, on quantized gradients."
+    },
+    {
+      "term": "CD-DNN-HMM",
+      "explanation": "Context-dependent deep neural network acoustic model whose 9,304 outputs are tied triphone states (senones) of an HMM."
+    },
+    {
+      "term": "kfps",
+      "explanation": "Thousands of training frames processed per second; the paper's throughput unit (27k fps = 27,000 frames/s)."
+    }
+  ],
+  "sources": [
+    "https://www.isca-archive.org/interspeech_2014/seide14_interspeech.html",
+    "https://doi.org/10.21437/Interspeech.2014-274"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 6,
+    "full": 15
+  },
+  "read_first": [
+    "msr-dl-speech-icassp2013"
+  ],
+  "read_next": [
+    "federatedgpt-icassp2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"node k: sub-minibatch\"] -->|\"BP: sub-gradients\"| B[\"1-bit quantize Q(g + delta)\"]\n  B --> C[\"O(1) all-reduce: sum 1/K subset (full precision)\"]\n  C --> D[\"momentum + AdaGrad\"]\n  D --> E[\"re-quantize, redistribute\"]\n  E --> F[\"model update lambda(t+N)\"]\n  B -.->|\"leftover delta carried forward\"| B\n  G[\"double buffering\"] -.->|\"overlap comm with calc\"| B"
+  },
+  "toy_example": "Take one weight whose column's two reconstruction values are $r_+ = +0.8$ and $r_- = -0.2$. Minibatch $t$: the gradient element is $g = 0.62$. It is nearer $r_+$ ($|0.62-0.8| = 0.18$ than $|0.62-(-0.2)| = 0.82$), so $Q$ sends one bit; the receiver reconstructs $0.8$, and the leftover $\\Delta = 0.62 - 0.8 = -0.18$ is stored. Minibatch $t+N$: the fresh gradient is $g' = 0.30$; error feedback makes the quantizer see $0.30 + (-0.18) = 0.12$, now nearer $r_-$, so the bit flips, the reconstruction is $-0.2$, and the new leftover is $\\Delta' = 0.12 - (-0.2) = +0.32$. The accounting is exact: the model has received $0.8 + (-0.2) = 0.6$ of the true total $0.62 + 0.30 = 0.92$, and $\\Delta' = 0.32$ carries the rest forward - dollars paid now, cents repaid later.",
+  "walkthrough": [
+    {
+      "title": "Split the minibatch across nodes",
+      "what": "Each of $K$ nodes runs backprop on its $1/K$ sub-minibatch, producing a full-size sub-gradient.",
+      "why": "Variable computation - the matrix products - is what parallelizes; the model itself stays identical on every node."
+    },
+    {
+      "title": "Quantize with error feedback",
+      "what": "Add the stored leftover $\\Delta(t-N)$ to each gradient element, quantize to one sign bit, store the new leftover.",
+      "why": "Without carrying errors forward, sub-gradients never reach the model accurately and training diverges."
+    },
+    {
+      "title": "Aggregate in O(1)",
+      "what": "Each node sums only its $1/K$ subset of elements from all peers in full precision, then post-processes (momentum, AdaGrad).",
+      "why": "Per-node communication is $M/K$ values regardless of $K$, so adding nodes does not add aggregation work."
+    },
+    {
+      "title": "Re-quantize and redistribute",
+      "what": "The updated values are quantized a second time and sent back to all peers.",
+      "why": "After AdaGrad, gradient values live in a homogeneous range, so the second 1-bit pass loses little."
+    },
+    {
+      "title": "Double-buffer the exchange",
+      "what": "Split each minibatch in half: communicate one half's sub-gradients while computing the other half's.",
+      "why": "Hides communication latency behind computation at the price of a delayed update of at most ~one minibatch."
+    },
+    {
+      "title": "Apply AdaGrad after aggregation",
+      "what": "Normalize the summed gradient by its accumulated standard deviation - on quantized, unsmoothed gradients.",
+      "why": "Empirically best of three placements: 1.7-point frame-accuracy jump and 0.3 WER point better than AdaGrad on smoothed gradients."
+    },
+    {
+      "title": "Tune the minibatch size automatically",
+      "what": "Every 24 h (later 72 h) of data, probe the next ~45 minutes at several $N$; keep the largest that does not hurt frame accuracy.",
+      "why": "Larger $N$ means less frequent exchanges and faster training, but only up to a convergence ceiling that moves with training."
+    },
+    {
+      "title": "Add two-way model parallelism",
+      "what": "On dual-GPU servers, split the model across the two GPUs so the fixed update cost halves.",
+      "why": "Once communication is 32x smaller, the remaining bottleneck is the memory-bound fixed cost that data parallelism cannot touch."
+    }
+  ],
+  "pseudocode": "# Step 1: each node k takes its 1/K sub-minibatch, runs backprop -> sub-gradient g\n# Step 2: quantize with error feedback:\n#   q = Q(g + delta_prev);  transmit q (1 bit per element);  delta_next = g - Q_inv(q)\n# Step 3: O(1) all-reduce: node responsible for element (i,j,l) sums it over all peers\n# Step 4: post-process the sum in full precision: AdaGrad, then momentum\n# Step 5: re-quantize the updated values (second 1-bit pass) and redistribute\n# Step 6: double buffering: overlap step 2-5 of half-minibatch A with steps 1-2 of half B\n# Step 7: update the model: lambda(t+N) = lambda(t) + eps(t) * G(t)\n# Step 8: every 24h of data, probe minibatch sizes; keep the largest that holds accuracy\n# Step 9 (optional): two-way model parallelism on dual-GPU servers to halve fixed cost",
+  "results_tables": [
+    {
+      "caption": "Effect of 1-bit quantization and double buffering (Hub-5'00 WER %, training frame accuracy % in parentheses); quantized runs use K = 4 after a 24 h unquantized cold start.",
+      "columns": [
+        "configuration",
+        "main setup",
+        "ReLU",
+        "SVD-LL"
+      ],
+      "rows": [
+        [
+          "baseline (not parallel)",
+          "16.5 (55.6)",
+          "16.5 (62.8)",
+          "17.6 (61.5)"
+        ],
+        [
+          "+ 1-bit quant / data-parallel",
+          "16.3 (55.5)",
+          "16.6 (61.7)",
+          "-"
+        ],
+        [
+          "+ double buffering",
+          "16.5 (55.3)",
+          "16.6 (62.4)",
+          "17.7 (61.3)"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Where AdaGrad is applied, plus data parallelism, minibatch tuning and double buffering; WER %, frame accuracy % in parentheses, end-to-end BP training time for 7 passes over 309 h.",
+      "columns": [
+        "AdaGrad applied to...",
+        "WER %",
+        "frame acc %",
+        "GPUs",
+        "time"
+      ],
+      "rows": [
+        [
+          "momentum-smoothed gradient",
+          "16.5",
+          "57.4",
+          "1",
+          "41h"
+        ],
+        [
+          "raw gradient (not parallelized)",
+          "16.2",
+          "58.2",
+          "1",
+          "35h"
+        ],
+        [
+          "partial gradients (parallel, 4 nodes)",
+          "16.1",
+          "57.4",
+          "4x2",
+          "-"
+        ],
+        [
+          "aggregate gradient (4 nodes)",
+          "15.8",
+          "59.1",
+          "4x2",
+          "8.1h"
+        ],
+        [
+          "+ MB size tuning 3x less often",
+          "15.9",
+          "59.2",
+          "4x2",
+          "7.3h"
+        ],
+        [
+          "+ double buffering",
+          "15.8",
+          "59.4",
+          "4x2",
+          "7.3h"
+        ],
+        [
+          "vs. no DB for MB-size selection",
+          "15.9",
+          "59.1",
+          "4x2",
+          "6.3h"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Training speed in kfps (4x2 GPUs) over minibatch size N, without and with half-batch double buffering; DB is up to 21% faster at N = 32k.",
+      "columns": [
+        "N",
+        "no DB",
+        "DB"
+      ],
+      "rows": [
+        [
+          "1k",
+          "-",
+          "15"
+        ],
+        [
+          "2k",
+          "23",
+          "23"
+        ],
+        [
+          "2.8k",
+          "28",
+          "28"
+        ],
+        [
+          "4k",
+          "32",
+          "34"
+        ],
+        [
+          "8k",
+          "36",
+          "39"
+        ],
+        [
+          "16k",
+          "38",
+          "45"
+        ],
+        [
+          "32k",
+          "39",
+          "47"
+        ],
+        [
+          "64k",
+          "44",
+          "49"
+        ],
+        [
+          "92k",
+          "45",
+          "50"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Combining data and model parallelism: training speed [kfps] on the InfiniBand server farm and the single 8-GPU server, at N = 2,880 and N = 16,384.",
+      "columns": [
+        "data x model",
+        "farm N=2880",
+        "8-GPU N=2880",
+        "farm N=16384",
+        "8-GPU N=16384"
+      ],
+      "rows": [
+        [
+          "1 x 1",
+          "7.5",
+          "7.4",
+          "8.2",
+          "8.0"
+        ],
+        [
+          "1 x 2",
+          "11.7",
+          "11.7",
+          "12.7",
+          "12.6"
+        ],
+        [
+          "4 x 2",
+          "26.9",
+          "25.0",
+          "42.3",
+          "40.9"
+        ],
+        [
+          "8 x 1",
+          "26.9",
+          "26.5",
+          "51.6",
+          "50.6"
+        ],
+        [
+          "8 x 2",
+          "34.8",
+          "-",
+          "72.5",
+          "-"
+        ],
+        [
+          "16 x 1",
+          "30.2",
+          "-",
+          "77.9",
+          "-"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Production-scale model (160M parameters) over 3,300 h of multi-bandwidth data: WER % on five test sets and training time for two data passes.",
+      "columns": [
+        "data x model",
+        "Hub-5'00",
+        "FSH",
+        "SWB",
+        "IWSLT all",
+        "tele-conf",
+        "time (3300h)"
+      ],
+      "rows": [
+        [
+          "1 x 1",
+          "14.5",
+          "15.1",
+          "21.2",
+          "15.0",
+          "19.4",
+          "157h"
+        ],
+        [
+          "+ realign",
+          "13.2",
+          "14.1",
+          "19.8",
+          "14.1",
+          "18.5",
+          "155h"
+        ],
+        [
+          "10 x 2",
+          "14.2",
+          "14.8",
+          "20.8",
+          "14.9",
+          "19.1",
+          "24.0h"
+        ],
+        [
+          "+ realign",
+          "13.2",
+          "14.1",
+          "19.8",
+          "14.2",
+          "18.6",
+          "21.5h"
+        ],
+        [
+          "20 x 2",
+          "14.3",
+          "14.9",
+          "20.8",
+          "15.1",
+          "19.2",
+          "15.6h"
+        ],
+        [
+          "+ realign",
+          "13.1",
+          "14.4",
+          "20.1",
+          "14.5",
+          "18.7",
+          "14.0h"
+        ]
+      ],
+      "source": "Table 6"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "WER (Hub-5'00)",
+      "meaning": "Word error rate on the 1,831-utterance Hub-5'00 Switchboard test set.",
+      "better": "lower",
+      "context": "main accuracy metric; 1-bit quantization keeps it within 0.2 points of baseline"
+    },
+    {
+      "name": "training frame accuracy",
+      "meaning": "Fraction of correctly recognized training-set frames; the signal used to pick minibatch size.",
+      "better": "higher",
+      "context": "jumps 1.7 points when AdaGrad moves after aggregation"
+    },
+    {
+      "name": "throughput (kfps)",
+      "meaning": "Thousands of training frames per second on the GPU setup.",
+      "better": "higher",
+      "context": "27k fps at N=2,880, 51k fps at N=16k on 8 GPUs (3.6x and 6.3x)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "1-bit gradients with error feedback match full-precision accuracy on speech DNNs.",
+      "evidence": "Table 2: WER 16.3 vs 16.5 (frame acc 55.5 vs 55.6) on the main setup; without feedback training diverges.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "AdaGrad belongs after aggregation, not on smoothed gradients.",
+      "evidence": "Table 3: WER 15.8 vs 16.5 and a 1.7-point frame-accuracy jump; end-to-end time 35h becomes 8.1h.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Data parallelism finally pays off: 5.5x on 8 GPUs, over 10x on 40.",
+      "evidence": "6.3h vs 35h single-GPU (Table 3); 160M model 3,300h in 15.6h vs 157h (Table 6).",
+      "source": "Tables 3 and 6"
+    }
+  ],
+  "remember": [
+    "Quantize gradients to 1 bit, but never discard the rounding error.",
+    "Error feedback: carry the leftover into the next minibatch's gradient.",
+    "Apply AdaGrad after aggregation - quantized gradients improve its statistics."
+  ],
+  "self_check": [
+    {
+      "q": "Why does naive 1-bit quantization of sub-gradients fail?",
+      "a": "The rounding error is lost every step, so gradients never reach the model with full accuracy and training diverges; error feedback fixes this by carrying the error forward."
+    },
+    {
+      "q": "What does $Z = 32$ mean in Eq. 4, and why does it help so much?",
+      "a": "One bit per value instead of a 32-bit float shrinks communication cost 32x, enlarging the optimal node count $\\hat{K}$ - until the fixed, non-parallel costs cap the speed-up."
+    },
+    {
+      "q": "Why quantize each gradient twice?",
+      "a": "Once on the sub-gradients, where averaging across peers reduces quantization noise; once after AdaGrad and momentum, where values live in a more homogeneous numeric range."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/1bitsgd-interspeech2014/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Bar chart over threads: variable computation shrinks with nodes while communication cost stays flat; the optimum K-hat is where they cross.",
+      "caption": "Figure 1: Illustration of optimal number of compute nodes K̂. Parallelizing over K nodes reduces variable cost K-fold. K is optimal when computation and communication cost are equal."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/1bitsgd-interspeech2014/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Overview: the chart pictures the cost model — variable cost shrinks $K$-fold with more nodes, communication cost stays flat, and $\\hat{K}$ is where computation and communication costs are equal."
+      },
+      {
+        "caption": "At one node, computation (calc. column) is the variable cost — the tall bar — plus the fixed cost — the short bar beneath it.",
+        "focus": [
+          [
+            0.4053,
+            0.0369,
+            0.5253,
+            0.9447
+          ]
+        ]
+      },
+      {
+        "caption": "Communication cost (right column) is the overhead that does not shrink with nodes — the dashed line at its top marks the level computation must reach.",
+        "focus": [
+          [
+            0.6133,
+            0.4885,
+            0.7627,
+            0.8664
+          ]
+        ]
+      },
+      {
+        "caption": "The blue arrows read off $\\hat{K}$: the variable-cost span (tall arrow) divided by one communication unit (small '1' arrow) gives the optimal node count.",
+        "focus": [
+          [
+            0.1493,
+            0.0461,
+            0.288,
+            0.7051
+          ]
+        ]
+      },
+      {
+        "caption": "The light-blue speed-up arrow shows the payoff: at $\\hat{K}$ nodes the time drops from the top dashed line to the communication level — the optimum.",
+        "focus": [
+          [
+            0.5813,
+            0.0369,
+            0.8,
+            0.3134
+          ],
+          [
+            0.7627,
+            0.5207,
+            0.9707,
+            0.6313
+          ]
+        ]
+      },
+      {
+        "caption": "With 1-bit error-feedback gradients the compression factor reaches $Z=32$: communication shrinks about 32x, so the chart's flat cost drops and many more nodes pay off."
+      }
+    ]
+  }
+}

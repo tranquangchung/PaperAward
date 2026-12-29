@@ -1,0 +1,687 @@
+{
+  "id": "wavegrad-neurips2020",
+  "title": "WaveGrad: Estimating Gradients for Waveform Generation",
+  "authors": [
+    "Nanxin Chen",
+    "Yu Zhang",
+    "Heiga Zen",
+    "Ron J. Weiss",
+    "Mohammad Norouzi",
+    "William Chan"
+  ],
+  "year": 2020,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2020",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "speech synthesis",
+    "text-to-speech",
+    "vocoder",
+    "diffusion model",
+    "score-based generation",
+    "non-autoregressive generation",
+    "waveform generation"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2009.00713",
+  "pdf_url": "https://arxiv.org/pdf/2009.00713v2",
+  "code_url": null,
+  "tldr": "WaveGrad generates speech waveforms by learning the score of a Gaussian diffusion process: a network predicts added noise, and sampling refines noise into speech in as few as 6 steps, reaching WaveRNN-level MOS at RTF 0.2 on a V100.",
+  "why_it_matters": "WaveGrad was one of the first non-autoregressive diffusion-based neural vocoders to rival autoregressive models like WaveRNN while generating in parallel. Conditioning on a continuous noise level instead of a discrete index means a single trained model works with any number of inference iterations, so you can trade quality for speed at deployment without retraining.",
+  "prerequisites": "- **Mel-spectrograms and TTS front ends** — what $x$ is and how vocoders consume them. See [Tacotron 2](tacotron2-icassp2018).\n- **Waveform generation from spectrograms** — why vocoders exist at all. See [WaveNet](wavenet-arxiv2016).\n- **Basic probability** — Gaussians, KL divergence, gradients of log-densities.\n- **Optional**: denoising diffusion probabilistic models (Ho et al., 2020) — WaveGrad is a speech-specialized, continuous-level variant.",
+  "problem": "Neural vocoders turn mel-spectrograms into raw waveforms, and the dominant high-quality models were autoregressive: WaveRNN generated samples one by one, which is slow and hard to parallelize across time. GAN-based vocoders (Parallel WaveGAN, MelGAN, Multi-band MelGAN) were fast but scored noticeably worse in human listening tests. The paper asks whether a fundamentally different generative mechanism — iterative refinement from noise, like denoising diffusion — can combine parallelism with near-autoregressive quality, and whether the number of refinement steps can be chosen at inference time rather than fixed at training time.",
+  "method": "WaveGrad treats waveform generation as sampling from a Gaussian diffusion process conditioned on a mel-spectrogram $x$. The paper's setup: a proprietary 385-hour English speech dataset from 84 professional voice talents, 24 kHz audio, and 128-dimensional mel-spectrograms (50 ms Hanning window, 12.5 ms shift, 2048-point FFT, 20 Hz–12 kHz band). During training the model is conditioned on ground-truth mel-spectrograms; at inference it consumes mel predicted by a Tacotron 2 system, so it operates as a real TTS vocoder.\n\n**Forward diffusion.** Training corrupts a real waveform $y_0$ by adding Gaussian noise level by level. The paper keeps Ho et al.'s discrete-level formulation as its starting point, $q(y_n \\mid y_{n-1}) := \\mathcal{N}(y_n; \\sqrt{1-\\beta_n}\\, y_{n-1}, \\beta_n I)$, but redesigns the schedule and the conditioning. Two design rules guide the noise schedule: the KL divergence $D_{\\mathrm{KL}}(q(y_N \\mid y_0) \\| \\mathcal{N}(0, I))$ must be small so pure Gaussian noise at the end is a good starting point for sampling, which pushes late $\\beta_n$ to be large; and $\\beta_n$ should start small so the model sees fine-grained intermediate states early, which the authors link to reducing background static in samples. The paper compares Fibonacci and linear schedules against this backdrop.\n\n**Closed form.** Because every step is Gaussian, the level-$n$ state has a closed form: $y_n = \\sqrt{\\bar\\alpha_n}\\, y_0 + \\sqrt{1-\\bar\\alpha_n}\\, \\epsilon$ with $\\epsilon \\sim \\mathcal{N}(0, I)$ and $\\bar\\alpha_n = \\prod_{s=1}^n (1-\\beta_s)$. So training never needs to simulate the chain: sample a waveform, a noise vector, and one noise level, and you have a valid training pair. The scalar $\\sqrt{\\bar\\alpha_n}$ — how much signal remains — becomes the single conditioning dial of the whole model.\n\n**The score.** The generative mechanism is the Stein score $s(y) = \\nabla_y \\log p(y)$, the gradient of the log-density, sampled with Langevin dynamics. The score is trained by denoising score matching: regressing a network on $\\nabla_{\\tilde y} \\log q(\\tilde y \\mid y)$ over noisy samples. For Gaussian diffusion this reduces to predicting the added noise $\\epsilon$ itself, since $\\nabla_{y_n} \\log q(y_n \\mid y_0) = -\\epsilon/\\sqrt{1-\\bar\\alpha_n}$.\n\n**Objective.** The loss is the L1 distance between the predicted noise and the true noise, $\\|\\epsilon_\\theta(\\sqrt{\\bar\\alpha} y_0 + \\sqrt{1-\\bar\\alpha}\\,\\epsilon, x, \\sqrt{\\bar\\alpha}) - \\epsilon\\|_1$, with the level-dependent weighting $C_n$ dropped. L1 rather than L2: the authors report it gave more stable training.\n\n**Continuous-level conditioning.** Instead of feeding a discrete index $n$ (which requires one trained model per noise schedule), the network consumes the continuous noise level $\\sqrt{\\bar\\alpha}$ directly. It passes through a linear scale ($C = 5000$) and a sinusoidal positional encoding, then enters every upsampling block as a FiLM affine transform $\\gamma(D, \\sqrt{\\bar\\alpha}) \\odot U + \\xi(D, \\sqrt{\\bar\\alpha})$. There is no BatchNorm anywhere: minibatches mix different noise levels, and the paper's ablation reports BatchNorm-based models generate low-quality audio.\n\n**Architecture.** A GAN-TTS-inspired fully convolutional network. Downsampling DBlocks process the mel conditioning $x$ with strides /5, /3, /2, /2 (five residual-unit widths 512, 256, 128, 128 in the base model). The noisy waveform $y_n$ enters through a 5×1 convolution (32 channels), and five upsampling UBlocks (widths 128, 128, 256, 512, 512) mirror the DBlocks, each modulated by FiLM. A 3×1 convolution outputs $\\epsilon_n$. The Base model has 15M parameters and generates 0.3 s (24 mel frames, 7,200 samples) per pass; Large doubles the blocks, has 23M parameters, and generates 0.75 s (18,000 samples). Both are non-autoregressive and train for about 1M steps (Base: batch 256 on 32 TPU v2 cores; Large: 128 TPU v3).\n\n**Which levels to train on.** Sampling $\\sqrt{\\bar\\alpha}$ uniformly from $(0,1)$ gave poor empirical results. Instead the paper uses hierarchical sampling: the schedule is cut into $S = 1000$ segments by precomputing $l_s$ boundaries, one segment is drawn uniformly, and the level is drawn uniformly within it. This mimics the coverage of discrete-index training while keeping the level continuous.\n\n**Inference.** Start from $y_N \\sim \\mathcal{N}(0, I)$ and apply the reverse update $y_{n-1} = (y_n - \\frac{1-\\alpha_n}{\\sqrt{1-\\bar\\alpha_n}} \\epsilon_\\theta(y_n, x, \\sqrt{\\bar\\alpha_n}))/\\sqrt{\\alpha_n}$ plus re-noising $\\sigma_n z$ for $n > 1$. Because the model conditions on the continuous level, any inference schedule works with the same trained weights; the paper sweeps iteration counts and schedules (e.g., 6-iteration manual schedules) and selects by log-scaled mel MSE. The concurrent DiffWave (Kong et al., 2020) applies the same discrete-level diffusion recipe with 20 refinement steps and ground-truth mel conditioning; WaveGrad's continuous level is what buys it as few as six steps and operation on predicted mel at inference.",
+  "key_equations": [
+    {
+      "latex": "s(y) = \\\\nabla_y \\\\log p(y)",
+      "explanation": "The Stein score: the gradient of the log-density of the waveform distribution. Pointing along it at a noisy signal moves toward regions of higher data density.",
+      "intuition": "It is a compass on the density landscape: follow the gradient and noise turns into plausible speech.",
+      "symbols": [
+        {
+          "symbol": "y",
+          "meaning": "a waveform signal"
+        },
+        {
+          "symbol": "p(y)",
+          "meaning": "model density over waveforms"
+        },
+        {
+          "symbol": "\\nabla_y",
+          "meaning": "gradient with respect to $y$"
+        }
+      ]
+    },
+    {
+      "latex": "\\\\tilde{y}_{i+1} = \\\\tilde{y}_i + \\\\frac{\\\\eta}{2} s(\\\\tilde{y}_i) + \\\\sqrt{\\\\eta}\\\\, z_i, \\\\quad z_i \\\\sim \\\\mathcal{N}(0, I)",
+      "explanation": "Langevin dynamics: the sampler that turns score estimates into samples. Each iteration nudges the signal along the score and injects fresh Gaussian noise.",
+      "intuition": "Walk uphill on the density while jiggling: the noise keeps samples diverse, the score keeps them realistic.",
+      "symbols": [
+        {
+          "symbol": "\\tilde{y}_i",
+          "meaning": "signal at iteration $i$"
+        },
+        {
+          "symbol": "\\eta",
+          "meaning": "step size"
+        },
+        {
+          "symbol": "s(\\tilde{y}_i)",
+          "meaning": "score at current iterate"
+        },
+        {
+          "symbol": "z_i",
+          "meaning": "fresh Gaussian noise"
+        }
+      ]
+    },
+    {
+      "latex": "\\\\mathbb{E}_{y \\\\sim p(y)}\\\\, \\\\mathbb{E}_{\\\\tilde{y} \\\\sim q(\\\\tilde{y} \\\\mid y)} \\\\big[ \\\\| s_\\\\theta(\\\\tilde{y}) - \\\\nabla_{\\\\tilde{y}} \\\\log q(\\\\tilde{y} \\\\mid y) \\\\|_2^2 \\\\big]",
+      "explanation": "Denoising score matching: train the score network to reproduce the gradient of the known corruption kernel's log-density at noisy points.",
+      "intuition": "Teach the model, at every noise level, which direction undoes the noise you just added.",
+      "symbols": [
+        {
+          "symbol": "s_\\theta",
+          "meaning": "neural score model"
+        },
+        {
+          "symbol": "q(\\tilde{y} \\mid y)",
+          "meaning": "noise-corruption kernel"
+        },
+        {
+          "symbol": "y, \\tilde{y}",
+          "meaning": "clean and noisy signals"
+        }
+      ]
+    },
+    {
+      "latex": "q(y_n \\\\mid y_{n-1}) := \\\\mathcal{N}(y_n;\\\\, \\\\sqrt{1-\\\\beta_n}\\\\, y_{n-1},\\\\, \\\\beta_n I)",
+      "explanation": "The forward diffusion step: each level slightly shrinks the signal and adds Gaussian noise, with variance $\\beta_n$ set by the schedule.",
+      "intuition": "A slowly degrading chain that ends at pure noise, whose each step has a known Gaussian answer.",
+      "symbols": [
+        {
+          "symbol": "y_n",
+          "meaning": "waveform at level $n$"
+        },
+        {
+          "symbol": "\\beta_n",
+          "meaning": "noise variance at level $n$"
+        },
+        {
+          "symbol": "I",
+          "meaning": "identity covariance"
+        }
+      ]
+    },
+    {
+      "latex": "y_n = \\\\sqrt{\\\\bar\\\\alpha_n}\\\\, y_0 + \\\\sqrt{1-\\\\bar\\\\alpha_n}\\\\, \\\\epsilon, \\\\qquad \\\\alpha_n := 1-\\\\beta_n,\\\\ \\\\ \\\\bar\\\\alpha_n := \\\\prod_{s=1}^n \\\\alpha_s",
+      "explanation": "The closed form of the whole chain: any noisy level is just a scaled clean waveform plus scaled Gaussian noise, so training samples levels directly instead of simulating steps.",
+      "intuition": "One formula jumps to any noise level: $\\sqrt{\\bar\\alpha_n}$ is the remaining-signal dial between 1 (clean) and 0 (noise).",
+      "symbols": [
+        {
+          "symbol": "y_0",
+          "meaning": "clean waveform"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "Gaussian noise sample"
+        },
+        {
+          "symbol": "\\bar\\alpha_n",
+          "meaning": "cumulative signal retention up to level $n$"
+        }
+      ]
+    },
+    {
+      "latex": "\\\\nabla_{y_n} \\\\log q(y_n \\\\mid y_0) = -\\\\frac{\\\\epsilon}{\\\\sqrt{1-\\\\bar\\\\alpha_n}}",
+      "explanation": "For Gaussian corruption the score is exactly the added noise rescaled — so estimating the score is the same job as predicting $\\epsilon$.",
+      "intuition": "The noise you added IS the score, up to scale: predict the noise and you have the gradient direction home.",
+      "symbols": [
+        {
+          "symbol": "\\epsilon",
+          "meaning": "the noise added to $y_0$"
+        },
+        {
+          "symbol": "\\bar\\alpha_n",
+          "meaning": "cumulative signal retention"
+        },
+        {
+          "symbol": "q(y_n \\mid y_0)",
+          "meaning": "corruption kernel from clean signal"
+        }
+      ]
+    },
+    {
+      "latex": "\\\\mathbb{E}_{\\\\bar\\\\alpha, \\\\epsilon} \\\\Big[ \\\\big\\\\| \\\\epsilon_\\\\theta\\\\big(\\\\sqrt{\\\\bar\\\\alpha}\\\\, y_0 + \\\\sqrt{1-\\\\bar\\\\alpha}\\\\, \\\\epsilon,\\\\, x,\\\\, \\\\sqrt{\\\\bar\\\\alpha}\\\\big) - \\\\epsilon \\\\big\\\\|_1 \\\\Big]",
+      "explanation": "The training objective: an L1 loss between the network's noise prediction and the true noise, conditioned on mel $x$ and the continuous level $\\sqrt{\\bar\\alpha}$. Level weights $C_n$ are dropped and L1 is used for training stability.",
+      "intuition": "A regression problem at every noise level: guess the noise that was mixed in, measured by absolute error.",
+      "symbols": [
+        {
+          "symbol": "\\epsilon_\\theta",
+          "meaning": "noise-prediction network"
+        },
+        {
+          "symbol": "x",
+          "meaning": "mel-spectrogram conditioning"
+        },
+        {
+          "symbol": "\\bar\\alpha",
+          "meaning": "continuous noise level variable"
+        },
+        {
+          "symbol": "\\|\\cdot\\|_1",
+          "meaning": "L1 (absolute) norm"
+        }
+      ]
+    },
+    {
+      "latex": "l_0 = 1, \\\\quad l_s = \\\\sqrt{\\\\prod_{i=1}^s (1-\\\\beta_i)}, \\\\quad s \\\\sim \\\\mathrm{Uniform}(\\\\{1, \\\\dots, S\\\\}),\\\\ \\\\ \\\\sqrt{\\\\bar\\\\alpha} \\\\sim \\\\mathrm{Uniform}(l_{s-1}, l_s)",
+      "explanation": "Hierarchical level sampling: the schedule is cut into $S = 1000$ segments; a segment is drawn uniformly, then the level uniformly within it. Sampling the level uniformly over $(0,1)$ gave poor empirical results.",
+      "intuition": "Equal-probability slices of the schedule keep every noise level trained, mimicking discrete-index coverage with a continuous dial.",
+      "symbols": [
+        {
+          "symbol": "l_s",
+          "meaning": "level boundary of segment $s$"
+        },
+        {
+          "symbol": "S",
+          "meaning": "number of segments (1000)"
+        },
+        {
+          "symbol": "\\beta_i",
+          "meaning": "noise variances of the schedule"
+        }
+      ]
+    },
+    {
+      "latex": "\\\\beta_0 = 10^{-6},\\\\ \\\\ \\\\beta_1 = 2 \\\\times 10^{-6},\\\\ \\\\ \\\\beta_n = \\\\beta_{n-1} + \\\\beta_{n-2}",
+      "explanation": "The Fibonacci noise schedule: variances follow Fibonacci growth, starting tiny and ending large — satisfying both design rules (small early $\\beta$, small terminal KL).",
+      "intuition": "Start gentle, end fast: fine steps early preserve detail, big jumps late erase signal into noise.",
+      "symbols": [
+        {
+          "symbol": "\\beta_n",
+          "meaning": "noise variance at level $n$"
+        },
+        {
+          "symbol": "10^{-6}",
+          "meaning": "initial variance scale"
+        }
+      ]
+    }
+  ],
+  "experiments": "**Main MOS comparison (Table 1).** On the 385-hour internal dataset, listeners rated WaveGrad Base with 6 iterations and continuous noise levels at 4.41 ± 0.03 MOS — close to WaveRNN's 4.49 ± 0.04 and above Multi-band MelGAN (4.10 ± 0.05), MelGAN (3.95 ± 0.06), and Parallel WaveGAN (3.92 ± 0.05), with ground truth at 4.58 ± 0.05. With 1,000 discrete-index iterations the Base model reaches 4.47 ± 0.04, and Large with 1,000 iterations reaches 4.51 ± 0.04. All WaveGrad rows except WaveRNN and GAN-TTS were conditioned on ground-truth mel during training; WaveGrad and baselines are non-autoregressive. Baselines: WaveRNN (18M params), Parallel WaveGAN (1.57M), MelGAN (3.22M), Multi-band MelGAN (2.27M), GAN-TTS (21.4M), all trained on the same data with the Parallel WaveGAN implementation, hyperparameters not fully optimized.\n\n**Discrete vs continuous conditioning (Table 2).** On a 50-utterance validation set with ground-truth mel conditioning, the discrete-index variant needs one model per schedule: at 25 Fibonacci iterations it scores 3.86 ± 0.05 MOS with LS-MSE 283, while the continuous-level variant at the same schedule reaches 4.44 ± 0.04 with LS-MSE 185. The continuous model also works at just 6 iterations (manual schedule): 4.41 ± 0.04 MOS. The paper's claim: conditioning on the continuous noise level generalized better, especially when the number of iterations was small, and degradation at six iterations was not significant.\n\n**Speed.** WaveGrad Base with six iterations runs at RTF 0.2 on an NVIDIA V100 GPU, versus 20.1 for WaveRNN on the same GPU (about 100 times slower); on a 16-core 2.3 GHz Intel Xeon CPU WaveGrad Base still runs at RTF 1.5.\n\n**Generalization to LJ Speech (Table C.1).** Retrained on a 12,764-utterance (23-hour) subset of LJ Speech with ground-truth mel conditioning and evaluated on a 130-utterance held-out set, WaveGrad Large with 1,000 continuous-level iterations reaches 4.55 ± 0.05 MOS, matching ground truth's 4.55 ± 0.04; Base 6-iteration continuous scores 4.35 ± 0.05 versus WaveRNN's 4.49 ± 0.05.",
+  "limitations": "- Audio comes from a proprietary 385-hour dataset with 84 professional speakers, evaluated on a female speaker from the training set; the main results are not on a public benchmark (Table C.1 adds LJ Speech).\n- Conditioning at inference is a Tacotron 2 mel-spectrogram, so vocoder errors compound with frontend errors; quality depends on frontend quality.\n- Six-iteration samples show noticeable degradation versus 1,000 iterations (LS-MSE 217 vs 106 in Table 2); the fast setting trades objective quality for speed.\n- Baselines were run with the Parallel WaveGAN implementation and hyperparameters the authors state were not fully optimized, so baseline MOS may understate those systems.\n- No official code release survived (the referenced repository is gone); reproduction details rest on the paper.",
+  "impact": "WaveGrad established diffusion/score-based models as a viable family of neural vocoders, alongside concurrent DiffWave, and its continuous-noise-level conditioning became a standard trick: one model, any number of sampling steps. It demonstrated that iterative non-autoregressive refinement could match autoregressive WaveRNN in naturalness while running at RTF 0.2 on a GPU, and it seeded the later wave of diffusion-based speech and audio generation work (e.g., Grad-TTS, DiffWave derivatives, and diffusion-based TTS acoustics models).",
+  "reading_guide": "Read Sections 3.1–3.3 first: forward diffusion (Eq. 7–8), the score/objective (Eq. 9–11), and the continuous-level FiLM conditioning (Eq. 13) — these three ideas are the whole method. Skim Section 3.4 for the architecture and Figure 3 together. Tables 1 and 2 are the results that matter: Table 1 places WaveGrad against baselines, Table 2 is the discrete-vs-continuous argument. Appendix A (algorithms) gives exact training and sampling loops; Appendix B lists the noise schedules used. The LJ Speech results are in Table C.1.",
+  "discussion_questions": [
+    "Why does conditioning on the continuous noise level $\\sqrt{\\bar\\alpha}$ let one model serve any inference schedule, while discrete-index conditioning cannot?",
+    "The paper drops the level-dependent weights $C_n$ from Ho et al.'s objective and uses L1. What would you test to check whether this hurts at very low iteration counts?",
+    "Hierarchical sampling slices the schedule into $S = 1000$ equal-probability segments because uniform sampling of $\\sqrt{\\bar\\alpha}$ gave poor results. What does that say about which noise levels matter most for final quality?",
+    "At six iterations, WaveGrad Base scores 4.41 MOS but LS-MSE 217 versus 106 at 1,000 iterations. Which metric do you trust for fast inference, and why might they disagree?",
+    "DiffWave (concurrent work) uses discrete indices and 20 refinement steps. What experiment would settle which conditioning is better at equal compute?"
+  ],
+  "glossary": [
+    {
+      "term": "Stein score",
+      "explanation": "The gradient $\\nabla_y \\log p(y)$ of the log-density; points toward high-probability regions of the data distribution."
+    },
+    {
+      "term": "Langevin dynamics",
+      "explanation": "A Markov chain sampler that alternates score-gradient steps with Gaussian noise to draw samples from a density."
+    },
+    {
+      "term": "Denoising score matching",
+      "explanation": "Training objective that regresses a network on the score of the corruption kernel at noisy data points."
+    },
+    {
+      "term": "Neural vocoder",
+      "explanation": "A neural network that converts a mel-spectrogram into a raw time-domain waveform."
+    },
+    {
+      "term": "Non-autoregressive",
+      "explanation": "Generating all output samples in parallel rather than one conditioned on previous samples."
+    },
+    {
+      "term": "Noise schedule",
+      "explanation": "The sequence of per-level noise variances $\\beta_n$ defining how signal is degraded across diffusion levels."
+    },
+    {
+      "term": "FiLM conditioning",
+      "explanation": "Feature-wise linear modulation: scaling and shifting a feature map by predicted $\\gamma, \\xi$ parameters."
+    },
+    {
+      "term": "MOS",
+      "explanation": "Mean opinion score: average human listener rating, typically on a 1–5 quality scale."
+    },
+    {
+      "term": "RTF",
+      "explanation": "Real-time factor: generation time divided by audio duration; below 1 means faster than real time."
+    },
+    {
+      "term": "LS-MSE",
+      "explanation": "Log-scaled mel MSE: spectral distance between generated and reference mel-spectrograms over a 50 ms window with 6.25 ms shift."
+    },
+    {
+      "term": "MCD",
+      "explanation": "Mel cepstral distortion, computed from 13-dimensional MFCCs; measures spectral-shape distance."
+    },
+    {
+      "term": "FFE",
+      "explanation": "F0 frame error: pitch error combining gross pitch error and voicing decision, from Chu & Alwan (2009)."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2009.00713",
+    "https://wavegrad.github.io/"
+  ],
+  "one_liner": "A score-based diffusion vocoder that denoises Gaussian noise into speech in as few as 6 non-autoregressive steps, conditioned on mel-spectrogram and noise level.",
+  "keywords": [
+    {
+      "term": "diffusion probabilistic model",
+      "meaning": "generates data by reversing a gradual noise-addition process"
+    },
+    {
+      "term": "Stein score",
+      "meaning": "log-density gradient; the quantity WaveGrad estimates"
+    },
+    {
+      "term": "Langevin dynamics",
+      "meaning": "noise-plus-gradient sampler producing waveforms from the score"
+    },
+    {
+      "term": "denoising score matching",
+      "meaning": "training objective: predict the added Gaussian noise"
+    },
+    {
+      "term": "neural vocoder",
+      "meaning": "network turning mel-spectrograms into raw waveforms"
+    },
+    {
+      "term": "FiLM conditioning",
+      "meaning": "scale-and-shift injection of mel and noise level"
+    },
+    {
+      "term": "noise schedule",
+      "meaning": "per-level noise variances, e.g. Fibonacci or linear"
+    },
+    {
+      "term": "real-time factor",
+      "meaning": "generation time per unit of audio duration"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "tacotron2-icassp2018",
+    "wavenet-arxiv2016"
+  ],
+  "read_next": [
+    "diffwave-iclr2021",
+    "hifigan-neurips2020",
+    "waveglow-arxiv2018"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Clean waveform y0 + mel x\"] --> B[\"Add Gaussian noise at random level sqrt(alpha_bar)\"]\n  B --> C[\"Network predicts added noise eps\"]\n  C --> D[\"L1 loss vs true noise\"]\n  D --> E[\"Update weights (train)\"]\n  F[\"Inference: y_N ~ N(0, I)\"] --> G[\"Denoise step: predict eps, subtract, re-noise\"]\n  G --> H[\"Repeat 6-1000 iterations -> waveform y0\"]",
+    "caption": "Training (top) corrupts waveforms at random continuous levels and regresses the noise; inference (bottom) starts from pure Gaussian noise and denoises in as few as 6 steps."
+  },
+  "idea_in_5": "WaveGrad generates speech by denoising a Gaussian signal instead of synthesizing samples one by one. Training adds noise to real waveforms at random levels and teaches a network to predict the noise that was added. At inference, the network starts from pure noise and subtracts its predictions step by step. The noise level is an input, so one model serves any number of steps. Six steps reach near-autoregressive quality.",
+  "analogy": "Think of a sculptor: WaveGrad starts from a block of random noise, and one chisel-strike at a time the network removes what does not belong until speech emerges. The mel-spectrogram is the sketch it follows; the noise level tells each strike how rough the stone still is.",
+  "toy_example": "Toy setup (all values invented for illustration; the real model trains up to 1,000 levels): suppose a schedule has 4 levels with $\\sqrt{\\bar\\alpha}$ equal to 1.0, 0.9, 0.5, 0.1. Pick a real waveform $y_0$ and noise $\\epsilon$. At level 2, form $y = 0.9\\, y_0 + \\sqrt{1 - 0.81}\\, \\epsilon$ (toy levels). The network sees $y$, the mel $x$, and the level $0.9$, and must output $\\epsilon$. Train with L1 loss until predictions are accurate. At inference, start at $\\sqrt{\\bar\\alpha} = 0.1$: predict the noise inside the current signal, subtract the predicted share, scale up by $1/\\sqrt{\\alpha_n}$, add a little fresh noise, repeat. After a few passes the signal sharpens into speech. The real system uses 6 to 1,000 iterations; this toy uses 3 to keep the arithmetic small.",
+  "walkthrough": [
+    {
+      "title": "Set the noise schedule",
+      "what": "Choose per-level variances $\\beta_n$ (Fibonacci or linear), precompute $\\bar\\alpha_n$, and cut the schedule into $S = 1000$ segments with boundaries $l_s$.",
+      "why": "The schedule decides how signal degrades; segments make level sampling uniform in probability."
+    },
+    {
+      "title": "Build a training pair",
+      "what": "Draw a real waveform $y_0$ and Gaussian noise $\\epsilon$, then form $y_n = \\sqrt{\\bar\\alpha_n}\\, y_0 + \\sqrt{1-\\bar\\alpha_n}\\, \\epsilon$ in closed form.",
+      "why": "Gaussian steps compose, so any level is reachable without simulating the chain."
+    },
+    {
+      "title": "Sample a continuous level",
+      "what": "Draw segment $s \\sim \\mathrm{Uniform}(\\{1, \\dots, 1000\\})$, then draw $\\sqrt{\\bar\\alpha}$ uniformly in $(l_{s-1}, l_s)$.",
+      "why": "Uniform sampling of the level gave poor results; hierarchical sampling covers every level equally."
+    },
+    {
+      "title": "Predict the noise",
+      "what": "Feed the noisy waveform through a 5×1 conv, mel $x$ through DBlocks, and the level through FiLM into every UBlock; output predicted $\\epsilon_\\theta$.",
+      "why": "Predicting the added noise is equivalent to estimating the score, since $\\nabla \\log q = -\\epsilon/\\sqrt{1-\\bar\\alpha_n}$."
+    },
+    {
+      "title": "Compute L1 loss and update",
+      "what": "Minimize $\\|\\epsilon_\\theta - \\epsilon\\|_1$ (weights $C_n$ dropped) and take a gradient step; repeat for about 1M steps.",
+      "why": "L1 proved more stable in training; the regression is the whole training signal."
+    },
+    {
+      "title": "Start inference from noise",
+      "what": "Draw $y_N \\sim \\mathcal{N}(0, I)$ and take the Tacotron 2 mel-spectrogram as conditioning $x$.",
+      "why": "Sampling begins at pure noise; the mel guide shapes every denoising step."
+    },
+    {
+      "title": "One denoising step",
+      "what": "Apply $y_{n-1} = (y_n - \\frac{1-\\alpha_n}{\\sqrt{1-\\bar\\alpha_n}}\\, \\epsilon_\\theta(y_n, x, \\sqrt{\\bar\\alpha_n}))/\\sqrt{\\alpha_n}$.",
+      "why": "This is the reverse of the forward Gaussian step, using the predicted noise."
+    },
+    {
+      "title": "Re-noise (except at the end)",
+      "what": "For every $n > 1$, add $\\sigma_n z$ with fresh $z \\sim \\mathcal{N}(0, I)$.",
+      "why": "Stochastic re-noising keeps sample diversity, mirroring Langevin dynamics."
+    },
+    {
+      "title": "Choose schedule and iteration count",
+      "what": "Pick any schedule and count (6–1,000); sweep candidates and select by log-scaled mel MSE.",
+      "why": "Continuous-level conditioning lets one trained model run any inference schedule."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/wavegrad-neurips2020/fig3_arch.jpg",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "WaveGrad's network denoises speech in three streams: the mel-spectrogram $x$ rises through the left U-Net, the noisy waveform $y_n$ descends the right stack, and the level $\\sqrt{\\bar\\alpha}$ conditions every block via FiLM.",
+        "focus": []
+      },
+      {
+        "caption": "The mel-spectrogram $x$ enters at the bottom, through a $3\\times1$ Conv block labeled 768, before reaching the first UBlock.",
+        "focus": [[0.15, 0.79, 0.47, 0.99]]
+      },
+      {
+        "caption": "The noisy waveform $y_n$ from the previous iteration enters at the top right, through a $5\\times1$ convolution, starting the downsampling stack.",
+        "focus": [[0.65, 0.12, 0.98, 0.32]]
+      },
+      {
+        "caption": "Four downsampling DBlocks - (128,/2), (128,/2), (256,/3), (512,/5) - compress the waveform features while passing them leftward toward the upsampling path.",
+        "focus": [[0.65, 0.33, 0.98, 0.79]]
+      },
+      {
+        "caption": "The noise level $\\sqrt{\\bar\\alpha}$ conditions every UBlock through a FiLM layer, so the same weights handle every noise level of the schedule.",
+        "focus": [[0.49, 0.19, 0.63, 0.79]]
+      },
+      {
+        "caption": "The upsampling path - five UBlocks labeled (128,×2) up to (512,×5) - combines the mel conditioning with the waveform features as it climbs.",
+        "focus": [[0.15, 0.22, 0.47, 0.79]]
+      },
+      {
+        "caption": "At the top, a final $3\\times1$ convolution predicts $\\epsilon_n$ - the estimated added noise, which at inference gives the direction to update $y_n$.",
+        "focus": [[0.15, 0.0, 0.47, 0.22]]
+      },
+      {
+        "caption": "Trained to predict added noise under L1 loss, WaveGrad refines pure noise into a waveform in as few as 6 sampling steps.",
+        "focus": []
+      }
+    ]
+  },
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1\nbetas = fibonacci_schedule(N); alpha_bar = cumprod(1 - betas)\nboundaries = [sqrt(alpha_bar[s]) for s in segments(1000)]\n# Step 2-3: build one training pair at a random continuous level\ny0 = real_waveform(mel_x); eps = randn_like(y0)\ns = randint(1, 1000); lvl = uniform(boundaries[s-1], boundaries[s])\ny = lvl * y0 + sqrt(1 - lvl**2) * eps\n# Step 4-5: predict noise, L1 loss, update theta\neps_hat = net(y, mel_x, lvl)  # FiLM injects lvl at every UBlock\nloss = mean(abs(eps_hat - eps)); update_theta(loss)\n# Step 6: inference start\ny = randn(T); x = tacotron2_mel(text)\n# Step 7-8: denoise loop, n = N down to 1\nfor n in range(N, 0, -1):\n    eps_hat = net(y, x, sqrt(alpha_bar[n]))\n    y = (y - (1 - alpha_bar[n]) / sqrt(1 - alpha_bar[n]**2) * eps_hat) / sqrt(1 - betas[n])\n    if n > 1: y = y + sigma[n] * randn_like(y)\n# Step 9: return waveform y0\nreturn y",
+    "caption": "Training samples one continuous noise level per pair; inference runs the same net over any schedule."
+  },
+  "results_tables": [
+    {
+      "caption": "Mean opinion scores (MOS) of various models and their confidence intervals. All models except WaveRNN are non-autoregressive. WaveGrad, Parallel WaveGAN, MelGAN, and Multi-band MelGAN were conditioned on the mel-spectrograms computed from ground truth audio during training. WaveRNN and GAN-TTS used predicted features for training.",
+      "columns": [
+        "Model",
+        "MOS (↑)"
+      ],
+      "rows": [
+        [
+          "WaveRNN",
+          "4.49 ± 0.04"
+        ],
+        [
+          "Parallel WaveGAN",
+          "3.92 ± 0.05"
+        ],
+        [
+          "MelGAN",
+          "3.95 ± 0.06"
+        ],
+        [
+          "Multi-band MelGAN",
+          "4.10 ± 0.05"
+        ],
+        [
+          "GAN-TTS",
+          "4.34 ± 0.04"
+        ],
+        [
+          "WaveGrad Base (6 iterations, continuous noise levels)",
+          "4.41 ± 0.03"
+        ],
+        [
+          "WaveGrad Base (1,000 iterations, discrete indices)",
+          "4.47 ± 0.04"
+        ],
+        [
+          "WaveGrad Large (1,000 iterations, discrete indices)",
+          "4.51 ± 0.04"
+        ],
+        [
+          "Ground Truth",
+          "4.58 ± 0.05"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Objective and subjective metrics of the WaveGrad Base models. When conditioning on the discrete index, a separate model needs to be trained for each noise schedule. In contrast, a single model can be used with different noise schedules when conditioning on the noise level directly. This variant yields high fidelity samples using as few as six iterations.",
+      "columns": [
+        "Variant",
+        "Iterations (schedule)",
+        "LS-MSE (↓)",
+        "MCD (↓)",
+        "FFE (↓)",
+        "MOS (↑)"
+      ],
+      "rows": [
+        [
+          "Discrete index",
+          "25 (Fibonacci)",
+          "283",
+          "3.93",
+          "3.3%",
+          "3.86 ± 0.05"
+        ],
+        [
+          "Discrete index",
+          "50 (Linear (1 × 10⁻⁴, 0.05))",
+          "181",
+          "3.13",
+          "3.1%",
+          "4.42 ± 0.04"
+        ],
+        [
+          "Discrete index",
+          "1,000 (Linear (1 × 10⁻⁴, 0.005))",
+          "116",
+          "2.85",
+          "3.2%",
+          "4.47 ± 0.04"
+        ],
+        [
+          "Continuous level",
+          "6 (Manual)",
+          "217",
+          "3.38",
+          "2.8%",
+          "4.41 ± 0.04"
+        ],
+        [
+          "Continuous level",
+          "25 (Fibonacci)",
+          "185",
+          "3.33",
+          "2.8%",
+          "4.44 ± 0.04"
+        ],
+        [
+          "Continuous level",
+          "50 (Linear (1 × 10⁻⁴, 0.05))",
+          "177",
+          "3.23",
+          "2.7%",
+          "4.43 ± 0.04"
+        ],
+        [
+          "Continuous level",
+          "1,000 (Linear (1 × 10⁻⁴, 0.005))",
+          "106",
+          "2.85",
+          "3.0%",
+          "4.46 ± 0.03"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Mean opinion scores (MOS) for LJ speech datasets.",
+      "columns": [
+        "Model",
+        "MOS (↑)"
+      ],
+      "rows": [
+        [
+          "WaveRNN",
+          "4.49 ± 0.05"
+        ],
+        [
+          "WaveGrad Large (6 iterations, continuous noise levels)",
+          "4.47 ± 0.04"
+        ],
+        [
+          "WaveGrad Large (1000 iterations, continuous noise levels)",
+          "4.55 ± 0.05"
+        ],
+        [
+          "WaveGrad Base (6 iterations, continuous noise levels)",
+          "4.35 ± 0.05"
+        ],
+        [
+          "WaveGrad Base (1000 iterations, continuous noise levels)",
+          "4.40 ± 0.05"
+        ],
+        [
+          "Ground Truth",
+          "4.55 ± 0.04"
+        ]
+      ],
+      "source": "Table C.1"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MOS",
+      "meaning": "mean opinion score from human listeners on a 1–5 quality scale",
+      "better": "higher",
+      "context": "Main test used 1,000 sentences; WaveGrad Base 6-iteration: 4.41 vs WaveRNN 4.49, ground truth 4.58 (Table 1)."
+    },
+    {
+      "name": "RTF",
+      "meaning": "real-time factor: generation time divided by audio duration",
+      "better": "lower",
+      "context": "WaveGrad Base, 6 iterations: 0.2 on an NVIDIA V100 vs 20.1 for WaveRNN; inference code not optimized."
+    },
+    {
+      "name": "LS-MSE",
+      "meaning": "log-scaled mel-spectrogram MSE, 50 ms window, 6.25 ms shift",
+      "better": "lower",
+      "context": "50-utterance validation set with ground-truth mel conditioning; used to tune iteration count and schedule (Table 2)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Six denoising iterations reach near-autoregressive naturalness.",
+      "evidence": "WaveGrad Base with 6 iterations, continuous noise levels scores 4.41 ± 0.03 MOS versus 4.49 ± 0.04 for WaveRNN and 4.58 ± 0.05 for ground truth.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Continuous-level conditioning generalizes across schedules; discrete-index does not.",
+      "evidence": "At 25 Fibonacci iterations the discrete-index model drops to 3.86 ± 0.05 MOS while the continuous-level model holds 4.44 ± 0.04.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "On LJ Speech, Large matches ground truth at 1,000 iterations.",
+      "evidence": "WaveGrad Large (1000 iterations, continuous noise levels) reaches 4.55 ± 0.05 MOS versus 4.55 ± 0.04 for ground truth.",
+      "source": "Table C.1"
+    }
+  ],
+  "remember": [
+    "Denoise from Gaussian noise: predict ε, subtract, repeat — six steps can suffice.",
+    "Condition on the noise level √ᾱ, not the index: one model, any schedule.",
+    "L1 loss and no batch norm; FiLM injects mel and level everywhere."
+  ],
+  "self_check": [
+    {
+      "q": "Why does predicting the added noise ε amount to estimating the diffusion score?",
+      "a": "Because for Gaussian corruption the score is exactly $\\nabla_{y_n} \\log q(y_n \\mid y_0) = -\\epsilon/\\sqrt{1-\\bar\\alpha_n}$: the true noise rescaled, so an accurate ε-predictor is a scaled score estimator."
+    },
+    {
+      "q": "What is the practical benefit of conditioning on the continuous level $\\sqrt{\\bar\\alpha}$ instead of a discrete index?",
+      "a": "One trained model works with any inference schedule and iteration count — 6 to 1,000 — while the discrete-index variant needs a separate model per schedule and degrades when train and inference schedules mismatch."
+    },
+    {
+      "q": "Why does the architecture avoid BatchNorm?",
+      "a": "Minibatches contain different noise levels, and the paper's ablation reports BatchNorm-based models generate low-quality audio; FiLM conditioning on the level replaces it."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Mel-spectrograms and the TTS frontend",
+      "one_line": "WaveGrad consumes the mel-spectrogram $x$ that Tacotron 2 predicts.",
+      "learn": "tacotron2-icassp2018"
+    },
+    {
+      "concept": "Autoregressive waveform generation",
+      "one_line": "The baseline WaveRNN synthesizes sample-by-sample; WaveGrad is its non-autoregressive rival.",
+      "learn": "wavenet-arxiv2016"
+    },
+    {
+      "concept": "Denoising diffusion probabilistic models",
+      "one_line": "Ho et al. (2020) define the discrete-index diffusion objective WaveGrad adapts.",
+      "learn": null
+    },
+    {
+      "concept": "Diffusion models for speech",
+      "one_line": "DiffWave applies the same diffusion family with discrete indices and 20 steps.",
+      "learn": "diffwave-iclr2021"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/wavegrad-neurips2020.js",
+    "caption": "From pure Gaussian noise to speech: each denoising step subtracts the network's predicted noise, guided by the mel-spectrogram and the noise level."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/wavegrad-neurips2020/fig1_inference.jpg",
+      "label": "Inference from noise",
+      "section": "method",
+      "what_to_see": "Rows show the signal after each of 6 denoising steps, from white noise (n = 0) to clean speech (n = 6); the zoomed 50 ms columns on the right make the sharpening visible.",
+      "caption": "Figure 1: A visualization of the WaveGrad inference process. Starting from Gaussian noise (n = 0), gradient-based sampling is applied using as few as 6 iterations to achieve high fidelity audio (n = 6). Left: signal after each step of a gradient-based sampler. Right: zoomed view of a 50 ms segment."
+    },
+    {
+      "file": "assets/figs/wavegrad-neurips2020/fig2_graphical.jpg",
+      "label": "Diffusion graphical model",
+      "section": "method",
+      "what_to_see": "Left: waveforms from clean (leftmost) to pure noise (rightmost). Right: the directed graph — diffusion adds noise toward y_N, the denoising path runs backward from Gaussian noise.",
+      "caption": "Figure 2: WaveGrad directed graphical model for training, conditioned on iteration index. q(yₙ₊₁ | yₙ) iteratively adds Gaussian noise to the signal starting from the waveform y₀. q(yₙ₊₁ | y₀) is the noise distribution used for training. The inference denoising process progressively removes noise, starting from Gaussian noise y_N, akin to Langevin dynamics. Adapted from Ho et al. (2020)."
+    },
+    {
+      "file": "assets/figs/wavegrad-neurips2020/fig3_arch.jpg",
+      "label": "Network architecture",
+      "section": "method",
+      "what_to_see": "Mel x enters the DBlock stack; the noisy waveform y_n enters via a 5×1 convolution; the FiLM blocks inject √ᾱ into each UBlock; a final convolution emits ε_n.",
+      "caption": "Figure 3: WaveGrad network architecture. The inputs consists of the mel-spectrogram conditioning signal x, the noisy waveform generated from the previous iteration yₙ, and the noise level √ᾱ. The model produces εₙ at each iteration, which can be interpreted as the direction to update yₙ."
+    },
+    {
+      "file": "assets/figs/wavegrad-neurips2020/fig7_schedules.jpg",
+      "label": "Noise schedules",
+      "section": "method",
+      "what_to_see": "Each curve is one schedule's √ᾱ_n: 1000-step linear and 50-step linear decay slowly then plunge; the 25-step Fibonacci and 6-iteration manual schedules are coarser — the same dial sampled at different resolutions.",
+      "caption": "Figure 7: Plot of different noise schedules."
+    }
+  ]
+}

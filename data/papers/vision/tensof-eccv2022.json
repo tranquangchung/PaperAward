@@ -1,0 +1,713 @@
+{
+  "id": "tensof-eccv2022",
+  "title": "TensoRF: Tensorial Radiance Fields",
+  "authors": [
+    "Anpei Chen",
+    "Zexiang Xu",
+    "Andreas Geiger",
+    "Jingyi Yu",
+    "Hao Su"
+  ],
+  "venue": "ECCV 2022",
+  "conference": "ECCV",
+  "year": 2022,
+  "arxiv_id": "2203.09517",
+  "pdf_url": "https://arxiv.org/pdf/2203.09517",
+  "code_url": "https://github.com/apchenstu/TensoRF",
+  "domain": "vision",
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 6,
+    "full": 20
+  },
+  "tags": [
+    "radiance-fields",
+    "nerf",
+    "tensor-decomposition",
+    "cp-decomposition",
+    "vector-matrix-decomposition",
+    "novel-view-synthesis",
+    "3d-reconstruction"
+  ],
+  "verified": true,
+  "award": null,
+  "one_liner": "Factorize the radiance-field grid into vectors and matrices so NeRF-quality scenes train in minutes instead of days.",
+  "tldr": "TensoRF compresses a NeRF-style radiance field - stored as a 4D tensor - into vectors and matrices via vector-matrix decomposition. One GPU rebuilds a scene in under 30 minutes at tiny memory, matching or beating NeRF quality.",
+  "analogy": "A dense voxel grid is a library with one book per shelf; a NeRF MLP is a librarian who memorizes everything. TensoRF writes the collection as a spreadsheet of factors: a few vectors and matrices whose outer products rebuild every shelf, so the whole library fits in a pocket notebook.",
+  "idea_in_5": "NeRF stores a scene in a dense grid or an MLP; both are slow or huge. TensoRF instead stores the scene as a 4D tensor and compresses it with factorization into vectors and matrices. Its vector-matrix decomposition pairs one vector with one matrix per component, needing far fewer components than CP. Interpolation happens on factors, not grid cells, so rendering stays cheap. Quality matches NeRF while training is 10-100x faster under 75 MB.",
+  "impact": "TensoRF made explicit grid radiance fields practical: it trained in minutes on a single consumer-class GPU with pure PyTorch and no CUDA kernels, and its CP models (under 4 MB) were smaller than NeRF's own MLP. The vector-matrix decomposition became a general recipe adopted far beyond view synthesis - EG3D's tri-plane representation is noted in the paper as a special VM case with constant vectors - and the compactness-first mindset fed directly into the fast feed-forward and compression wave that culminated in 3D Gaussian Splatting.",
+  "problem": "NeRF's MLP radiance field is a black box: every pixel needs thousands of network queries, reconstruction takes about a day, and the weights barely compress. Voxel-grid accelerators (Plenoxels, DVGO) buy speed with dense grids that scale as O($N^{3}$) in memory - hundreds of megabytes to gigabytes per scene - while implicit-volume methods (NSVF, SNeRG, PlenOctrees) reach NeRF-like quality only with 600 MB to 2 GB models or multi-GPU training. The field needed a representation that is simultaneously fast to train, tiny to store, and still expressive enough to match NeRF on standard benchmarks.",
+  "why_it_matters": "It decoupled quality from cost in radiance fields: minute-scale training on one GPU, megabyte-scale models, and state-of-the-art-adjacent PSNR at the same time. For practitioners that means scenes can be retrained per capture instead of shared heavyweight checkpoints, and for researchers it turned tensor factorization into a first-class design space for 3D representations.",
+  "keywords": [
+    {
+      "term": "radiance field",
+      "meaning": "function mapping position and view direction to density and color",
+      "foundation": "nerf-rendering"
+    },
+    {
+      "term": "tensor factorization",
+      "meaning": "compressing a dense grid into sums of outer products"
+    },
+    {
+      "term": "CP decomposition",
+      "meaning": "tensor as sum of rank-one vector outer products"
+    },
+    {
+      "term": "VM decomposition",
+      "meaning": "new factorization pairing one vector with one matrix per component"
+    },
+    {
+      "term": "outer product",
+      "meaning": "building a higher-order tensor from lower-order factors",
+      "foundation": "svd-low-rank"
+    },
+    {
+      "term": "trilinear interpolation",
+      "meaning": "continuous-field sampling from a discrete grid"
+    },
+    {
+      "term": "appearance matrix",
+      "meaning": "shared matrix B mapping component scalars to feature channels"
+    },
+    {
+      "term": "coarse-to-fine",
+      "meaning": "starting small then upsampling factors to full resolution"
+    }
+  ],
+  "glossary": [
+    {
+      "term": "CP decomposition",
+      "explanation": "Canonical Polyadic factorization: writes a tensor as a sum of rank-one components, each an outer product of one vector per mode. Extremely compact, but each component is weak, so complex scenes need many components."
+    },
+    {
+      "term": "Vector-matrix (VM) decomposition",
+      "explanation": "TensoRF's new factorization: each component is an outer product of one vector with one matrix spanning the other two modes. A special case of block term decomposition that trades a little compactness for far more expressive components."
+    },
+    {
+      "term": "Outer product",
+      "explanation": "Combines vectors or matrices into a tensor whose elements are products of factor elements; the operation that lets factorized grids rebuild full grid values."
+    },
+    {
+      "term": "Geometry grid",
+      "explanation": "The single-channel 3D tensor G_sigma whose trilinearly interpolated value at a point is directly the volume density, needing no decoder."
+    },
+    {
+      "term": "Appearance grid",
+      "explanation": "The P-channel 4D tensor G_c whose interpolated feature vector is decoded with the view direction into view-dependent color by an MLP or spherical harmonics."
+    },
+    {
+      "term": "Appearance matrix B",
+      "explanation": "The P-by-3Rc matrix obtained by stacking the channel vectors b_r as columns; one matrix-vector product turns concatenated component scalars into appearance features for all voxels at once."
+    },
+    {
+      "term": "Trilinear interpolation of factors",
+      "explanation": "Key trick: interpolating a component tensor equals linearly interpolating its vector and bilinearly interpolating its matrix, so continuous sampling costs two factor lookups instead of eight grid evaluations."
+    },
+    {
+      "term": "Volume rendering",
+      "explanation": "NeRF-style differentiable ray marching: samples along each ray, reads density and color from the field, and alpha-composites them into a pixel."
+    },
+    {
+      "term": "Block term decomposition (BTD)",
+      "explanation": "General tensor decomposition allowing mixed-rank blocks per mode; the VM decomposition is a specially structured, radiance-field-friendly instance of it."
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "\\{\\text{Dens}, \\text{Rad}\\} = \\{\\text{Grid}_{\\text{Dens}}(\\mathbf{x}),\\ \\text{ShadFunc}(\\text{Grid}_{\\text{Rad}}(\\mathbf{x}), \\mathbf{d})\\}",
+      "intuition": "Density comes straight from the geometry grid; color decodes appearance features together with the view direction.",
+      "explanation": "Equation 6 defines TensoRF's radiance field. A regular 3D grid is split by feature channels into a geometry grid G_sigma and an appearance grid G_c. The geometry grid is single-channel: its trilinearly interpolated value at position x is the volume density directly. The appearance grid has P channels; its interpolated feature vector is fed, together with the viewing direction d, to a shading function S - either a small two-layer MLP or spherical harmonics - which outputs the view-dependent color. Both grids are stored as factorized tensors, so what equation 6 names is only the interface: everything behind Grid_Dens and Grid_Rad is a sum of cheap component evaluations.",
+      "symbols": [
+        {
+          "symbol": "$\\mathbf{x} = (x, y, z)$",
+          "meaning": "3D position in the scene being shaded"
+        },
+        {
+          "symbol": "$\\mathbf{d}$",
+          "meaning": "viewing direction of the ray at that position"
+        },
+        {
+          "symbol": "$\\text{Grid}_{\\text{Dens}}(\\mathbf{x})$",
+          "meaning": "trilinearly interpolated geometry-grid value; equals density"
+        },
+        {
+          "symbol": "$\\text{Grid}_{\\text{Rad}}(\\mathbf{x})$",
+          "meaning": "trilinearly interpolated P-channel appearance feature vector"
+        },
+        {
+          "symbol": "$\\text{ShadFunc}$",
+          "meaning": "decoder S: an MLP or spherical-harmonics mapping features and direction to color"
+        },
+        {
+          "symbol": "$\\text{Dens}$",
+          "meaning": "volume density sigma at x"
+        },
+        {
+          "symbol": "$\\text{Rad}$",
+          "meaning": "view-dependent color c at x"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{T} = \\sum_{r=1}^{R} \\mathbf{v}^{1}_{r} \\circ \\mathbf{v}^{2}_{r} \\circ \\mathbf{v}^{3}_{r}",
+      "intuition": "Classic CP: every component is three vectors multiplied together - ultra compact, but each component expresses very little.",
+      "explanation": "Equation 1 is the canonical CP decomposition of a 3rd-order tensor T. Each rank-r component is the outer product of one factor vector per mode; summing R of them rebuilds the tensor, with element T_ijk equal to the sum over r of the three factor entries v1_ri v2_rj v3_rk (equation 2). Applied to radiance fields this gives TensoRF-CP, whose models are astonishingly small - under 4 MB, smaller than NeRF's MLP weights - but because each component is so constrained, complex scenes need large R, which slows reconstruction.",
+      "symbols": [
+        {
+          "symbol": "$\\mathcal{T}$",
+          "meaning": "the tensor being factorized (a 3D grid, or a radiance-field grid)"
+        },
+        {
+          "symbol": "$R$",
+          "meaning": "rank: the number of components in the sum"
+        },
+        {
+          "symbol": "$\\mathbf{v}^{k}_{r}$",
+          "meaning": "the factor vector of mode k for component r"
+        },
+        {
+          "symbol": "$\\circ$",
+          "meaning": "outer product, producing one rank-one component tensor"
+        }
+      ]
+    },
+    {
+      "latex": "G_{\\sigma} = \\sum_{r=1}^{R_{\\sigma}} \\mathbf{v}^{X}_{\\sigma,r} \\circ M^{YZ}_{\\sigma,r} + \\mathbf{v}^{Y}_{\\sigma,r} \\circ M^{XZ}_{\\sigma,r} + \\mathbf{v}^{Z}_{\\sigma,r} \\circ M^{XY}_{\\sigma,r}",
+      "intuition": "Each density component pairs one vector along an axis with a matrix over the other two: cheap per axis, expressive overall.",
+      "explanation": "Equations 3-4 introduce the vector-matrix decomposition, the paper's core idea; equation 7 applies it to the geometry grid. Instead of three vectors per component (CP), each VM component outer-products one vector with one matrix spanning the remaining two modes, and the three component types (X, Y, Z) are summed. Each component's two matrix modes can be arbitrarily large while the vector mode stays rank-one, so a component expresses far more than a CP component and the same scene needs many fewer components. Memory complexity drops from O($N^{3}$) for a dense grid to O($N^{2}$), and the paper notes R1, R2, R3 may differ per mode to match per-axis scene complexity.",
+      "symbols": [
+        {
+          "symbol": "$G_{\\sigma}$",
+          "meaning": "the geometry (density) grid as a 3D tensor"
+        },
+        {
+          "symbol": "$R_{\\sigma}$",
+          "meaning": "number of VM components for the geometry grid"
+        },
+        {
+          "symbol": "$\\mathbf{v}^{X}_{\\sigma,r}$",
+          "meaning": "component-r density vector along the X axis"
+        },
+        {
+          "symbol": "$M^{YZ}_{\\sigma,r}$",
+          "meaning": "component-r density matrix over the Y-Z plane"
+        },
+        {
+          "symbol": "$m \\in \\{X, Y, Z\\}$",
+          "meaning": "the three component types, one per axis-pair combination"
+        },
+        {
+          "symbol": "$\\circ$",
+          "meaning": "vector-matrix outer product forming a component tensor"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{Grid}_{\\text{Rad}} = \\sum_{r=1}^{R_{c}} \\text{Comp}^{X}_{\\text{Rad},r} \\circ \\mathbf{b}_{3r-2} + \\text{Comp}^{Y}_{\\text{Rad},r} \\circ \\mathbf{b}_{3r-1} + \\text{Comp}^{Z}_{\\text{Rad},r} \\circ \\mathbf{b}_{3r}",
+      "intuition": "Appearance components also multiply by channel vectors b_r; stacked as columns of B they form a global appearance dictionary.",
+      "explanation": "Equation 8 factorizes the 4D appearance grid. The channel mode is low-dimensional compared to XYZ, so it is never paired into matrices: instead each of the 3Rc spatial components is outer-producted with a vector b_r over the P feature channels. Stacking all b_r as columns yields the P-by-3Rc appearance matrix B, described in the paper as a global appearance dictionary abstracting commonalities across the scene. Overall the whole radiance field becomes 3R_sigma + 3R_c matrices and 3R_sigma + 6R_c vectors - with R_sigma and R_c far below the grid resolution I, J, K, this is a highly compact parameterization of a high-resolution dense grid.",
+      "symbols": [
+        {
+          "symbol": "$\\text{Grid}_{\\text{Rad}}$",
+          "meaning": "the appearance grid as a 4D tensor (XYZ plus channels)"
+        },
+        {
+          "symbol": "$R_{c}$",
+          "meaning": "number of VM components for the appearance grid"
+        },
+        {
+          "symbol": "$\\text{Comp}^{m}_{\\text{Rad},r}$",
+          "meaning": "component-r spatial tensor for axis mode m"
+        },
+        {
+          "symbol": "$\\mathbf{b}_{r}$",
+          "meaning": "P-dimensional feature-channel vector of component r"
+        },
+        {
+          "symbol": "$\\mathbf{B}$",
+          "meaning": "P-by-3Rc appearance matrix stacking all b_r as columns"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{Grid}_{\\text{Rad},ijk} = \\mathbf{B}\\,(\\oplus [\\text{Comp}^{m}_{\\text{Rad},ijk}]_{m,r})",
+      "intuition": "All component scalars at one voxel stack into one vector; a single shared matrix product yields its P-channel feature.",
+      "explanation": "Equation 11 reorders equation 10 into the form actually used in code. For a voxel at indices ijk, each component contributes one scalar (a vector entry times a matrix entry); the concatenation operator stacks all 3Rc scalars into one vector, and multiplying by B once produces the full appearance feature vector. Because B is shared, computing many voxels in parallel becomes: gather all component scalars into columns of a matrix, then one batched matrix-vector product - which is why the whole method runs in pure PyTorch without any custom CUDA kernels. Density needs no such step: equation 9 just sums the component scalars.",
+      "symbols": [
+        {
+          "symbol": "$i, j, k$",
+          "meaning": "grid indices of the voxel being evaluated"
+        },
+        {
+          "symbol": "$\\text{Comp}^{m}_{\\text{Rad},ijk}$",
+          "meaning": "scalar of component (m, r) at that voxel"
+        },
+        {
+          "symbol": "$\\oplus$",
+          "meaning": "concatenation of all component scalars into a 3Rc-vector"
+        },
+        {
+          "symbol": "$\\mathbf{B}$",
+          "meaning": "shared P-by-3Rc appearance matrix"
+        },
+        {
+          "symbol": "$\\text{Grid}_{\\text{Rad},ijk}$",
+          "meaning": "the P-channel appearance feature of that voxel"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{Comp}^{X}_{r}(\\mathbf{x}) = \\mathbf{v}^{X}_{r}(x)\\, M^{YZ}_{r}(y,z)",
+      "intuition": "Trilinear interpolation of a component equals linear times bilinear interpolation of its factors - two lookups, not eight.",
+      "explanation": "Equation 12 is the efficiency trick that makes continuous fields affordable. Naively, trilinear interpolation evaluates 8 tensor elements and blends them, an 8x cost per sample. But because trilinear interpolation is linear and components are outer products, interpolating a component is exactly the product of the linearly interpolated vector value v(x) and the bilinearly interpolated matrix value M(y,z) - the same factors, just sampled off-grid. Equations 13-14 then give the full continuous grids as sums over components, and equation 15 combines everything into the final factorized radiance field. Rendering never reconstructs a single dense voxel.",
+      "symbols": [
+        {
+          "symbol": "$\\text{Comp}^{X}_{r}(\\mathbf{x})$",
+          "meaning": "trilinearly interpolated value of component r at position x"
+        },
+        {
+          "symbol": "$\\mathbf{v}^{X}_{r}(x)$",
+          "meaning": "linearly interpolated factor value along the X axis"
+        },
+        {
+          "symbol": "$M^{YZ}_{r}(y,z)$",
+          "meaning": "bilinearly interpolated factor value over the Y-Z plane"
+        },
+        {
+          "symbol": "$\\mathbf{x} = (x, y, z)$",
+          "meaning": "continuous 3D query position"
+        }
+      ]
+    }
+  ],
+  "method": "TensoRF begins from a simple reframing: a radiance field sampled on a regular 3D grid is nothing but a tensor, and tensors are exactly what decades of linear algebra know how to compress. The scene is stored as one 4D tensor with modes X, Y, Z plus feature channels, split by channel into a single-channel geometry grid $G_\\sigma$ and a $P$-channel appearance grid $G_c$. The geometry grid is treated directly: its trilinearly interpolated value at a position is the volume density, with no decoder in the loop. The appearance grid instead holds neural features that a shading function $S$ - either a small two-layer MLP with 128 hidden units or spherical harmonics with $P = 27$ - combines with the viewing direction to produce view-dependent color. Everything expensive in a NeRF, namely querying a deep network thousands of times per image, is replaced by table lookups plus one tiny matrix product.\n\nThe classic way to compress such a grid is CP decomposition, which writes a tensor as a sum of $R$ rank-one components $\\mathcal{T} = \\sum_r \\mathbf{v}^1_r \\circ \\mathbf{v}^2_r \\circ \\mathbf{v}^3_r$, so each element $T_{ijk}$ is a sum of scalar triple products. CP is extraordinarily compact - TensoRF's CP models are under 4 MB, smaller than NeRF's MLP - but each component is so constrained that complex scenes demand large ranks, and reconstruction slows down accordingly. The paper's answer is a new factorization, the vector-matrix (VM) decomposition: each component outer-products one vector with one matrix spanning the other two modes, $G_\\sigma = \\sum_r \\mathbf{v}^X_{\\sigma,r} \\circ M^{YZ}_{\\sigma,r} + \\mathbf{v}^Y_{\\sigma,r} \\circ M^{XZ}_{\\sigma,r} + \\mathbf{v}^Z_{\\sigma,r} \\circ M^{XY}_{\\sigma,r}$. Every component keeps one rank-one mode but lets its two matrix modes be arbitrarily large, so components are far more expressive; this makes VM a structured special case of block term decomposition. Memory drops from $O(N^3)$ for a dense grid to $O(N^2)$, and with component counts $R_\\sigma, R_c$ far below the grid resolution the representation stays highly compact.\n\nThe appearance grid gets the same treatment with one twist. The channel mode is low-dimensional, so it is never folded into a matrix; instead each of the $3R_c$ spatial components outer-products with a feature-channel vector $\\mathbf{b}_r$. Stacking all $\\mathbf{b}_r$ as columns gives the $P \\times 3R_c$ appearance matrix $B$, which the authors read as a global appearance dictionary shared by the whole scene.\n\nEvaluating the model is where the factorization pays off. At a voxel, each component contributes a single scalar - one vector entry times one matrix entry - so density is just the sum of density scalars (equation 9). For appearance, the $3R_c$ scalars at a voxel are concatenated and multiplied once by the shared $B$ (equation 11); batched over many voxels this is a single matrix-matrix product, which is why the entire system is pure PyTorch with no custom CUDA kernels. Continuous sampling uses the paper's favorite identity: because trilinear interpolation is linear and components are outer products, interpolating a component equals multiplying a linearly interpolated vector value by a bilinearly interpolated matrix value, $\\text{Comp}^X_r(\\mathbf{x}) = \\mathbf{v}^X_r(x) M^{YZ}_r(y,z)$ (equation 12). Two factor lookups replace the eight grid evaluations a naive trilinear interpolation would need, and equations 13-15 assemble the continuous, factorized radiance field used for differentiable ray marching exactly as NeRF does.\n\nTraining completes the picture. All factors and the shading network are optimized jointly with Adam - learning rate 0.02 for factors, 0.001 for the MLP - on batches of 4096 rays, on a single 16 GB V100. A coarse-to-fine schedule starts every factor at resolution $128^3$ and upsamples them linearly or bilinearly (in log space) at steps 2000, 3000, 4000, 5500 and 7000 toward the target resolution $N^3$, so the model first learns layout at low cost and adds detail later. Reconstruction then finishes in 15k-30k steps: about 14 minutes for the 8.6 MB VM-48 model and about 17 minutes for the 71.8 MB VM-192 model, versus roughly a day for NeRF and 10-24 hours for dense-grid competitors - with PSNR equal or better on Synthetic-NeRF, Tanks-and-Temples and LLFF.",
+  "walkthrough": [
+    {
+      "title": "Initialize a factorized 128-cubed grid",
+      "step": "Create the density vectors/matrices, appearance vectors/matrices, channel vectors b and matrix B at resolution $128^{3}$, plus the shading network, and start Adam (0.02 factors, 0.001 MLP).",
+      "what": "All learnable parameters are the factor entries themselves; the dense grid is never materialized, not even at initialization.",
+      "why": "A small starting canvas makes early optimization fast and stable before detail exists to fit."
+    },
+    {
+      "title": "Sample the factors at query points",
+      "step": "For each point x on each sampled ray, linearly interpolate every vector factor and bilinearly interpolate every matrix factor to produce per-component scalars.",
+      "what": "Equation 12 turns off-grid sampling into factor interpolation: v(x) times M(y,z), two lookups per component instead of eight grid reads.",
+      "why": "Interpolating factors is mathematically identical to trilinear interpolation of the tensor but far cheaper."
+    },
+    {
+      "title": "Sum density, project appearance",
+      "step": "Density is the sum of density-component scalars; the 3Rc appearance scalars are concatenated into one vector and multiplied by the shared matrix B to yield P-channel features.",
+      "what": "Equations 9 and 11: one summation for geometry, one shared matrix-vector product for appearance features at all sampled points.",
+      "why": "Batching the projection over all voxels is a single matrix-matrix product in pure PyTorch."
+    },
+    {
+      "title": "Shade and composite along rays",
+      "step": "The shading function S (2-layer MLP or spherical harmonics, P=27) maps features plus view direction d to color; NeRF-style alpha compositing integrates density and color into pixels.",
+      "what": "Differentiable volume rendering is unchanged from NeRF; only the field being queried is factorized.",
+      "why": "Keeping rendering standard isolates the contribution: representation, not renderer."
+    },
+    {
+      "title": "Backpropagate into factors only",
+      "step": "Gradients from the photometric loss flow through compositing and shading into vectors, matrices, B and the shading network; no grid gradients exist because no grid exists.",
+      "what": "Every parameter is a factor entry or a tiny network weight, so the optimizer sees a compact, well-conditioned problem.",
+      "why": "Factorized parameters converge in minutes where a dense grid or deep MLP needs hours."
+    },
+    {
+      "title": "Grow resolution coarse-to-fine",
+      "step": "At training steps 2000, 3000, 4000, 5500 and 7000, upsample all factors linearly (vectors) or bilinearly (matrices) in log space toward the target resolution $N^{3}$.",
+      "what": "The factorization survives resolution changes: interpolating factors to a bigger grid is still a valid factorization of a bigger grid.",
+      "why": "Learning layout at $128^{3}$ first and adding detail later cuts total training time dramatically."
+    },
+    {
+      "title": "Choose components and resolution per scene",
+      "step": "Pick component counts R from 48 to 384 and grid resolutions from $200^{3}$ to $300^{3}$ according to scene complexity; CP stays for maximal compactness, VM for speed.",
+      "what": "Table 2 sweeps exactly this grid: VM-48 at $200^{3}$ gives 31.81 PSNR in 11:29 for 8.6 MB, beating every CP variant.",
+      "why": "The decomposition turns quality, size and speed into three tunable knobs."
+    },
+    {
+      "title": "Train to 15k-30k steps",
+      "step": "Run 15k steps for quick models or 30k for final quality: VM-48 finishes in about 14 minutes and VM-192 in about 17 minutes on one V100.",
+      "what": "Final numbers: VM-192 at 30k reaches 33.14 / 36.52 / 28.56 PSNR on Synthetic-NeRF / Tanks-and-Temples / LLFF.",
+      "why": "Minute-scale per-scene training makes retraining on every new capture practical."
+    }
+  ],
+  "pseudocode": "# TensoRF reconstruction (VM decomposition), single GPU\n# Step 1: init vectors v, matrices M, channel vectors b, matrix B, shading S at 128^3\nfor step in 1..30000:\n    rays <- sample 4096 rays from training views\n    # Step 2: interpolate factors at ray points -> component scalars (Eqn. 12)\n    # Step 3: density = sum of density scalars; appearance = B * concat(scalars) (Eqns. 9, 11)\n    # Step 4: colors = S(features, d); pixels = alpha-composite along rays\n    loss <- L2(rendered, ground-truth)\n    # Step 5: backprop loss into factors and S only\n    adam.step(lr=0.02 factors, 0.001 MLP)\n    if step in {2000, 3000, 4000, 5500, 7000}:\n        upsample all factors linearly/bilinearly toward N^3  # Step 6\n    # Step 7: R and N^3 chosen per scene complexity (Table 2 sweep)\n    # Step 8: stop at 15k or 30k steps -> ~14-17 min per scene",
+  "experiments": "Evaluation spans three standard novel-view-synthesis benchmarks - Synthetic-NeRF ($384^{3}$ target grid), Tanks-and-Temples and forward-facing LLFF - against NeRF, the voxel accelerators NSVF, Plenoxels and DVGO, and the baked/implicit hybrids SNeRG and PlenOctrees, all on a single 16 GB V100. Three sweeps police the design: Table 2 crosses component counts (48-384) with grid resolutions ($200^{3}$-$500^{3}$) for both CP and VM at 30k steps, Table 3 sweeps training steps (5k-60k) per model, and Table 1 fixes the best configurations per budget. Table 4 repeats the comparison on LLFF. Every TensoRF number is reproduced by the released pure-PyTorch code with no custom CUDA kernels.",
+  "metrics": [
+    {
+      "name": "PSNR",
+      "meaning": "peak signal-to-noise ratio between rendered and ground-truth images",
+      "better": "higher",
+      "context": "primary quality metric across all four benchmarks"
+    },
+    {
+      "name": "SSIM",
+      "meaning": "structural similarity index of rendered images",
+      "better": "higher",
+      "context": "reported alongside PSNR in Table 1"
+    },
+    {
+      "name": "Model size (MB)",
+      "meaning": "storage footprint of the trained factors",
+      "better": "lower",
+      "context": "the compactness axis: 0.7 MB (CP-48) to 76.7 MB (VM-192)"
+    }
+  ],
+  "results_tables": [
+    {
+      "source": "Table 1",
+      "title": "Novel view synthesis: PSNR/SSIM, training time and model size on a single GPU",
+      "columns": [
+        "Method",
+        "Synthetic-NeRF PSNR",
+        "Synth SSIM",
+        "Tanks&Temples PSNR",
+        "T&T SSIM",
+        "Training time",
+        "Size (MB)"
+      ],
+      "rows": [
+        [
+          "NeRF",
+          "31.01",
+          "0.947",
+          "-",
+          "-",
+          "~35 h",
+          "5.0"
+        ],
+        [
+          "Plenoxels",
+          "31.71",
+          "-",
+          "27.43",
+          "-",
+          "11.4 m",
+          "778.1"
+        ],
+        [
+          "DVGO",
+          "31.95",
+          "-",
+          "28.41",
+          "-",
+          "15 m",
+          "612.1"
+        ],
+        [
+          "TensoRF-CP-384",
+          "31.56",
+          "0.949",
+          "27.59",
+          "0.897",
+          "25.2 m",
+          "3.9"
+        ],
+        [
+          "TensoRF-VM-48",
+          "32.39",
+          "0.957",
+          "28.06",
+          "0.909",
+          "13.8 m",
+          "18.9"
+        ],
+        [
+          "TensoRF-VM-192 (15k)",
+          "32.52",
+          "0.959",
+          "28.07",
+          "0.913",
+          "8.1 m",
+          "71.8"
+        ],
+        [
+          "TensoRF-VM-192 (30k)",
+          "33.14",
+          "0.963",
+          "28.56",
+          "0.920",
+          "17.4 m",
+          "71.8"
+        ]
+      ]
+    },
+    {
+      "source": "Table 2",
+      "title": "Component-count and resolution sweep on Synthetic-NeRF (30k steps): PSNR / time / size",
+      "columns": [
+        "Decomposition",
+        "Components",
+        "Resolution",
+        "PSNR",
+        "Time",
+        "Size (MB)"
+      ],
+      "rows": [
+        [
+          "CP",
+          "48",
+          "200^3",
+          "27.98",
+          "09:29",
+          "0.74"
+        ],
+        [
+          "CP",
+          "384",
+          "300^3",
+          "31.08",
+          "18:09",
+          "2.33"
+        ],
+        [
+          "CP",
+          "384",
+          "$500^{3}$",
+          "31.56",
+          "25:11",
+          "3.93"
+        ],
+        [
+          "VM",
+          "48",
+          "200^3",
+          "31.81",
+          "11:29",
+          "8.6"
+        ],
+        [
+          "VM",
+          "48",
+          "300^3",
+          "32.39",
+          "13:51",
+          "23.5"
+        ],
+        [
+          "VM",
+          "96",
+          "300^3",
+          "32.86",
+          "14:08",
+          "37.3"
+        ],
+        [
+          "VM",
+          "192",
+          "300^3",
+          "33.14",
+          "17:36",
+          "76.7"
+        ],
+        [
+          "VM",
+          "384",
+          "300^3",
+          "33.21",
+          "25:14",
+          "143."
+        ]
+      ]
+    },
+    {
+      "source": "Table 3",
+      "title": "Training-step sweep on Synthetic-NeRF: PSNR at 5k / 15k / 30k / 60k steps",
+      "columns": [
+        "Model",
+        "5k",
+        "15k",
+        "30k",
+        "60k"
+      ],
+      "rows": [
+        [
+          "CP-384",
+          "28.37",
+          "30.80",
+          "31.56",
+          "32.03"
+        ],
+        [
+          "VM-48",
+          "29.28",
+          "31.80",
+          "32.39",
+          "32.68"
+        ],
+        [
+          "VM-192",
+          "29.86",
+          "32.52",
+          "33.14",
+          "33.44"
+        ],
+        [
+          "VM-384",
+          "29.95",
+          "32.62",
+          "33.21",
+          "33.52"
+        ]
+      ]
+    },
+    {
+      "source": "Table 4",
+      "title": "Forward-facing LLFF: PSNR/SSIM, time and size",
+      "columns": [
+        "Method",
+        "Time",
+        "Size",
+        "PSNR",
+        "SSIM"
+      ],
+      "rows": [
+        [
+          "NeRF",
+          "36 h",
+          "5.00M",
+          "26.50",
+          "0.811"
+        ],
+        [
+          "Plenoxels",
+          "24 h",
+          "2.59G",
+          "26.29",
+          "0.829"
+        ],
+        [
+          "TensoRF-VM-48",
+          "19:44 m",
+          "90.4M",
+          "26.51",
+          "0.832"
+        ],
+        [
+          "TensoRF-VM-96",
+          "25.43 m",
+          "179.7M",
+          "26.73",
+          "0.839"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The smallest VM model (VM-48, 8.6 MB) beats every CP variant on PSNR while training faster.",
+      "evidence": "VM-48 at $200^{3}$ reaches 31.81 PSNR in 11:29; the best CP model (CP-384 at $500^{3}$) needs 25:11 for 31.56.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "VM-192 at 30k steps tops the three Table 1 columns (Synthetic-NeRF 33.14, NSVF 36.52, Tanks-and-Temples 28.56 PSNR).",
+      "evidence": "Every listed baseline in Table 1 is below on all three columns; on LLFF (Table 4) VM-96 reaches 26.73 PSNR.",
+      "source": "Tables 1 and 4"
+    },
+    {
+      "claim": "TensoRF trains in under 30 minutes with models under 75 MB; the fastest VM model is about 100x faster than NeRF (under 10 min vs NeRF's ~35 h).",
+      "evidence": "Best VM models finish in 8-17 min at 18.9-71.8 MB versus NeRF's ~35 h (Table 1) and dense-grid rivals' 612-778 MB.",
+      "source": "Table 1"
+    }
+  ],
+  "limitations": "The representation is a regular, axis-aligned grid, which suits bounded objects and forward-facing captures but not unbounded scenes; later work (instant-ngp's hash grid, 3D Gaussian splatting) moved both the grid structure and the primitives. Quality depends on manually choosing component counts and resolution - the Table 2 sweep exists precisely because the right knob setting varies per scene. Gains on forward-facing LLFF are modest (26.51 vs NeRF's 26.50 for VM-48), and CP decomposition, while unmatched for size, needs large ranks that erase its speed advantage on complex scenes.",
+  "sources": [
+    "https://arxiv.org/abs/2203.09517",
+    "https://github.com/apchenstu/TensoRF",
+    "https://apchenstu.github.io/TensoRF/",
+    "https://openalex.org/works?filter=doi:10.1007/978-3-031-19824-3_20"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n  S[Scene: 4D tensor XYZ x channels] --> G[Split: geometry grid G_sigma 1ch + appearance grid G_c Pch]\n  G --> F[Factorize: VM components = vector x matrix per axis]\n  F --> E[Evaluate: interpolate factors -> component scalars]\n  E --> D[density = sum of scalars]\n  E --> B[appearance = B x concat scalars]\n  B --> SH[Shading S: MLP or SH + view dir -> color]\n  D --> VR[NeRF-style volume rendering]\n  SH --> VR\n  VR --> LOSS[Photometric loss -> backprop into factors only]\n  LOSS -->|coarse-to-fine at 2k/3k/4k/5.5k/7k| F"
+  },
+  "discussion_questions": [
+    "The VM decomposition relaxes two modes per component while CP relaxes none. Where is the sweet spot between the two, and would a mixed-rank (general BTD) assignment beat both on scenes with anisotropic complexity along the axes?",
+    "Trilinear interpolation of factors equals interpolation of the tensor only because both operations are linear. Which other grid-based representations could exploit a similar factor-level shortcut, and which (e.g., nonlinear decoders) provably cannot?",
+    "The appearance matrix B is described as a global appearance dictionary. If two scenes shared a dictionary, could factors be transferred or fine-tuned across scenes instead of retrained from scratch?"
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/tensof-eccv2022/fig2-factorization.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "Left: CP decomposition sums outer products of vectors. Right: the new vector-matrix decomposition sums outer products of a vector with a matrix, which is why TensoRF trains in minutes.",
+      "caption": "Fig. 2: Tensor factorization. Left: CP decomposition (Eqn. 1), which factorizes a tensor as a sum of vector outer products. Right: our vector-matrix decomposition (Eqn. 3), which factorizes a tensor as a sum of vector-matrix outer products."
+    },
+    {
+      "file": "assets/figs/tensof-eccv2022/fig3-pipeline.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The pipeline: factor vectors and matrices along XYZ axes feed trilinear lookups that produce density and color for ray marching.",
+      "caption": "Fig. 3: TensoRF (VM) reconstruction and rendering. We model radiance fields as tensors using a set of vectors (v) and matrices (M), which describe the scene along their corresponding (XYZ) axes and are used for computing volume density sigma and view-dependent color c in differentiable ray marching. For each shading location x = (x, y, z), we use linearly/bilinearly sampled values from the vector/matrix factors to efficiently compute the corresponding trilinearly interpolated values (A(x)) of the tensor components. The density component values (A_sigma(x)) are summed to get the volume density (sigma) directly. The appearance values (A_c(x)) are concatenated into a vector that is then multiplied by an appearance matrix B and sent to the decoding function S for RGB color (c) regression."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/tensof-eccv2022/fig3-pipeline.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {"caption": "This is Figure 3 of the paper: the whole TensoRF pipeline. A query point with a viewing direction is scored by looking up vector and matrix factors along three axes; density sums directly, features pass one shared matrix and a tiny shading function, and the rendered ray drives a reconstruction loss.", "focus": []},
+      {"caption": "Left: the scene under capture. A camera casts a ray, and along it a query point $\\mathbf{x} = (x, y, z)$ arrives together with its viewing direction $d$. Everything to the right must return density and color at that point using only factor lookups - no deep network queries per sample.", "focus": [[0.0, 0.05, 0.30, 1.0]]},
+      {"caption": "Middle: six factor panels, two per axis - the top row for the density grid, the bottom row for the appearance grid. At each point, the vector entry is interpolated linearly and the matrix entry bilinearly; their product is one component scalar, replacing the eight grid corners a dense lookup would blend.", "focus": [[0.30, 0.08, 0.70, 0.92]]},
+      {"caption": "Right, top - the appearance path. Component scalars $A^m_c$ from the appearance row are concatenated into one vector, multiplied by the shared appearance matrix $B^T$, and enter the shading function $S$ with direction $d$ to produce view-dependent color $c$.", "focus": [[0.69, 0.24, 0.95, 0.53]]},
+      {"caption": "Right, middle - the density path. Scalar density components simply add, $\\sigma = \\sum_m A^m_\\sigma$, with no network in the loop at all. The pair $(\\sigma, c)$ then feeds the same volume-rendering quadrature NeRF uses.", "focus": [[0.69, 0.50, 0.90, 0.66]]},
+      {"caption": "Bottom right: integrating $\\sigma$ along the ray gives the transmittance curve; compositing colors against it yields the pixel, and the $L_2$ gap to the ground-truth photo is the rendering loss that trains every factor plus the tiny shading net.", "focus": [[0.72, 0.60, 1.0, 0.98]]},
+      {"caption": "Read end to end, this is why TensoRF trains in minutes: every expensive NeRF operation becomes a factor lookup plus one small matrix product. The full 4D tensor never exists in memory, keeping models under 72 MB while matching NeRF quality.", "focus": []}
+    ]
+  },
+  "prerequisites": "Comfort with what a radiance field and NeRF's differentiable volume rendering do (density plus view-dependent color composited along rays), basic linear algebra (tensors, outer products, the idea of low-rank compression as in SVD), and gradient-based training of neural networks. No prior tensor-algebra coursework is needed: the paper develops CP and VM decomposition from scratch.",
+  "prerequisites_v2": [
+    {
+      "concept": "NeRF and volume rendering",
+      "one_line": "Differentiable ray marching composites sampled density and color into pixels.",
+      "learn": "nerf-rendering"
+    },
+    {
+      "concept": "Low-rank decomposition",
+      "one_line": "Compressing dense arrays as sums of simple factors, as SVD does for matrices.",
+      "learn": "svd-low-rank"
+    },
+    {
+      "concept": "Gradient descent and Adam",
+      "one_line": "Iteratively minimizing a photometric loss over all model parameters.",
+      "learn": "gradient-descent"
+    },
+    {
+      "concept": "Latent representations",
+      "one_line": "Compact feature codes that decode into rich, structured outputs.",
+      "learn": "latent-space"
+    }
+  ],
+  "read_first": [
+    "nerf-eccv2020",
+    "plenoxels-cvpr2022"
+  ],
+  "read_next": [
+    "instant-ngp-siggraph2022",
+    "3dgs-siggraph2023"
+  ],
+  "reading_guide": "Read Section 3 (CP then VM decomposition) with Figure 2 open - the one-picture difference between the two decompositions is the whole paper. Then Section 4 in order: feature grids (Eqn. 6), factorizing the two grids (Eqns. 7-8), the two evaluation tricks (Eqns. 9-12), and the assembled field (Eqn. 15) beside Figure 3. Skip the related-work detours; Tables 2-3 answer 'how much does each knob cost' in one glance each, and Table 1 is the scoreboard.",
+  "remember": [
+    "A radiance field on a grid is a tensor - and tensors compress.",
+    "VM pairs one vector with one matrix per component; CP uses three vectors.",
+    "Interpolate the factors, never the grid: two lookups instead of eight."
+  ],
+  "self_check": [
+    {
+      "q": "Why does a VM component need fewer components than a CP component to model the same scene?",
+      "a": "Each VM component outer-products one vector with a matrix over the other two modes, so its two matrix modes can be arbitrarily expressive; a CP component is locked to rank-one per mode, so complex scenes must buy expressiveness with many more components."
+    },
+    {
+      "q": "What makes trilinear interpolation of the factorized field cheap?",
+      "a": "By linearity, interpolating a component tensor equals multiplying a linearly interpolated vector value by a bilinearly interpolated matrix value - two factor lookups replace the eight tensor-element evaluations naive trilinear interpolation would need."
+    },
+    {
+      "q": "How does the appearance matrix B keep multi-channel features efficient?",
+      "a": "All component scalars at a voxel are concatenated into one vector and multiplied once by the shared P-by-3Rc matrix B; batched over voxels this is a single matrix-matrix product, so the entire model runs in pure PyTorch without custom CUDA kernels."
+    }
+  ],
+  "toy_example": "Imagine a 4x4x4 density grid - 64 numbers. CP with rank 2 stores 3 vectors of length 4 per component: 2 x 3 x 4 = 24 numbers, and each voxel is v1[i]*v2[j]*v3[k] summed over the two components. VM with 2 components stores, per axis, one vector of length 4 and one 4x4 matrix: 2 x 3 x (4 + 16) = 120 numbers - five times more - but each component's 4x4 matrix can encode arbitrary interaction between the other two axes, so the same 2 components fit a scene CP would need rank 8 to approximate. Now query a point between voxels: instead of blending 8 grid corners, multiply the interpolated vector entry by the interpolated matrix entry. The grid never exists in memory at any point.",
+  "animation": {
+    "src": "assets/anim/tensof-eccv2022.js",
+    "caption": "5 animated scenes: the scene as a 4D tensor, CP versus the new vector-matrix decomposition, interpolating factors instead of grid corners, the coarse-to-fine factorization ladder, and a scoreboard where minute-scale training beats day-scale NeRF at a fraction of the size"
+  }
+}

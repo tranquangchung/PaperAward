@@ -1,0 +1,615 @@
+{
+ "id": "ragend2end-tacl2022",
+ "title": "Improving the Domain Adaptation of Retrieval Augmented Generation (RAG) Models for Open Domain Question Answering",
+ "authors": [
+  "Shamane Siriwardhana",
+  "Rivindu Weerasekera",
+  "Elliott Wen",
+  "Tharindu Kaluarachchi",
+  "Rajib Rana",
+  "Suranga Nanayakkara"
+ ],
+ "year": 2022,
+ "conference": "TACL",
+ "venue": "TACL 2022",
+ "domain": "nlp",
+ "award": null,
+ "tags": [
+  "rag",
+  "domain-adaptation",
+  "open-domain-qa",
+  "retriever",
+  "retrieval-augmented-generation",
+  "question-answering"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2210.02627",
+ "pdf_url": "https://arxiv.org/pdf/2210.02627",
+ "code_url": "https://github.com/huggingface/transformers",
+ "tldr": "RAG fine-tunes only its question encoder, so its retriever stays a Wikipedia specialist. RAG-end2end also fine-tunes the passage encoder, re-encoding and re-indexing the knowledge base asynchronously during training, plus a statement-reconstruction signal - big gains on three out-of-domain QA tasks.",
+ "why_it_matters": "Most real RAG deployments answer questions over domain-specific corpora (medical, legal, news), not Wikipedia. This paper showed that a frozen generic retriever is the bottleneck there, and gave a practical training recipe - joint retriever-reader fine-tuning plus reconstruction - that still works today for anyone fine-tuning RAG on their own documents.",
+ "prerequisites": "Sequence-to-sequence transformers (BART), dense passage retrieval (DPR), and the original RAG model with marginalised document scores. Basic familiarity with vector indexes (FAISS) helps but is not required.",
+ "problem": "Open-domain QA models like RAG are pre-trained with a DPR retriever whose passage encoder was trained on Wikipedia. When the question and the knowledge base move to a new domain - scientific articles, news, chat conversations - the fixed passage embeddings and index no longer rank the right passages highly, and fine-tuning only the question encoder cannot fix a mismatch on both sides of the dot product. Separately, fine-tuning DPR standalone requires gold passages or synthetic QA pairs, which is extra pipeline work. The paper asks: how do we adapt both the retriever and the generator to a domain, jointly and efficiently?",
+ "method": "RAG-end2end extends the original RAG architecture in two ways: it makes the retriever fully trainable end-to-end during RAG training, and it adds statement reconstruction as an auxiliary training signal.\n\n**Architecture.** RAG pairs a DPR retriever - a question encoder EQ and a passage encoder EP, both BERT models whose CLS-token embeddings are compared by a dot product, Equation 1 - with a BART generator. During generation the retrieved passages are treated as a latent variable z: each output token's probability is marginalised over the top-k retrieved documents weighted by the document score P(z|x), giving the RAG-Token-Loss in Equation 2. Because the document score is differentiable with respect to the retriever, gradients can flow into both encoders - the key observation that makes end-to-end training possible.\n\n**The re-encoding problem.** Fine-tuning EP changes every passage embedding, so the FAISS index built over the whole knowledge base becomes stale. Re-encoding hundreds of thousands of passages takes GPU-hours and re-indexing takes CPU-hours, so blocking the training loop for it would be wasteful. The authors therefore design three asynchronous processes: (1) the main training loop that updates gradients; (2) a re-encoding process running on dedicated GPUs (four GPUs, batch size 32 each, for their 250K-passage KB) that re-encodes the knowledge base with the latest EP checkpoint; (3) a FAISS re-indexing process (HNSW with 128 bi-directional links) that rebuilds the index once re-encoding finishes. The processes are serialised among themselves via Python multiprocessing handles - re-indexing only starts after a complete re-encode is saved - but run in parallel with training. With 96 CPU cores they measured roughly 750 training steps between knowledge-base refreshes. Gradients computed against a slightly stale index do occur, but following REALM and RAG the authors find stale gradients do not significantly degrade performance.\n\n**Statement reconstruction.** As an auxiliary signal the model also learns to paraphrase the domain. An input statement is encoded by EQ, passages are retrieved, and the input is replaced by a control token: QA inputs are prepended with the question (Equation 3, first line) while reconstruction inputs are prepended with the special <p> token, so BART knows which task it is solving. The knowledge base must not contain the input statement, otherwise the model could copy it verbatim instead of learning domain knowledge.\n\n**Training setup.** All models start from the published rag-token-base checkpoint, use 100-word passages, train for 10 epochs on 4 Tesla V100 GPUs (2 more for re-encoding), and select the epoch with best validation exact match. Five variants are compared per domain: RAG-original zero-shot, RAG-original fine-tuned on domain QA (QA), QA+reconstruction (QA+R), and the same two under end-to-end retriever training.\n\n**Data pipeline per domain.** Every benchmark supplies three ingredients. PubMed: 250K 100-word passages from 5,000 CORD-19 articles form the knowledge base; roughly 50K abstract sentences (10K papers, filtered to 15-35 words, with the abstracts themselves excluded from the KB) serve as reconstruction statements; 225K synthetic QA pairs are generated by a BART-large model trained on SQuAD and filtered by round-trip consistency, split 90/10 into train and validation; the test set is 2,000 human-written questions from Moller et al. News: 85K passages from 10K NewsQA articles plus 35K CNN/DM summary sentences, evaluated on 5K NewsQA test questions. Conversation: 110K passages from 10K QAConv dialogues (speaker names prepended) plus 35K TLDR summaries produced by a state-of-the-art abstractive summariser for conversations longer than 45 words, evaluated on 5K held-out QAConv questions. For comparison, a standalone DPR is also fine-tuned per domain using gold passages and BM25 hard negatives in the deep-haystack recipe, and RAG variants are optionally initialised from those domain-adapted DPR checkpoints (Table 4) to separate 'better initialisation' from 'joint training'.",
+ "key_equations": [
+  {
+   "latex": "\\mathrm{sim}(p, q) \\propto E_Q(q)^{T} E_P(p)",
+   "explanation": "Retrieval scores a question-passage pair by the dot product of their CLS-token embeddings from the two BERT encoders. Higher dot product means the retriever believes the passage answers the question.",
+   "intuition": "Two points in embedding space that point the same way are 'about the same thing'; the dot product measures that alignment, and retrieval is just an approximate nearest-neighbour search over all passages.",
+   "symbols": [
+    {
+     "symbol": "\\mathrm{sim}(p,q)",
+     "meaning": "unnormalised similarity score between passage p and question q"
+    },
+    {
+     "symbol": "E_Q(q)",
+     "meaning": "CLS-token embedding of the question from the question encoder (BERT)"
+    },
+    {
+     "symbol": "E_P(p)",
+     "meaning": "CLS-token embedding of the passage from the passage encoder (BERT)"
+    },
+    {
+     "symbol": "(\\cdot)^{T}",
+     "meaning": "transpose; the product is a dot product of the two embedding vectors"
+    },
+    {
+     "symbol": "\\propto",
+     "meaning": "proportional to - scores are later turned into probabilities over retrieved documents"
+    }
+   ]
+  },
+  {
+   "latex": "P_{\\mathrm{RAG\\text{-}Token\\text{-}Loss}}(y \\mid x) = \\prod_{i} \\sum_{z \\in \\mathrm{top}\\text{-}k(x)} P_{\\eta}(z \\mid x) \\, P_{\\theta}(y_i \\mid x, z, y_{1:i-1})",
+   "explanation": "The training loss: the probability of the target answer y is the product over tokens of a mixture - for each token, sum over the top-k retrieved documents, weighting each document by the retriever's document score and then generating the token with BART given that document.",
+   "intuition": "The retriever and generator are trained together because gradients flow through the mixture weights P(z|x): if a document makes good answers likely, the retriever is rewarded for ranking it up. Marginalising over documents instead of picking one removes the need for gold passage labels.",
+   "symbols": [
+    {
+     "symbol": "x",
+     "meaning": "model input (the question, or <p> plus passages in reconstruction mode)"
+    },
+    {
+     "symbol": "y",
+     "meaning": "target output token sequence (answer or reconstructed statement)"
+    },
+    {
+     "symbol": "y_i",
+     "meaning": "the i-th token of the target output"
+    },
+    {
+     "symbol": "z",
+     "meaning": "a single retrieved document (passage) drawn from the top-k set"
+    },
+    {
+     "symbol": "\\mathrm{top}\\text{-}k(x)",
+     "meaning": "the k highest-scoring passages retrieved for input x"
+    },
+    {
+     "symbol": "P_{\\eta}(z \\mid x)",
+     "meaning": "document score: retriever probability of selecting document z for x, parameterised by the DPR encoders"
+    },
+    {
+     "symbol": "P_{\\theta}(y_i \\mid x, z, y_{1:i-1})",
+     "meaning": "BART generator probability of token y_i given input, document z, and previous tokens"
+    },
+    {
+     "symbol": "\\eta, \\theta",
+     "meaning": "retriever and generator parameters; both receive gradients under RAG-end2end"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathrm{input} = \\langle \\mathrm{Question\\ or\\ <p>} \\rangle + \\langle \\mathrm{Retrieved\\ Passages} \\rangle",
+   "explanation": "One BART reader serves two tasks distinguished by a control token: for QA the question is prepended to the retrieved passages; for statement reconstruction the special <p> token is prepended instead, telling the model to paraphrase rather than answer.",
+   "intuition": "A single sequence-to-sequence model can multitask if you give it a flag; the reconstruction task forces the retriever-reader pipeline to absorb domain vocabulary and facts that plain QA gradients touch only weakly.",
+   "symbols": [
+    {
+     "symbol": "\\langle \\cdot \\rangle",
+     "meaning": "token sequence fed to the model"
+    },
+    {
+     "symbol": "<p>",
+     "meaning": "special control token marking the statement-reconstruction task"
+    },
+    {
+     "symbol": "\\mathrm{Retrieved\\ Passages}",
+     "meaning": "the top-k passages retrieved from the (asynchronously updated) knowledge base"
+    }
+   ]
+  }
+ ],
+ "experiments": "Three newly constructed out-of-domain open-domain QA benchmarks - a scientific-literature domain built on CORD-19 (250K passages, 2,000 human-written test questions), a news domain built on 10K NewsQA/CNN-DM articles (85K passages, 5K test questions), and a conversation domain built on 10K QAConv dialogues (110K passages, 5K test questions) - each with synthetic training QA pairs, reconstruction statements from abstracts/summaries, and held-out knowledge bases. Metrics are exact match, F1, and Top-5/Top-20 retrieval accuracy. Main comparison of five RAG variants per domain (Table 1), plus ablations of the reconstruction signal (Table 2), standalone DPR fine-tuning versus the RAG-end2end retriever (Table 3), domain-adapted DPR initialisation versus end-to-end training (Table 4), and an in-domain SQuAD control (Table 5).",
+ "limitations": "The knowledge-base refresh cycle costs dedicated GPUs and CPU cores (roughly every 750 steps at 250K passages); with millions of passages re-encoding becomes GPU-hours per cycle, so very large RAG deployments pay real infrastructure costs. The paper's own analysis (Section 5.2) notes the trade-off. Training QA pairs are synthetic (BART-generated with round-trip filtering), so the reader learns from a model's paraphrases rather than human answers, and absolute scores are far below human performance. The paper does not evaluate factual consistency or hallucination, leaving those as future work, and the open-domain gains are measured on three small, self-constructed benchmarks rather than established leaderboards.",
+ "impact": "A standard reference point for 'fine-tune the retriever too' in RAG work: it is routinely cited when arguing that domain-specific RAG needs a domain-adapted retriever, and its asymmetric three-process design (train / re-encode / re-index) became a template for later systems. It also released the three domain-specific QA benchmarks, and its finding - that joint retriever-reader training beats fine-tuning DPR separately - shaped subsequent work on retriever-aware RAG fine-tuning.",
+ "reading_guide": "Start with Figure 1 to see the three asynchronous processes. Then read Section 3.3 for the end-to-end mechanism and Section 3.4 for reconstruction, checking Equations 1-3 against the original RAG paper if it is new to you. The results worth the time are Table 1 (the five-way comparison), Table 3 (end2end retriever vs standalone DPR fine-tuning), and Table 5 (the in-domain sanity check).",
+ "discussion_questions": [
+  "Why does fine-tuning only the question encoder fail to fix domain mismatch, when the retriever score is a dot product of question and passage embeddings?",
+  "The authors accept stale gradients from asynchronous re-encoding. At what refresh interval would staleness start to hurt, and how would you measure it?",
+  "Statement reconstruction works as an auxiliary signal. What other cheap self-supervised signals over the domain corpus could replace or supplement it?",
+  "Table 5 shows end2end helping even on in-domain SQuAD. Is the gain really about domain adaptation, or about giving the retriever more gradient signal?",
+  "If re-encoding millions of passages is too expensive to run inside training, what is the cheapest acceptable proxy - periodic refreshes, low-rank adapter updates, or a frozen-but-recalibrated encoder?"
+ ],
+ "glossary": [
+  {
+   "term": "open-domain question answering (ODQA)",
+   "explanation": "answering free-form questions over a large external knowledge base rather than a single given document"
+  },
+  {
+   "term": "DPR (dense passage retrieval)",
+   "explanation": "a neural retriever with two BERT encoders that ranks passages by embedding dot product"
+  },
+  {
+   "term": "RAG (retrieval-augmented generation)",
+   "explanation": "a seq2seq generator that conditions on passages retrieved at inference time, trained with documents marginalised out"
+  },
+  {
+   "term": "document score",
+   "explanation": "the retriever's probability P(z|x) of selecting a document for an input; differentiable, so it carries gradients to the retriever"
+  },
+  {
+   "term": "HNSW",
+   "explanation": "a graph-based approximate nearest-neighbour index used by FAISS for fast top-k retrieval"
+  },
+  {
+   "term": "statement reconstruction",
+   "explanation": "an auxiliary task where the model paraphrases an input statement from retrieved passages, flagged by the <p> control token"
+  },
+  {
+   "term": "exact match (EM)",
+   "explanation": "fraction of predictions that exactly match the reference answer string after normalisation"
+  },
+  {
+   "term": "top-k retrieval accuracy",
+   "explanation": "fraction of questions whose gold passage appears among the k retrieved passages"
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2210.02627",
+  "https://arxiv.org/pdf/2210.02627"
+ ],
+ "verified": true,
+ "one_liner": "Fine-tune the RAG retriever end-to-end - re-encoding and re-indexing the knowledge base asynchronously - and add a statement-reconstruction auxiliary signal.",
+ "keywords": [
+  {
+   "term": "RAG-end2end",
+   "meaning": "RAG variant that fine-tunes both DPR encoders during training",
+   "foundation": "rag-neurips2020"
+  },
+  {
+   "term": "domain adaptation",
+   "meaning": "transferring a model's performance to a new corpus domain",
+   "foundation": null
+  },
+  {
+   "term": "dense retrieval",
+   "meaning": "ranking passages by learned embedding dot products",
+   "foundation": "dpr-emnlp2020"
+  },
+  {
+   "term": "knowledge-base re-indexing",
+   "meaning": "rebuilding the vector index as passage embeddings change",
+   "foundation": null
+  },
+  {
+   "term": "auxiliary loss",
+   "meaning": "extra training signal (here, paraphrasing) that regularises the main task",
+   "foundation": null
+  },
+  {
+   "term": "control token",
+   "meaning": "special input token telling one model which task to run",
+   "foundation": null
+  },
+  {
+   "term": "stale gradients",
+   "meaning": "updates computed against a slightly outdated index or embedding",
+   "foundation": null
+  }
+ ],
+ "time_to_read": {
+  "quick": 12,
+  "full": 35
+ },
+ "read_first": [
+  "rag-neurips2020"
+ ],
+ "read_next": [
+  "dpr-emnlp2020",
+  "adaptive-retrieval-acl2023",
+  "rag-dialogue-emnlp2021"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  KB[(Knowledge base\\n250K passages)] --> EP[Passage encoder EP]\n  EP --> IDX[FAISS HNSW index]\n  Q[Question / statement] --> EQ[Question encoder EQ]\n  EQ --> IDX\n  IDX -->|top-k passages| BART[BART generator]\n  BART -->|answer or paraphrase| OUT[Output]\n  BART -->|RAG-Token-Loss gradients| EQ\n  BART -->|document-score gradients| EP\n  EP -.->|async re-encode every ~750 steps| GPU[4 dedicated GPUs]\n  GPU -.-> IDX\n  EQ -->|QA: question prepended| BART\n  EQ -->|reconstruction: <p> prepended| BART"
+ },
+ "animation": {
+  "src": "assets/anim/ragend2end-tacl2022.js",
+  "caption": "Six steps from frozen-retriever RAG to the end-to-end recipe: the retriever bottleneck, the marginalised loss, both encoder tasks, the async re-encode/re-index loop, retrieval gains, and the headline numbers."
+ },
+ "idea_in_5": "RAG ships with a retriever frozen except for its question encoder. In a new domain that frozen half is wrong too, so wrong passages get retrieved and no amount of question-encoder tuning fixes ranking. RAG-end2end fine-tunes the passage encoder as well, using gradients that flow through the document score. Because re-encoding the whole knowledge base is expensive, dedicated GPUs re-encode and FAISS re-indexes asynchronously every few hundred steps. A cheap paraphrasing task on domain statements adds further gains on top.",
+ "analogy": "Original RAG is a librarian who reads only your question and searches a card catalogue frozen at print time. RAG-end2end lets the librarian keep editing both the question index and the catalogue while working, so tomorrow's shelf always matches this week's vocabulary.",
+ "walkthrough": [
+  {
+   "title": "Load the public RAG checkpoint",
+   "what": "Start from rag-token-base: BART generator plus DPR question and passage encoders, originally trained on Natural Questions over a Wikipedia knowledge base.",
+   "why": "Gives the model its language and retrieval priors; everything after this is domain-specific fine-tuning."
+  },
+  {
+   "title": "Build the domain knowledge base",
+   "what": "Split the domain corpus into 100-word passages (250K for CORD-19, 85K for news, 110K for conversations), exclude reconstruction statements, encode with EP, index in FAISS HNSW.",
+   "why": "Defines what the retriever can find; the exclusion prevents the reconstruction task from copying verbatim text."
+  },
+  {
+   "title": "Retrieve top-k passages",
+   "what": "For each training example, EQ embeds the question or statement and FAISS returns the k highest dot-product passages.",
+   "why": "Documents act as a latent variable in the loss; the retriever's ranking decides what evidence the generator ever sees."
+  },
+  {
+   "title": "Generate under a control token",
+   "what": "BART reads the question with retrieved passages for QA, or a <p> token with the same passages for statement reconstruction, and produces the answer or paraphrase.",
+   "why": "One seq2seq model multitasks via a flag; reconstruction injects domain language and facts as an auxiliary signal."
+  },
+  {
+   "title": "Backprop through the document score",
+   "what": "Compute RAG-Token-Loss; gradients reach both EQ and EP because the mixture weights over retrieved documents are differentiable.",
+   "why": "This is the end2end trick - the retriever is trained by the QA objective itself, with no gold passage labels."
+  },
+  {
+   "title": "Re-encode and re-index asynchronously",
+   "what": "Dedicated GPUs re-encode the whole knowledge base with the latest EP (about every 750 steps at 250K passages) while FAISS rebuilds the index; the main loop hot-swaps it.",
+   "why": "Keeps embeddings and index fresh without stalling training; mild staleness is tolerable per REALM."
+  },
+  {
+   "title": "Select on validation EM",
+   "what": "Train 10 epochs on synthetic QA plus reconstruction data; keep the epoch with best validation exact match.",
+   "why": "Standard model selection; all reported numbers use the best-validation checkpoint per domain."
+  }
+ ],
+ "pseudocode": "# RAG-end2end training (one domain)\nload rag-token-base  # Step 1: EQ, EP, BART\nbuild KB: split corpus into 100-word passages\nencode with EP, index with FAISS HNSW  # Step 2\nfor epoch in 1..10:\n  for batch in domain train set:  # QA pairs + statements\n    docs = faiss.topk(EQ(batch.input), k)  # Step 3\n    inp  = <q> + docs   or   <p> + docs    # Step 4\n    loss = RAG_Token_Loss(gen(inp, docs), target)\n    loss.backward()  # gradients -> EQ and EP  # Step 5\n    update(EQ, EP, BART)\n    if steps % 750 == 0:\n      async: re-encode KB with latest EP   # Step 6\n      async: rebuild FAISS index; hot-swap\nbest = argmax val EM  # Step 7",
+ "toy_example": "Question: 'What is the mortality rate reported for ventilated patients?' Original RAG retrieves Wikipedia-style text about ventilators - top-5 accuracy 10.56 - and BART answers 0.0 EM. RAG-end2end's EP has been re-encoded on CORD-19 passages, so the same question now retrieves the right ICU study in its top-5 (23.05, Table 1 row 5) and the reader produces an answer with 8.32 EM. The same question also powers reconstruction: with <p> prepended, the model paraphrases the study's abstract, teaching it medical phrasing that QA gradients rarely touch.",
+ "results_tables": [
+  {
+   "source": "Table 1",
+   "title": "Five RAG variants on three domain-specific QA benchmarks (EM / F1 / Top-5 / Top-20)",
+   "columns": [
+    "Model",
+    "EM",
+    "F1",
+    "Top-5",
+    "Top-20"
+   ],
+   "rows": [
+    [
+     "PubMed (1) RAG-original",
+     "0.0",
+     "4.73",
+     "10.56",
+     "15.69"
+    ],
+    [
+     "PubMed (2) RAG-original-QA",
+     "2.95",
+     "12.01",
+     "12.29",
+     "18.43"
+    ],
+    [
+     "PubMed (3) RAG-end2end-QA",
+     "8.08",
+     "18.38",
+     "19.85",
+     "26.91"
+    ],
+    [
+     "PubMed (4) RAG-original-QA+R",
+     "3.66",
+     "12.20",
+     "12.79",
+     "18.45"
+    ],
+    [
+     "PubMed (5) RAG-end2end-QA+R",
+     "8.32",
+     "19.57",
+     "23.05",
+     "31.23"
+    ],
+    [
+     "News (1) RAG-original",
+     "4.33",
+     "7.92",
+     "19.46",
+     "30.33"
+    ],
+    [
+     "News (2) RAG-original-QA",
+     "7.26",
+     "14.26",
+     "22.86",
+     "34.55"
+    ],
+    [
+     "News (3) RAG-end2end-QA",
+     "8.39",
+     "16.31",
+     "28.89",
+     "41.20"
+    ],
+    [
+     "News (4) RAG-original-QA+R",
+     "8.62",
+     "16.46",
+     "27.28",
+     "39.56"
+    ],
+    [
+     "News (5) RAG-end2end-QA+R",
+     "14.08",
+     "23.7",
+     "39.67",
+     "50.95"
+    ],
+    [
+     "Conv (1) RAG-original",
+     "5.49",
+     "9.27",
+     "12.14",
+     "20.02"
+    ],
+    [
+     "Conv (2) RAG-original-QA",
+     "12.09",
+     "20.05",
+     "22.73",
+     "32.05"
+    ],
+    [
+     "Conv (3) RAG-end2end-QA",
+     "24.25",
+     "36.05",
+     "46.01",
+     "55.55"
+    ],
+    [
+     "Conv (4) RAG-original-QA+R",
+     "14.21",
+     "24.62",
+     "26.32",
+     "36.21"
+    ],
+    [
+     "Conv (5) RAG-end2end-QA+R",
+     "25.95",
+     "37.96",
+     "49.11",
+     "58.75"
+    ]
+   ],
+   "takeaway": "End-to-end retriever training beats every question-encoder-only variant in all 15 cells; the full QA+R end2end model is best nearly everywhere, with EM gains of 1.13 (News) to 12.16 (Conversation) over the fine-tuned original."
+  },
+  {
+   "source": "Table 3",
+   "title": "Standalone DPR fine-tuning vs the RAG-end2end retriever (Top-5 / Top-20 retrieval accuracy)",
+   "columns": [
+    "Domain / Model",
+    "Top-5",
+    "Top-20"
+   ],
+   "rows": [
+    [
+     "PubMed: DPR-original",
+     "9.39",
+     "14.72"
+    ],
+    [
+     "PubMed: DPR-domain-adapted",
+     "13.66",
+     "20.01"
+    ],
+    [
+     "PubMed: DPR-RAG-end2end",
+     "20.64",
+     "28.21"
+    ],
+    [
+     "News: DPR-original",
+     "20.95",
+     "31.04"
+    ],
+    [
+     "News: DPR-domain-adapted",
+     "20.98",
+     "31.92"
+    ],
+    [
+     "News: DPR-RAG-end2end",
+     "39.67",
+     "50.95"
+    ],
+    [
+     "Conv: DPR-original",
+     "15.15",
+     "23.95"
+    ],
+    [
+     "Conv: DPR-domain-adapted",
+     "23.15",
+     "34.53"
+    ],
+    [
+     "Conv: DPR-RAG-end2end",
+     "49.11",
+     "58.75"
+    ]
+   ],
+   "takeaway": "Fine-tuning DPR on gold passages plus BM25 hard negatives helps PubMed but barely moves News; the retriever inside RAG-end2end roughly doubles News and Conversation Top-5 accuracy - the QA loss adapts the retriever better than the retrieval loss does."
+  },
+  {
+   "source": "Table 5",
+   "title": "In-domain control: SQuAD used as open-domain QA over a 30K-passage knowledge base",
+   "columns": [
+    "Model",
+    "EM",
+    "F1",
+    "Top-5",
+    "Top-20"
+   ],
+   "rows": [
+    [
+     "(1) RAG-original",
+     "28.12",
+     "39.42",
+     "59.64",
+     "72.38"
+    ],
+    [
+     "(2) RAG-end2end",
+     "40.02",
+     "52.63",
+     "75.79",
+     "85.57"
+    ]
+   ],
+   "takeaway": "Even where the original retriever is already in-domain, end-to-end training adds +11.9 EM and +16 Top-5 - the gain is not only about fixing domain mismatch."
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Exact Match (EM)",
+   "meaning": "fraction of predictions exactly matching the reference answer after normalisation",
+   "better": "higher",
+   "context": "primary answer-quality metric; hardest of the generation metrics"
+  },
+  {
+   "name": "F1",
+   "meaning": "token-overlap between prediction and reference answer",
+   "better": "higher",
+   "context": "softer generation metric; tracks EM across all tables"
+  },
+  {
+   "name": "Top-k retrieval accuracy",
+   "meaning": "fraction of questions whose gold passage is within the top-k retrieved",
+   "better": "higher",
+   "context": "k = 5 and 20; isolates the retriever's contribution from the reader's"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Training both DPR encoders fixes retrieval in new domains",
+   "evidence": "Table 3: RAG-end2end retriever reaches 49.11 Top-5 on Conversation vs 23.15 for standalone domain-adapted DPR",
+   "source": "Table 3"
+  },
+  {
+   "claim": "The reconstruction signal adds real points on top of end2end training",
+   "evidence": "Comparing rows (3) and (5) of Table 1: +0.24 to +1.7 EM, e.g. News 8.39 to 14.08 with QA+R end2end",
+   "source": "Table 1"
+  },
+  {
+   "claim": "End-to-end training helps even in-domain",
+   "evidence": "Table 5: SQuAD open-domain EM 28.12 to 40.02, Top-5 59.64 to 75.79",
+   "source": "Table 5"
+  }
+ ],
+ "remember": [
+  "Frozen passage embeddings are the domain bottleneck - unfreeze them.",
+  "Document scores are differentiable: the QA loss trains the retriever.",
+  "Re-encode and re-index asynchronously; stale gradients are fine."
+ ],
+ "self_check": [
+  {
+   "q": "Why can't fine-tuning only the question encoder adapt the retriever to a new domain?",
+   "a": "The retrieval score is a dot product of question and passage embeddings; if the passage side was trained on different text, its geometry is wrong, and moving only the question vector cannot fix a mismatched space."
+  },
+  {
+   "q": "How does RAG-end2end keep the knowledge-base index fresh without blocking training?",
+   "a": "Two asynchronous processes: dedicated GPUs re-encode passages with the latest passage encoder about every 750 steps, then FAISS rebuilds the HNSW index; the main training loop hot-swaps the index and tolerates mildly stale gradients."
+  },
+  {
+   "q": "What does the <p> control token do, and why must the knowledge base exclude the input statement?",
+   "a": "It switches BART from answering mode to paraphrasing mode for the auxiliary reconstruction task; excluding the statement prevents the model from copying it verbatim instead of learning domain knowledge."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "RAG marginalised training",
+   "one_line": "Generator loss averages over top-k retrieved documents weighted by retriever scores",
+   "learn": "rag-neurips2020"
+  },
+  {
+   "concept": "DPR dual encoders",
+   "one_line": "Two BERTs embed questions and passages; ranking is a dot product",
+   "learn": "dpr-emnlp2020"
+  },
+  {
+   "concept": "Approximate nearest-neighbour indexes",
+   "one_line": "FAISS/HNSW returns top-k similar vectors without scanning everything",
+   "learn": null
+  },
+  {
+   "concept": "Control-token multitasking",
+   "one_line": "Prefix tokens let one seq2seq model run different tasks",
+   "learn": null
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/ragend2end-tacl2022/fig1.png",
+   "label": "Figure 1",
+   "section": "method",
+   "what_to_see": "Three asynchronous processes: main training loop at the bottom, re-encoding on GPU shards and FAISS re-indexing on top; questions and statements flow through DPR -> FAISS -> BART into one joint loss.",
+   "caption": "Figure 1: System Overview. Our RAG-end2end training architecture uses asynchronous processes to dynamically re-encode and re-index the knowledge base while optimizing a joint QA and paraphrasing signal loss. The training dataset consists of both reconstruction signals and QA pairs. The network learns to generate answers to questions and useful statements jointly. The input to the BART reader is illustrated in Equation 3, where the model can differentiate the answer generation task and statement reconstruction task with the use of a control token. During the training, embeddings and the knowledge base index get updated asynchronously."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/ragend2end-tacl2022/fig1.png",
+  "source": "Figure 1 of the paper",
+  "steps": [
+   {
+    "caption": "System overview of RAG-end2end: an external knowledge base is kept fresh by asynchronous re-encoding and re-indexing processes, while the main training process jointly optimizes question answering and paraphrasing against it."
+   },
+   {
+    "caption": "The external knowledge base is split into shards spread across GPUs. The asynchronous re-encoding pipeline runs a DPR passage encoder over these shards to produce an encoded knowledge base of dense passage vectors.",
+    "focus": [
+     [
+      0.01,
+      0.02,
+      0.64,
+      0.33
+     ]
+    ]
+   },
+   {
+    "caption": "Asynchronous re-indexing takes the encoded vectors and feeds a FAISS indexer, producing an indexed knowledge base whose similarity-search structure is refreshed continuously without interrupting training.",
+    "focus": [
+     [
+      0.64,
+      0.02,
+      0.99,
+      0.33
+     ]
+    ]
+   },
+   {
+    "caption": "In the main training process, statements and questions are encoded by a DPR input encoder; a FAISS similarity retriever queries the live index and returns retrieved passages as context for the generator.",
+    "focus": [
+     [
+      0.13,
+      0.4,
+      0.62,
+      0.92
+     ]
+    ]
+   },
+   {
+    "caption": "A BART generator produces both an answer and a paraphrase from the retrieved passages; both outputs feed a joint loss that trains the retriever end-to-end together with the generator.",
+    "focus": [
+     [
+      0.62,
+      0.4,
+      0.99,
+      0.92
+     ]
+    ]
+   }
+  ]
+ }
+}

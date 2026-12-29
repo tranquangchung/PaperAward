@@ -1,0 +1,990 @@
+{
+  "id": "tome-iclr2023",
+  "title": "Token Merging: Your ViT But Faster",
+  "authors": [
+    "Daniel Bolya",
+    "Cheng-Yang Fu",
+    "Xiaoliang Dai",
+    "Peizhao Zhang",
+    "Christoph Feichtenhofer",
+    "Judy Hoffman"
+  ],
+  "year": 2023,
+  "conference": "ICLR",
+  "venue": "ICLR 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "efficiency",
+    "vision-transformer",
+    "token-reduction",
+    "acceleration"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2210.09461",
+  "pdf_url": "https://arxiv.org/pdf/2210.09461v3",
+  "code_url": "https://github.com/facebookresearch/ToMe",
+  "tldr": "ToMe merges the most similar tokens inside every transformer block of a pretrained ViT, halving tokens per layer without retraining. Off-the-shelf it doubles ViT-L/H image throughput, speeds video 2.2×, with 0.2-0.3% accuracy drop; trained audio gains 2× for 0.4% mAP.",
+  "why_it_matters": "Large vision transformers are too slow to serve and too expensive to fine-tune. Token merging gives roughly 2x throughput on ViT-L and ViT-H, 2x faster video MAE fine-tuning, and 2x faster audio inference with negligible accuracy loss, and it needs no retraining, no learned extra parameters, and no changes to the trained weights. It turned token count into a free runtime dial that every downstream ViT user could pull.",
+  "problem": "A vision transformer runs attention and the MLP over every patch token at every layer, so cost grows with the token count at full resolution. Pruning tokens outright destroys information the later layers still need, and clustering or greedy matching algorithms are either slow or merge dissimilar tokens. The question: can a pretrained ViT shed most of its tokens per layer while staying accurate, using only operations that are cheap and parallel?",
+  "one_liner": "Accelerate any ViT by merging its most similar tokens in every block, no retraining needed.",
+  "analogy": "Like a journalist condensing a wire story: paragraphs about the same fact are folded into one paragraph, and the folded paragraph keeps a weight proportional to how many originals it absorbed, so the story reads the same but is half as long.",
+  "idea_in_5": "Token merging treats redundancy as a budget problem: each layer deletes the r least informative tokens by merging them into similar neighbors. Similarity comes for free from the attention keys already computed in the block. A bipartite matching scheme keeps the merge parallel and constant-time, unlike greedy or clustering alternatives. Merged tokens carry a size counter so later attention stays proportional. Off-the-shelf, this halves the tokens of large ViTs with almost no accuracy loss.",
+  "keywords": [
+    {
+      "term": "token merging",
+      "meaning": "Combining similar patches into one token instead of deleting them."
+    },
+    {
+      "term": "vision transformer",
+      "meaning": "Patch-sequence transformer whose token count can shrink per layer.",
+      "foundation": "image-patches"
+    },
+    {
+      "term": "bipartite soft matching",
+      "meaning": "Parallel pairing: each token in set A links to one best in set B."
+    },
+    {
+      "term": "attention key",
+      "meaning": "The K vector queries score against; its cosine measures token similarity.",
+      "foundation": "attention"
+    },
+    {
+      "term": "token size",
+      "meaning": "Counter tracking how many original tokens a merged token represents."
+    },
+    {
+      "term": "proportional attention",
+      "meaning": "Attention biased by log of token size so merged tokens count proportionally."
+    },
+    {
+      "term": "merging schedule",
+      "meaning": "Per-layer merge count; constant r or decreasing from 2r to 0."
+    },
+    {
+      "term": "throughput",
+      "meaning": "Images or clips processed per second on fixed hardware."
+    }
+  ],
+  "prerequisites": "A vision transformer such as ViT (image patches as tokens, attention over all of them) and basic attention mechanics (queries, keys, softmax). Cosine similarity and average pooling are useful background but are explained inline.",
+  "method": "ToMe inserts one small module into each transformer block of an existing ViT, placed between the attention branch and the MLP branch. The block still computes self-attention over all tokens; what changes is what the MLP and the residual stream see afterwards: the module merges $r$ pairs of similar tokens into single tokens, so the next block processes an $N - r$ token sequence. Because a merge is a size-weighted average it is differentiable, and the whole model can be fine-tuned end to end, although for self-supervised checkpoints the authors show no fine-tuning is needed at all.\n\nSimilarity is computed from quantities the block has already produced. Every attention head produces a key vector per token, and ToMe averages the keys over heads into one vector $k_i$ per token. Token similarity is the cosine similarity between those vectors; cosine beat dot product and softmax similarity by 1.5 to 2 points of top-1 accuracy in the ablation. Using keys rather than features or values mattered as well: similarity on K scored 84.25 top-1 versus 83.70 on the input features X and 83.80 on the values V, at the same throughput.\n\nThe merge itself is a bipartite soft matching in five parallel steps, chosen because the accurate alternatives are slow. A fully greedy algorithm that repeatedly merges the globally most similar pair is sequential and its runtime grows with $r$, and k-means clustering is both slower and less accurate (80.19 versus 84.25 top-1). In bipartite matching, first the tokens are split alternately into two sets $A$ and $B$ of roughly equal size, and which set receives the odd-indexed tokens swaps from layer to layer so no parity is systematically favored. Second, each token in $A$ draws exactly one edge to its single most similar token in $B$. Third, edges are sorted by similarity and only the top $r$ are kept. Fourth, each kept edge merges its pair into one token via a size-weighted average, and the merged token's size becomes the sum of the two sizes. Fifth, merged and unmerged tokens are concatenated and handed to the MLP. Every step is a gather or a sort over the $N$ tokens, so runtime is constant in $r$ and the module adds negligible overhead: at matched settings throughput is 182.9 im/s with merging versus 182.8 im/s without.\n\nBecause a merged token now stands for several original tokens, supervised models need to know that. ToMe carries a size vector $s$, initialized to 1 for every token and summed at each merge, and adds $\\log s$ to the attention logits, an operation called proportional attention. It recovers most of the accuracy of supervised AugReg and DeiT models: at $r = 13$ the trained model scores 83.51 with proportional attention versus 82.15 without. Self-supervised MAE checkpoints, which were pretrained with merging already inside the loop, need neither sizes nor proportional attention.\n\nTwo schedules distribute the total budget of $rL$ merges over the $L$ layers: a constant schedule that merges $x$ tokens in every layer, denoted $r_x^{\\rightarrow}$, and a decreasing schedule that merges $2x$ tokens in the first layer and interpolates linearly down to 0 in the last, denoted $r_x^{\\searrow}$. A sweep over 15,000 randomly sampled schedules on an AugReg ViT-B/16 found the constant schedule close to optimal up to about 3x throughput, while the decreasing schedule wins at higher throughputs because early layers tolerate coarser features better than late ones.\n\nFinally, training. Merging is average pooling, so gradients flow through it with no custom tricks; the paper backpropagates through the merge module directly. Training with ToMe is faster rather than slower: 1.5x faster epochs on DeiT-S because fewer tokens reach the MLP and part of the backward pass shrinks, and roughly 2x faster epochs when fine-tuning MAE on video, 263 hours down to 136 for the constant schedule, while accuracy stays within 0.2 to 0.6 points of the unmerged model. Training a merged model and then evaluating without merging also recovers accuracy, a trained $r = 5$ model re-evaluated at $r = 0$ reaches 85.8%, so merging can serve purely as a training accelerator.\n\nTwo further findings shape how the method is used. First, merging and pruning fail differently: pruning discards tokens and therefore loses everything they held, while merging loses information only when dissimilar tokens are paired, which is why merging recovers primitive part segmentation on images and even primitive part tracking across video frames. Second, video throughput numbers must be read together with the clip-count choice: the authors evaluate with the same number of clips as the baselines, 1 spatial crop and 10 temporal crops, and a clip sweep shows merging does not rely on extra clips, with degradation appearing only at aggressive $r$. All throughput figures in the paper are measured in fp32 on a single V100 with batched inference, and off-the-shelf always means a published checkpoint applied with no fine-tuning.",
+  "key_equations": [
+    {
+      "name": "Cosine similarity of attention keys",
+      "latex": "s_{ij} = \\frac{k_i \\cdot k_j}{\\|k_i\\| \\, \\|k_j\\|}",
+      "intuition": "Two tokens look alike when their key directions agree; averaging keys over heads makes the score stable and head-agnostic.",
+      "symbols": [
+        {
+          "symbol": "k_i",
+          "meaning": "Head-averaged attention key vector of token i"
+        },
+        {
+          "symbol": "k_j",
+          "meaning": "Head-averaged attention key vector of token j"
+        },
+        {
+          "symbol": "\\|\\cdot\\|",
+          "meaning": "Euclidean norm, normalizes each key to unit length"
+        },
+        {
+          "symbol": "s_{ij}",
+          "meaning": "Similarity score in [-1, 1]; 1 means identical direction"
+        }
+      ],
+      "explanation": "The block already computes keys for attention, so similarity is free. Cosine (not dot product) ignores key magnitude, which otherwise lets a few large-norm tokens win every match; in the ablation cosine scores 84.25 top-1 versus 82.78 for dot product."
+    },
+    {
+      "name": "Size-weighted merge",
+      "latex": "x' = \\frac{s_i x_i + s_j x_j}{s_i + s_j}, \\qquad s' = s_i + s_j",
+      "intuition": "The merged token is the average of its pair, weighted by how many original tokens each side already represents.",
+      "symbols": [
+        {
+          "symbol": "x_i, x_j",
+          "meaning": "Feature vectors of the two matched tokens"
+        },
+        {
+          "symbol": "s_i, s_j",
+          "meaning": "Current sizes of the two tokens, starting at 1"
+        },
+        {
+          "symbol": "x'",
+          "meaning": "Feature vector of the single merged token"
+        },
+        {
+          "symbol": "s'",
+          "meaning": "Size of the merged token; later merges keep weighting correctly"
+        }
+      ],
+      "explanation": "A plain average would under-count a token that was itself merged earlier; weighting by size keeps the merged token equal to the mean of all originals it absorbed. This is average pooling, so gradients pass through unchanged."
+    },
+    {
+      "name": "Proportional attention",
+      "latex": "A = \\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d}} + \\log s\\right)",
+      "intuition": "Adding the log of token size to the attention logits lets a merged token speak with the voice of every original it absorbed.",
+      "symbols": [
+        {
+          "symbol": "Q",
+          "meaning": "Query matrix of the current attention layer"
+        },
+        {
+          "symbol": "K",
+          "meaning": "Key matrix of the current attention layer"
+        },
+        {
+          "symbol": "d",
+          "meaning": "Per-head dimension; scales logits by 1/sqrt(d)"
+        },
+        {
+          "symbol": "s",
+          "meaning": "Size vector; log s is added element-wise per key token"
+        },
+        {
+          "symbol": "A",
+          "meaning": "Resulting attention weight matrix"
+        }
+      ],
+      "explanation": "Without the log-size bias a merged token would contribute one vote instead of the several votes it represents, which hurts supervised models: at r=13 on AugReg, proportional attention scores 83.51 versus 82.15 without. MAE checkpoints trained with merging need no correction."
+    },
+    {
+      "name": "Constant merging schedule",
+      "latex": "r_{\\ell} = x \\qquad (r_x^{\\rightarrow})",
+      "intuition": "Every block merges the same count x, removing rL tokens in total; simplest policy and near-optimal up to about 3x speed.",
+      "symbols": [
+        {
+          "symbol": "r_{\\ell}",
+          "meaning": "Tokens merged in layer l"
+        },
+        {
+          "symbol": "x",
+          "meaning": "Constant per-layer merge budget"
+        },
+        {
+          "symbol": "L",
+          "meaning": "Number of transformer layers"
+        }
+      ],
+      "explanation": "Chosen as the default after sampling 15,000 random schedules: accuracy versus throughput along the sampled cloud is matched almost exactly by a flat per-layer rate."
+    },
+    {
+      "name": "Decreasing merging schedule",
+      "latex": "r_{\\ell} = 2x \\cdot \\frac{L - \\ell}{L - 1} \\qquad (r_x^{\\searrow})",
+      "intuition": "Merge heavily early and lightly late: the same rL budget but more tokens removed where features are still coarse, buying extra throughput.",
+      "symbols": [
+        {
+          "symbol": "r_{\\ell}",
+          "meaning": "Tokens merged in layer l"
+        },
+        {
+          "symbol": "\\ell",
+          "meaning": "Layer index running from 1 to L"
+        },
+        {
+          "symbol": "2x",
+          "meaning": "Merges in the first layer"
+        },
+        {
+          "symbol": "L",
+          "meaning": "Number of transformer layers; last layer merges 0"
+        }
+      ],
+      "explanation": "Linear interpolation from 2x in layer 1 to 0 in layer L keeps the total at rL. It reaches higher throughputs than constant (24.9 versus 16.3 clips/s on video ViT-L) but needs training to hold accuracy at the aggressive end."
+    },
+    {
+      "name": "Total merge budget",
+      "latex": "R = \\sum_{\\ell=1}^{L} r_{\\ell} = rL",
+      "intuition": "Both schedules spend the same total budget rL; only its distribution across depth differs.",
+      "symbols": [
+        {
+          "symbol": "R",
+          "meaning": "Total tokens removed across the whole model"
+        },
+        {
+          "symbol": "r",
+          "meaning": "Per-layer rate of the constant schedule"
+        },
+        {
+          "symbol": "L",
+          "meaning": "Number of layers; 24 for ViT-L, 24 for ViT-B"
+        }
+      ],
+      "explanation": "With r=8 over ViT-L's 24 layers this removes 98% of the original tokens, which is why the paper speaks of compressing 96-98% of tokens while barely touching accuracy on large models."
+    }
+  ],
+  "experiments": "Evaluation spans ImageNet-1k classification (the off-the-shelf sweep of Figure 3 and Table 3 across AugReg, SWAG and MAE checkpoints at 224 to 528 px), design ablations on ViT-L/16 MAE (Table 1), a matching-algorithm comparison (Table 2), a head-to-head against token pruning on DeiT-S (Table 4), Kinetics-400 video classification (Tables 5 and 6), and AudioSet-2M audio classification (Table 7). Throughput is measured in fp32 on a single V100 with batched inference; accuracy is top-1 on ImageNet and Kinetics-400 and mAP on AudioSet-2M. Off-the-shelf means the published checkpoint with no fine-tuning; trained numbers mark where ToMe was applied during fine-tuning.",
+  "limitations": "The gain scales with redundancy: ViT-B, ViT-S and ViT-Ti lose about 4 to 5% top-1 at 2x speed while ViT-L and ViT-H lose 0.3 to 0.6%, so small models benefit little. Supervised models need proportional attention and generally a short fine-tune to hold accuracy, and the decreasing schedule only pays off when the model is trained. Validation is on classification tasks (images, video, audio); tasks that need per-patch outputs such as detection or segmentation must tolerate coarser tokens or un-merge. The bipartite match also assumes r stays far below half the token count, and the sweep stops before running out of tokens to merge.",
+  "impact": "ToMe made token count a first-class runtime knob. Within two years it seeded a family of token reduction, merging and sparsification papers and entered acceleration stacks for ViT, video transformers and audio transformers. Its headline numbers, 2x throughput off-the-shelf on ViT-L and ViT-H, 2x faster MAE video fine-tuning, and 2x faster audio inference at under 0.4% metric loss, became the reference bar later efficiency papers are compared against. The open-source module drops in between attention and MLP in most ViT codebases, and bipartite soft matching is now a standard parallel-matching pattern.",
+  "reading_guide": "Start with Figure 1 for the whole idea in one picture, then Section 3.1 for the five-step matching and Section 3.2 for proportional attention. Tables 1 and 2 answer why this particular design, Table 3 and Figure 3 answer what it buys, and Tables 5 to 7 show the transfer to video and audio. Appendix D carries the implementation pseudocode.",
+  "discussion_questions": [
+    "Why does similarity computed from attention keys beat similarity from input features X, even though X is cheaper to access?",
+    "The constant and decreasing schedules spend the same rL merges. Why does the decreasing schedule win at higher throughputs, and what would break if it were applied to a shallow model?",
+    "Merging trains video MAE about 2x faster. If merging accelerates training, is the merged model still the same model, and what does that imply for how we benchmark efficiency?"
+  ],
+  "glossary": [
+    {
+      "term": "token",
+      "explanation": "One patch of the image, video frame or audio spectrogram, represented as a single vector in the sequence."
+    },
+    {
+      "term": "attention key",
+      "explanation": "The K vector a token produces; queries score against keys to decide what to attend to."
+    },
+    {
+      "term": "cosine similarity",
+      "explanation": "Dot product of normalized vectors; 1 means identical direction, 0 means unrelated."
+    },
+    {
+      "term": "bipartite soft matching",
+      "explanation": "Pairing rule where each element of one set picks one partner in the other set and only the best pairs survive."
+    },
+    {
+      "term": "token size",
+      "explanation": "How many original tokens a token stands for; starts at 1 and grows at every merge."
+    },
+    {
+      "term": "proportional attention",
+      "explanation": "Adding the log of token size to attention logits so merged tokens carry proportional influence."
+    },
+    {
+      "term": "merging schedule",
+      "explanation": "The rule assigning how many tokens each of the L layers merges; constant or decreasing."
+    },
+    {
+      "term": "off-the-shelf",
+      "explanation": "Applying ToMe to a published pretrained checkpoint with no fine-tuning at all."
+    },
+    {
+      "term": "throughput",
+      "explanation": "Samples processed per second, im/s or clips/s, on a V100 in fp32."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2210.09461",
+    "https://arxiv.org/pdf/2210.09461v3",
+    "https://github.com/facebookresearch/ToMe"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "vit-iclr2021"
+  ],
+  "read_next": [
+    "mae-cvpr2022",
+    "deit-icml2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"N tokens\"] --> ATT[\"Attention (all tokens)\"]\n  ATT --> M[\"ToMe merge module\"]\n  M --> SPLIT[\"Split A / B alternately\"]\n  SPLIT --> EDGE[\"One edge per A token\"]\n  EDGE --> TOP[\"Keep top-r edges\"]\n  TOP --> MERGE[\"Size-weighted average\"]\n  MERGE --> CAT[\"Concat merged + unmerged\"]\n  CAT --> MLP[\"MLP on N - r tokens\"]\n  CAT -. \"size vector s\" .-> ATT",
+    "caption": "Inside one transformer block: attention still sees every token, then the merge module shrinks the sequence by r before the MLP and before the next block's attention."
+  },
+  "animation": {
+    "src": "assets/anim/tome-iclr2023.js",
+    "caption": "Pruning deletes tokens; ToMe folds similar ones together ToMe sits between attention and MLP, inside every block Bipartite soft matching: five parallel steps Similarity from head-averaged keys; sizes keep merges honest Two schedules spend the same budget rL differently Off-the-shelf: double the speed for almost nothing"
+  },
+  "toy_example": "Take four tokens with head-averaged keys $k_1 = (1, 0)$, $k_2 = (0.9, 0.1)$, $k_3 = (0, 1)$, $k_4 = (0.1, 0.9)$ and $r = 2$. Splitting alternately gives $A = \\{1, 3\\}$, $B = \\{2, 4\\}$. Token 1 links to 2 (cosine about 0.99), token 3 links to 4 (cosine about 0.99); both edges survive the top-$r$ cut. Merging is a size-weighted average, so the output is two tokens of size 2, e.g. $x' = (x_1 + x_2)/2$. The sequence shrank from 4 to 2 in one layer, and if this model is supervised the attention logits gain $\\log 2 \\approx 0.69$ for both merged tokens so each still represents two originals.",
+  "walkthrough": [
+    {
+      "title": "Insert the module",
+      "what": "Add a merge module between the attention and MLP branches of every block.",
+      "why": "Keeps the block contract: same shapes in and out, fewer tokens after attention."
+    },
+    {
+      "title": "Score tokens by keys",
+      "what": "Average attention keys over heads, then cosine similarity between every token pair.",
+      "why": "Keys are already computed for attention, so similarity costs almost nothing."
+    },
+    {
+      "title": "Split into two sets",
+      "what": "Alternate tokens into sets A and B, swapping which set takes the odd indices each layer.",
+      "why": "Alternating the split avoids a systematic bias from always merging one parity."
+    },
+    {
+      "title": "Draw one edge per A token",
+      "what": "Each token in A links to its single most similar token in B.",
+      "why": "One edge per token keeps the matching parallel instead of sequential greedy pairing."
+    },
+    {
+      "title": "Keep top r edges",
+      "what": "Sort matched edges by similarity and keep only the r most similar ones.",
+      "why": "Merging only confident pairs protects accuracy; the rest of the tokens stay untouched."
+    },
+    {
+      "title": "Merge connected pairs",
+      "what": "Replace each linked pair with one token: the size-weighted average, size doubled.",
+      "why": "A weighted average keeps the merged token faithful to both originals it replaces."
+    },
+    {
+      "title": "Concatenate and continue",
+      "what": "Join merged and unmerged tokens, then pass the shorter sequence to the MLP.",
+      "why": "Attention output for all tokens is preserved while the MLP sees fewer tokens."
+    },
+    {
+      "title": "Track sizes",
+      "what": "Carry each token's size and add log of size to attention logits when training supervised models.",
+      "why": "Without this, merged tokens would under-represent the originals the model was trained on."
+    },
+    {
+      "title": "Repeat per schedule",
+      "what": "Run all L layers with the chosen schedule: constant x per layer, or 2x down to 0.",
+      "why": "Both spend rL merges total; decreasing buys extra throughput on large models."
+    }
+  ],
+  "pseudocode": "def tome_block(x, r, layer):\n    # Step 1: attention over all N tokens (block's own attention)\n    h = x + attention(x)\n    # Step 2: head-averaged keys and pairwise cosine similarity\n    k = mean_over_heads(keys(h))\n    S = cosine_similarity(k, k)\n    # Step 3: alternate split into sets A and B\n    A, B = split_alternate(h, layer)\n    # Step 4: one edge from each A token to its best B token\n    edges = {a: argmax_b S[a, b] for a in A}\n    # Step 5: keep only the r most similar edges\n    edges = top_r(edges, S, r)\n    # Step 6: size-weighted average merge; sizes add\n    merged = merge_pairs(h, edges, sizes)\n    # Step 7: concatenate merged and unmerged, then MLP\n    x = concat(merged, unmerged(h, edges))\n    x = x + mlp(x)\n    # Step 8: supervised models add log(sizes) to attention logits\n    logits = logits + log(sizes)  # only when fine-tuning supervised\n    # Step 9: repeat for L layers per constant or decreasing schedule\n    return x",
+  "results_tables": [
+    {
+      "caption": "Design-choice ablations on ViT-L/16 MAE with r=8: which feature, distance, head aggregation, combine rule, matching order and proportional-attention variant to use.",
+      "columns": [
+        "Design choice",
+        "Variant",
+        "Top-1 (%)",
+        "Throughput (im/s)"
+      ],
+      "rows": [
+        [
+          "Similarity feature",
+          "Pre-merge features (Xpre)",
+          "83.02",
+          "186.8"
+        ],
+        [
+          "Similarity feature",
+          "Post-merge features (X)",
+          "83.70",
+          "182.8"
+        ],
+        [
+          "Similarity feature",
+          "Keys (K)",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Similarity feature",
+          "Queries (Q)",
+          "84.04",
+          "182.8"
+        ],
+        [
+          "Similarity feature",
+          "Values (V)",
+          "83.80",
+          "182.9"
+        ],
+        [
+          "Distance",
+          "Euclidean",
+          "84.26",
+          "182.5"
+        ],
+        [
+          "Distance",
+          "Cosine",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Distance",
+          "Dot product",
+          "82.78",
+          "183.0"
+        ],
+        [
+          "Distance",
+          "Softmax",
+          "82.00",
+          "183.0"
+        ],
+        [
+          "Head aggregation",
+          "Concatenate",
+          "84.32",
+          "180.3"
+        ],
+        [
+          "Head aggregation",
+          "Mean",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Combining",
+          "Keep one",
+          "81.01",
+          "185.4"
+        ],
+        [
+          "Combining",
+          "Max pool",
+          "83.50",
+          "184.6"
+        ],
+        [
+          "Combining",
+          "Average pool",
+          "83.57",
+          "183.8"
+        ],
+        [
+          "Combining",
+          "Weighted average",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Matching order",
+          "Sequential",
+          "81.07",
+          "183.0"
+        ],
+        [
+          "Matching order",
+          "Alternating",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Matching order",
+          "Random",
+          "83.80",
+          "181.7"
+        ],
+        [
+          "Proportional attention",
+          "MAE",
+          "84.25",
+          "182.9"
+        ],
+        [
+          "Proportional attention",
+          "MAE + prop-attn",
+          "83.84",
+          "180.9"
+        ],
+        [
+          "Proportional attention",
+          "AugReg",
+          "82.15",
+          "182.8"
+        ],
+        [
+          "Proportional attention",
+          "AugReg + prop-attn",
+          "83.51",
+          "180.8"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Matching-algorithm comparison at r=8 on ViT-L/16 MAE: pruning and clustering versus greedy and bipartite pairing.",
+      "columns": [
+        "Matching",
+        "Top-1 (%)",
+        "Throughput (im/s)"
+      ],
+      "rows": [
+        [
+          "Pruning, random",
+          "79.22",
+          "184.4"
+        ],
+        [
+          "Pruning, attention-based",
+          "79.48",
+          "183.8"
+        ],
+        [
+          "K-means, 2 iterations",
+          "80.19",
+          "169.7"
+        ],
+        [
+          "K-means, 5 iterations",
+          "80.29",
+          "147.5"
+        ],
+        [
+          "Greedy pairing",
+          "84.36",
+          "179.4"
+        ],
+        [
+          "Bipartite matching (ToMe)",
+          "84.25",
+          "182.9"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Off-the-shelf ImageNet-1k comparison: ToMe on ViT-L and ViT-H versus supervised, weakly supervised and self-supervised baselines. Dagger marks re-evaluated baselines; double-dagger marks estimated throughputs.",
+      "columns": [
+        "Model",
+        "Input",
+        "Top-1 (%)",
+        "GFLOPs",
+        "im/s"
+      ],
+      "rows": [
+        [
+          "EfficientNet-B5",
+          "456",
+          "83.6",
+          "9.9",
+          "169‡"
+        ],
+        [
+          "ViT-B MAE",
+          "224",
+          "83.6",
+          "17.6",
+          "309"
+        ],
+        [
+          "Swin-B*",
+          "224",
+          "84.0",
+          "15.4",
+          "278‡"
+        ],
+        [
+          "CSWin-B",
+          "224",
+          "84.2",
+          "15.0",
+          "250‡"
+        ],
+        [
+          "MViTv2-B",
+          "224",
+          "84.4",
+          "10.2",
+          "253‡"
+        ],
+        [
+          "ToMe ViT-L MAE r8↘",
+          "224",
+          "84.2",
+          "22.3",
+          "241"
+        ],
+        [
+          "ToMe ViT-L MAE r8→",
+          "224",
+          "85.1",
+          "31.0",
+          "183"
+        ],
+        [
+          "ViT-L MAE",
+          "224",
+          "85.7†",
+          "61.6",
+          "93"
+        ],
+        [
+          "EfficientNet-B6",
+          "528",
+          "84.0",
+          "19.0",
+          "96‡"
+        ],
+        [
+          "MViTv2-L",
+          "224",
+          "85.3",
+          "42.1",
+          "81"
+        ],
+        [
+          "ToMe ViT-H MAE r7↘",
+          "224",
+          "86.1",
+          "72.6",
+          "81"
+        ],
+        [
+          "ToMe ViT-H MAE r7→",
+          "224",
+          "86.5",
+          "92.9",
+          "63"
+        ],
+        [
+          "ViT-H MAE",
+          "224",
+          "86.9†",
+          "167.4",
+          "35"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Head-to-head against token-pruning methods on DeiT-S at matched accuracy range.",
+      "columns": [
+        "Method",
+        "Top-1 (%)",
+        "GFLOPs",
+        "im/s",
+        "Training speedup"
+      ],
+      "rows": [
+        [
+          "DeiT-S",
+          "79.8",
+          "4.6",
+          "930",
+          "1×"
+        ],
+        [
+          "A-ViT",
+          "78.6†",
+          "2.9",
+          "-",
+          "1×"
+        ],
+        [
+          "DynamicViT",
+          "79.3",
+          "2.9",
+          "1505",
+          "1×"
+        ],
+        [
+          "SP-ViT",
+          "79.3",
+          "2.6",
+          "-",
+          "1×"
+        ],
+        [
+          "ToMe DeiT r13→",
+          "79.4",
+          "2.7",
+          "1552",
+          "1.5×"
+        ],
+        [
+          "ToMe AugReg r13→",
+          "79.3",
+          "2.7",
+          "1550",
+          "-"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Kinetics-400 video classification; cost printed in the paper as GFLOPs, crops and clips. Blue rows in the paper are off-the-shelf, gray rows trained during MAE fine-tuning.",
+      "columns": [
+        "Model",
+        "Input",
+        "Top-1 (%)",
+        "Cost (GFLOPs × crops × clips)"
+      ],
+      "rows": [
+        [
+          "XViT + ATS",
+          "16×224²",
+          "80.0",
+          "259 × 1 × 3"
+        ],
+        [
+          "ViT-B MAE",
+          "16×224²",
+          "81.3",
+          "180 × 3 × 7"
+        ],
+        [
+          "Swin-B†",
+          "32×224²",
+          "82.7",
+          "282 × 3 × 4"
+        ],
+        [
+          "ToMe ViT-L MAE r65↘",
+          "16×224²",
+          "82.5",
+          "184 × 1 × 10"
+        ],
+        [
+          "ToMe ViT-L MAE r65↘ trained",
+          "16×224²",
+          "83.2",
+          "184 × 1 × 10"
+        ],
+        [
+          "ViT-L MAE",
+          "16×224²",
+          "84.7",
+          "598 × 1 × 10"
+        ],
+        [
+          "Swin-L†",
+          "32×224²",
+          "83.1",
+          "604 × 3 × 4"
+        ],
+        [
+          "MViTv2-L",
+          "16×224²",
+          "84.3",
+          "377 × 1 × 10"
+        ],
+        [
+          "ToMe ViT-L r55→",
+          "16×224²",
+          "84.5",
+          "325 × 1 × 4"
+        ],
+        [
+          "ToMe ViT-L r65→",
+          "16×224²",
+          "84.5",
+          "281 × 1 × 10"
+        ],
+        [
+          "ToMe ViT-L r65→ trained",
+          "16×224²",
+          "84.4",
+          "281 × 1 × 10"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Video throughput and MAE fine-tuning time on 8 GPUs; double-dagger marks estimates based on 5 days of training.",
+      "columns": [
+        "Model",
+        "Clips/s",
+        "Speedup",
+        "FT time (8 gpus)",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "ViT-L MAE",
+          "7.3",
+          "1.0×",
+          "263 hrs‡",
+          "1.0×"
+        ],
+        [
+          "ViT-L MAE r65→",
+          "16.3",
+          "2.2×",
+          "136 hrs",
+          "0.5×"
+        ],
+        [
+          "ViT-L MAE r65↘",
+          "24.9",
+          "3.4×",
+          "-",
+          "-"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "AudioSet-2M audio classification; the trained baseline reproduces a lower mAP than the original report, so trained rows compare against it.",
+      "columns": [
+        "Model",
+        "mAP",
+        "GFLOPs",
+        "Samples/s"
+      ],
+      "rows": [
+        [
+          "ViT-B MAE",
+          "47.3",
+          "48.6",
+          "103"
+        ],
+        [
+          "ToMe r20→",
+          "46.2",
+          "36.3",
+          "136"
+        ],
+        [
+          "ToMe r40→",
+          "43.1",
+          "24.7",
+          "200"
+        ],
+        [
+          "Trained baseline*",
+          "46.4",
+          "48.6",
+          "103"
+        ],
+        [
+          "ToMe r20→ trained",
+          "46.3",
+          "36.3",
+          "136"
+        ],
+        [
+          "ToMe r40→ trained",
+          "46.0",
+          "24.7",
+          "200"
+        ]
+      ],
+      "source": "Table 7"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "ImageNet-1k top-1 accuracy (%)",
+      "meaning": "Top-1 classification accuracy on the ImageNet-1k validation set.",
+      "better": "higher",
+      "context": "Reported off-the-shelf and after fine-tuning, next to fp32 V100 throughput."
+    },
+    {
+      "name": "Throughput (im/s or clips/s)",
+      "meaning": "Samples processed per second on a single V100 in fp32 with batched inference.",
+      "better": "higher",
+      "context": "The headline axis: 2× on ViT-L and ViT-H images, 2.2 to 3.4× on video clips."
+    },
+    {
+      "name": "mAP on AudioSet-2M",
+      "meaning": "Mean average precision for multi-label audio event classification.",
+      "better": "higher",
+      "context": "Audio transfer: about 2× throughput for a 0.4% mAP drop."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Off-the-shelf 2× throughput costs ViT-L and ViT-H only 0.4-0.6% top-1.",
+      "evidence": "Table 3: ViT-L MAE r8→ reaches 85.1 at 183 im/s versus 85.7 at 93; ViT-H r7→ reaches 86.5 at 63 versus 86.9 at 35.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Merging beats pruning and clustering at the same token budget.",
+      "evidence": "Table 2: bipartite matching scores 84.25 top-1 at 182.9 im/s versus 79.22 for random pruning and 80.29 for k-means at 147.5 im/s.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Video and audio inherit the speedup: 2.2× clips/s and about 2× samples/s.",
+      "evidence": "Table 6: ViT-L r65→ runs 16.3 clips/s versus 7.3; Table 7: audio r20→ runs 136 samples/s versus 103 for 0.4% mAP loss.",
+      "source": "Tables 6, 7"
+    }
+  ],
+  "remember": [
+    "Merge, don't prune: similar tokens become one size-weighted token.",
+    "Similarity comes free from head-averaged attention keys.",
+    "Bipartite matching makes merging parallel and constant-time in r."
+  ],
+  "self_check": [
+    {
+      "q": "Why cosine similarity of head-averaged keys instead of a dot product on features?",
+      "a": "Keys already exist for attention, cosine ignores key magnitude so no single token wins every match, and head averaging removes per-head noise; the ablation scores 84.25 top-1 versus 82.78 for dot product."
+    },
+    {
+      "q": "What breaks if sizes and proportional attention are dropped when fine-tuning a supervised model?",
+      "a": "Merged tokens cast one vote instead of several and under-represent the originals: on AugReg at r=13 top-1 falls from 83.51 to 82.15 without the log-size bias."
+    },
+    {
+      "q": "Why can off-the-shelf MAE checkpoints use ToMe while supervised models need care?",
+      "a": "MAE models tolerate merging because large models change features gradually and the check is off-the-shelf at small drops, while supervised weights never saw merged tokens, so sizes, proportional attention or a short fine-tune restore accuracy."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vision Transformer (ViT)",
+      "one_line": "Images become token sequences processed by alternating attention and MLP layers.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Attention keys and softmax",
+      "one_line": "Queries score keys and softmax turns scores into attention weights over tokens.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Cosine similarity",
+      "one_line": "Direction-only similarity between vectors, invariant to magnitude.",
+      "learn": "cosine-similarity"
+    },
+    {
+      "concept": "Fine-tuning pretrained models",
+      "one_line": "Continuing training of a pretrained checkpoint on a downstream task.",
+      "learn": "fine-tuning"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/tome-iclr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "(a) dog image through Image, Patchified, Block 11, Block 22, Block 32 - grid coarsens. (b) Transformer Block + Token Merging: ToMe between Attention and MLP. (c) Bipartite Soft Matching, Steps 1–5.",
+      "caption": "Figure 1: Token Merging. (a) With ToMe, similar patches are merged in each transformer block: for example, the dog’s fur is merged into a single token. (b) ToMe is simple and can be inserted inside the standard transformer block. (c) Our fast merging algorithm, see Appendix D for implementation."
+    },
+    {
+      "file": "assets/figs/tome-iclr2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Fifteen thousand random schedules form a cloud of accuracy versus throughput; the pink constant-schedule line tracks the cloud's frontier, which is why it is the default.",
+      "caption": "Figure 2: Token Merging Schedule. Our default constant merging schedule is close to optimal when compared to 15k randomly sampled merging schedules on an AugReg ViT-B/16."
+    },
+    {
+      "file": "assets/figs/tome-iclr2023/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Accuracy versus throughput per model family. Sliding right (2× throughput) barely moves ViT-L and ViT-H while ViT-B, S and Ti drop 4-5%.",
+      "caption": "Figure 3: Model Sweep. We apply ToMe to several state of the art ViT models off-the-shelf, i.e. without training, varying r to produce fp32 throughput vs. accuracy curves on ImageNet-1k. Immediately, we can see that a constant schedule gives up to 2× the throughput no matter the model. And even though we’re compressing 96-98% of the tokens in each, the largest models have barely any accuracy drop: while ViT-B, S, and Ti all have around 4-5% accuracy drop at 2× speed, ViT-L only suffers a 2% drop on 224px images and a 0.7% drop on 384px images with AugReg. Similarly, with SWAG models, ViT-L on 512px images and ViT-H on 518px images both have small 0.3% accuracy drop without training. Note this trend is not just because larger models have more tokens, since we always reduce the number of tokens by 96-98%. Instead, we think this is because large models are deeper and thus allow for more gradual change in features, which lessens the impact of merging."
+    },
+    {
+      "file": "assets/figs/tome-iclr2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Merged-token boundaries follow object parts in foreground and background alike; pruning could never keep both the bird and the dog's fur at once because it only deletes.",
+      "caption": "Figure 4: Image Visualizations. Results of merging on ImageNet-1k val using a ViT-H MAE r7→ model trained with ToMe. Patches with the same inner and border color are merged together. Unlike pruning, ToMe can merge similar parts of the image whether they’re in the foreground or background."
+    },
+    {
+      "file": "assets/figs/tome-iclr2023/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Four video frames with their merged-token maps below: the moving ball stays a single red token across the entire clip, i.e. merging also tracks objects across time.",
+      "caption": "Figure 6: Video Visualization. ViT-L MAE r65→ with ToMe merges the same object across multiple frames of video. Here, the ball is merged into one token over its entire range of motion (red)."
+    },
+    {
+      "file": "assets/figs/tome-iclr2023/fig9.png",
+      "label": "Figure 9",
+      "section": "story",
+      "what_to_see": "Eight Kinetics-400 clips, each with a highlighted object or part (red) that remains one merged token from the first frame to the last.",
+      "caption": "Figure 9: More visualization on video. Continuation of Fig. 6. In each clip, we highlight an instance or part being merged into one token across frames (red). Clips are from Kinetics-400 val."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/tome-iclr2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Figure 1 is the whole story of the paper: (a) similar tokens get merged in each block, (b) the ToMe module is a drop-in piece between Attention and MLP, and (c) the fast bipartite soft-matching algorithm that decides which tokens to merge."
+      },
+      {
+        "caption": "(a) Gradually merge tokens in each block: follow the dog from left to right. After patchification the tokens look noisy, but by Block 11, Block 22 and Block 32 the grid coarsens - similar fur and background patches are merged into single tokens.",
+        "focus": [[0.02, 0.0, 0.56, 0.45]]
+      },
+      {
+        "caption": "(b) The insertion point: ToMe sits between Attention and MLP inside a standard transformer block, riding the block's skip connections. Nothing else changes - no new parameters, and it drops into any pretrained ViT as is.",
+        "focus": [[0.58, 0.02, 0.99, 0.45]]
+      },
+      {
+        "caption": "(c) Bipartite soft matching, steps 1-2: tokens are assigned alternately to two sets, A in red and B in blue. Then each token in A draws exactly one edge to its single most similar token in B.",
+        "focus": [[0.02, 0.47, 0.40, 0.96]]
+      },
+      {
+        "caption": "Steps 3-5: keep only the top r edges by similarity, merge each connected pair into one token with a size-weighted average, and concatenate the two sets back together. Every step runs in parallel, so the cost does not grow with r.",
+        "focus": [[0.40, 0.47, 0.99, 0.96]]
+      },
+      {
+        "caption": "Takeaway: what pruning deletes, ToMe merges - it averages the most similar tokens instead of throwing them away, so objects and parts survive into later blocks, and the token count becomes a runtime dial."
+      }
+    ]
+  }
+}

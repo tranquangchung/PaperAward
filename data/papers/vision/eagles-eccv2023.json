@@ -1,0 +1,1061 @@
+{
+  "id": "eagles-eccv2023",
+  "title": "EAGLES: Efficient Accelerated 3D Gaussians with Lightweight EncodingS",
+  "authors": [
+    "Sharath Girish",
+    "Kamal Gupta",
+    "Abhinav Shrivastava"
+  ],
+  "year": 2023,
+  "conference": "ECCV",
+  "venue": "ECCV 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "3d-gaussian-splatting",
+    "scene-representation",
+    "quantization",
+    "pruning",
+    "efficient-reconstruction",
+    "novel-view-synthesis"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2312.04564",
+  "pdf_url": "https://arxiv.org/pdf/2312.04564",
+  "code_url": "https://github.com/Sharath-girish/efficientgaussian",
+  "verified": true,
+  "one_liner": "EAGLES shrinks 3D Gaussian splatting by quantizing color and rotation into tiny learned latents, training coarse-to-fine, and pruning Gaussians that barely affect the render.",
+  "tldr": "3D Gaussian splatting renders fast but stores millions of attributes, hundreds of MB per scene. EAGLES compresses color and rotation into small integer latents decoded by an MLP, trains coarse-to-fine, and prunes low-influence Gaussians, cutting storage 10-20x at similar quality.",
+  "why_it_matters": "3D-GS scenes are memory hogs: more than 80% of attribute memory sits in spherical-harmonic color coefficients and rotation quaternions, and a million Gaussians in 32-bit floats take about 236 MB, so high-resolution scenes can need roughly 20 GB of GPU RAM. EAGLES cuts storage by 10-20x, speeds up rendering, and fits scenes like Bicycle into 10 GB of training memory instead of 17.4 GB, putting radiance-field reconstruction on consumer GPUs and shrinking the files you ship to phones, headsets, and web viewers.",
+  "problem": "3D Gaussian splatting (3D-GS) represents a scene as millions of anisotropic Gaussians, each carrying position, scale, a rotation quaternion, opacity, and spherical-harmonic (SH) color coefficients. Rendering is fast and quality is competitive with NeRF, but the storage bill is brutal: with 32-bit floats, 1 million Gaussians occupy about 236 MB, and the attribute budget is dominated by SH colors and rotation, which together account for more than 80% of attribute memory. High-resolution reconstructions can require around 20 GB of GPU RAM, prices out consumer hardware, and makes scenes expensive to store, download, and stream. The question EAGLES answers: how much of that footprint can you remove without giving up the reconstruction quality or rendering speed that made 3D-GS popular?",
+  "analogy": "Imagine mailing a house of LEGO through a tiny letterbox: instead of shipping every brick at full size (floats), you pack them into a small numbered kit (integers), let the recipient inflate it with instructions (the decoder), and leave out bricks nobody can see (pruning).",
+  "idea_in_5": "Store the two heaviest Gaussian attributes, spherical-harmonic color and rotation, as small integers instead of floats. An MLP decoder turns those integers back into floats during training, with straight-through gradients. Train progressively: start rendering at 0.3x resolution and grow to 1.0x by 70% of iterations. Lower early scales cut the Gaussian count with no PSNR cost. Score every Gaussian by how much it contributes to rendered pixels, then prune the least influential.",
+  "toy_example": "Toy illustration (numbers invented for this explanation, not from the paper): suppose one Gaussian has a rotation quaternion with 4 components and an SH color vector with 48 coefficients. In 32-bit floats that is about 208 bytes per Gaussian. Now suppose (toy choice) we encode every attribute as one 8-bit integer in 0-255, so the same Gaussian costs about 52 bytes: a 4x compression before any entropy coding. The MLP decoder maps the integer vector back to a float quaternion and color vector. If the true value falls between two integers, the reconstruction error is at most half a step, a small perturbation in shape or color that the training loss can compensate for; that is why rounding does not visibly hurt quality here. A million such Gaussians go from about 208 MB to roughly 52 MB of quantized attributes, and after entropy coding of the redundant latents the paper reports quantized attributes shrinking from 220 MB, 452 MB and 1046 MB down to 6 MB, 12 MB and 28 MB on its three ablation scenes, a 20-30x reduction. The key mental picture: the integers are the file on disk; the decoder is the tiny piece of software that plays them back.",
+  "prerequisites": "Familiarity with 3D Gaussian splatting (positions, scales, rotation quaternions, spherical-harmonic color, alpha-blended rasterization) and basic neural-network training (MLPs, gradient rounding tricks like the straight-through estimator, entropy coding) helps; nothing beyond that is required.",
+  "prerequisites_v2": [
+    {
+      "concept": "3D Gaussian splatting",
+      "one_line": "Scene stored as millions of anisotropic 3D Gaussians, alpha-blended along camera rays.",
+      "learn": null
+    },
+    {
+      "concept": "Spherical harmonics",
+      "one_line": "Per-Gaussian basis encoding view-dependent color; its coefficients dominate memory.",
+      "learn": null
+    },
+    {
+      "concept": "Vector quantization",
+      "one_line": "Storing values as discrete integers plus a learned decoder that maps back.",
+      "learn": null
+    },
+    {
+      "concept": "Straight-through estimator",
+      "one_line": "Passes gradients through a discrete rounding step so the decoder still trains.",
+      "learn": null
+    }
+  ],
+  "keywords": [
+    {
+      "term": "3D Gaussian splatting",
+      "meaning": "Fast radiance-field rendering with millions of alpha-blended anisotropic Gaussians."
+    },
+    {
+      "term": "latent quantization",
+      "meaning": "Storing attributes as small integers decoded by a shared MLP."
+    },
+    {
+      "term": "coarse-to-fine training",
+      "meaning": "Growing render resolution on a cosine schedule during optimization."
+    },
+    {
+      "term": "influence pruning",
+      "meaning": "Removing Gaussians whose alpha-weighted pixel contribution sums near zero."
+    },
+    {
+      "term": "opacity regularization",
+      "meaning": "Quantized opacity avoids 0/1 saturation and tames outlier gradients."
+    },
+    {
+      "term": "spherical harmonics",
+      "meaning": "Per-Gaussian color basis whose coefficients dominate 3D-GS storage."
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "G(x) = e^{-\\frac{1}{2} x^T \\Sigma^{-1} x}",
+      "explanation": "Equation 1 defines each 3D Gaussian: the contribution of a point x depends on its covariance $\\Sigma$. A Gaussian is dense where the exponent is near zero and fades as $x$ moves away in a direction weighted by $\\Sigma$.",
+      "intuition": "A fuzzy ellipsoid in space; $\\Sigma$ decides its shape and orientation.",
+      "symbols": [
+        {
+          "symbol": "G(x)",
+          "meaning": "Gaussian value at point $x$"
+        },
+        {
+          "symbol": "x",
+          "meaning": "3D point being evaluated"
+        },
+        {
+          "symbol": "\\Sigma",
+          "meaning": "covariance matrix of the Gaussian"
+        },
+        {
+          "symbol": "\\Sigma^{-1}",
+          "meaning": "inverse covariance controlling the falloff"
+        }
+      ]
+    },
+    {
+      "latex": "\\Sigma = R S S^T R^T",
+      "explanation": "Equation 2 builds the covariance from a scale matrix $S$ (diagonal, from the scale parameters) and a rotation $R$ (built from the quaternion). Scaling first, then rotating, gives an arbitrarily oriented ellipsoid; this is the decomposition every 3D-GS method stores per Gaussian.",
+      "intuition": "Stretch a ball by $S$, then spin it with $R$.",
+      "symbols": [
+        {
+          "symbol": "\\Sigma",
+          "meaning": "resulting covariance matrix"
+        },
+        {
+          "symbol": "R",
+          "meaning": "rotation matrix from the quaternion"
+        },
+        {
+          "symbol": "S",
+          "meaning": "diagonal scale matrix"
+        }
+      ]
+    },
+    {
+      "latex": "C = \\sum_i c_i \\alpha_i \\prod_{j=1}^{i-1} (1 - \\alpha_j)",
+      "explanation": "Equation 4 is front-to-back alpha blending along a ray. Each sorted Gaussian $i$ contributes its color $c_i$ weighted by its opacity $\\alpha_i$ times the transmittance $\\prod_{j<i}(1-\\alpha_j)$, the fraction of light surviving everything in front. EAGLES's pruning score reuses exactly this product.",
+      "intuition": "Paint Gaussians front to back; opaque ones block what is behind.",
+      "symbols": [
+        {
+          "symbol": "C",
+          "meaning": "rendered pixel color"
+        },
+        {
+          "symbol": "c_i",
+          "meaning": "color of the $i$-th Gaussian"
+        },
+        {
+          "symbol": "\\alpha_i",
+          "meaning": "opacity of the $i$-th Gaussian"
+        },
+        {
+          "symbol": "T_i = \\prod_{j=1}^{i-1}(1-\\alpha_j)",
+          "meaning": "transmittance before the $i$-th Gaussian"
+        }
+      ]
+    },
+    {
+      "latex": "a = D(\\mathrm{STE}(\\hat{q})), \\quad q \\in \\mathbb{Z}^l, \\quad D: \\mathbb{Z}^l \\to \\mathbb{R}^k",
+      "explanation": "Equation 6 is the core trick: rotation and SH color live as integer latents $q$ in $l$ dimensions. The decoder $D$ maps latents to $k$ real-valued attributes. During the forward pass the latents are rounded ($\\hat{q}$) and the straight-through estimator (STE) passes gradients straight through the rounding, so the decoder trains end-to-end even though storage is discrete.",
+      "intuition": "Disk stores integers; a tiny MLP un-quantizes them on the fly.",
+      "symbols": [
+        {
+          "symbol": "a",
+          "meaning": "decoded attribute vector used for rendering"
+        },
+        {
+          "symbol": "D",
+          "meaning": "MLP decoder mapping latents to attributes"
+        },
+        {
+          "symbol": "q \\in \\mathbb{Z}^l",
+          "meaning": "integer latent vector of length $l$"
+        },
+        {
+          "symbol": "\\mathrm{STE}",
+          "meaning": "straight-through estimator through rounding"
+        },
+        {
+          "symbol": "k",
+          "meaning": "dimension of the decoded attribute vector"
+        }
+      ]
+    },
+    {
+      "latex": "L = (1-\\lambda) L_1 + \\lambda L_{\\mathrm{SSIM}}, \\quad \\lambda = 0.2",
+      "explanation": "Equation 5 is the photometric training loss: a weighted mix of L1 pixel error and the SSIM structural term, with $\\lambda = 0.2$ throughout training, matching the 3D-GS recipe EAGLES builds on.",
+      "intuition": "Balance exact pixel match against structural similarity.",
+      "symbols": [
+        {
+          "symbol": "L_1",
+          "meaning": "mean absolute error between renders and photos"
+        },
+        {
+          "symbol": "L_{\\mathrm{SSIM}}",
+          "meaning": "structural-similarity loss term"
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "mixing weight, fixed at 0.2"
+        }
+      ]
+    },
+    {
+      "latex": "W_{i,p} = \\alpha_i T_i, \\qquad W_i = \\sum_p W_{i,p}",
+      "explanation": "Equation 7 scores influence. For pixel $p$, Gaussian $i$ contributes $\\alpha_i$ times the transmittance $T_i$ reaching it; summing over all pixels gives $W_i$, the total visual footprint of that Gaussian across the training views. The smallest $W_i$ are pruned: they changed almost nothing in any rendered image.",
+      "intuition": "A Gaussian that never blocked or colored a pixel is dead weight.",
+      "symbols": [
+        {
+          "symbol": "W_{i,p}",
+          "meaning": "influence of Gaussian $i$ on pixel $p$"
+        },
+        {
+          "symbol": "W_i",
+          "meaning": "total influence of Gaussian $i$"
+        },
+        {
+          "symbol": "\\alpha_i",
+          "meaning": "opacity of Gaussian $i$"
+        },
+        {
+          "symbol": "T_i",
+          "meaning": "transmittance reaching Gaussian $i$"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Start from vanilla 3D-GS",
+      "what": "Initialize millions of Gaussians and optimize position, scale, rotation, opacity, and SH color against a photometric loss for 30000 iterations.",
+      "why": "Establishes the baseline pipeline and memory profile EAGLES then restructures."
+    },
+    {
+      "title": "Swap heavy attributes for latents",
+      "what": "Replace rotation and SH color with integer latents; a small MLP decoder produces the float attributes on every forward pass.",
+      "why": "Removes the SH-plus-rotation share of attribute memory, over 80%, from storage."
+    },
+    {
+      "title": "Quantize opacity too",
+      "what": "Route opacity through integer quantization before alpha blending, with the same straight-through gradients.",
+      "why": "Prevents saturation at 0 and 1, cuts outlier gradients, and acts as a soft regularizer."
+    },
+    {
+      "title": "Train at reduced resolution first",
+      "what": "Render at a scale that grows from 0.3 to 1.0 on a cosine schedule over the first 70% of iterations.",
+      "why": "Early iterations are cheaper, and lower start scales end with fewer Gaussians at equal PSNR."
+    },
+    {
+      "title": "Finish at full resolution",
+      "what": "The remaining 30% of the 30000 iterations render at scale 1.0; EAGLES-Fast stops right at the schedule end, 21000 iterations.",
+      "why": "Recovers fine detail; stopping early trades a little quality for a faster train."
+    },
+    {
+      "title": "Score influence over training views",
+      "what": "Accumulate each Gaussian's opacity times transmittance across all pixels of all training views.",
+      "why": "Identifies Gaussians that contribute almost nothing to any rendered image."
+    },
+    {
+      "title": "Prune and entropy-code",
+      "what": "Prune every 5000 iterations until 25000, removing the 15% least-influential Gaussians each stage; entropy-code the final latents for storage.",
+      "why": "Fewer Gaussians mean faster training and rendering; coded latents compress 20-30x."
+    }
+  ],
+  "pseudocode": "# EAGLES training (one scene)\ninit Gaussians {p, s, r, o, c}; assign integer latents q for rotation & SH color\nfor it in 1..30000:\n    if it < 0.7 * 30000:\n        scale <- cosine(0.3 -> 1.0)          # progressive render resolution\n    attrs <- D(q)                            # MLP decode; STE through rounding\n    render with front-to-back alpha blending (Eq. 4)\n    loss <- 0.8 * L1 + 0.2 * SSIM            # Eq. 5\n    update p, s, o and decoder D, latents q  # opacity quantized before blending\n    every 175 iters: densify\n    every 2500 iters: reset opacity\n    every 5000 iters, while it <= 25000: prune 15% by influence\n# after training\nW_i <- sum_p alpha_i * T_p                   # influence score (Eq. 7)\nkeep dropping lowest-W Gaussians per stage\nentropy-code latents q for storage           # ~20-30x compression",
+  "method": "EAGLES attacks the memory footprint of 3D Gaussian splatting with four cooperating components: latent quantization of the heaviest attributes, opacity quantization that doubles as a regularizer, a coarse-to-fine training schedule, and influence-based pruning.\n\nThe starting point is vanilla 3D-GS. Each Gaussian carries a position, a scale vector, a rotation quaternion, an opacity, and spherical-harmonic color coefficients. Rendering evaluates a Gaussian at a point via $G(x) = e^{-\\frac{1}{2} x^T \\Sigma^{-1} x}$, where the covariance $\\Sigma = R S S^T R^T$ is built from the rotation and scale, and pixels are assembled by front-to-back alpha blending, $C = \\sum_i c_i \\alpha_i \\prod_{j=1}^{i-1}(1-\\alpha_j)$. In 32-bit floats a million Gaussians occupy roughly 236 MB, and more than 80% of that attribute memory belongs to SH color and rotation, so those are exactly the attributes EAGLES compresses. Position, scale, and the base-band color coefficient stay as floats: the authors report they are sensitive to initialization and do not survive quantization well.\n\nComponent 1: latent quantization. The rotation quaternion and the higher-order SH coefficients are stored as integer latents $q \\in \\mathbb{Z}^l$. A small MLP decoder $D: \\mathbb{Z}^l \\to \\mathbb{R}^k$ maps them back to float attributes for rendering. Rounding is not differentiable, so training uses the straight-through estimator: gradients pass through the rounding step unchanged, letting the decoder and the rest of the pipeline co-train. Because the stored representation is integers from a small alphabet, the final model entropy-codes the latents after training, which the paper reports compresses quantized attributes from 220, 452 and 1046 MB down to 6, 12 and 28 MB on its three ablation scenes, roughly 20-30x.\n\nComponent 2: opacity quantization. Opacity is also passed through integer quantization, and this improves optimization rather than just storage. Unquantized opacity saturates at 0 or 1 for most coefficients, which the paper shows in histograms (Figure 3 left); quantization spreads the values, allows better blending, reduces outlier gradients, and acts as a soft regularizer that keeps erroneous Gaussians from being pruned only after they have saturated.\n\nComponent 3: progressive training. Rendering resolution follows a cosine schedule: the scale grows from 0.3 to 1.0 over the first 70% of the 30000 iterations, then training finishes at full resolution. Early low-resolution iterations are cheaper per step, and densification behaves better on coarse renders. Figure 8 shows that decreasing the start scale reduces the final number of Gaussians with no cost to PSNR, and reduces iteration time. An author-chosen variant, EAGLES-Fast, stops training at iteration 21000, the end of the progressive schedule, trading a small amount of quality for speed.\n\nComponent 4: influence-based pruning. After training (and during it, every 5000 iterations until iteration 25000), each Gaussian is scored by influence: $W_{i,p} = \\alpha_i T_i$ per pixel, summed over all pixels of all training views into $W_i$. Gaussians with the lowest scores contributed almost nothing to any rendered image, and each pruning stage removes the least-influential 15%. The paper shows pruned sets are visually indistinguishable (Figure 4) and that pruning improves speed without a quality drop.\n\nRemaining training details follow the 3D-GS recipe with two tweaks: opacity resets every 2500 iterations, and densification runs every 175 iterations, which the ablation identifies as a sweet spot. The loss is $L = (1-\\lambda) L_1 + \\lambda L_{\\mathrm{SSIM}}$ with $\\lambda = 0.2$. Two design choices deserve emphasis. First, quantization targets only the attributes whose values are highly redundant across neighboring Gaussians; position and scale remain full-precision floats because the paper finds them sensitive to initialization, and the base-band color coefficient stays unquantized for the same reason. Second, the integer latents are entropy-coded after training rather than shipped raw, so the reported storage figures reflect the compressed file a user would actually download, not the size of the latent arrays during training. Three variants are evaluated: EAGLES (30000 iterations, converged), EAGLES-Small (more aggressive pruning), and EAGLES-Fast (21000 iterations). Evaluation covers 13 scenes: 9 Mip-NeRF360, 2 Tanks & Temples, 2 Deep Blending, evaluating every 8th view per the Mip-NeRF360 protocol, with PSNR, SSIM, LPIPS, storage, peak GPU memory, FPS, and training time as metrics.",
+  "experiments": "Evaluation covers 13 scenes: 9 from Mip-NeRF360, 2 from Tanks & Temples, and 2 from Deep Blending, with every 8th view held out for testing. Three variants are compared against Plenoxels, Instant-NGP, Mip-NeRF360, and two 3D-GS runs (the published numbers plus the authors' own re-run, 3D-GS*): EAGLES (30K iterations), EAGLES-Small (more aggressive pruning), and EAGLES-Fast (21K iterations). Tables 1-2 report PSNR, SSIM, LPIPS, storage, FPS, and training time per dataset; Table 3 ablates quantization, progressive training, modified densification, and pruning cumulatively on Train, Playroom, and Bicycle; Table 4 compares progressive-scaling filter designs (mean, Gaussian, and downsampling); Table 5 breaks peak GPU RAM into training and rendering. A storage analysis quantifies the attribute compression from 220, 452 and 1046 MB down to 6, 12 and 28 MB after entropy coding.",
+  "results_tables": [
+    {
+      "name": "Main comparison on Mip-NeRF360 (paper Table 1; 3D-GS* = authors' own run)",
+      "headers": [
+        "Method",
+        "PSNR",
+        "SSIM",
+        "LPIPS",
+        "Storage",
+        "FPS",
+        "Train Time"
+      ],
+      "rows": [
+        [
+          "Plenoxels",
+          "23.08",
+          "0.63",
+          "0.46",
+          "2.1GB",
+          "7",
+          "25m49s"
+        ],
+        [
+          "INGP",
+          "25.59",
+          "0.70",
+          "0.33",
+          "48MB",
+          "9",
+          "7m30s"
+        ],
+        [
+          "Mip-NeRF360",
+          "27.69",
+          "0.79",
+          "0.24",
+          "9MB",
+          "0.06",
+          "48h"
+        ],
+        [
+          "3D-GS",
+          "27.21",
+          "0.82",
+          "0.21",
+          "734MB",
+          "134",
+          "41m33s"
+        ],
+        [
+          "3D-GS*",
+          "27.45",
+          "0.81",
+          "0.22",
+          "745MB",
+          "110",
+          "23m20s"
+        ],
+        [
+          "EAGLES",
+          "27.23",
+          "0.81",
+          "0.24",
+          "54MB",
+          "131",
+          "21m34s"
+        ],
+        [
+          "EAGLES-Small",
+          "26.94",
+          "0.80",
+          "0.25",
+          "47MB",
+          "166",
+          "17m3s"
+        ],
+        [
+          "EAGLES-Fast",
+          "26.99",
+          "0.81",
+          "0.23",
+          "71MB",
+          "111",
+          "16m24s"
+        ]
+      ],
+      "source": "Paper Table 1 (Mip-NeRF360 block)"
+    },
+    {
+      "name": "Main comparison on Tanks & Temples (paper Table 1; 3D-GS* = authors' own run)",
+      "headers": [
+        "Method",
+        "PSNR",
+        "SSIM",
+        "LPIPS",
+        "Storage",
+        "FPS",
+        "Train Time"
+      ],
+      "rows": [
+        [
+          "Plenoxels",
+          "21.08",
+          "0.72",
+          "0.38",
+          "2.3GB",
+          "13",
+          "25m5s"
+        ],
+        [
+          "INGP",
+          "21.92",
+          "0.75",
+          "0.31",
+          "48MB",
+          "14",
+          "6m59s"
+        ],
+        [
+          "Mip-NeRF360",
+          "22.22",
+          "0.76",
+          "0.26",
+          "9MB",
+          "0.14",
+          "48h"
+        ],
+        [
+          "3D-GS",
+          "23.61",
+          "0.84",
+          "0.18",
+          "411MB",
+          "154",
+          "26m54s"
+        ],
+        [
+          "3D-GS*",
+          "23.63",
+          "0.85",
+          "0.18",
+          "430MB",
+          "157",
+          "12m5s"
+        ],
+        [
+          "EAGLES",
+          "23.37",
+          "0.84",
+          "0.20",
+          "29MB",
+          "227",
+          "11m39s"
+        ],
+        [
+          "EAGLES-Small",
+          "23.10",
+          "0.82",
+          "0.22",
+          "19MB",
+          "272",
+          "10m7s"
+        ],
+        [
+          "EAGLES-Fast",
+          "23.02",
+          "0.83",
+          "0.20",
+          "38MB",
+          "190",
+          "8m43s"
+        ]
+      ],
+      "source": "Paper Table 1 (Tanks & Temples block)"
+    },
+    {
+      "name": "Main comparison on Deep Blending (paper Table 2; 3D-GS* = authors' own run)",
+      "headers": [
+        "Method",
+        "PSNR",
+        "SSIM",
+        "LPIPS",
+        "Storage",
+        "FPS",
+        "Train Time"
+      ],
+      "rows": [
+        [
+          "Plenoxels",
+          "23.06",
+          "0.80",
+          "0.51",
+          "2.7GB",
+          "11",
+          "27m49s"
+        ],
+        [
+          "INGP",
+          "24.96",
+          "0.82",
+          "0.39",
+          "48MB",
+          "3",
+          "8m"
+        ],
+        [
+          "Mip-NeRF360",
+          "29.40",
+          "0.90",
+          "0.25",
+          "8.6MB",
+          "0.09",
+          "48h"
+        ],
+        [
+          "3D-GS",
+          "29.41",
+          "0.90",
+          "0.24",
+          "676MB",
+          "137",
+          "36m2s"
+        ],
+        [
+          "3D-GS*",
+          "29.55",
+          "0.90",
+          "0.25",
+          "656MB",
+          "123",
+          "23m5s"
+        ],
+        [
+          "EAGLES",
+          "29.86",
+          "0.91",
+          "0.25",
+          "52MB",
+          "130",
+          "21m50s"
+        ],
+        [
+          "EAGLES-Small",
+          "29.92",
+          "0.90",
+          "0.25",
+          "33MB",
+          "160",
+          "17m40s"
+        ],
+        [
+          "EAGLES-Fast",
+          "29.85",
+          "0.91",
+          "0.25",
+          "63MB",
+          "108",
+          "16m30s"
+        ]
+      ],
+      "source": "Paper Table 2"
+    },
+    {
+      "name": "Component ablation, rows cumulative (paper Table 3)",
+      "headers": [
+        "Scene",
+        "Stage (cumulative)",
+        "PSNR",
+        "Mem",
+        "# Gaussians",
+        "FPS"
+      ],
+      "rows": [
+        [
+          "Train (T&T)",
+          "Vanilla 3D-GS",
+          "21.94",
+          "262MB",
+          "1.11M",
+          "177"
+        ],
+        [
+          "Train (T&T)",
+          "+ Quantization",
+          "21.60",
+          "46MB",
+          "1.03M",
+          "179"
+        ],
+        [
+          "Train (T&T)",
+          "+ Progressive",
+          "21.63",
+          "38MB",
+          "0.85M",
+          "194"
+        ],
+        [
+          "Train (T&T)",
+          "+ Densification",
+          "21.62",
+          "29MB",
+          "0.64M",
+          "202"
+        ],
+        [
+          "Train (T&T)",
+          "+ Pruning",
+          "21.65",
+          "21MB",
+          "0.46M",
+          "234"
+        ],
+        [
+          "Playroom (DB)",
+          "Vanilla 3D-GS",
+          "30.07",
+          "542MB",
+          "2.29M",
+          "144"
+        ],
+        [
+          "Playroom (DB)",
+          "+ Quantization",
+          "30.48",
+          "82MB",
+          "1.81M",
+          "142"
+        ],
+        [
+          "Playroom (DB)",
+          "+ Progressive",
+          "30.39",
+          "75MB",
+          "1.67M",
+          "140"
+        ],
+        [
+          "Playroom (DB)",
+          "+ Densification",
+          "30.40",
+          "54MB",
+          "1.20M",
+          "146"
+        ],
+        [
+          "Playroom (DB)",
+          "+ Pruning",
+          "30.38",
+          "36MB",
+          "0.80M",
+          "169"
+        ],
+        [
+          "Bicycle (Mip360)",
+          "Vanilla 3D-GS",
+          "25.13",
+          "1254MB",
+          "5.31M",
+          "61"
+        ],
+        [
+          "Bicycle (Mip360)",
+          "+ Quantization",
+          "24.86",
+          "192MB",
+          "4.19M",
+          "65"
+        ],
+        [
+          "Bicycle (Mip360)",
+          "+ Progressive",
+          "25.07",
+          "190MB",
+          "4.19M",
+          "71"
+        ],
+        [
+          "Bicycle (Mip360)",
+          "+ Densification",
+          "25.02",
+          "142MB",
+          "3.11M",
+          "82"
+        ],
+        [
+          "Bicycle (Mip360)",
+          "+ Pruning",
+          "25.04",
+          "104MB",
+          "2.26M",
+          "87"
+        ]
+      ],
+      "source": "Paper Table 3. Each row adds one component on top of the row above (cumulative); 'Vanilla' is 3D-GS."
+    },
+    {
+      "name": "Progressive-scaling filter variants (paper Table 4)",
+      "headers": [
+        "Influence filter",
+        "PSNR",
+        "Mem",
+        "# Gaussians",
+        "FPS",
+        "Train Time"
+      ],
+      "rows": [
+        [
+          "None",
+          "23.34dB",
+          "43MB",
+          "0.95M",
+          "211",
+          "13m27s"
+        ],
+        [
+          "Mean",
+          "23.31dB",
+          "27MB",
+          "0.61M",
+          "280",
+          "11m41s"
+        ],
+        [
+          "Gaussian (5×5)",
+          "23.41dB",
+          "34MB",
+          "0.74M",
+          "248",
+          "12m8s"
+        ],
+        [
+          "Gaussian (7×7)",
+          "23.36dB",
+          "28MB",
+          "0.61M",
+          "276",
+          "11m32s"
+        ],
+        [
+          "Gaussian (15×15)",
+          "23.17dB",
+          "21MB",
+          "0.46M",
+          "321",
+          "10m51s"
+        ],
+        [
+          "Downsample",
+          "23.41dB",
+          "34MB",
+          "0.75M",
+          "244",
+          "9m49s"
+        ]
+      ],
+      "source": "Paper Table 4: Various types of progressive scaling. Downsampling reduces training time the most while high Gaussian filter sizes improves size and FPS at the cost of reconstruction quality."
+    },
+    {
+      "name": "Peak GPU RAM, training vs rendering (paper Table 5)",
+      "headers": [
+        "Method",
+        "Scene",
+        "Train GPU RAM",
+        "Render GPU RAM"
+      ],
+      "rows": [
+        [
+          "3D-GS",
+          "Bicycle",
+          "17.4G",
+          "9.5G"
+        ],
+        [
+          "3D-GS",
+          "Truck",
+          "8.5G",
+          "4.8G"
+        ],
+        [
+          "3D-GS",
+          "Playroom",
+          "9.6G",
+          "6.0G"
+        ],
+        [
+          "EAGLES",
+          "Bicycle",
+          "10G",
+          "7.4G"
+        ],
+        [
+          "EAGLES",
+          "Truck",
+          "5.3G",
+          "3.6G"
+        ],
+        [
+          "EAGLES",
+          "Playroom",
+          "7.1G",
+          "5.3G"
+        ]
+      ],
+      "source": "Paper Table 5; units GB as printed."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "PSNR",
+      "meaning": "Peak signal-to-noise ratio between rendered and ground-truth views; higher is better reconstruction quality.",
+      "better": "higher",
+      "context": "Headline quality metric in Tables 1-4; reported with SSIM and LPIPS."
+    },
+    {
+      "name": "Storage",
+      "meaning": "Size of the trained model on disk; lower is better for shipping and streaming.",
+      "better": "lower",
+      "context": "EAGLES reports 54MB vs 734MB for 3D-GS on Mip-NeRF360 (Table 1)."
+    },
+    {
+      "name": "FPS",
+      "meaning": "Frames per second at rendering time; higher means a smoother interactive experience.",
+      "better": "higher",
+      "context": "Pruning and fewer Gaussians raise FPS; the tables also report storage for every method, train time in Tables 1, 2 and 4, and peak GPU RAM in Table 5."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "EAGLES cuts storage 10-20x over 3D-GS at near-identical quality.",
+      "evidence": "Mip-NeRF360: 54MB vs 734MB storage, PSNR 27.23 vs 27.21; Tanks & Temples: 29MB vs 411MB, PSNR 23.37 vs 23.61 (Table 1).",
+      "source": "Paper Tables 1-2 and conclusion."
+    },
+    {
+      "claim": "Versus the authors' own 3D-GS runs, quality drops at most 0.26 dB, and Deep Blending gains 0.31 dB.",
+      "evidence": "3D-GS* rows: Mip-NeRF360 27.45 to 27.23, T&T 23.63 to 23.37 PSNR; Deep Blending 29.55 to 29.86 (Tables 1-2).",
+      "source": "Paper Tables 1-2 and abstract."
+    },
+    {
+      "claim": "Progressive training shrinks the Gaussian count with no PSNR cost.",
+      "evidence": "Table 3, Train scene: 1.03M Gaussians after quantization drop to 0.85M after adding progressive training, PSNR 21.60 to 21.63; Figure 8 shows lower start scales keep PSNR.",
+      "source": "Paper Table 3 and Figure 8."
+    },
+    {
+      "claim": "Bicycle training fits consumer GPUs: 10G peak versus 17.4G for 3D-GS.",
+      "evidence": "Table 5: EAGLES 10G train / 7.4G render on Bicycle; 3D-GS needs 17.4G / 9.5G.",
+      "source": "Paper Table 5."
+    },
+    {
+      "claim": "Quantized attributes compress roughly 20-30x before rendering.",
+      "evidence": "Across the three ablation scenes, 220, 452 and 1046 MB of quantized attributes become 6, 12 and 28 MB after coding.",
+      "source": "Paper Section 5 (quantization storage analysis)."
+    }
+  ],
+  "limitations": "Position, scale, and the base-band color coefficient stay in 32-bit floats because the authors found them sensitive to initialization; only high-frequency color, rotation, and opacity are quantized, so some memory remains on the table. On the Mip-NeRF360 dataset itself EAGLES trails Mip-NeRF360 by 0.45 dB PSNR (27.23 vs 27.69), and LPIPS is slightly worse than 3D-GS on the Mip-NeRF360 and Tanks & Temples blocks (0.24 vs 0.21, 0.20 vs 0.18). The method adds schedule hyperparameters - a 0.3-to-1.0 cosine resize over 70 percent of iterations, densification every 175 steps, opacity resets every 2500 steps, and pruning stages - that vanilla 3D-GS does not need. EAGLES-Fast shows the quality-speed dial works, but the fastest variant gives up about 0.2-0.4 dB versus full EAGLES. Pruning is influence-based over training views only, so behavior on genuinely novel camera paths far from training views is not directly evaluated.",
+  "impact": "EAGLES made 3D Gaussian splatting practical on consumer hardware and made compact splat files realistic: the paper's own headline numbers are 10-20x storage reduction and training Bicycle in 10 GB instead of 17.4 GB, which fits a 12 GB consumer GPU. The latent-plus-MLP-decoder trick for quantizing color and rotation, the observation that quantizing opacity improves optimization, and influence-based pruning have all become reusable parts of the compression toolchain that followed 3D-GS (for streaming, web delivery, and smaller viewers). Because every component plugs into the standard 3D-GS pipeline, practitioners can adopt them incrementally rather than switching representations.",
+  "reading_guide": "Read Sections 1 and 3 first for the memory breakdown that motivates everything (over 80 percent of attribute memory is spherical-harmonic color and rotation). Then take the four contributions in order: Section 4.1 for latent quantization of color and rotation plus the opacity-quantization side benefit, Section 4.2 for the coarse-to-fine resolution schedule, Section 4.3 for the influence-weight pruning. Figures 2-4 explain the mechanics; Figure 3 is the most surprising result (quantized opacity actually improves training). Table 3 is the ablation to memorize - rows are cumulative and show each component paying for itself. Skip the appendix proofs unless you are reimplementing the decoder.",
+  "discussion_questions": [
+    "Why do position, scale, and the base-band color coefficient resist quantization, and would a per-attribute bit allocation (rather than fixed latents) recover more storage?",
+    "Figure 3 shows unquantized opacity saturates near 0 and 1 and produces outlier gradients; can you argue why quantization acts as a soft regularizer, and would that effect vanish with a larger latent dimension?",
+    "Influence pruning scores Gaussians over the training views only. What happens to faint background Gaussians that matter for novel viewpoints the camera never saw during scoring?",
+    "The paper quantizes with learned latents plus an MLP and an entropy coder after training. How would a classic vector-codebook quantizer (as in neural image compression) compare in storage, training cost, and decoding speed?",
+    "The progressive schedule is tied to densification timing (every 175 iterations) and total steps (30000). Would EAGLES still shrink the Gaussian count if the scene changed - say a 60 FPS fly-through - or is the win specific to 30K-iteration static scenes?"
+  ],
+  "glossary": [
+    {
+      "term": "3D Gaussian splatting",
+      "explanation": "Scene representation using millions of anisotropic 3D Gaussians that are rasterized (splat) onto the image plane, trained by differentiable rendering."
+    },
+    {
+      "term": "Spherical harmonics (SH)",
+      "explanation": "Basis functions for view-dependent color; degree 3 gives 16 coefficients per channel, the single biggest memory consumer in 3D-GS."
+    },
+    {
+      "term": "Straight-through estimator (STE)",
+      "explanation": "Tricks a discrete quantizer into training: gradients flow through the rounding operation unchanged, even though the forward pass snaps values to integers."
+    },
+    {
+      "term": "Entropy coding",
+      "explanation": "Lossless compression (e.g., arithmetic coding) applied to the integer latents after training to squeeze out the remaining redundancy."
+    },
+    {
+      "term": "Densification",
+      "explanation": "3D-GS step that clones or splits Gaussians in under-reconstructed regions; done every 175 iterations in EAGLES until step 25000."
+    },
+    {
+      "term": "Transmittance",
+      "explanation": "Product of $(1-\\alpha)$ over Gaussians in front of a given Gaussian: how much light still reaches it along the ray."
+    },
+    {
+      "term": "Influence weight",
+      "explanation": "EAGLES' pruning score: per-Gaussian sum over training-view pixels of alpha times transmittance, measuring how much that Gaussian actually changes rendered color."
+    },
+    {
+      "term": "Mip-NeRF 360",
+      "explanation": "Unbounded 360-degree scene dataset and NeRF baseline; EAGLES is compared against it on nine of its scenes."
+    }
+  ],
+  "remember": [
+    "EAGLES quantizes color and rotation into integer latents decoded by an MLP.",
+    "Coarse-to-fine training and influence pruning shrink the Gaussian count for free.",
+    "Result: 10-20x smaller scenes that fit 12 GB consumer GPUs."
+  ],
+  "self_check": [
+    {
+      "q": "Which Gaussian attributes does EAGLES quantize, and which stay in 32-bit floats?",
+      "a": "Spherical-harmonic color (beyond the base band), rotation, and opacity become quantized; position, scale, and the base-band color coefficient remain 32-bit floats because the authors found them sensitive to initialization."
+    },
+    {
+      "q": "What does the influence weight W_i measure, and how is it computed?",
+      "a": "It measures how much Gaussian i actually changes the rendered color: for each training-view pixel, weight $\\alpha_i$ times the transmittance $T_i$ reaching it, summed over all pixels ($W_i$ is the sum over $p$ of $W_{i,p}$)."
+    },
+    {
+      "q": "Why does starting training at reduced resolution end with fewer Gaussians at the same quality?",
+      "a": "At lower render resolution each Gaussian covers more pixels, so densification spawns fewer primitives; the cosine schedule ramps the scale from 0.3 to 1.0 over 70 percent of iterations, and the final full-resolution model keeps the same PSNR with a smaller Gaussian count (Table 3, Figure 8)."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/eagles-eccv2023/fig1-teaser.png",
+      "label": "Figure 1",
+      "caption": "Figure 1. We propose EAGLES, a technique to significantly reduce the memory footprint of 3D-Gaussian splatting by an order of magnitude while offering further speed ups in training time and rendering FPS all while maintaining the reconstruction quality.",
+      "section": "idea",
+      "what_to_see": "The teaser claim: comparable reconstruction quality at a fraction of 3D-GS storage, with faster training and rendering."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig2-pipeline.png",
+      "label": "Figure 2",
+      "caption": "Figure 2. Approach: 1) We quantize the attributes of the latents to reduce the storage memory of the Gaussians (Sec. 4.1), 2) progressively train using a coarse-to-fine rendering resolution schedule to obtain higher quality reconstructions (Sec. 4.1 and 3) utilize a pruning stage to obtain fewer Gaussians and faster training/rendering speeds (Sec. 4.3).",
+      "section": "method",
+      "what_to_see": "The full pipeline: latent quantization and coarse-to-fine training wrapped around the standard 3D-GS loop, then pruning."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig3-opacity.png",
+      "label": "Figure 3",
+      "caption": "Figure 3. Left: Histogram of opacity coefficients with and without quantization. Most coefficients result in values of 0 or 1 without quantization while quantization spreads the opacity values and allows for better blending. Right: Opacity gradient visualization for 3D-GS (top) and EAGLES (bottom). We reduce outlier gradients while high positive gradients in 3D-GS saturates erroneous Gaussians which are not pruned.",
+      "section": "method",
+      "what_to_see": "Left: quantization spreads opacity away from the 0/1 pile-up. Right: EAGLES has far fewer outlier gradients."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig4-pruning.png",
+      "label": "Figure 4",
+      "caption": "Figure 4. Effect of influence pruning: Our approach identifies Gaussians which do not contribute significantly to the rasterization process and prune them without drop in reconstruction quality.",
+      "section": "method",
+      "what_to_see": "Low-influence Gaussians highlighted before removal; renders look unchanged after pruning."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig5-artifacts.png",
+      "label": "Figure 5",
+      "caption": "Figure 5. 3D-GS produces artifacts (right) at various scene locations (arrow) while our rendering produces more scene consistent depth (left).",
+      "section": "results",
+      "what_to_see": "Arrow locations where 3D-GS artifacts appear; EAGLES depth is more scene-consistent."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig6-qualitative.png",
+      "label": "Figure 6",
+      "caption": "Figure 6. Qualitative comparison of our method with prior work on various scenes. We obtain on par or better reconstructions with the SOTA 3D-GS and MiP-NeRF360 while efficient NeRF methods such as INGP, Plenoxels struggle to reconstruct fine detail. We avoid blurry artifacts at scene boundaries exhibited by 3D-GS and MiP-NeRF360.",
+      "section": "results",
+      "what_to_see": "Side-by-side grid: EAGLES matches 3D-GS and Mip-NeRF360 and avoids their blurry scene boundaries."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig7-floaters.png",
+      "label": "Figure 7",
+      "caption": "Figure 7. Opacity quantization and progressive retraining removes floaters. Adding the pruning stage does not significantly affect quality while improving efficiency.",
+      "section": "results",
+      "what_to_see": "Floaters visible early in training disappear after opacity quantization and the progressive stage."
+    },
+    {
+      "file": "assets/figs/eagles-eccv2023/fig8-scale.png",
+      "label": "Figure 8",
+      "caption": "Figure 8. Effect of progressive resize scale. (a) Decreasing the scale value leads to reductions in number of Gaussians with no cost to PSNR. (b) This also improves the training speed requiring lesser time per iteration.",
+      "section": "results",
+      "what_to_see": "(a) Lower start scale means fewer Gaussians at equal PSNR; (b) faster iterations too."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n    A[Millions of Gaussians from 3D-GS] --> B[Quantize color rotation opacity into integer latents]\n    B --> C[MLP decoder reconstructs attributes each step]\n    C --> D[Train at reduced resolution then cosine schedule 0.3 to 1.0]\n    D --> E[Render loss combines L1 and SSIM to update Gaussians]\n    E --> F[Score influence weight W_i over training views]\n    F --> G[Prune lowest-influence Gaussians each stage]\n    G --> H[Entropy-code latents into a compact file]"
+  },
+  "time_to_read": {
+    "quick": 10,
+    "full": 20
+  },
+  "read_first": [
+    "3D Gaussian Splatting (SIGGRAPH 2023)",
+    "Mip-NeRF 360 (CVPR 2022)",
+    "Instant-NGP (SIGGRAPH 2022)"
+  ],
+  "read_next": [
+    "Compact 3D Gaussian Representation for Radiance Field",
+    "LightGaussian",
+    "Scaffold-GS"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2312.04564",
+    "https://efficientgaussian.github.io",
+    "https://github.com/Sharath-girish/efficientgaussian"
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/eagles-eccv2023/fig2-pipeline.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "EAGLES compresses a 3D Gaussian splatting scene: heavy attributes become small latents, a decoder restores them, rendering runs coarse-to-fine, and pruning feeds back.",
+        "labels": [
+          {
+            "x": 0.55,
+            "y": 0.04,
+            "text": "10-20x smaller storage"
+          }
+        ]
+      },
+      {
+        "caption": "The scene starts as a Gaussian point cloud: millions of ellipses, each storing position, scale, rotation, opacity and color coefficients.",
+        "focus": [
+          [
+            0.01,
+            0.05,
+            0.23,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "Quantization compresses each Gaussian's heaviest attributes, color and rotation, into small integer latents, drastically cutting storage.",
+        "focus": [
+          [
+            0.2,
+            0.1,
+            0.365,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "A lightweight MLP decoder expands each small latent back into full-precision color and rotation values.",
+        "focus": [
+          [
+            0.35,
+            0.23,
+            0.45,
+            0.62
+          ]
+        ]
+      },
+      {
+        "caption": "The decoded attributes replace the stored latents for rendering: full color, rotation and the other Gaussian parameters.",
+        "focus": [
+          [
+            0.465,
+            0.1,
+            0.645,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "For each view, the camera projects the Gaussians from 3D to 2D and the tile rasterizer splats them into an image.",
+        "focus": [
+          [
+            0.648,
+            0.28,
+            0.735,
+            0.57
+          ],
+          [
+            0.742,
+            0.28,
+            0.825,
+            0.57
+          ],
+          [
+            0.66,
+            0.67,
+            0.745,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "Rendering follows a coarse-to-fine schedule: early iterations give blurry images that sharpen as training iterations progress.",
+        "focus": [
+          [
+            0.825,
+            0.15,
+            0.985,
+            0.82
+          ]
+        ]
+      },
+      {
+        "caption": "Low-influence Gaussians are pruned and the scene retrained, cutting storage ten to twenty times at similar quality.",
+        "focus": [
+          [
+            0.355,
+            0.7,
+            0.47,
+            0.98
+          ]
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,560 @@
+{
+ "id": "minference-nips2024",
+ "title": "MInference 1.0: Accelerating Pre-filling for Long-Context LLMs via Dynamic Sparse Attention",
+ "authors": [
+  "Huiqiang Jiang",
+  "Yucheng Li",
+  "Chengruidong Zhang",
+  "Qianhui Wu",
+  "Xufang Luo",
+  "Surin Ahn",
+  "Zhenhua Han",
+  "Amir H. Abdi",
+  "Dongsheng Li",
+  "Chin-Yew Lin",
+  "Yuqing Yang",
+  "Lili Qiu"
+ ],
+ "year": 2024,
+ "venue": "NeurIPS 2024",
+ "conference": "NeurIPS",
+ "domain": "ml",
+ "difficulty": 2,
+ "arxiv_id": "2407.02490",
+ "code_url": "https://aka.ms/MInference",
+ "pdf_url": "https://arxiv.org/pdf/2407.02490",
+ "verified": true,
+ "award": null,
+ "tags": [
+  "efficient-inference",
+  "sparse-attention",
+  "long-context",
+  "prefilling",
+  "gpu-kernel",
+  "llm-serving",
+  "kv-cache",
+  "flash-attention"
+ ],
+ "time_to_read": {
+  "quick": 5,
+  "full": 10
+ },
+ "tldr": "MInference sorts attention heads into three sparse patterns - A-shape, Vertical-Slash, Block-Sparse - then builds dynamic sparse indices per input and runs Triton kernels: 10x faster pre-filling of 1M-token prompts on one A100 at near full-attention accuracy.",
+ "one_liner": "Attention sparsity is dynamic per input but spatially structured per head, so predict cheaply which columns matter and skip the rest.",
+ "why_it_matters": "Pre-filling a 1M-token prompt takes 30 minutes on one A100, attention dominates that cost, and fixed sparsity patterns lose accuracy on off-the-shelf models.",
+ "problem": "Long-context LLMs that accept 128K to 1M tokens spend almost all of their pre-filling time on attention, which grows quadratically with the prompt: an 8B model needs about 6 minutes for 300K tokens and 30 minutes for 1M on a single A100. Sparse attention looks like the fix, but the usable options are poor. Static patterns - sliding windows, StreamingLLM's local window plus initial tokens - collapse on retrieval tasks of off-the-shelf long-context models, and training such patterns into the model from scratch is impossible for ready-to-use LLMs. Per-input Top-K dynamic attention keeps the accuracy, but selecting the top-K columns costs so much on GPUs that it barely speeds anything up. The overlooked fact is in between: attention sparsity is highly dynamic - reusing another prompt's top-K indices drops recall from 96.8% to 83.7% - yet each head's sparsity is spatially structured and consistent across inputs, with non-zero weights spatially clustered. The challenge is to turn that structure into per-input masks that are cheap to build and cheap to run on real GPU kernels.",
+ "idea_in_5": "Offline, a kernel-aware search assigns each attention head one of three spatial patterns: A-shape, Vertical-Slash, or Block-Sparse. Cheap proxies then predict which columns or blocks matter: the last 64 query rows pick vertical and slash lines, block-pooled attention picks 64-token blocks. Triton kernels compute masked attention over only the selected entries, removing 95% of attention FLOPs. Indices rebuild per prompt while each head keeps its pattern. Pre-filling becomes up to 10x faster at near-dense accuracy.",
+ "analogy": "Like finding one passage in a million-page record: you always re-read the index pages and the few lines around each highlighted sentence, and you jump by the exhibits actually cited - same reading habits per case, different page numbers every time.",
+ "toy_example": "Take a 128K-token prompt through LLaMA-3-8B. Sort each head's attention columns by total score and keep only the top 4,096: that recalls 96.8% of all attention weight, so each token effectively reads a tiny fraction of the sequence. But the selected columns are a different set for every prompt - copying another prompt's selection drops recall to 83.7%. For a head whose sparsity looks like vertical and slash lines, MInference computes scores from only the last 64 query tokens against all 128K keys - a 64-by-128K matrix instead of 128K squared - then sums columns to pick vertical lines and diagonal sums to pick slash lines, always adding the initial tokens and the local window. For a block-sparse head it pools queries and keys into 64-token blocks, ranks blocks by pooled scores, and keeps the top-kb blocks. The kernel then touches only those entries.",
+ "method": "MInference accelerates the pre-filling stage of long-context LLM inference by replacing dense attention with per-input dynamic sparse attention, computed by GPU kernels that skip masked entries entirely. The paper formulates masked attention as $A(M) = \\mathrm{Softmax}\\big(\\frac{1}{\\sqrt{d}}(QK^{\\top} - c(\\mathbf{1}-M))\\big)$ (Eq. 1), where $Q$ and $K$ are the query and key matrices of the prompt, $d$ is the head dimension, $M$ is a binary dynamic mask with $M_{i,j} \\in \\{0,1\\}$, and $c$ is a large constant (around $10^5$) whose subtraction drives every masked logit's softmax weight to essentially zero. The design goal is stated as two simultaneous minima (Eq. 2): the masked output should stay close to the dense output, $\\min |A(M) - A_{\\mathrm{dense}}|$, while the total time - sparse computation plus pattern-estimation overhead, $\\min\\ t_{\\mathrm{sparse}}(M) + t_{\\mathrm{overhead}}(M)$ - should be minimal. Everything in the method is arranged to serve these two objectives on off-the-shelf, pre-trained long-context models with no fine-tuning.\nThe patterns themselves come from careful measurement of attention matrices in models like LLaMA-3-8B-Instruct-262K. Attention is extremely sparse - keeping just the top 4,096 columns of a $128\\mathrm{K} \\times 128\\mathrm{K}$ matrix recalls 96.8% of the total attention weight - but the selection is highly dynamic: borrowing another prompt's top-K indices drops recall to 83.7%. At the same time, the sparsity is not random noise. Each head's pattern is relatively consistent across prompts and tasks, and the non-zero weights are spatially clustered, with the top-10 nearest non-zero element typically within a distance of about 5. Sorting heads by these observations yields three spatial patterns, compared in Table 1: the A-shape pattern (initial tokens plus a local window - static, lowest latency, zero index-building time); the Vertical-Slash pattern (vertical lines over whole key columns plus diagonal slash lines - dynamic, medium latency, small overhead); and the Block-Sparse pattern (spatially clustered dense blocks, the most dynamic of the three but still block-structured - low latency, small overhead). A naive per-element Top-K mask, by contrast, is fully dynamic but unstructured, giving both high latency and high overhead on GPUs.\nWhich pattern each head uses, and with which settings (how many vertical or slash lines, how many blocks), is decided once per model by an offline Kernel-Aware Optimal Sparse Pattern Search (Algorithm 1). The search first builds a candidate space for each pattern under a target FLOPs budget $t$: every candidate is resized until its cost as measured by real GPU kernels - not conceptual FLOP counts, since block granularity and memory effects dominate on GPUs - matches $t$ within $\\epsilon$, so all candidates promise similar acceleration. Then, using a reference example, each candidate computes the attention output and the search keeps the pattern minimizing the difference from dense attention. Two details matter: the objective is the recall of the attention output rather than of the scores, and it is computed through FlashAttention, which keeps GPU memory bounded and incorporates the value matrix $V$, making the selection end-to-end over what the layer actually outputs.\nAt inference time the selected pattern is kept but the indices are rebuilt for every prompt, because they are input-dependent. For an A-shape head nothing is built: the mask is static (1K global initial tokens plus a 4K local window in the experiments), so it costs zero overhead. For a Vertical-Slash head (Algorithm 2), estimating which columns matter with the full $S \\times S$ matrix would defeat the purpose, so the method scores only the last $\\mathrm{last\\_q} = 64$ query rows against all keys - a tiny probe matrix - and takes the columns with the largest column sums as the top-$k_v$ vertical lines and the largest diagonal sums as the top-$k_s$ slash lines. For a Block-Sparse head (Algorithm 3), queries and keys are mean-pooled into blocks of 64 tokens, block-level attention is computed on the pooled matrices, and the top-$k_b$ blocks by pooled score form the mask. Both probes are orders of magnitude cheaper than full attention, and the measured overhead of index building is 5-20% of pre-filling time.\nFinally, the masks are turned into wall-clock speedups by optimized GPU kernels: the paper implements sparse attention on top of FlashAttention with permutation-friendly index formats, PIT, and Triton, so that only the selected entries are ever touched, removing about 95% of attention FLOPs. Sparsity is applied during pre-filling only, while decoding stays dense, and the method is presented as a drop-in plugin: no retraining, no architecture change, compatible with KV-cache compression such as SnapKV at the decoding stage. On a single A100 in bf16 this pipeline delivers 1.8x, 4.1x, 6.8x, and 10x pre-filling speedups at 100K, 300K, 500K, and 1M tokens - 30 minutes down to 3 minutes for a 1M-token prompt - and, combined with tensor and context parallelism on 8 A100 GPUs, 40 seconds; because the kernels are written in Triton, the authors note they port readily to devices such as the H100 or MI300X.",
+ "experiments": "Models: LLaMA-3-8B-Instruct-262K/1048K, GLM-4-9B-1M, Yi-9B-200K on one A100 in bf16, sparse only in pre-filling, dense decoding, 1K global plus 4K local window tokens for all A-shape-style baselines. InfiniteBench (Table 2, average over 10 tasks, ~214K tokens): on LLaMA-3-8B-262K MInference scores 38.8 vs 38.2 dense and 34.8 InfLLM, while StreamingLLM gets 23.8 and static indices 31.9 with KV retrieval collapsing to 0.2 vs 14.4 dense; on Yi-9B-200K 37.7 vs 37.5 dense (StreamingLLM 16.8); on GLM-4-9B-1M 47.0 vs 46.7 dense. RULER (Table 3): MInference reaches effective lengths of 32K on LLaMA-3-8B-262K (avg 87.0 vs 84.4 dense, StreamingLLM 35.0) and 64K on GLM-4-9B-1M (89.6 vs 88.0), matching or beating dense above 32K. PG-19 (Figure 5): at 100K tokens perplexity is only 0.2 above full attention on LLaMA-3-8B-262K. Latency (Figure 1b): speedups of 1.8x, 4.1x, 6.8x, 10x at 100K/300K/500K/1M tokens - 30 minutes down to 3 minutes on one A100, and 40 seconds on 8xA100 with tensor and context parallelism; index building costs 5-20% of the time. Ablations (Table 4): static indices crater to 31.9 average with KV retrieval near zero; using only Block-Sparse drops the average to 18.7, only Vertical-Slash to 37.1, versus 38.8 full. Combined with SnapKV decoding (Table 5): 37.3 vs 36.0 for SnapKV alone.",
+ "limitations": "Sparsity is applied only to pre-filling; decoding stays dense, so the method does not shrink the KV cache and must be paired with compression methods like SnapKV for memory-bound serving. Building dynamic indices still takes 5-20% of pre-filling time, and the vertical-slash and block approximations can miss fine-grained patterns that are not line- or block-structured - on Yi-9B-200K, RULER drops from 78.1 dense to 74.7. The per-head pattern and its settings are fixed offline by a search run on reference examples, so a new model or a shifted input distribution needs the search repeated. RULER effective lengths match rather than exceed dense on Yi-9B-200K and GLM-4-9B-1M (8K and 64K), and needle-in-a-haystack checks cover retrieval but not every long-context skill. The authors note the same patterns also appear in multimodal and encoder-decoder LLMs, which the paper leaves to future work.",
+ "impact": "MInference made million-token pre-filling practical on commodity hardware - 30 minutes to 3 minutes on a single A100, 40 seconds on 8xA100 - by showing that off-the-shelf long-context LLMs can be accelerated as a drop-in plugin with no retraining. Its kernel-aware pattern search, cheap online index building, and Triton kernels became a reference design for dynamic sparse attention; the paper documents compatibility with KV-cache compression (SnapKV), portability of the Triton kernels to H100 and MI300X, and a follow-on 2.0 version. Long-context serving stacks cite it as the pre-filling counterpart to decoding-stage KV-cache methods.",
+ "reading_guide": "Section 1 sets up the 30-minute pre-fill problem; Section 2 is the analysis: latency breakdown, dynamic sparsity, and the three patterns in Table 1. Section 3 is the core: Eq. 1 masked softmax, Eq. 2 dual objective, Algorithm 1 kernel-aware pattern search, Algorithms 2-3 online index building. Section 4 carries the evidence: Tables 2-3 accuracy, Figure 1b latency, Table 4 ablations, Table 5 SnapKV.",
+ "prerequisites": "Comfort with transformer self-attention and the KV cache is enough. FlashAttention is summarized in Section 3 and the site's foundation notes; following the speedup arguments needs no GPU-programming background, though kernel granularity explains why the search is kernel-aware.",
+ "sources": [
+  "https://arxiv.org/abs/2407.02490",
+  "https://aka.ms/MInference"
+ ],
+ "diagram": {
+  "mermaid": "flowchart TD\n  A[Prompt of up to 1M tokens: Q, K, V] --> B{Offline per-head kernel-aware search, Alg. 1}\n  B --> C[A-shape heads: initial tokens + local window, static mask, zero cost]\n  B --> D[Vertical-Slash heads, Alg. 2: probe = last 64 queries vs all keys -> top-kv columns + top-ks slash lines]\n  B --> E[Block-Sparse heads, Alg. 3: mean-pool Q,K into 64-token blocks -> top-kb blocks]\n  C --> F[Dynamic sparse indices per prompt]\n  D --> F\n  E --> F\n  F --> G[Sparse attention kernel: Triton + PIT on FlashAttention, Eq. 1, 95% FLOPs removed]\n  G --> H[Pre-filling 10x faster: 30 min to 3 min on one A100, 40 s on 8xA100]\n  H --> I[Dense decoding, optionally with SnapKV KV-cache compression]"
+ },
+ "keywords": [
+  {
+   "term": "pre-filling",
+   "meaning": "prompt-processing phase of LLM inference whose attention cost grows quadratically with context length",
+   "foundation": null
+  },
+  {
+   "term": "dynamic sparse attention",
+   "meaning": "attention masks rebuilt per input, keeping only the columns or blocks carrying attention weight",
+   "foundation": "attention"
+  },
+  {
+   "term": "A-shape pattern",
+   "meaning": "static pattern of initial attention-sink tokens plus a local sliding window",
+   "foundation": null
+  },
+  {
+   "term": "Vertical-Slash pattern",
+   "meaning": "vertical lines at selected key columns plus diagonal slash lines at fixed intervals",
+   "foundation": null
+  },
+  {
+   "term": "Block-Sparse pattern",
+   "meaning": "selected dense blocks of the attention matrix, exploiting the spatial clustering of non-zeros",
+   "foundation": null
+  },
+  {
+   "term": "kernel-aware pattern search",
+   "meaning": "offline per-head search equalizing real GPU kernel FLOPs rather than conceptual estimates",
+   "foundation": null
+  },
+  {
+   "term": "sparse attention kernel",
+   "meaning": "Triton kernels over permutation-friendly indices that compute only the masked entries of Eq. 1",
+   "foundation": "flash-attention-io"
+  },
+  {
+   "term": "effective context length",
+   "meaning": "longest input over which a method keeps performance above 85% of full attention",
+   "foundation": null
+  }
+ ],
+ "discussion_questions": [
+  "The search assigns one pattern per head. For heads whose sparsity mixes patterns within a layer, would a two-pattern assignment help, and how much extra index overhead would it cost?",
+  "Index building costs 5-20% of pre-filling time. What cheaper proxies than the last-64-query probe could predict vertical-slash indices without losing recall?",
+  "Sparsity is exploited only in pre-filling. How would dynamic sparse attention interact with speculative decoding, where verification runs short dense batches?",
+  "The offline search uses reference examples. How sensitive are the chosen patterns to that sample, and could a model detect its own patterns online with negligible overhead?"
+ ],
+ "walkthrough": [
+  {
+   "step": 1,
+   "title": "Measure where pre-fill time goes",
+   "what": "Profile pre-filling on one A100: FFN stays near 1 minute while attention climbs to about 30 minutes at 1M tokens.",
+   "why": "Attention, not the feed-forward layers, is the quadratic bottleneck worth attacking."
+  },
+  {
+   "step": 2,
+   "title": "Characterize the sparsity",
+   "what": "Top-4K of 128K columns recall 96.8% of attention weight, but another prompt's columns recall only 83.7%, and non-zeros cluster spatially.",
+   "why": "Sparsity is dynamic per input yet structured per head - the assumption the whole method rests on."
+  },
+  {
+   "step": 3,
+   "title": "Assign a pattern per head (offline)",
+   "what": "Algorithm 1 builds a search space whose candidates all cost the same real GPU-kernel FLOPs as a budget, then picks by output recall through FlashAttention.",
+   "why": "Kernel-aware cost matches actual speedups, and including V optimizes the attention output, not just scores."
+  },
+  {
+   "step": 4,
+   "title": "Keep A-shape heads static",
+   "what": "Heads needing only initial tokens plus a 4K local window use a fixed mask - no index computation at all.",
+   "why": "Zero overhead for the simplest heads, matching StreamingLLM-style behavior for free."
+  },
+  {
+   "step": 5,
+   "title": "Build Vertical-Slash indices online",
+   "what": "Algorithm 2 scores only the last 64 query rows against all keys, then takes top-kv columns and top-ks slash lines from column and diagonal sums.",
+   "why": "A 64-by-S probe replaces the S-by-S estimation, keeping index building cheap."
+  },
+  {
+   "step": 6,
+   "title": "Build Block-Sparse indices online",
+   "what": "Algorithm 3 mean-pools queries and keys into 64-token blocks, runs block-level attention, and keeps the top-kb blocks for this input.",
+   "why": "Block pooling exploits the spatial clustering of non-zero weights to cut estimation cost."
+  },
+  {
+   "step": 7,
+   "title": "Run the sparse kernel",
+   "what": "Masked attention of Eq. 1 executes in Triton kernels over permutation-friendly indices on top of FlashAttention, touching only selected entries.",
+   "why": "Removing 95% of attention FLOPs is what converts sparsity into wall-clock speedup."
+  },
+  {
+   "step": 8,
+   "title": "Deploy at scale",
+   "what": "Serve with tensor and context parallelism across 8xA100, and pair with SnapKV KV-cache compression for decoding.",
+   "why": "1M-token pre-fill drops to 40 seconds on 8xA100, making long-context deployment practical."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "code": "# MInference: pre-fill one prompt with dynamic sparse attention\n# Offline (once per model): Algorithm 1 gives every head a pattern\npattern = kernel_aware_search(Q_ref, K_ref, V_ref)   # A / VS / BS per head\n\ndef prefill(Q, K, V):                # Q, K, V of the 1M-token prompt\n    if pattern == \"A-shape\":\n        idx = first_tokens + local_window       # static: zero cost\n    elif pattern == \"Vertical-Slash\":           # Algorithm 2, last_q=64\n        probe = softmax(Q[-64:] @ K.T / sqrt(d))  # tiny probe matrix\n        cols  = argtopk(col_sums(probe), kv)      # vertical lines\n        diag  = argtopk(diag_sums(probe), ks)     # slash lines\n        idx = cols + diag + first_tokens + local_window\n    else:                                        # Block-Sparse, Algorithm 3\n        Qb, Kb = mean_pool(Q, 64), mean_pool(K, 64)\n        blocks = softmax(Qb @ Kb.T / sqrt(d))\n        idx = argtopk_blocks(blocks, kb)          # top-kb blocks\n    return sparse_attention(Q, K, V, idx)   # Triton kernel, masked Eq. 1",
+  "caption": "One head pattern chosen offline; indices rebuilt per prompt from cheap probes, then a sparse kernel does the math."
+ },
+ "key_equations": [
+  {
+   "latex": "A(M) = \\mathrm{Softmax}\\Big(\\frac{1}{\\sqrt{d}}\\big(QK^{\\top} - c(\\mathbf{1} - M)\\big)\\Big)",
+   "name": "Masked sparse attention (Eq. 1)",
+   "explanation": "The attention scores of queries $Q$ against keys $K$ are computed as usual, scaled by the head dimension $\\sqrt{d}$, then every entry not selected by the binary mask $M$ has the large constant $c$ (about $10^5$) subtracted before the softmax, driving its weight to essentially zero. The GPU kernel simply never computes the masked entries, which is where the speedup comes from.",
+   "intuition": "The mask erases unselected entries: subtracting a huge constant sinks their softmax weights to zero.",
+   "symbols": [
+    {
+     "symbol": "$A(M)$",
+     "meaning": "attention weights under mask $M$"
+    },
+    {
+     "symbol": "$Q, K$",
+     "meaning": "query and key matrices of the prompt"
+    },
+    {
+     "symbol": "$d$",
+     "meaning": "head dimension; scores scale by $\\sqrt{d}$"
+    },
+    {
+     "symbol": "$M$",
+     "meaning": "binary dynamic sparse mask, $M_{i,j} \\in \\{0,1\\}$"
+    },
+    {
+     "symbol": "$c$",
+     "meaning": "large constant (~$10^5$) zeroing masked logits"
+    },
+    {
+     "symbol": "$\\mathbf{1}$",
+     "meaning": "all-ones matrix; $\\mathbf{1}-M$ marks masked entries"
+    }
+   ]
+  },
+  {
+   "latex": "\\min \\\\lvert A(M) - A_{\\\\mathrm{dense}} \\\\rvert, \\qquad \\min \\\\ t_{\\\\mathrm{sparse}}(M) + t_{\\\\mathrm{overhead}}(M)",
+   "name": "Dual objective (Eq. 2)",
+   "explanation": "The paper formalizes the design goal as two minima: the sparse output $A(M)$ should stay close to the full-attention output $A_{\\mathrm{dense}}$, while the total time - $t_{\\mathrm{sparse}}$ for the masked attention computation plus $t_{\\mathrm{overhead}}$ for estimating the dynamic pattern - should be minimal. Every design choice, from the cheap last-64-query probe to block pooling, trades along these two axes.",
+   "intuition": "Stay close to full attention's output while paying as little time as possible to build the mask.",
+   "symbols": [
+    {
+     "symbol": "$A(M)$",
+     "meaning": "attention output under the dynamic mask"
+    },
+    {
+     "symbol": "$A_{\\mathrm{dense}}$",
+     "meaning": "full-attention output being approximated"
+    },
+    {
+     "symbol": "$t_{\\mathrm{sparse}}$",
+     "meaning": "time of the sparse attention computation"
+    },
+    {
+     "symbol": "$t_{\\mathrm{overhead}}$",
+     "meaning": "time of estimating the dynamic sparse pattern"
+    }
+   ]
+  },
+  {
+   "latex": "\\hat{A} = \\mathrm{softmax}\\\\big(Q_{[-q:]}K^{\\\\top}/\\\\sqrt{d}\\\\big), \\\\quad i_v = \\mathrm{argtopk}\\\\big(\\mathrm{sum}_v(\\\\hat{A}),\\\\, k_v\\\\big)",
+   "name": "Vertical-Slash index probe (Algorithm 2)",
+   "explanation": "To decide which vertical lines to keep, the method scores only the last $q$ query rows ($q = 64$) against all keys, giving the small approximate matrix $\\hat{A}$ instead of the full $S \\times S$ attention. Summing $\\hat{A}$ over its rows scores each key column, and the top-$k_v$ columns become the vertical lines; diagonal sums pick the slash lines the same way.",
+   "intuition": "A 64-row probe votes for key columns cheaply; column sums choose the vertical lines to keep.",
+   "symbols": [
+    {
+     "symbol": "$\\hat{A}$",
+     "meaning": "approximate attention from the probe rows"
+    },
+    {
+     "symbol": "$Q_{[-q:]}$",
+     "meaning": "the last $q=64$ query rows of the prompt"
+    },
+    {
+     "symbol": "$K$",
+     "meaning": "all key vectors of the sequence"
+    },
+    {
+     "symbol": "$\\mathrm{sum}_v$",
+     "meaning": "sum over rows, scoring each key column"
+    },
+    {
+     "symbol": "$i_v, k_v$",
+     "meaning": "selected vertical-line indices and their count"
+    }
+   ]
+  }
+ ],
+ "metrics": [
+  {
+   "name": "InfiniteBench average score",
+   "meaning": "average accuracy over 10 long-context tasks (~214K tokens) covering summarization, QA, and retrieval",
+   "better": "higher",
+   "context": "LLaMA-3-8B-262K: MInference 38.8 vs dense 38.2 (Table 2)"
+  },
+  {
+   "name": "RULER average / effective length",
+   "meaning": "score on the 4K-128K RULER challenge; effective length is the longest context staying over 85% of dense",
+   "better": "higher",
+   "context": "LLaMA-3-8B-262K: 87.0 vs 84.4 dense, effective 32K vs 16K (Table 3)"
+  },
+  {
+   "name": "Pre-filling latency",
+   "meaning": "wall-clock time to process the full prompt on one A100 before decoding starts",
+   "better": "lower",
+   "context": "1M tokens: 30 min dense to 3 min, 10x (Figure 1b)"
+  }
+ ],
+ "results_tables": [
+  {
+   "caption": "Table 2 (InfiniteBench, LLaMA-3-8B-Instruct-262K): dynamic MInference matches full attention while fixed patterns and static indices fail on retrieval - KV retrieval collapses from 14.4 to 0.2 with static indices.",
+   "columns": [
+    "Method",
+    "Retr.KV",
+    "Avg."
+   ],
+   "rows": [
+    [
+     "Full attention (dense)",
+     "14.4",
+     "38.2"
+    ],
+    [
+     "StreamingLLM",
+     "0.8",
+     "23.8"
+    ],
+    [
+     "InfLLM",
+     "1.2",
+     "34.8"
+    ],
+    [
+     "Ours w/ static",
+     "0.2",
+     "31.9"
+    ],
+    [
+     "Ours (MInference)",
+     "12.8",
+     "38.8"
+    ]
+   ]
+  },
+  {
+   "caption": "Table 3 (RULER, %): MInference keeps or extends effective context - 32K on LLaMA-3-8B-262K versus 16K dense, 64K on GLM-4-9B-1M - where StreamingLLM collapses to 4K on every model.",
+   "columns": [
+    "Model",
+    "Method",
+    "Effective",
+    "Avg."
+   ],
+   "rows": [
+    [
+     "LLaMA-3-8B-262K",
+     "Dense",
+     "16K",
+     "84.4"
+    ],
+    [
+     "LLaMA-3-8B-262K",
+     "StreamingLLM",
+     "4K",
+     "35.0"
+    ],
+    [
+     "LLaMA-3-8B-262K",
+     "MInference",
+     "32K",
+     "87.0"
+    ],
+    [
+     "Yi-9B-200K",
+     "Dense",
+     "8K",
+     "78.1"
+    ],
+    [
+     "Yi-9B-200K",
+     "MInference",
+     "8K",
+     "74.7"
+    ],
+    [
+     "GLM-4-9B-1M",
+     "Dense",
+     "64K",
+     "88.0"
+    ],
+    [
+     "GLM-4-9B-1M",
+     "MInference",
+     "64K",
+     "89.6"
+    ]
+   ]
+  },
+  {
+   "caption": "Table 4 (InfiniteBench ablation, LLaMA-3-8B-262K): all three patterns contribute - dropping Block-Sparse costs 20 points of average, dropping Vertical-Slash about 1.7, and freezing indices is worse still.",
+   "columns": [
+    "Variant",
+    "Retr.KV",
+    "Avg."
+   ],
+   "rows": [
+    [
+     "Ours (all three patterns)",
+     "12.8",
+     "38.8"
+    ],
+    [
+     "Ours w/ only Vertical-Slash",
+     "5.0",
+     "37.1"
+    ],
+    [
+     "Ours w/ only Block-Sparse",
+     "0.0",
+     "18.7"
+    ],
+    [
+     "Ours w/ static (Table 2)",
+     "0.2",
+     "31.9"
+    ]
+   ]
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Dynamic sparsity preserves long-context accuracy where fixed patterns fail.",
+   "evidence": "InfiniteBench average 38.8 vs 38.2 dense on LLaMA-3-8B-262K; StreamingLLM 23.8, static indices 31.9 with KV retrieval 0.2.",
+   "source": "Section 4, Table 2"
+  },
+  {
+   "claim": "Pre-filling gets up to 10x faster with modest index overhead.",
+   "evidence": "1.8x/4.1x/6.8x/10x at 100K/300K/500K/1M tokens; 30 min to 3 min on one A100, 40 s on 8xA100; index building is 5-20% of time.",
+   "source": "Section 4, Figure 1b"
+  },
+  {
+   "claim": "All three head patterns are needed, and the method complements KV-cache compression.",
+   "evidence": "Ablation: 38.8 full vs 37.1 without Vertical-Slash and 18.7 without Block-Sparse; with SnapKV decoding 37.3 vs 36.0.",
+   "source": "Section 4, Tables 4-5"
+  }
+ ],
+ "remember": [
+  "Attention is sparse, dynamic per input, and clustered per head.",
+  "Three patterns: A-shape, Vertical-Slash, Block-Sparse, set per head.",
+  "10x faster 1M pre-fill (30 to 3 min) at near-dense accuracy."
+ ],
+ "self_check": [
+  {
+   "q": "Why can't MInference just reuse the top-K columns found for another prompt, or freeze the mask after one example?",
+   "a": "Because which columns a token attends to changes with every input: copying another prompt's top-K indices drops attention recall from 96.8% to 83.7%, and the static variant scores 31.9 versus 38.8 on InfiniteBench with KV retrieval falling from 14.4 to 0.2. What stays stable is each head's spatial pattern - lines, slashes, or blocks - so MInference freezes the pattern and rebuilds the indices per input."
+  },
+  {
+   "q": "How does Vertical-Slash index building avoid the full S-by-S attention cost it is trying to skip?",
+   "a": "It scores only the last 64 query rows against all S keys - a 64-by-S probe, not S-by-S - and derives the selected vertical columns and slash lines from that probe's column and diagonal sums (Algorithm 2). The full S-by-S computation happens only at the selected indices inside the sparse kernel, so estimation overhead stays at 5-20% of pre-filling time."
+  },
+  {
+   "q": "What does kernel-aware mean in the offline pattern search, and why does it matter for speedup?",
+   "a": "Search-space candidates are adjusted until their real GPU kernel FLOPs match the target budget, instead of trusting conceptual FLOP counts - block granularity means a pattern can look cheap on paper yet run slowly. The search also scores candidates by recall of the attention output through FlashAttention, including the V matrix, so each head gets the pattern that is both fastest on this GPU and most accurate end to end."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Self-attention",
+   "one_line": "queries scoring keys over the whole sequence; the quadratic cost MInference sparsifies.",
+   "learn": "attention"
+  },
+  {
+   "concept": "KV cache",
+   "one_line": "stored keys and values from pre-filling that decoding reuses; sparse only in pre-filling here.",
+   "learn": "kv-cache"
+  },
+  {
+   "concept": "FlashAttention",
+   "one_line": "IO-aware exact attention the sparse kernels build on, and the vehicle for output-recall search.",
+   "learn": "flash-attention-io"
+  }
+ ],
+ "glossary": [
+  {
+   "term": "Pre-filling",
+   "explanation": "the phase that processes the whole prompt in parallel before any token is generated; here it takes ~30 min for 1M tokens at 8B scale"
+  },
+  {
+   "term": "Decoding",
+   "explanation": "token-by-token generation after pre-filling; MInference keeps this stage dense"
+  },
+  {
+   "term": "Attention sink / initial tokens",
+   "explanation": "the first tokens every window-based method keeps, following StreamingLLM's observation that models dump excess attention there"
+  },
+  {
+   "term": "A-shape pattern",
+   "explanation": "static mask of initial tokens plus local window - equivalent to StreamingLLM, zero index overhead"
+  },
+  {
+   "term": "Vertical-Slash (VS) pattern",
+   "explanation": "heads concentrating attention on whole key columns plus diagonally shifted bands, approximated from a last-64-query probe"
+  },
+  {
+   "term": "Block-Sparse (BS) pattern",
+   "explanation": "heads whose attention clusters into dense blocks; 64-token block-pooled attention picks the top-kb blocks per input"
+  },
+  {
+   "term": "Attention recall",
+   "explanation": "share of total attention weight captured by the selected indices; 96.8% for top-4K columns at 128K, 83.7% when borrowed from another prompt"
+  },
+  {
+   "term": "Kernel-aware search",
+   "explanation": "offline per-head pattern selection where every candidate is tuned to the same real GPU kernel FLOPs, scored by output recall"
+  },
+  {
+   "term": "InfiniteBench",
+   "explanation": "long-context benchmark of 10 tasks averaging ~214K tokens, including passkey and KV retrieval"
+  },
+  {
+   "term": "RULER",
+   "explanation": "synthetic long-context challenge (4K-128K) with multi-hop tracing and aggregation tasks; its effective length is the longest context keeping 85% performance"
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/minference-nips2024/fig4.png",
+  "source": "Figure 4 of the paper",
+  "steps": [
+   {
+    "caption": "MInference gives every attention head one of three sparse masks: A-shape, vertical-slash, or block-sparse, arranged left to right from static to fully dynamic."
+   },
+   {
+    "caption": "The top arrow shows the axis: patterns grow more dynamic from left to right, and the label on the left notes that all three keep the calculation sparse.",
+    "focus": [[0.0, 0.02, 0.99, 0.21], [0.0, 0.27, 0.13, 0.50]]
+   },
+   {
+    "caption": "Head 1 uses the A-shape mask: the first tokens stay global and a local diagonal window is kept; being static, it needs no index building at inference.",
+    "focus": [[0.10, 0.15, 0.30, 0.99]]
+   },
+   {
+    "caption": "Head 2 uses vertical-slash: full key columns plus diagonal bands. Which columns matter is approximated cheaply by scoring only the last 64 query rows against all keys.",
+    "focus": [[0.29, 0.15, 0.60, 0.99]]
+   },
+   {
+    "caption": "Head 3 uses block-sparse: queries and keys are pooled into 64-token blocks and the top-scoring blocks are kept, approximated by block matrix multiplication.",
+    "focus": [[0.62, 0.15, 0.84, 0.99], [0.855, 0.28, 0.99, 0.52]]
+   },
+   {
+    "caption": "Offline, a kernel-aware search picks one pattern and size per head; the masks skip about 95% of attention FLOPs and speed pre-filling up to 10x at 1M tokens.",
+    "focus": [[0.10, 0.84, 0.92, 0.99]]
+   }
+  ]
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/minference-nips2024/fig1.png",
+   "label": "Figure 1",
+   "section": "results",
+   "what_to_see": "Needle-in-a-haystack stays green at every depth from 1K to 1M tokens with MInference, while latency grows far slower than FlashAttention-2 - 10x at 1M.",
+   "caption": "Figure 1: Attention weights, especially in long-context LLMs, exhibit up to 96.8% sparsity in contexts of 128K. We propose MInference, leveraging dynamic sparse attention to accelerate the pre-filling stage of long-context LLM inference. It achieves up to 10x speedup for 1M contexts on a single A100, as shown in (b), and matches or surpasses baselines, as demonstrated by Needle In A Haystack in (a) on LLaMA-3-8B-1M."
+  },
+  {
+   "file": "assets/figs/minference-nips2024/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "Attention, not FFN, dominates pre-fill latency; top-4K columns cover 96.8% of attention on the same prompt but only 83.7% when indices come from another example.",
+   "caption": "Figure 2: (a) Latency breakdown of the pre-filling stage. (b) How much attention scores can top-k (k=4096) columns cover in a 128k context. (c) Less attention scores are retrieved when reusing the top-k indices from another examples, indicating its dynamic nature. Visualizations are based on LLaMa-3-8B with a single A100."
+  },
+  {
+   "file": "assets/figs/minference-nips2024/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "The same head keeps its pattern across inputs while indices change; non-zeros cluster (top-10 nearest distance ~5); identified patterns recall dense attention at a fraction of kernel FLOPs.",
+   "caption": "Figure 3: (a) Visualization of attention weights from different attention heads. For different prompts and tasks, the pattern of the same head is relatively consistent, but the sparse indices are dynamically changing.(b) Distance of the top-10 nearest non-zero element in the attention matrix. (c) Attention recall distribution using our identified patterns, where FLOPs in the kernel refer to the real FLOPs required for sparse attention computing using on GPUs. Here, a 1x64 block size is used for the Vertical-Slash pattern, and a 64x64 block size is used for others on GPUs. All visualization are based on LLaMA-3-8B-Instruct-262K."
+  },
+  {
+   "file": "assets/figs/minference-nips2024/fig4.png",
+   "label": "Figure 4",
+   "section": "method",
+   "what_to_see": "The three patterns side by side: static A-shape, Vertical-Slash approximated by the last q query rows, Block-Sparse approximated by block-pooled attention - all dynamic toward the right.",
+   "caption": "Figure 4: The three sparse methods in MInference."
+  },
+  {
+   "file": "assets/figs/minference-nips2024/fig5.png",
+   "label": "Figure 5",
+   "section": "results",
+   "what_to_see": "PG-19 log-perplexity vs context size: MInference tracks FlashAttention-2 closely up to 100K, while StreamingLLM variants and InfLLM drift away.",
+   "caption": "Figure 5: Perplexity results on PG-19 using different models and methods."
+  }
+ ],
+ "read_first": [
+  "flashattention-neurips2022"
+ ],
+ "read_next": [
+  "streamingllm-iclr2024",
+  "snapkv-neurips2024",
+  "h2o-neurips2023"
+ ]
+}

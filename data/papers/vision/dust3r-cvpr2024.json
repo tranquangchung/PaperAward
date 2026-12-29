@@ -1,0 +1,974 @@
+{
+  "id": "dust3r-cvpr2024",
+  "domain": "vision",
+  "title": "DUSt3R: Geometric 3D Vision Made Easy",
+  "authors": [
+    "Shuzhe Wang",
+    "Vincent Leroy",
+    "Yohann Cabon",
+    "Boris Chidlovskii",
+    "Jerome Revaud"
+  ],
+  "year": 2024,
+  "venue": "CVPR 2024",
+  "conference": "CVPR",
+  "arxiv_id": "2312.14132",
+  "pdf_url": "https://arxiv.org/pdf/2312.14132",
+  "code_url": "https://github.com/navervision/dust3r",
+  "difficulty": 3,
+  "tags": [
+    "3D reconstruction",
+    "structure from motion",
+    "pointmap regression",
+    "camera pose",
+    "monocular depth",
+    "transformers"
+  ],
+  "tldr": "DUSt3R replaces the classical 3D pipeline — calibration, matching, triangulation, bundle adjustment — with one transformer that regresses dense 2D-to-3D pointmaps for an image pair; depth, matches, intrinsics and pose read off directly.",
+  "one_liner": "One network maps two uncalibrated images straight to dense 3D pointmaps in a shared frame, making depth, matching and pose estimation by-products of one regression.",
+  "idea_in_5": "Classical 3D vision chains calibration, matching, triangulation and bundle adjustment — each fragile and slow. DUSt3R regresses 3D directly: a transformer maps two images to pointmaps, every pixel a 3D point in camera 1's frame. Sharing one frame, matching, depth, focal and relative pose drop out by least squares. A confidence map lets one regression loss learn occlusions and ambiguity. Global alignment fuses all pairs fast; the unfinetuned model tops depth and relative pose benchmarks.",
+  "problem": "Reconstructing a scene from an uncalibrated, unposed photo collection traditionally requires a long pipeline: camera calibration, feature detection and matching, epipolar geometry, triangulation and bundle adjustment. Each stage needs its own tuned parameters, fails when the scene is weakly textured or views change drastically, and takes minutes per scene. The paper asks whether a single feed-forward network can regress the geometry directly, for any image pair, without any of these priors.",
+  "why_it_matters": "It collapsed a decade of hand-designed geometric modules into one regressor trained on mixed data, and later geometry models build on this pointmap-regression idea (not cited in the paper). It also shows zero-shot generalization: the same model, never finetuned, tops monocular depth, multi-view pose and MVS benchmarks across indoor and outdoor domains.",
+  "prerequisites": "**Prerequisites**: basic projective geometry (camera intrinsics, extrinsics, homogeneous coordinates) and transformer basics help; a pointcloud-and-depth-map vocabulary is assumed but all concepts are re-derived in the paper. Nothing from diffusion or generative modeling is needed.",
+  "prerequisites_v2": [
+    {
+      "concept": "Camera model & pointmaps",
+      "one_line": "A pixel plus its depth maps to a 3D point via the intrinsics; a pointmap stores that 3D point for every pixel.",
+      "learn": "camera-geometry"
+    },
+    {
+      "concept": "ViT encoder-decoder",
+      "one_line": "Images become token grids processed by transformers; the paper's net is CroCo-style Siamese ViT.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Structure from Motion (classical)",
+      "one_line": "The traditional pipeline this paper replaces: matches, epipolar geometry, triangulation, bundle adjustment.",
+      "learn": "gradient-descent"
+    }
+  ],
+  "keywords": [
+    {
+      "term": "pointmap regression",
+      "meaning": "predicting the 3D position of every pixel directly from images"
+    },
+    {
+      "term": "dense and unconstrained stereo",
+      "meaning": "matching any two images, ordered or not, without epipolar priors"
+    },
+    {
+      "term": "camera pose estimation",
+      "meaning": "recovering the rotation and translation between two views",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "monocular depth",
+      "meaning": "per-pixel distance from the camera, from a single image"
+    },
+    {
+      "term": "global alignment",
+      "meaning": "fusing many pairwise reconstructions into one consistent scene"
+    },
+    {
+      "term": "confidence map",
+      "meaning": "per-pixel predicted certainty that down-weights uncertain pixels in the loss"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  I1[\"image I1 (unknown pose/intrinsics)\"] --> ENC[\"shared ViT encoder\"]\n  I2[\"image I2 (unknown pose/intrinsics)\"] --> ENC\n  ENC --> DEC[\"two transformer decoders exchanging info via cross-attention\"]\n  DEC --> H1[\"head: pointmap X1,1 + confidence C1,1\"]\n  DEC --> H2[\"head: pointmap X2,1 + confidence C2,1\"]\n  H1 --> APP[\"by-products: matching, focal f1, depth, relative pose R,t\"]\n  H2 --> APP\n  APP --> GA[\"global alignment: scales + poses over all pairs\"]\n  GA --> REC[\"globally consistent 3D reconstruction\"]",
+    "caption": "Two uncalibrated images enter one Siamese transformer; the two pointmaps it outputs share camera 1's frame, so matching, intrinsics, depth and relative pose are least-squares read-outs, and global alignment turns many pairs into one consistent reconstruction."
+  },
+  "key_equations": [
+    {
+      "latex": "X^{n,m} = P_m P_n^{-1} h(X^n)",
+      "explanation": "Eq. (1), the definition of a pointmap: $X^{n,m}$ is the pointmap of image $n$ expressed in the coordinate frame of view $m$, obtained by transforming the points $X^n$ (written in view $n$'s own frame) with the change-of-frame matrix built from the two camera matrices.",
+      "intuition": "One set of 3D points, many camera viewpoints: a pointmap is just a cloud re-expressed in whichever camera's coordinates you like.",
+      "symbols": [
+        {
+          "symbol": "X^{n,m}",
+          "meaning": "pointmap of image n (3D position per pixel) expressed in view m's frame"
+        },
+        {
+          "symbol": "X^n (h(X^n))",
+          "meaning": "the 3D pointmap of image n in its own frame, homogenized"
+        },
+        {
+          "symbol": "P_n, P_m (P_mP_n^{-1})",
+          "meaning": "camera projection matrices; their product is the change of coordinates from frame n to frame m"
+        },
+        {
+          "symbol": "n, m",
+          "meaning": "indices of the two views of the stereo pair"
+        }
+      ]
+    },
+    {
+      "latex": "G_{i}^{1}=\\text{DecoderBlock}^{1}_{i}\\left(G_{i-1}^{1},G_{i-1}^{2}\\right),\\qquad G_{i}^{2}=\\text{DecoderBlock}^{2}_{i}\\left(G_{i-1}^{2},G_{i-1}^{1}\\right)",
+      "explanation": "The cross-view decoder: at every block $i=1\\ldots B$, each view's tokens $G^v$ attend to the other view's tokens $G^{\\bar v}$, so the two branches constantly exchange information while keeping separate weights per branch.",
+      "intuition": "The two images 'talk' at every layer, so each view's features are already aware of the other view's geometry.",
+      "symbols": [
+        {
+          "symbol": "G_i^1, G_i^2",
+          "meaning": "token grids of the two decoder branches after block i; initialized from encoder features F¹, F²"
+        },
+        {
+          "symbol": "DecoderBlock^v_i",
+          "meaning": "self-attention + cross-attention block of branch v (separate weights per view)"
+        },
+        {
+          "symbol": "B",
+          "meaning": "number of decoder blocks"
+        },
+        {
+          "symbol": "F^1, F^2",
+          "meaning": "features from the shared (Siamese) ViT-Large encoder"
+        }
+      ]
+    },
+    {
+      "latex": "X^{1,1},C^{1,1}=\\text{Head}^{1}\\left(G_{0}^{1},\\ldots,G_{B}^{1}\\right),\\qquad X^{2,1},C^{2,1}=\\text{Head}^{2}\\left(G_{0}^{2},\\ldots,G_{B}^{2}\\right)",
+      "explanation": "Two DPT heads read the multi-scale decoder features of both branches and output the two pointmaps and two confidence maps, all expressed in image 1's camera frame — the key design choice that makes the pair directly usable.",
+      "intuition": "Both images are 'spoken' in the same language (camera 1's frame), so their point clouds can be compared pixel by pixel.",
+      "symbols": [
+        {
+          "symbol": "X^{1,1}, X^{2,1}",
+          "meaning": "predicted pointmaps of images 1 and 2 in frame 1, each $ℝ^{W× H× 3}$"
+        },
+        {
+          "symbol": "C^{1,1}, C^{2,1}",
+          "meaning": "per-pixel confidence maps, each $ℝ^{W× H}$"
+        },
+        {
+          "symbol": "Head^1, Head^2",
+          "meaning": "DPT-style regression heads aggregating decoder features from all blocks"
+        },
+        {
+          "symbol": "G_0^v\\ldots G_B^v",
+          "meaning": "encoder output plus all decoder block outputs of branch v"
+        }
+      ]
+    },
+    {
+      "latex": "\\ell_{\\text{regr}}(v,i)=\\left\\|\\frac{1}{z}X^{v,1}_{i}-\\frac{1}{\\bar{z}}\\bar{X}^{v,1}_{i}\\right\\|,\\quad z=\\text{norm}(X^{1,1},X^{2,1}),\\quad \\bar{z}=\\text{norm}(\\bar{X}^{1,1},\\bar{X}^{2,1})",
+      "explanation": "Eq. (2): the scale-invariant regression error for pixel $i$ of view $v$. Prediction and ground truth are each divided by their own scene norm, so the loss measures shape agreement without ever fixing the reconstruction's absolute scale — which no single pair of images can know.",
+      "intuition": "Grade the reconstruction on its shape only: stretch or shrink the whole scene and the error stays the same.",
+      "symbols": [
+        {
+          "symbol": "\\ell_{\\text{regr}}(v,i)",
+          "meaning": "scale-normalized Euclidean error at pixel i of view v"
+        },
+        {
+          "symbol": "X^{v,1}_i",
+          "meaning": "predicted 3D position of pixel i of view v"
+        },
+        {
+          "symbol": "\\bar{X}^{v,1}_i",
+          "meaning": "ground-truth 3D position of the same pixel (from GT cameras + depth)"
+        },
+        {
+          "symbol": "z, \\bar{z}",
+          "meaning": "normalizing scalars: predicted vs GT scene norms (Eq. 3)"
+        },
+        {
+          "symbol": "v, i",
+          "meaning": "view index v∈⦃1,2⦄ and pixel index i over the valid-pixel set 𝒟ᵛ"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{norm}(X^{1},X^{2})=\\frac{1}{|\\mathcal{D}^{1}|+|\\mathcal{D}^{2}|}\\sum_{v\\in\\{1,2\\}}\\,\\sum_{i\\in\\mathcal{D}^{v}}\\left\\|X^{v}_{i}\\right\\|",
+      "explanation": "Eq. (3): the scene norm used by Eq. (2) is simply the mean distance of all predicted (or GT) points to the origin, averaged over both views.",
+      "intuition": "One number summarizes 'how big the scene is', enough to strip scale from the comparison.",
+      "symbols": [
+        {
+          "symbol": "\\|X^v_i\\|",
+          "meaning": "distance from pixel i's 3D point to the origin"
+        },
+        {
+          "symbol": "\\mathcal{D}^v",
+          "meaning": "set of valid pixels of view v (excluding occluded/undefined ones)"
+        },
+        {
+          "symbol": "|\\mathcal{D}^v|",
+          "meaning": "number of valid pixels; the double sum averages over both views"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\text{conf}}=\\sum_{v\\in\\{1,2\\}}\\,\\sum_{i\\in\\mathcal{D}^{v}}C^{v,1}_{i}\\,\\ell_{\\text{regr}}(v,i)-\\alpha\\log C^{v,1}_{i},\\qquad C^{v,1}_{i}=1+\\exp\\widetilde{C^{v,1}_{i}}>1",
+      "explanation": "Eq. (4): the confidence-weighted loss. Each pixel's regression error is multiplied by a predicted confidence $C$, and the $-\\alpha\\log C$ regularization term stops $C$ from collapsing to zero, so at the optimum $C$ is high exactly where the error is small. The network thus learns to say 'I know this pixel' and to down-weight occlusions and ambiguous regions itself.",
+      "intuition": "The network pays attention where it is right and is allowed to give up on pixels it cannot resolve.",
+      "symbols": [
+        {
+          "symbol": "C^{v,1}_i",
+          "meaning": "predicted confidence for pixel i of view v, forced >1 by 1+exp(·)"
+        },
+        {
+          "symbol": "\\widetilde{C^{v,1}_i}",
+          "meaning": "raw (unbounded) confidence logit output by the head"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "hyperparameter trading off accuracy against confidence"
+        },
+        {
+          "symbol": "\\ell_{\\text{regr}}(v,i)",
+          "meaning": "scale-normalized regression error from Eq. (2)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{M}_{1,2}=\\{(i,j)\\mid i=\\text{NN}_{1}^{1,2}(j)\\text{ and }j=\\text{NN}_{1}^{2,1}(i)\\},\\qquad \\text{NN}_{k}^{n,m}(i)=\\operatorname*{arg\\,min}_{j}\\left\\|X^{n,k}_{j}-X^{m,k}_{i}\\right\\|",
+      "explanation": "2D-2D pixel matching without descriptors: both pointmaps live in frame $k$ (they are the $k=1$ maps $X^{1,1}, X^{2,1}$, or the $k=2$ maps obtained by re-running the net as $\\mathcal{F}(I^2,I^1)$), so corresponding pixels simply sit at the same 3D position; mutual nearest neighbors in 3D give the matches.",
+      "intuition": "Matching stops being a search problem: same frame, same coordinates — the closest point IS the match.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{M}_{1,2}",
+          "meaning": "set of matched pixel pairs between the two images"
+        },
+        {
+          "symbol": "\\text{NN}_k^{n,m}(i)",
+          "meaning": "nearest neighbor in the k-th pointmap of view n to pixel i's 3D point in view m's map"
+        },
+        {
+          "symbol": "X^{n,k}",
+          "meaning": "pointmap of view n expressed in frame k"
+        },
+        {
+          "symbol": "i, j",
+          "meaning": "pixel indices in images 2 and 1 respectively"
+        }
+      ]
+    },
+    {
+      "latex": "f_{1}^{*}=\\operatorname*{arg\\,min}_{f_{1}}\\sum_{i,j}C^{1,1}_{i,j}\\left\\|(i^{\\prime},j^{\\prime})-f_{1}\\frac{(X^{1,1}_{i,j,0},X^{1,1}_{i,j,1})}{X^{1,1}_{i,j,2}}\\right\\|^{2}",
+      "explanation": "Camera calibration falls out too: a pinhole with focal $f_1$ projects a 3D point $(x,y,z)$ to pixel ray $(f_1 x/z, f_1 y/z)$; the best focal is the confidence-weighted least-squares fit of this projection to the observed pixel coordinates, with centered coordinates $i^{\\prime}=i-W/2$, $j^{\\prime}=j-H/2$. Running the net on $(I^2,I^1)$ gives $f_2^*$ for the second camera.",
+      "intuition": "Intrinsics were never an input — the pointmap already contains the 3D rays, so one 1-D least-squares fit recovers the focal.",
+      "symbols": [
+        {
+          "symbol": "f_1^*, f_2^*",
+          "meaning": "estimated focal lengths of cameras 1 and 2 in pixels"
+        },
+        {
+          "symbol": "(X^{1,1}_{i,j,0},X^{1,1}_{i,j,1},X^{1,1}_{i,j,2})",
+          "meaning": "3D coordinates (x,y,z) of the point seen at pixel (i,j)"
+        },
+        {
+          "symbol": "(i^{\\prime},j^{\\prime})",
+          "meaning": "pixel coordinates centered on the image origin"
+        },
+        {
+          "symbol": "C^{1,1}_{i,j}",
+          "meaning": "confidence weighting the fit (bad pixels excluded automatically)"
+        }
+      ]
+    },
+    {
+      "latex": "R^{*},t^{*}=\\operatorname*{arg\\,min}_{\\sigma,R,t}\\sum_{i}C^{1,1}_{i}C^{1,2}_{i}\\left\\|\\sigma(RX^{1,1}_{i}+t)-X^{1,2}_{i}\\right\\|^{2}",
+      "explanation": "Relative pose via Umeyama/Procrustes: a second run $\\mathcal{F}(I^2,I^1)$ maps image 1 into frame 2 as well ($X^{1,2}$), so every pixel now has coordinates $X^{1,1}_i$ and $X^{1,2}_i$ in the two frames — and the confidence-weighted scaled rigid fit aligning them in closed form is the relative pose between the two images.",
+      "intuition": "The pair was reconstructed twice from two different 'origins'; the rigid transform between the two reconstructions is exactly the second camera's pose.",
+      "symbols": [
+        {
+          "symbol": "R^*, t^*",
+          "meaning": "optimal rotation and translation = relative pose of camera 2 w.r.t. camera 1"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "single global scale factor (scale is unobservable from one pair)"
+        },
+        {
+          "symbol": "X^{1,1}, X^{2,1}",
+          "meaning": "pointmaps in camera 1's frame (first run)"
+        },
+        {
+          "symbol": "X^{1,2}, X^{2,2}",
+          "meaning": "pointmaps in camera 2's frame (second run ℱ(I²,I¹))"
+        },
+        {
+          "symbol": "C^{1,1}_i C^{1,2}_i",
+          "meaning": "product of confidences weighting each correspondence"
+        }
+      ]
+    },
+    {
+      "latex": "\\chi^{*}=\\operatorname*{arg\\,min}_{\\chi,P,\\sigma}\\sum_{e\\in\\mathcal{E}}\\sum_{v\\in e}\\sum_{i=1}^{HW}C^{v,e}_{i}\\left\\|\\chi_{i}^{v}-\\sigma_{e}P_{e}X^{v,e}_{i}\\right\\|",
+      "explanation": "Eq. (5), global alignment: given a connectivity graph over the $N$ images, one global pointmap $\\chi^n$ per image plus per-edge pose $P_e$ and scale $\\sigma_e$ are fitted to ALL pairwise pointmaps at once, with the constraint $\\prod_e \\sigma_e = 1$ fixing the global scale. Unlike bundle adjustment it minimizes 3D point disagreements, not reprojection errors, which converges in a few hundred gradient steps (seconds).",
+      "intuition": "Every pairwise guess votes on one shared scene: average out the individual scale drifts and the pair reconstructions snap together.",
+      "symbols": [
+        {
+          "symbol": "\\chi^n",
+          "meaning": "global 3D pointmap of image n in the common world frame"
+        },
+        {
+          "symbol": "P_e, \\sigma_e",
+          "meaning": "pose and scale of edge e=(n,m) mapping its pairwise points to the world frame"
+        },
+        {
+          "symbol": "X^{n,e}, X^{m,e}",
+          "meaning": "the pairwise pointmaps produced by ℱ for edge e"
+        },
+        {
+          "symbol": "C^{v,e}_i",
+          "meaning": "confidence weights from the network for pixel i of view v on edge e"
+        },
+        {
+          "symbol": "\\mathcal{G}(\\mathcal{V},\\mathcal{E})",
+          "meaning": "connectivity graph: nodes = images, edges = pairs processed (via retrieval or all pairs)"
+        },
+        {
+          "symbol": "\\prod_e\\sigma_e=1",
+          "meaning": "constraint fixing the arbitrary global scale"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Feed two arbitrary images",
+      "what": "Any two photos $I^1, I^2$ of a scene, with no calibration, no poses, no baseline assumption — even a single image works by feeding $\\mathcal{F}(I,I)$.",
+      "why": "Classical SfM pipelines demand calibrated or at least multi-view imagery and matching features; DUSt3R removes every such precondition."
+    },
+    {
+      "title": "Encode both views Siamese",
+      "what": "A shared ViT-Large encoder (CroCo-initialized) maps each image to tokens $F^1, F^2$.",
+      "why": "Weight sharing makes the two branches symmetric; CroCo pretraining already taught the encoder cross-view 3D completion."
+    },
+    {
+      "title": "Exchange information in the decoders",
+      "what": "Two ViT-Base decoders run $B$ blocks where each view's tokens attend to the other view's tokens via cross-attention.",
+      "why": "Geometry lives in the relation between views; early and constant exchange lets the network resolve ambiguity that a per-image model cannot."
+    },
+    {
+      "title": "Regress two pointmaps in one frame",
+      "what": "Two DPT heads output $X^{1,1}, X^{2,1}$ (3D position per pixel, both in camera 1's frame) plus confidence maps $C^{1,1}, C^{2,1}$.",
+      "why": "Fixing one shared output frame is the design trick: everything downstream becomes direct comparison of coordinates instead of geometric search."
+    },
+    {
+      "title": "Train with scale-free, confidence-weighted regression",
+      "what": "The loss is Eq. (4): each pixel's Euclidean error between prediction and GT pointmap, after dividing both by their scene norms, weighted by predicted confidence $C = 1+\\exp(\\widetilde{C})$.",
+      "why": "Scale is unobservable from a pair, so the loss is scale-invariant; confidence lets the net ignore occluded or ambiguous pixels."
+    },
+    {
+      "title": "Read off correspondences",
+      "what": "Mutual nearest neighbors between $X^{1,1}$ and $X^{2,1}$ in 3D give pixel matches $\\mathcal{M}_{1,2}$; re-running the net as $\\mathcal{F}(I^2,I^1)$ yields the frame-2 maps $X^{1,2}, X^{2,2}$.",
+      "why": "Matching in a shared frame is a distance query, so a matcher that used to need descriptors and a graph becomes a nearest-neighbor search."
+    },
+    {
+      "title": "Recover intrinsics and relative pose",
+      "what": "The focal $f_1^*$ is a confidence-weighted 1-D least-squares fit of the pinhole projection to the pointmap; the relative pose $(R^*,t^*)$ is a Umeyama/Procrustes alignment of the two reconstructions.",
+      "why": "Calibration and pose were never inputs, yet both are closed-form consequences of the dense 3D output."
+    },
+    {
+      "title": "Align all pairs into one reconstruction",
+      "what": "Process pairs over a connectivity graph, then run global alignment (Eq. 5): optimize global pointmaps $\\chi^n$, edge poses $P_e$ and scales $\\sigma_e$ in a few hundred steps.",
+      "why": "Pairwise reconstructions drift in scale and placement; the joint fit averages this out and is far cheaper than bundle adjustment."
+    }
+  ],
+  "pseudocode": "def dust3r_pair(I1, I2):                                # Step 1 - any two uncalibrated images\n    F1, F2 = Encoder(I1), Encoder(I2)                   # Step 2 - shared ViT-L, CroCo-init\n    for i in range(B):                                  # Step 3 - cross-attention decoders\n        G1[i] = DecBlock1_i(G1[i-1], G2[i-1])\n        G2[i] = DecBlock2_i(G2[i-1], G1[i-1])\n    X11, C11 = Head1(G1);  X21, C21 = Head2(G2)         # Step 4 - pointmaps in frame 1 + confs\n    matches = mutualNN(X11, X21)                        # Step 5 - 2D-2D matching by 3D distance\n    f1 = argmin_f sum(C11 * ||pixel - project_f(X11)||) # Step 6 - focal by least squares\n    X12, X22 = dust3r_pair(I2, I1)                      # Step 7 - second run, frame 2\n    R, t = procrustes(X11, X12, sigma, C11*C12)         # Step 8 - relative pose\n    return X11, X21, C11, C21                           # Step 9 - raw pair output\n\ndef global_align(images):                               # Step 10 - many images\n    E = build_graph(images)                             # Step 11 - retrieval or all pairs (~40ms each)\n    X, C = [dust3r_pair(*e) for e in E]                 # Step 12 - pairwise pointmaps\n    chi, P, sigma = grad_min(Eq5, X, C, prod_sigma=1)   # Step 13 - hundreds of steps, seconds\n    return chi, P                                       # Step 14 - consistent scene + cameras",
+  "experiments": "One unfinetuned model is evaluated on six classical tasks: absolute visual localization on 7Scenes and Cambridge-Landmarks (Table 1, median translation/rotation errors in cm/deg); multi-view relative pose on CO3Dv2 and RealEstate10K with 3, 5 or 10 frames (Tables 2-right and 5, RRA@15/RTA@15/mAA@30); zero-shot monocular depth on DDAD, KITTI, BONN, NYUv2 and TUM (Table 2-left, AbsRel and delta-1.25); multi-view depth on KITTI, ScanNet, ETH3D, DTU and Tanks&Temples without GT poses (Table 3); and full 3D reconstruction quality on DTU after global alignment (Table 4, accuracy/completeness/overall in mm). Ablations (Sec. 4.6) drop CroCo pretraining and halve the resolution (224-NoCroCo, 224, 512 variants) and report consistent degradation.",
+  "metrics": [
+    {
+      "name": "Median translation/rotation error (cm/deg)",
+      "meaning": "Classic visual-localization accuracy: median over query images of the pose error vs ground truth",
+      "better": "lower",
+      "context": "Table 1, 7Scenes and Cambridge-Landmarks; DUSt3R was never trained for localization."
+    },
+    {
+      "name": "RRA@15 / RTA@15 / mAA@30",
+      "meaning": "Relative Rotation/Translation Accuracy at 15deg threshold, and mean Average Accuracy (area under curve of min(RRA,RTA) at 30deg) for relative pose",
+      "better": "higher",
+      "context": "Tables 2-right and 5, CO3Dv2 and RealEstate10K with 3-10 frames."
+    },
+    {
+      "name": "AbsRel / delta-1.25 (depth); rel / tau (MVS); acc-comp-overall (DTU)",
+      "meaning": "Absolute relative depth error and threshold accuracy; for MVS relative error and inlier ratio at 1.03; for DTU point-to-surface distances in mm",
+      "better": "lower",
+      "context": "Tables 2-left, 3 and 4; MVS and DTU numbers need no GT poses or intrinsics."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "One regression model replaces per-task pipelines and still wins: zero-shot relative-pose estimation beats every dedicated method by a wide margin.",
+      "evidence": "CO3Dv2 mAA@30: DUSt3R 512 with global alignment 76.7 vs PoseDiffusion 66.5, PixSfM 30.1, COLMAP+SPSG 25.3; RealEstate10K mAA@30 67.7 vs PoseDiffusion 48.0.",
+      "source": "Table 2 (right)"
+    },
+    {
+      "claim": "Monocular and multi-view depth transfer to five unseen benchmarks without finetuning, on par with or better than supervised specialists.",
+      "evidence": "NYUv2 AbsRel 6.50 / delta-1.25 94.09 and BONN 8.08 / 93.56 zero-shot (beating self-supervised Monodepth2 at 16.19 and 74.50 on NYUv2); MVS average rel/tau 4.73/64.52 across KITTI, ScanNet, ETH3D, DTU, T&T without GT poses, in 0.13s vs COLMAP's ~3 min.",
+      "source": "Tables 2 (left) and 3"
+    },
+    {
+      "claim": "CroCo pretraining and 512px resolution are both load-bearing, and full reconstructions reach millimeter-level accuracy without any camera prior.",
+      "evidence": "Dropping CroCo at 224px degrades NYUv2 AbsRel from 10.28 to 14.51 and 7Scenes Chess median translation from 3cm to 5cm; DTU overall error 1.741mm (accuracy 2.677, completeness 0.805) with no GT cameras, intrinsics or finetuning.",
+      "source": "Tables 1, 2 and 4; Sec. 4.6"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Absolute camera pose: median translation/rotation error (cm/deg) per scene. FM = feature-matching, E2E = end-to-end learned. DUSt3R was never trained for localization; query and database images were unseen.",
+      "columns": [
+        "Method",
+        "Chess",
+        "Fire",
+        "Heads",
+        "Office",
+        "Pumpkin",
+        "Kitchen",
+        "Stairs",
+        "S.Facade",
+        "K.College",
+        "G.Court"
+      ],
+      "rows": [
+        [
+          "AS (FM)",
+          "4/1.96",
+          "3/1.53",
+          "2/1.45",
+          "9/3.61",
+          "8/3.10",
+          "7/3.37",
+          "3/2.22",
+          "4/0.21",
+          "13/0.22",
+          "24/0.13"
+        ],
+        [
+          "HLoc (FM)",
+          "2/0.79",
+          "2/0.87",
+          "2/0.92",
+          "3/0.91",
+          "5/1.12",
+          "4/1.25",
+          "6/1.62",
+          "4/0.2",
+          "12/0.20",
+          "11/0.16"
+        ],
+        [
+          "HSCNet (E2E)",
+          "2/0.7",
+          "2/0.9",
+          "1/0.9",
+          "3/0.8",
+          "4/1.0",
+          "4/1.2",
+          "3/0.8",
+          "6/0.3",
+          "18/0.3",
+          "28/0.2"
+        ],
+        [
+          "PixLoc (E2E)",
+          "2/0.80",
+          "2/0.73",
+          "1/0.82",
+          "3/0.82",
+          "4/1.21",
+          "3/1.20",
+          "5/1.30",
+          "5/0.23",
+          "14/0.24",
+          "30/0.14"
+        ],
+        [
+          "NeuMaps (E2E)",
+          "2/0.81",
+          "3/1.11",
+          "2/1.17",
+          "3/0.98",
+          "4/1.11",
+          "4/1.33",
+          "4/1.12",
+          "6/0.25",
+          "14/0.19",
+          "6/0.10"
+        ],
+        [
+          "DUSt3R 224",
+          "3/0.96",
+          "3/1.02",
+          "1/1.00",
+          "4/1.04",
+          "5/1.26",
+          "4/1.36",
+          "21/4.08",
+          "9/0.38",
+          "20/0.32",
+          "36/0.24"
+        ],
+        [
+          "DUSt3R 512",
+          "3/0.97",
+          "3/0.95",
+          "2/1.37",
+          "3/1.01",
+          "4/1.14",
+          "4/1.34",
+          "11/2.84",
+          "6/0.26",
+          "11/0.20",
+          "38/0.16"
+        ]
+      ],
+      "source": "Table 1 (scenes O.Hospital and St.Mary's omitted; all values median translation/rotation in cm/deg)"
+    },
+    {
+      "caption": "Zero-shot monocular depth (AbsRel lower / delta-1.25 higher) and multi-view pose with 10 frames (RRA@15, RTA@15, mAA@30). DUSt3R rows are transfer (zero-shot); baselines marked D supervised, SS self-supervised.",
+      "columns": [
+        "Method",
+        "DDAD Rel",
+        "KITTI Rel",
+        "NYUv2 Rel",
+        "BONN Rel",
+        "TUM Rel",
+        "CO3Dv2 RRA@15",
+        "CO3Dv2 mAA@30",
+        "RE10K mAA@30"
+      ],
+      "rows": [
+        [
+          "DPT-BeiT (D)",
+          "10.70",
+          "9.45",
+          "5.40",
+          "-",
+          "10.45",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Monodepth2 (SS)",
+          "23.91",
+          "11.42",
+          "16.19",
+          "56.49",
+          "31.20",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "PoseDiffusion",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "80.5",
+          "66.5",
+          "48.0"
+        ],
+        [
+          "PixSfM",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "33.7",
+          "30.1",
+          "49.4"
+        ],
+        [
+          "DUSt3R 224-NoCroCo",
+          "19.63",
+          "20.10",
+          "14.51",
+          "14.44",
+          "22.14",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "DUSt3R 512",
+          "13.88",
+          "10.74",
+          "6.50",
+          "8.08",
+          "14.17",
+          "96.2 (GA)",
+          "76.7 (GA)",
+          "67.7 (GA)"
+        ]
+      ],
+      "source": "Table 2 (left = depth columns DDAD/KITTI/NYUv2/BONN/TUM AbsRel; right = pose with global alignment (GA); DUSt3R 512 w/ PnP gets 94.3/77.2/61.2)"
+    },
+    {
+      "caption": "Multi-view stereo depth without GT poses, range or intrinsics (median-normalized): relative error / inlier ratio at 1.03, and runtime.",
+      "columns": [
+        "Method",
+        "KITTI rel/tau",
+        "ScanNet rel/tau",
+        "ETH3D rel/tau",
+        "DTU rel/tau",
+        "T&T rel/tau",
+        "Avg rel/tau",
+        "Time (s)"
+      ],
+      "rows": [
+        [
+          "COLMAP",
+          "12.0/58.2",
+          "14.6/34.2",
+          "16.4/55.1",
+          "0.7/96.5",
+          "2.7/95.0",
+          "9.3/67.8",
+          "~180"
+        ],
+        [
+          "MVSNet",
+          "22.7/36.1",
+          "24.6/20.4",
+          "35.4/31.4",
+          "1.8/86.0",
+          "8.3/73.0",
+          "18.6/49.4",
+          "0.07"
+        ],
+        [
+          "DUSt3R 224",
+          "15.39/26.69",
+          "5.86/50.84",
+          "4.71/61.74",
+          "2.76/77.32",
+          "5.54/56.38",
+          "6.85/54.59",
+          "0.05"
+        ],
+        [
+          "DUSt3R 512",
+          "9.11/39.49",
+          "4.93/60.20",
+          "2.91/76.91",
+          "3.52/69.33",
+          "3.17/76.68",
+          "4.73/64.52",
+          "0.13"
+        ]
+      ],
+      "source": "Table 3; ScanNet values in parentheses in the paper (DUSt3R train split seen via Habitat); COLMAP time ~3 min"
+    },
+    {
+      "caption": "DTU multi-view reconstruction after global alignment, in mm: accuracy (pred-to-GT), completeness (GT-to-pred), overall. DUSt3R uses no GT cameras, intrinsics or depth range and is not finetuned on DTU.",
+      "columns": [
+        "Method",
+        "GT cams",
+        "Acc.",
+        "Comp.",
+        "Overall"
+      ],
+      "rows": [
+        [
+          "Gipuma (handcrafted)",
+          "yes",
+          "0.283",
+          "0.873",
+          "0.578"
+        ],
+        [
+          "GeoMVSNet",
+          "yes",
+          "0.331",
+          "0.259",
+          "0.295"
+        ],
+        [
+          "PatchmatchNet",
+          "yes",
+          "0.427",
+          "0.277",
+          "0.352"
+        ],
+        [
+          "DUSt3R 512",
+          "no",
+          "2.677",
+          "0.805",
+          "1.741"
+        ]
+      ],
+      "source": "Table 4 (values in mm; baseline methods trained on DTU where applicable)"
+    },
+    {
+      "caption": "Multi-view pose regression with 3, 5 and 10 random frames: CO3Dv2 RRA@15/RTA@15/mAA@30 and RealEstate10K mAA@30.",
+      "columns": [
+        "Method",
+        "Frames",
+        "CO3Dv2 RRA@15",
+        "CO3Dv2 mAA@30",
+        "RE10K mAA@30"
+      ],
+      "rows": [
+        [
+          "COLMAP+SPSG",
+          "3",
+          "~22",
+          "~15",
+          "~23"
+        ],
+        [
+          "PoseDiffusion",
+          "3",
+          "~75",
+          "~61",
+          "- (~77)"
+        ],
+        [
+          "DUSt3R 512",
+          "3",
+          "95.3",
+          "77.5",
+          "69.5"
+        ],
+        [
+          "PoseDiffusion",
+          "10",
+          "80.5",
+          "66.5",
+          "48.0 (~80)"
+        ],
+        [
+          "DUSt3R 512",
+          "5",
+          "95.5",
+          "76.5",
+          "67.4"
+        ],
+        [
+          "DUSt3R 512",
+          "10",
+          "96.2",
+          "76.7",
+          "67.7"
+        ]
+      ],
+      "source": "Table 5 (DUSt3R after global alignment, never trained on RealEstate10K; parentheses = baselines trained on RE10K)"
+    }
+  ],
+  "method": "DUSt3R (Dense and Unconstrained Stereo 3D Reconstruction) starts from a deliberately radical reframing: instead of treating 3D vision as a chain of geometric estimation problems — calibrate, detect and match features, enforce epipolar constraints, triangulate, then bundle-adjust — it treats it as one dense prediction problem. A single transformer network $\\mathcal{F}(I^1, I^2)$ takes any two images of a scene and regresses a *pointmap* for each: a $W\\times H\\times 3$ tensor giving the 3D position of every pixel. The decisive design choice is the output frame. Rather than each view's points in its own camera frame, both pointmaps $X^{1,1}$ and $X^{2,1}$ are expressed in the coordinate system of the *first* image's camera. This is not cosmetic: classical rigidity says a scene seen from two views determines the relative pose only up to the projection matrices $P_1, P_2$, and Eq. (1) shows why the paper simply absorbs this ambiguity — a pointmap of view $n$ in frame $m$ is $X^{n,m} = P_m P_n^{-1} h(X^n)$, so choosing frame 1 for both outputs makes the pair directly comparable, pixel by pixel, without knowing $P_1$ or $P_2$ at any point.\n\n**Architecture.** The network is a CroCo-style Siamese transformer. A shared ViT-Large encoder produces token grids $F^1, F^2$ for the two images. Two ViT-Base decoders then run $B$ blocks in which each view's tokens attend to the other view's tokens (cross-attention), so the branches exchange geometric context at every layer while keeping separate weights. Finally, two DPT-style regression heads read features from all decoder blocks and output the two pointmaps and two per-pixel confidence maps $C^{1,1}, C^{2,1}$. The network was initialized from an off-the-shelf CroCo model (an MAE-inspired cross-view-completion pretraining), then trained on a mixture of eight datasets — Habitat, MegaDepth, ARKitScenes, Static Scenes 3D, BlendedMVS, ScanNet++, CO3D-v2 and Waymo — from which 8.5M image pairs were extracted with off-the-shelf retrieval and matching. Training runs in two stages, 224px then 512px on the largest dimension, with random aspect ratios per batch.\n\n**Training objective.** Ground-truth pointmaps come from known cameras and depth maps, but a single pair cannot reveal absolute scale, so the loss is scale-free. The regression error $\\ell_{\\text{regr}}$ (Eq. 2) compares prediction and ground truth after dividing each by its own scene norm (Eq. 3), a simple mean distance of points to the origin. The full objective (Eq. 4) weights every pixel by a predicted confidence $C = 1+\\exp(\\widetilde{C}) > 1$ and subtracts $\\alpha \\log C$: pixels the network gets right raise their confidence to reduce the loss, while occluded, out-of-frame or ambiguous pixels can be safely assigned low confidence instead of being fit wrongly. This is what lets the model absorb the ambiguity of unconstrained stereo — it learns *when* it does not know.\n\n**From pointmaps to every classical task.** Matching becomes mutual-nearest-neighbour search between the two pointmaps in 3D (no descriptors, no epipolar pruning). Focal length falls out of a confidence-weighted least-squares fit of the pinhole projection to the pointmap rays, giving $f_1^*$, and repeating the whole prediction as $\\mathcal{F}(I^2, I^1)$ yields frame-2 pointmaps whose alignment with frame-1 pointmaps gives the relative pose $(R^*, t^*)$ by Umeyama/Procrustes with a single scale $\\sigma$. Monocular depth is the $z$-coordinate of $\\mathcal{F}(I, I)$'s pointmap. For a whole collection, DUSt3R processes pairs over a connectivity graph (retrieval-based or all-pairs; inference takes about 40ms per pair on an H100) and then runs *global alignment*: Eq. (5) optimizes one global pointmap per image plus per-edge poses and scales (with $\\prod_e \\sigma_e = 1$ fixing the global scale) to agree with all pairwise outputs, weighted by network confidences. Because it fits 3D point disagreements rather than reprojection errors, this converges in a few hundred gradient steps — seconds instead of minutes — and yields a globally consistent reconstruction with recovered cameras.\n\nThe result is a system with no task-specific heads, no per-dataset finetuning, and no geometric post-processing beyond the least-squares read-outs above — yet it reaches state-of-the-art relative pose and competitive monocular/multi-view depth across five benchmarks it never saw.",
+  "limitations": "Absolute scale is unobservable from images alone: every pairwise reconstruction and the globally aligned scene are only valid up to a scale factor unless an external reference (GT depth, known object size, GPS) fixes it. Multi-view depth in Table 3 is therefore median-normalized before scoring. Full-reconstruction accuracy on DTU (1.741mm overall) trails supervised MVS specialists that use GT poses and train on the domain, because regression is less precise than sub-pixel triangulation. Unknown-focal visual localization degrades badly on outdoor Cambridge-Landmarks (median translation errors of 64-245cm, Table 6) because sparse GT pointmaps prevent reliable rescaling. And global alignment, while fast, is still a per-collection optimization whose graph construction depends on image retrieval.",
+  "impact": "DUSt3R is the reference point of the post-2023 geometry-foundation-model wave: MASt3R added learned descriptors on top of its pointmaps, CUT3R and DUSt3R v2 removed the pairwise assumption, and VGGT and MegaSam extended the pointmap-regression idea to feed-forward multi-view reconstruction at scale. It also changed how the community thinks about SfM: what used to be a pipeline of tuned geometric modules became a regression problem with a confidence output, trained once on mixed data and evaluated zero-shot across tasks. The paper's unified-evaluation style (one model, six tasks, no finetuning) has become the standard template for subsequent 3D vision papers.",
+  "reading_guide": "## Reading guide\n\nA methods paper with an unusually wide experiment section: the method is 4 pages, the evidence is 8.\n\n**Suggested path**:\n1. **Figure 1 + Section 3.1** — the pointmap definition and Eq. (1): understand the shared-frame trick before anything else.\n2. **Figure 2 + Sections 3.2** — architecture and the confidence-weighted loss (Eqs. 2-4); the loss is the whole training story.\n3. **Section 3.3** — the four read-outs (matching, focal, pose, depth); skim the formulas, keep the message that they are least-squares, not learning.\n4. **Section 3.4 + Figure 9** — global alignment, Eq. (5); this is what turns pairs into scenes.\n5. **Sections 4.1-4.5 with Tables 1-5** — pick the two or three tasks that matter to you; every table is one unfinetuned model.\n6. **Section 4.6** — the CroCo and resolution ablations, quick and worth the 2 minutes.",
+  "discussion_questions": [
+    "Why does expressing both pointmaps in camera 1's frame remove the need to estimate $P_1$ and $P_2$ explicitly, and what ambiguity remains (hint: what does the Procrustes step still have to solve for)?",
+    "The training loss is invariant to rescaling the whole scene. What would break if the loss were plain Euclidean distance, and why can't the network just learn to output the 'right' scale?",
+    "Confidence $C$ appears in every downstream read-out (matching filters, focal fit, Procrustes weights, global alignment). Sketch what would happen to the focal estimate $f_1^*$ on a sky-dominated image if $C$ were constant.",
+    "Global alignment fits 3D point disagreements while bundle adjustment fits reprojection errors. What does DUSt3R give up by not reprojecting, and what does it gain in convergence speed?",
+    "Table 6 shows unknown-focal localization failing on Cambridge but working on 7Scenes. Diagnose the failure from the paper's explanation about GT pointmap density."
+  ],
+  "glossary": [
+    {
+      "term": "pointmap",
+      "explanation": "A dense $W\\times H\\times 3$ map assigning a 3D position to every pixel of an image; DUSt3R expresses all pointmaps of a pair in one shared camera frame."
+    },
+    {
+      "term": "Dense and unconstrained stereo",
+      "explanation": "The paper's framing of 3D reconstruction: any image pair, no calibration, no known poses, output is dense 3D rather than a sparse point set."
+    },
+    {
+      "term": "CroCo (Cross-View Completion)",
+      "explanation": "An MAE-style pretraining where a network completes one view from another; its weights initialize DUSt3R's encoder-decoder."
+    },
+    {
+      "term": "Global alignment",
+      "explanation": "The stage that fits one global pointmap per image plus per-edge poses and scales so that all pairwise reconstructions agree; replaces bundle adjustment."
+    },
+    {
+      "term": "Umeyama / Procrustes alignment",
+      "explanation": "Closed-form least-squares fit of a scaled rotation and translation between two point sets; DUSt3R uses it to extract relative pose from two of its own reconstructions."
+    },
+    {
+      "term": "Scale ambiguity",
+      "explanation": "Images alone cannot fix absolute size: the same scene looks identical at any scale, so all DUSt3R outputs carry an arbitrary global factor."
+    }
+  ],
+  "self_check": [
+    {
+      "q": "What exactly does DUSt3R regress, and in which frame?",
+      "a": "For two input images it regresses two dense pointmaps $X^{1,1}, X^{2,1}$ plus confidence maps, all expressed in the coordinate frame of the first image's camera — that shared frame is what turns matching, depth and pose into direct comparisons."
+    },
+    {
+      "q": "Why is the regression loss scale-free, and how is that handled at evaluation?",
+      "a": "A single image pair cannot reveal absolute scale, so Eq. (2) divides prediction and GT by their own scene norms (mean distance to origin). At evaluation, MVS results are median-normalized and relative pose includes a global scale $\\sigma$; only external references fix true metric scale."
+    },
+    {
+      "q": "How does DUSt3R turn a photo collection into one consistent reconstruction?",
+      "a": "It runs the pair network over a connectivity graph (about 40ms per pair on an H100), then optimizes Eq. (5): global pointmaps, edge poses and scales weighted by confidences, with $\\prod_e \\sigma_e = 1$ — a few hundred steps of gradient descent instead of minutes of bundle adjustment."
+    }
+  ],
+  "toy_example": "Two photos of a mug, one from the front, one from behind, cameras of unknown focal and position. DUSt3R outputs pointmaps $X^{1,1}$ (mug in front-camera frame) and $X^{2,1}$ (same mug expressed in that same front frame). Because both clouds share coordinates, the rear camera's position is just the rigid transform aligning the two views of the mug: the Procrustes fit returns $R^*, t^*$ (plus an unknown scale $\\sigma$), the mug's radius gives a rough metric hint if known, and matching a pixel on the handle is a nearest-neighbor lookup between the two clouds — no feature detector, no epipolar line, no triangulation solver anywhere.",
+  "analogy": "Classic SfM is a relay race: calibrate, match, triangulate, bundle-adjust — drop the baton at any leg and the scene is lost. DUSt3R is one runner: a single regression paints both views into the same 3D coordinate system, and every classic task is just reading the finished painting.",
+  "remember": [
+    "Pointmaps in camera 1's frame make matching, focal, depth and pose least-squares read-outs.",
+    "Trained on 8.5M pairs with a scale-free, confidence-weighted loss; CroCo init, 224px then 512px.",
+    "Global alignment fuses all pairs in seconds; unfinetuned, it tops CO3Dv2 pose at mAA 76.7."
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2312.14132",
+    "https://openaccess.thecvf.com/content/CVPR2024/html/Wang_DUSt3R_Geometric_3D_Vision_Made_Easy_CVPR_2024_paper.html",
+    "https://github.com/navervision/dust3r"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 50
+  },
+  "read_first": [
+    "vit-iclr2021",
+    "mae-cvpr2022",
+    "depthframes-cvpr2011"
+  ],
+  "read_next": [
+    "megasam-cvpr2025",
+    "vggt-cvpr2025",
+    "3dgs-siggraph2023"
+  ],
+  "verified": true,
+  "figure_anim": {
+    "figure": "assets/figs/dust3r-cvpr2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "One transformer maps two uncalibrated images to two dense pointmaps in a shared frame; depth, matching and pose all fall out of a single regression.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The two views $I_1$ and $I_2$ are patchified into colour patches; the pair needs no calibration.",
+        "focus": [
+          [
+            0.005,
+            0.02,
+            0.19,
+            0.98
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "One shared-weight ViT encoder processes both views Siamese-style, emitting patch features $F^1$ and $F^2$.",
+        "focus": [
+          [
+            0.195,
+            0.05,
+            0.325,
+            0.92
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The two transformer decoders exchange information between views, so each token attends to both images.",
+        "focus": [
+          [
+            0.33,
+            0.05,
+            0.43,
+            0.41
+          ],
+          [
+            0.37,
+            0.41,
+            0.455,
+            0.555
+          ],
+          [
+            0.33,
+            0.555,
+            0.43,
+            0.92
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Each head outputs a dense pointmap for the pair plus a per-pixel confidence map.",
+        "focus": [
+          [
+            0.432,
+            0.05,
+            0.63,
+            0.4
+          ],
+          [
+            0.432,
+            0.56,
+            0.63,
+            0.92
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Both pointmaps land in camera 1's common frame; camera 2's position stays unknown, yet the two clouds fuse into one reconstruction.",
+        "focus": [
+          [
+            0.632,
+            0.02,
+            1.0,
+            0.78
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "One regression replaces the classical pipeline: calibration, matching, triangulation and bundle adjustment become by-products of pointmap prediction.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/dust3r-cvpr2024/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The whole contract: raw photos with unknown cameras go in, dense corresponding pointmaps come out, and calibration, depth, matching, pose and full reconstruction are all read off those pointmaps.",
+      "caption": "Figure 1. Overview: Given an unconstrained image collection, i.e. a set of photographs with unknown camera poses and intrinsics, our proposed method DUSt3R outputs a set of corresponding pointmaps, from which we can straightforwardly recover a variety of geometric quantities normally difficult to estimate all at once, such as the camera parameters, pixel correspondences, depthmaps, and fully-consistent 3D reconstruction. Note that DUSt3R also works for a single input image (e.g. achieving in this case monocular reconstruction). We also show qualitative examples on the DTU, Tanks and Temples and ETH-3D datasets [1, 51, 108] obtained without known camera parameters. For each sample, from left to right: input image, colored point cloud, and rendered with shading for a better view of the underlying geometry."
+    },
+    {
+      "file": "assets/figs/dust3r-cvpr2024/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Shared-weight ViT encoder, two decoders exchanging information via cross-attention, two DPT heads; note both pointmaps X¹¹ and X²¹ live in camera 1's frame, which is why the right-hand scene is already consistent.",
+      "caption": "Figure 2. Architecture of the network F. Two views of a scene (I1, I2) are first encoded in a Siamese manner with a shared ViT encoder. The resulting token representations F 1 and F 2 are then passed to two transformer decoders that constantly exchange information via cross-attention. Finally, two regression heads output the two corresponding pointmaps and associated confidence maps. Importantly, the two pointmaps are expressed in the same coordinate frame of the first image I1. The network F is trained using a simple regression loss (Eq. (4))"
+    },
+    {
+      "file": "assets/figs/dust3r-cvpr2024/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Raw pair output (left, St. Peter's) and global-aligned output (right, toy scene): depth and confidence maps plus the reconstructed cloud with the two camera frustums placed automatically.",
+      "caption": "Figure 3. Reconstruction examples on two scenes never seen during training. From left to right: RGB, depth map, confidence map, reconstruction. The left scene shows the raw result output from F(I1, I2). The right scene shows the outcome of global alignment (Sec. 3.4)."
+    },
+    {
+      "file": "assets/figs/dust3r-cvpr2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "A MegaDepth landmark reconstructed from two far-apart photos only: depth maps, confidence maps and two viewpoints of the raw pointcloud — strong viewpoint and focal changes handled without any geometric prior.",
+      "caption": "Figure 5. Example of 3D reconstruction of an unseen MegaDepth [56] scene from two images only. Note this is the raw output of the network, i.e. we show the output depthmaps (top-center) and confidence maps (top-right), as well as different viewpoints on the colored pointcloud (middle and bottom). Camera parameters are recovered from the raw pointmaps, see Sec. 3.3 in the main paper. DUSt3R handles strong viewpoint and focal changes without apparent problems"
+    },
+    {
+      "file": "assets/figs/dust3r-cvpr2024/fig9.png",
+      "label": "Figure 9",
+      "section": "story",
+      "what_to_see": "Four random indoor frames become one globally consistent kitchen: global alignment recovered the camera poses (red frustums) and intrinsics with no calibration input at all.",
+      "caption": "Figure 9. Reconstruction example from 4 random frames of a RealEstate10K indoor sequence, after global alignment. On the left-hand side, we show the 4 input frames, and on the right-hand side the resulting point-cloud and the recovered camera intrinsics and poses."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/dust3r-cvpr2024.js",
+    "caption": "From two random photos to one 3D scene: regress pointmaps, read off pose and depth, align everything."
+  },
+  "award": null
+}

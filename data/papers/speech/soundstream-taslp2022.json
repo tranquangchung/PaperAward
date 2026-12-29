@@ -28,12 +28,12 @@
   "why_it_matters": "SoundStream proved a neural codec can beat decades of hand-engineered codecs like Opus and EVS, and its residual-quantizer design is the direct ancestor of the discrete audio tokens used by modern speech and music generation models (VALL-E, AudioLM-style systems, EnCodec's predecessor line).",
   "prerequisites": "## Background needed\n\n- **Spectrograms and waveform signals**: sampling rates, STFT, mel scale — the codec's input/output views.\n- **Autoencoders**: compress to a bottleneck, then reconstruct; quality depends on the bottleneck.\n- **Vector quantization (VQ-VAE)**: snapping vectors to learned codebook entries — the RVQ extension is explained in the paper.\n- **GANs**: discriminators pushing reconstructions toward the real distribution (the paper's MS-STFT and multi-period discriminators).",
   "problem": "Audio codecs must shrink thousands of samples per second into a few thousand bits per second without the result sounding mangled. Traditional codecs (Opus, EVS) reach this with decades of hand-crafted signal processing — LPC, CELP, MDCT — plus psychoacoustic models, and they still degrade badly at low bitrates, especially on music. Machine-learned alternatives existed but each targeted a narrow content type, used fixed (non-learnable) front-ends like mel-filterbanks, or required a separately trained model for every target bitrate. The question: can one end-to-end neural model compress speech, music and general audio better than the state of the art across the whole low-to-medium bitrate range, while running in real time on a phone?",
-  "method": "## The codec as a quantized autoencoder\n\nSoundStream is an autoencoder over raw waveforms with a learned discrete bottleneck. A fully convolutional encoder maps the input waveform to a sequence of low-rate embeddings; a residual vector quantizer (RVQ) snaps each embedding to a sum of codebook vectors; a mirrored decoder turns the quantized embeddings back into a waveform. Everything — encoder, quantizer, decoder — trains end-to-end together with one or more discriminators, using the recipe that made HiFi-GAN work for text-to-speech vocoders: adversarial losses for perceptual quality plus reconstruction losses for fidelity. Because the bottleneck is discrete and the whole stack is causal, the same model can serve as a streaming codec: latency comes only from the temporal resampling ratio, and the bitstream is just sequences of codebook indices.\n\n## Causal convolutional encoder and decoder\n\nThe encoder follows the streaming SEANet design without skip connections: a 1D convolution with C_enc channels, then B_enc blocks, each containing three residual units with dilated convolutions at rates 1, 3 and 9, followed by a strided convolution that down-samples and doubles channels. A final 1x3 convolution sets the embedding dimension D. All convolutions are causal — padding only looks at the past — and the model uses ELU activations with no normalization layers. The default stride sequence (2, 4, 5, 8) gives a resampling ratio of 320: at 24 kHz sampling, one embedding per 13.3 ms of audio, i.e. 75 frames per second. The decoder mirrors this: transposed convolutions up-sample with the same strides in reverse order, channels halve at each up-sample, and a final 1-filter convolution with kernel 7 projects back to the waveform. Making everything causal and convolutional is what lets the model stream, and choosing a learnable encoder over a fixed mel-filterbank front-end (as Lyra does) was measured to be worth a large quality gap: at 6 kbps, ViSQOL 3.96 versus 3.33.\n\n## Residual vector quantizer\n\nA plain vector quantizer cannot work at codec bitrates: at 6 kbps with 75 frames per second, each frame gets 80 bits, so a single codebook would need 2^80 entries. The RVQ instead cascades N_q ordinary VQ layers: the first quantizer maps the embedding to the nearest of N codebook vectors, the residual (input minus chosen vector) is quantized by the second layer, that residual of the residual by the third, and so on. The decoder input is the sum of all N_q chosen vectors, so quality refines additively while the embedding dimension never changes. The rate budget splits uniformly, r_i = r / N_q = log2 N bits per layer: with N_q = 8 layers and N = 1024 entries, each frame costs 8 x 10 = 80 bits, exactly the 6 kbps budget. Codebooks train with exponential moving averages (VQ-VAE-2 style), are initialized with k-means centroids from the first training batch, and dead entries — those whose assignment statistic (decay 0.99) falls below 2 — are re-seeded with random batch inputs.\n\n## Quantizer dropout: one model, many bitrates\n\nSince bitrate equals N_q x log2 N, changing bitrate normally means retraining. Instead, during training each example draws n_q uniformly from 1 to N_q and uses only the first n_q quantizers — structured dropout over quantization layers. One model then operates from 3 to 18 kbps just by choosing how many quantizers to run at inference, and the paper shows the dropout-trained model matches (at 9 and 12 kbps it even marginally beats) models trained at each fixed bitrate, suggesting the dropout also acts as a regularizer.\n\n## Adversarial plus reconstruction losses\n\nTwo discriminator families judge real versus decoded audio: a multi-resolution waveform discriminator (MelGAN-style, applied at original, 2x and 4x down-sampled resolutions) and an STFT-based discriminator operating on complex spectrograms (window 1024, hop 256, 2D convolutions with 6 residual blocks). The generator minimizes a hinge adversarial loss across all discriminators, a feature-matching loss comparing internal discriminator activations, and a multi-scale spectral reconstruction loss. The discriminators, quantizer and autoencoder train jointly.\n\n## Joint compression and denoising\n\nA FiLM conditioning layer at the encoder or decoder bottleneck takes a one-hot denoise flag, so the same model either reconstructs faithfully or suppresses background noise — trained on noisy/clean tuples — with no added latency. Denoising before quantization also lowers the entropy-coded bitrate, because noise removed means fewer bits needed.",
+  "method": "## The codec as a quantized autoencoder\n\nSoundStream is an autoencoder over raw waveforms with a learned discrete bottleneck. A fully convolutional encoder maps the input waveform to a sequence of low-rate embeddings; a residual vector quantizer (RVQ) snaps each embedding to a sum of codebook vectors; a mirrored decoder turns the quantized embeddings back into a waveform. Everything — encoder, quantizer, decoder — trains end-to-end together with one or more discriminators, using the recipe that made HiFi-GAN work for text-to-speech vocoders: adversarial losses for perceptual quality plus reconstruction losses for fidelity. Because the bottleneck is discrete and the whole stack is causal, the same model can serve as a streaming codec: latency comes only from the temporal resampling ratio, and the bitstream is just sequences of codebook indices.\n\n## Causal convolutional encoder and decoder\n\nThe encoder follows the streaming SEANet design without skip connections: a 1D convolution with C_enc channels, then B_enc blocks, each containing three residual units with dilated convolutions at rates 1, 3 and 9, followed by a strided convolution that down-samples and doubles channels. A final 1x3 convolution sets the embedding dimension D. All convolutions are causal — padding only looks at the past — and the model uses ELU activations with no normalization layers. The default stride sequence (2, 4, 5, 8) gives a resampling ratio of 320: at 24 kHz sampling, one embedding per 13.3 ms of audio, i.e. 75 frames per second. The decoder mirrors this: transposed convolutions up-sample with the same strides in reverse order, channels halve at each up-sample, and a final 1-filter convolution with kernel 7 projects back to the waveform. Making everything causal and convolutional is what lets the model stream, and choosing a learnable encoder over a fixed mel-filterbank front-end (as Lyra does) was measured to be worth a large quality gap: at 6 kbps, ViSQOL 3.96 versus 3.33.\n\n## Residual vector quantizer\n\nA plain vector quantizer cannot work at codec bitrates: at 6 kbps with 75 frames per second, each frame gets 80 bits, so a single codebook would need $2^{80}$ entries. The RVQ instead cascades $N_q$ ordinary VQ layers: the first quantizer maps the embedding to the nearest of N codebook vectors, the residual (input minus chosen vector) is quantized by the second layer, that residual of the residual by the third, and so on. The decoder input is the sum of all $N_q$ chosen vectors, so quality refines additively while the embedding dimension never changes. The rate budget splits uniformly, $r_i = r / N_q = \\log2 N$ bits per layer: with $N_q = 8$ layers and N = 1024 entries, each frame costs 8 x 10 = 80 bits, exactly the 6 kbps budget. Codebooks train with exponential moving averages (VQ-VAE-2 style), are initialized with k-means centroids from the first training batch, and dead entries — those whose assignment statistic (decay 0.99) falls below 2 — are re-seeded with random batch inputs.\n\n## Quantizer dropout: one model, many bitrates\n\nSince bitrate equals $N_q \\times \\log_2 N$, changing bitrate normally means retraining. Instead, during training each example draws $n_q$ uniformly from 1 to $N_q$ and uses only the first $n_q$ quantizers — structured dropout over quantization layers. One model then operates from 3 to 18 kbps just by choosing how many quantizers to run at inference, and the paper shows the dropout-trained model matches (at 9 and 12 kbps it even marginally beats) models trained at each fixed bitrate, suggesting the dropout also acts as a regularizer.\n\n## Adversarial plus reconstruction losses\n\nTwo discriminator families judge real versus decoded audio: a multi-resolution waveform discriminator (MelGAN-style, applied at original, 2x and 4x down-sampled resolutions) and an STFT-based discriminator operating on complex spectrograms (window 1024, hop 256, 2D convolutions with 6 residual blocks). The generator minimizes a hinge adversarial loss across all discriminators, a feature-matching loss comparing internal discriminator activations, and a multi-scale spectral reconstruction loss. The discriminators, quantizer and autoencoder train jointly.\n\n## Joint compression and denoising\n\nA FiLM conditioning layer at the encoder or decoder bottleneck takes a one-hot denoise flag, so the same model either reconstructs faithfully or suppresses background noise — trained on noisy/clean tuples — with no added latency. Denoising before quantization also lowers the entropy-coded bitrate, because noise removed means fewer bits needed.",
   "key_equations": [
     {
-      "latex": "$$\\hat{y} = \\sum_{i=1}^{N_q} e_i, \\qquad r_i = r_{i-1} - e_i, \\qquad e_i = Q_i(r_{i-1})$$",
-      "explanation": "The residual vector quantizer: quantizer 1 picks the codebook vector e_1 closest to the encoder output r_0; quantizer 2 picks the vector closest to the leftover residual r_1; and so on. The decoder receives the sum of all chosen vectors.",
-      "intuition": "Instead of one impossibly large codebook, N_q small codebooks take turns fixing each other's mistakes — like successive drafts of a sketch, each correcting the previous one.",
+      "latex": "\\hat{y} = \\sum_{i=1}^{N_q} e_i, \\qquad r_i = r_{i-1} - e_i, \\qquad e_i = Q_i(r_{i-1})",
+      "explanation": "The residual vector quantizer: quantizer 1 picks the codebook vector $e_1$ closest to the encoder output $r_0$; quantizer 2 picks the vector closest to the leftover residual $r_1$; and so on. The decoder receives the sum of all chosen vectors.",
+      "intuition": "Instead of one impossibly large codebook, $N_q$ small codebooks take turns fixing each other's mistakes — like successive drafts of a sketch, each correcting the previous one.",
       "symbols": [
         {
           "symbol": "y",
@@ -54,9 +54,9 @@
       ]
     },
     {
-      "latex": "$$R = \\frac{f_s}{\\ratio} \\cdot N_q \\log_2 N$$",
-      "explanation": "Bitrate: the encoder produces f_s/ratio frames per second (75 at 24 kHz with ratio 320), and each frame costs N_q log2 N bits — 8 layers x 10 bits (codebook of 1024) = 80 bits, giving 6,000 bps.",
-      "intuition": "Bitrate is just frames-per-second times bits-per-frame; the RVQ turns 'bits per frame' into a dial you set by choosing N_q with fixed codebook size.",
+      "latex": "R = \\frac{f_s}{\\text{ratio}} \\cdot N_q \\log_2 N",
+      "explanation": "Bitrate: the encoder produces f_s/ratio frames per second (75 at 24 kHz with ratio 320), and each frame costs $N_q \\log2 N$ bits — 8 layers x 10 bits (codebook of 1024) = 80 bits, giving 6,000 bps.",
+      "intuition": "Bitrate is just frames-per-second times bits-per-frame; the RVQ turns 'bits per frame' into a dial you set by choosing $N_q$ with fixed codebook size.",
       "symbols": [
         {
           "symbol": "f_s",
@@ -77,8 +77,8 @@
       ]
     },
     {
-      "latex": "$$n_q \\sim \\mathrm{Uniform}\\{1, \\dots, N_q\\}$$",
-      "explanation": "Quantizer dropout: at each training step, a random n_q is drawn and only the first n_q quantizers are used, so one model learns to encode and decode at every bitrate in the range.",
+      "latex": "n_q \\sim \\mathrm{Uniform}\\{1, \\dots, N_q\\}",
+      "explanation": "Quantizer dropout: at each training step, a random $n_q$ is drawn and only the first $n_q$ quantizers are used, so one model learns to encode and decode at every bitrate in the range.",
       "intuition": "Like dropout on neurons but over quantizer layers — the model can never rely on later refinements being present, so it works at any truncation point.",
       "symbols": [
         {
@@ -145,20 +145,23 @@
   "keywords": [
     {
       "term": "neural codec",
-      "meaning": "compress and reconstruct audio with a learned encoder-decoder instead of hand-crafted signal processing"
+      "meaning": "compress and reconstruct audio with a learned encoder-decoder instead of hand-crafted signal processing",
+      "foundation": "audio-codec-tokens"
     },
     {
       "term": "residual vector quantizer",
-      "meaning": "N_q small codebooks that take turns quantizing the leftover error of the previous layer",
+      "meaning": "$N_q$ small codebooks that take turns quantizing the leftover error of the previous layer",
       "foundation": "vector-quantization"
     },
     {
       "term": "quantizer dropout",
-      "meaning": "train with a random prefix of quantizers so one model serves every bitrate from 3 to 18 kbps"
+      "meaning": "train with a random prefix of quantizers so one model serves every bitrate from 3 to 18 kbps",
+      "foundation": "regularization-dropout"
     },
     {
       "term": "causal convolution",
-      "meaning": "filters that only look at the past, making the codec streamable with bounded latency"
+      "meaning": "filters that only look at the past, making the codec streamable with bounded latency",
+      "foundation": "convolution"
     },
     {
       "term": "adversarial training",
@@ -167,7 +170,8 @@
     },
     {
       "term": "bitrate",
-      "meaning": "bits per second spent on audio; 3 kbps is a tenth of what music streaming uses"
+      "meaning": "bits per second spent on audio; 3 kbps is a tenth of what music streaming uses",
+      "foundation": "audio-codec-tokens"
     }
   ],
   "time_to_read": {
@@ -182,7 +186,7 @@
     "vall-e-arxiv2023"
   ],
   "diagram": {
-    "mermaid": "flowchart LR\n  A[\"Waveform, 24,000 samples/s\"] --> B[\"Causal conv encoder, strides 2x4x5x8\"]\n  B --> C[\"75 embeddings/s, dim D\"]\n  C --> D[\"RVQ: 8 codebooks of 1024, each fixes the last residual\"]\n  D --> E[\"80 indices per frame = 80 bits\"]\n  E --> F[\"Causal conv decoder\"]\n  F --> G[\"Reconstructed waveform\"]",
+    "mermaid": "flowchart LR\n  A[\"Waveform, 24,000 samples/s\"] --> B[\"Causal conv encoder, strides 2x4x5x8\"]\n  B --> C[\"75 embeddings/s, dim D\"]\n  C --> D[\"RVQ: 8 codebooks of 1024, each fixes the last residual\"]\n  D --> E[\"8 indices per frame (10 bits each) = 80 bits\"]\n  E --> F[\"Causal conv decoder\"]\n  F --> G[\"Reconstructed waveform\"]",
     "caption": "Encode, quantize into 8 nested codebooks, decode. Bitrate = 75 frames/s x 80 bits = 6 kbps; drop the last codebooks and you get 3 kbps with the same model."
   },
   "idea_in_5": "Traditional codecs compress audio with decades of hand-designed signal processing and still sound bad at low bitrates. SoundStream replaces the whole pipeline with a causal convolutional autoencoder over raw waveforms. The bottleneck is a residual vector quantizer: eight codebooks of 1024 entries that iteratively correct each other's mistakes, giving 80 bits per frame. Training with discriminators and spectral losses makes the reconstruction sound natural, and quantizer dropout lets one model serve 3-18 kbps. The result beats Opus and EVS by 3-4x in bits at equal quality, in real time on a phone.",
@@ -197,11 +201,11 @@
     {
       "title": "Discretize with a residual cascade",
       "what": "Eight VQ layers of 1024 entries each quantize successive residuals; the decoder sees their sum.",
-      "why": "2^80-entry codebooks are impossible; eight 1024-entry ones are trivial, and quality refines additively."
+      "why": "$2^{8}$0-entry codebooks are impossible; eight 1024-entry ones are trivial, and quality refines additively."
     },
     {
       "title": "Train one model for all bitrates",
-      "what": "Each training step uses a random prefix of the quantizers (n_q uniform in 1-8).",
+      "what": "Each training step uses a random prefix of the quantizers $(n_q$ uniform in 1-8).",
       "why": "Bitrate becomes an inference-time dial instead of a retraining event — and it regularizes the model."
     },
     {
@@ -212,7 +216,7 @@
   ],
   "pseudocode": {
     "lang": "python",
-    "code": "def soundstream(x, n_q):                        # x: waveform, 24 kHz\n    # Step 1 - causal conv encoder, strides (2,4,5,8)\n    y = encoder(x)                              # 75 embeddings/s\n    # Step 2 - residual vector quantization\n    r, x_hat = y, 0\n    for q in quantizers[:n_q]:                  # n_q sets the bitrate\n        e = q.nearest(r)                        # codebook of 1024 vectors\n        x_hat = x_hat + e\n        r = r - e                               # pass the residual on\n    # Step 3 - causal conv decoder back to waveform\n    return decoder(x_hat)\n\n# training step: sample n_q ~ Uniform{1..8} each batch (quantizer dropout),\n# loss = hinge adversarial + feature matching + multi-scale spectral",
+    "code": "def soundstream(x, n_q):                         # x: waveform, 24 kHz\n    # Step 1 - causal conv encoder, strides (2,4,5,8)\n    y = encoder(x)                               # 75 embeddings/s\n    # Step 2 - residual vector quantization\n    r, x_hat = y, 0\n    for q in quantizers[:n_q]:                   # n_q sets the bitrate\n        e = q.nearest(r)                         # codebook of 1024 vectors\n        x_hat = x_hat + e\n        r = r - e                                # pass the residual on\n    return decoder(x_hat)                        # causal decoder -> waveform\n\nfor x, n_q in loader:                            # Step 3 - n_q ~ Uniform{1..8} each batch\n    loss = rec(x) + hinge_adv + feat + ms_stft   # Step 4 - fight the smoothness bias",
     "caption": "The whole codec in ten lines: encode, let 8 codebooks fix each other's residuals, decode. n_q is the bitrate knob."
   },
   "results_table": {
@@ -282,14 +286,14 @@
     }
   ],
   "remember": [
-    "RVQ = N_q codebooks of 1024 that quantize successive residuals; bitrate = frames/s x N_q x 10 bits.",
+    "RVQ $= N_q$ codebooks of 1024 that quantize successive residuals; bitrate = frames/s $\\times N_q \\times 10$ bits.",
     "Quantizer dropout trains a random prefix of quantizers, so one model serves 3-18 kbps.",
     "At equal quality SoundStream needs 3-4x fewer bits than Opus or EVS, in real time on a phone."
   ],
   "self_check": [
     {
       "q": "Why can't a single vector quantizer do the job at 6 kbps?",
-      "a": "At 75 frames per second, 6 kbps means 80 bits per frame, so one codebook would need 2^80 entries. The residual cascade achieves the same budget with 8 codebooks of 1024 entries each."
+      "a": "At 75 frames per second, 6 kbps means 80 bits per frame, so one codebook would need $2^{80}$ entries. The residual cascade achieves the same budget with 8 codebooks of 1024 entries each."
     },
     {
       "q": "What exactly is the bitstream you transmit?",
@@ -297,7 +301,7 @@
     },
     {
       "q": "How does one model serve every bitrate without retraining?",
-      "a": "Quantizer dropout: each training step uses a random prefix of the 8 quantizers, so the decoder learns to reconstruct from any truncation. At inference, choosing n_q = 4 gives ~3 kbps, n_q = 8 gives ~6 kbps, with no architecture change."
+      "a": "Quantizer dropout: each training step uses a random prefix of the 8 quantizers, so the decoder learns to reconstruct from any truncation. At inference, choosing $n_q = 4$ gives ~3 kbps, $n_q = 8$ gives ~6 kbps, with no architecture change."
     }
   ],
   "prerequisites_v2": [
@@ -330,6 +334,64 @@
   },
   "animation": {
     "src": "assets/anim/soundstream-taslp2022.js",
-    "caption": "Causal CNN encoder (24 kHz to 75 frames/s), residual VQ over 8 x 1024 codebooks, GAN training — one model dials 1.5–18 kbps and matches Opus/EVS quality with 3–4x fewer bits"
-  }
+    "caption": "Causal CNN encoder (24 kHz to 75 frames/s), residual VQ over 8 x 1024 codebooks, GAN training — one model dials 3–18 kbps and matches Opus/EVS quality with 3–4x fewer bits"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/soundstream-taslp2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {"caption": "SoundStream is trained end-to-end on the left; at inference only the transmitter and receiver on the right run.", "focus": []},
+      {"caption": "Input: raw audio samples - speech, music or general audio at 24,000 samples per second.", "focus": [[0.021, 0.287, 0.189, 0.647]]},
+      {"caption": "A causal convolutional encoder compresses the waveform into a compact latent representation, looking only at past samples.", "focus": [[0.150, 0.190, 0.258, 0.703]]},
+      {"caption": "A residual vector quantizer with a variable number $n_q$ of codebooks turns latents into indices; training uses a random prefix, so one model covers many bitrates.", "focus": [[0.218, 0.047, 0.359, 0.167], [0.260, 0.400, 0.319, 0.546]]},
+      {"caption": "The decoder reconstructs the waveform; denoising is toggled on and off during training to support noise suppression.", "focus": [[0.325, 0.200, 0.439, 0.685], [0.230, 0.579, 0.339, 0.701]]},
+      {"caption": "A discriminator compares reconstructions with real audio, pushing them past the smoothness bias of reconstruction-only losses.", "focus": [[0.419, 0.296, 0.579, 0.647], [0.452, 0.520, 0.618, 0.965]]},
+      {"caption": "At inference the transmitter encodes audio into a stream of indices; the receiver decodes the stream back to audio.", "focus": [[0.637, 0.095, 0.811, 0.558], [0.691, 0.560, 0.750, 0.696], [0.800, 0.550, 0.991, 0.964]]},
+      {"caption": "One neural codec beats Opus and EVS using 3-4x fewer bits at 3-18 kbps.", "focus": []}
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Training (left): encoder, RVQ, decoder, discriminator, with optional denoising conditioning; inference (right): transmitter sends bits, receiver decodes audio.",
+      "caption": "Fig. 2: SoundStream model architecture. A convolutional encoder produces a latent representation of the input audio samples, which is quantized using a variable number nq of residual vector quantizers (RVQ). During training, the model parameters are optimized using a combination of reconstruction and adversarial losses. An optional conditioning input can be used to indicate whether background noise has to be removed from the audio. When deploying the model, the encoder and quantizer on a transmitter client send the compressed bitstream to a receiver client that can then decode the audio signal."
+    },
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Encoder stack (left) with dilation, channel counts and strides per block; residual units expanded in the middle; mirrored decoder blocks (right) ending at a 24 kHz waveform.",
+      "caption": "Fig. 3: Encoder and decoder model architecture."
+    },
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "MUSHRA scores versus bitrate at low, medium and high rates: SoundStream points sit above EVS, Opus and Lyra at comparable bitrates.",
+      "caption": "Fig. 5: Subjective evaluation results. Error bars denote 95% confidence intervals."
+    },
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "MUSHRA scores split by content, clean speech, noisy speech, music and noisy/reverberant, for each codec at low, medium and high bitrates.",
+      "caption": "Fig. 6: Subjective evaluation results by content type. Error bars denote 95% confidence intervals."
+    },
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "ViSQOL versus bitrate: (a) actual versus entropy-coded bitrate, (b) scores by content type, (c) quantizer-dropout models beat fixed-bitrate ones across bitrates.",
+      "caption": "Fig. 7: ViSQOL vs. bitrate. a) SoundStream performance on test data, comparing the actual bitrate with the potential bitrate savings achievable by entropy coding b) ViSQOL scores by content type c) Comparison of SoundStream models that are trained at 18 kbps with quantizer dropout (bitrate scalable), without quantizer dropout (not bitrate scalable) and evaluated with a variable number of quantizers, or trained and evaluated at a fixed bitrate (bitrate specific). Error bars denote 95% confidence intervals."
+    },
+    {
+      "file": "assets/figs/soundstream-taslp2022/fig8.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Joint compression and denoising: conditioning at encoder (a), decoder (b), or fixed denoiser (c); panels compare denoising on/off and entropy-coded (EC) variants.",
+      "caption": "Fig. 8: Performance of SoundStream when performing joint compression and background noise suppression, measured by ViSQOL scores at different bitrates. We compare three variants: a) flexible denoising, where the conditioning is added at the encoder side; b) flexible denoising, where the conditioning is added at the decoder side; and c) fixed denoising, where the model was trained to always produce clean outputs. For all models we also report the potential bitrate savings achievable by entropy coding (EC). Error bars denote 95% confidence intervals."
+    }
+  ]
 }

@@ -1,0 +1,791 @@
+{
+  "id": "reformer-iclr2020",
+  "title": "Reformer: The Efficient Transformer",
+  "authors": [
+    "Nikita Kitaev",
+    "Łukasz Kaiser",
+    "Anselm Levskaya"
+  ],
+  "year": 2020,
+  "conference": "ICLR",
+  "venue": "ICLR 2020",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "efficient transformers",
+    "locality-sensitive hashing",
+    "reversible layers",
+    "long sequences",
+    "attention complexity"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2001.04451",
+  "pdf_url": "https://arxiv.org/pdf/2001.04451",
+  "code_url": "https://github.com/google/trax/tree/master/trax/models/reformer",
+  "tldr": "Reformer makes Transformers cheap on long sequences: locality-sensitive hashing restricts attention to hash buckets, cutting cost from $O(L^2)$ to $O(L \\log L)$, while reversible layers and chunking let a deep model train while storing activations only once.",
+  "why_it_matters": "Before Reformer, sequences of 64K tokens were out of reach on any single accelerator: the $64K \\times 64K$ attention matrix alone costs 16 GB, and every extra layer multiplies the stored activations. Reformer shows that accuracy-neutral tricks - hashing, reversing, chunking - remove all three memory factors at once, so long-context and very deep Transformers fit on one machine. It is the direct ancestor of today's long-context models and of the sparse-attention family (sparse Transformers, FlashAttention-adjacent work).",
+  "prerequisites": "Scaled dot-product attention, multi-head attention, backpropagation and why activations are stored for gradients, basic complexity notation ($O$ terms). A locality-sensitive hash is explained from scratch in the paper.",
+  "problem": "Transformer attention is $O(L^2)$ in both time and memory: the score matrix $QK^{T}$ has shape [batch, length, length], so 64K tokens need 16 GB even at batch size 1. On top of that, activations of all $N$ layers must be kept for backprop, and the wide feed-forward layers ($d_{ff} = 4 d_{model}$) inflate the per-layer cost again. The product of these three factors is what makes big long-sequence models trainable only in industrial clusters.",
+  "method": "The Transformer's memory bill at long lengths has three multipliers, and Reformer removes each of them with one technique. First, attention itself: the score matrix $QK^{T}$ has shape [batch, length, length], so at $L = 64K$ a single sequence already costs 16 GB in 32-bit floats, before any layer exists. Second, depth: every layer's forward activations must be stored for backprop, so memory grows with the number of layers $n_l$. Third, width: feed-forward layers expand to $d_{ff} = 4K$ while $d_{model} = 1024$, and with $n_l = 16$ and $l = 64K$ that factor alone reaches another impractical 16 GB. The authors' opening calculation makes the point vividly: 0.5B parameters are 2 GB and the input activations another 2 GB, so per-layer costs look harmless - it is the products $\\times n_l$ and $\\times d_{ff}$ that explode.\n\nLSH attention starts from a shared query-key space. One linear projection produces both $Q$ and $K$, keys are normalized to unit length, $k_j = q_j / \\|q_j\\|$, and a token is forbidden from attending to itself, because a query's dot product with itself would always beat its dot products with other keys. With unit keys, similarity depends only on direction, so buckets stay balanced. A random matrix $R$ of shape $[d_k, b/2]$ then turns every vector into a bucket via the angular hash $h(x) = \\mathrm{argmax}([xR; -xR])$: the projection onto the winning signed axis is the bucket id, and nearby vectors win the same axis with high probability (Figure 1). Attention is then restricted to same-bucket pairs, $P_i = \\{j : h(q_i) = h(k_j)\\}$, replacing all-pairs scores with a neighbourhood lookup.\n\nRaw buckets are ragged and a bucket can hold queries but no keys, so the model repairs them. Unit-length shared keys guarantee $h(k_j) = h(q_j)$; queries and keys are sorted by bucket and, inside a bucket, by sequence position, giving each index a sorted slot $s_i$. Chunks of $m$ consecutive sorted positions attend to each other and to the chunk immediately before, which turns the sparse pattern into a stack of rectangles that batches cleanly (Figure 2d). In practice $m = 2l / n_{buckets}$ and typical configurations use chunks of 128 tokens. Causality survives the sort because position indices travel through the same permutation and are compared afterwards; a token may not attend to itself unless it has no other valid target.\n\nA single hash still separates some similar pairs, so Reformer runs $n_{rounds}$ independent hash functions in parallel and unions their bucket sets. Fidelity is a compute dial: on imagenet64, 8 rounds almost match full attention, and the number of rounds can be raised at evaluation time without retraining.\n\nReversible layers delete the depth factor. A reversible block takes a pair $(x_1, x_2)$ and returns $(y_1, y_2)$ with $y_1 = x_1 + F(x_2)$ and $y_2 = x_2 + G(y_1)$; the inverse is exact subtraction, $x_2 = y_2 - G(y_1)$ and $x_1 = y_1 - F(x_2)$. In the Transformer block $F$ is attention and $G$ is the feed-forward layer, with LayerNorm moved inside the residual. Because backprop can recompute each layer's input by subtracting residuals it already holds, the whole network needs only a single stored copy of the activations regardless of depth.\n\nChunking deletes the width factor. Feed-forward computations are independent across positions, so the wide hidden state is processed in $c$ chunks at a time; the reverse pass and the backward pass chunk identically, and for large vocabularies the output log-probabilities and the loss are chunked too. Layer parameters that are idle can be swapped to CPU memory; Reformer's large batch-times-length amortizes that transfer, which a standard Transformer's small batches could not.\n\nWhat the tricks cost is measured, not assumed. Sharing QK and reversibility are neutral or near-neutral: learning curves on enwik8 and imagenet64 overlap the standard model's, and a reversible big Transformer reaches 29.1 BLEU on WMT14 En-De against 28.4 for the standard big model. LSH attention is a genuine approximation, so the paper quantifies it: on the duplication task a model trained with 4 hashes reaches 100% accuracy when evaluated with 8, and full-attention models transfer to LSH evaluation with mild loss. On 64K-token enwik8, 12-layer Reformers train on a single core, reaching 1.19 bits/dim after 20K steps and 1.05 bits/dim with longer tuning, while full-attention baselines are too slow and memory-hungry to train at that depth.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\left(\\frac{QK^{T}}{\\sqrt{d_k}}\\right)V",
+      "explanation": "The standard scaled dot-product attention that Reformer approximates. Queries and keys of dimension $d_k$ are scored against each other, scaled by $\\sqrt{d_k}$, softmaxed over keys, and used to average the values. The score matrix $QK^{T}$ has shape [batch, length, length] - the $O(L^2)$ wall.",
+      "intuition": "Every query scores every key, so the score matrix is the memory bottleneck Reformer attacks.",
+      "symbols": [
+        {
+          "symbol": "Q",
+          "meaning": "matrix of query vectors, shape [batch, length, dₖ]"
+        },
+        {
+          "symbol": "K",
+          "meaning": "matrix of key vectors, same shape as Q"
+        },
+        {
+          "symbol": "V",
+          "meaning": "matrix of value vectors that get averaged"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "dimension of each query/key vector"
+        },
+        {
+          "symbol": "\\sqrt{d_k}",
+          "meaning": "scale that keeps dot products in the softmax's linear range"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "row-wise exponential normalization over keys"
+        }
+      ]
+    },
+    {
+      "latex": "h(x) = \\mathrm{argmax}([xR; -xR])",
+      "explanation": "The angular locality-sensitive hash. $R$ is a fixed random matrix of shape $[d_k, b/2]$ for $b$ hashes; $[xR; -xR]$ concatenates the projections onto $b/2$ random axes and their negations, and the argmax over these signed projections is the bucket index. Vectors pointing in similar directions win the same signed axis, hence the same bucket.",
+      "intuition": "Rotate onto random signed axes; the strongest axis is the bucket id, and similar vectors pick the same axis.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input vector (query or key) to bucket"
+        },
+        {
+          "symbol": "R",
+          "meaning": "fixed random projection matrix of shape [dₖ, b/2]"
+        },
+        {
+          "symbol": "[u; v]",
+          "meaning": "concatenation of two vectors"
+        },
+        {
+          "symbol": "b",
+          "meaning": "number of hash bits / axes used"
+        },
+        {
+          "symbol": "\\mathrm{argmax}",
+          "meaning": "index of the largest signed projection = bucket id"
+        }
+      ]
+    },
+    {
+      "latex": "k_j = \\frac{q_j}{\\|q_j\\|}",
+      "explanation": "Shared-QK normalization: one projection produces queries and keys together ($Q = K$ before normalization), and each key is rescaled to unit Euclidean length. Bucket membership then depends only on direction, bucket sizes stay balanced, and the query-key dot product becomes a cosine similarity - which is also why a token must not attend to itself, since its self-dot product would be 1, the maximum possible.",
+      "intuition": "Unit keys make similarity directional only, so hashes stay balanced and self-attention cannot win.",
+      "symbols": [
+        {
+          "symbol": "q_j",
+          "meaning": "query (and unnormalized key) vector at position j"
+        },
+        {
+          "symbol": "k_j",
+          "meaning": "unit-length key vector used for hashing and scoring"
+        },
+        {
+          "symbol": "\\|q_j\\|",
+          "meaning": "Euclidean norm of qⱼ"
+        }
+      ]
+    },
+    {
+      "latex": "o_i = \\sum_{j \\in P_i} \\exp(q_i \\cdot k_j - z(i, P_i))\\, v_j, \\quad P_i = \\{j : i \\ge j\\}",
+      "explanation": "Causal attention written for a single query position $i$: a weighted sum of values over the set $P_i$ of allowed keys, with $z(i, P_i)$ the softmax partition function. The paper uses this form to show exactly what LSH changes - only the set $P_i$ shrinks; the scoring rule is untouched. Scaling by $\\sqrt{d_k}$ is omitted for clarity.",
+      "intuition": "Attention is just a sum over a chosen key set; LSH attention only shrinks the set.",
+      "symbols": [
+        {
+          "symbol": "o_i",
+          "meaning": "attention output at query position i"
+        },
+        {
+          "symbol": "P_i",
+          "meaning": "set of key positions query i attends to (here: all past positions)"
+        },
+        {
+          "symbol": "z(i, P_i)",
+          "meaning": "softmax partition function (normalizer) for query i"
+        },
+        {
+          "symbol": "q_i, k_j",
+          "meaning": "query at i and unit key at j"
+        },
+        {
+          "symbol": "v_j",
+          "meaning": "value vector at position j"
+        }
+      ]
+    },
+    {
+      "latex": "P_i = \\{j : h(q_i) = h(k_j)\\}",
+      "explanation": "The core restriction of LSH attention: a query may attend only to keys that hashed into the same bucket. Similar vectors collide with high probability, so the attended set approximates the top-scoring keys of full attention without ever forming the $L \\times L$ score matrix.",
+      "intuition": "Attend only inside your own hash bucket - a nearest-neighbour set computed by lookup.",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "angular locality-sensitive hash (bucket function)"
+        },
+        {
+          "symbol": "q_i",
+          "meaning": "unit query vector at position i"
+        },
+        {
+          "symbol": "k_j",
+          "meaning": "unit key vector at position j"
+        },
+        {
+          "symbol": "P_i",
+          "meaning": "attended key set for query i"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{P}_i = \\left\\{ j : \\left\\lfloor \\frac{s_i}{m} \\right\\rfloor - 1 \\le \\left\\lfloor \\frac{s_j}{m} \\right\\rfloor \\le \\left\\lfloor \\frac{s_i}{m} \\right\\rfloor \\right\\}",
+      "explanation": "The batchable window actually used. After sorting by bucket and position, index $i$ sits at sorted slot $s_i$; $\\tilde{P}_i$ lets query $i$ attend to the keys in its own chunk of $m$ consecutive sorted slots and the chunk immediately before, so same-bucket pairs cluster near the diagonal and the pattern is a stack of rectangles. If the largest bucket is smaller than $m$ the true set $P_i$ is contained in $\\tilde{P}_i$; in practice $m = 2l / n_{buckets}$.",
+      "intuition": "Sort by bucket, then let each rectangle of sorted positions see itself and the rectangle before.",
+      "symbols": [
+        {
+          "symbol": "s_i, s_j",
+          "meaning": "sorted slots of indices i and j after bucket+position sort"
+        },
+        {
+          "symbol": "m",
+          "meaning": "chunk size in sorted positions (2l/n_buckets; typically 128)"
+        },
+        {
+          "symbol": "\\lfloor \\cdot \\rfloor",
+          "meaning": "floor; the ratio picks the chunk index"
+        },
+        {
+          "symbol": "\\tilde{P}_i",
+          "meaning": "batched attended set for query i"
+        }
+      ]
+    },
+    {
+      "latex": "P_i = \\bigcup_{r=1}^{n_{rounds}} P_i^{(r)}, \\quad P_i^{(r)} = \\{j : h^{(r)}(q_i) = h^{(r)}(q_j)\\}",
+      "explanation": "Multi-round LSH attention: $n_{rounds}$ independent random hash matrices run in parallel and their bucket-sets are unioned. A similar pair is missed only if every round separates it, so accuracy rises with rounds at linear cost; on imagenet64, 8 rounds almost match full attention, and rounds can be increased at evaluation time only.",
+      "intuition": "Several independent hashes union their neighbourhoods; misses become exponentially rare.",
+      "symbols": [
+        {
+          "symbol": "n_{rounds}",
+          "meaning": "number of parallel hash functions"
+        },
+        {
+          "symbol": "h^{(r)}",
+          "meaning": "the r-th random angular hash"
+        },
+        {
+          "symbol": "P_i^{(r)}",
+          "meaning": "bucket-mate set of query i under round r"
+        },
+        {
+          "symbol": "\\bigcup",
+          "meaning": "union over rounds"
+        }
+      ]
+    },
+    {
+      "latex": "Y_1 = X_1 + \\mathrm{Attention}(X_2), \\quad Y_2 = X_2 + \\mathrm{FeedForward}(Y_1)",
+      "explanation": "The reversible Transformer block. The representation is split into two halves $X_1, X_2$ of size $d_{model}$; half 2 feeds the attention branch and half 1 feeds the feed-forward branch, each added back as a residual. LayerNorm sits inside the residual blocks. Because each half can be recovered from the other plus the block's outputs, the block is exactly invertible.",
+      "intuition": "Two halves cross-feed each other, and each half is recoverable from the outputs - that is what makes the block invertible.",
+      "symbols": [
+        {
+          "symbol": "X_1, X_2",
+          "meaning": "the two d_model-sized halves entering the block"
+        },
+        {
+          "symbol": "Y_1, Y_2",
+          "meaning": "the two halves leaving the block"
+        },
+        {
+          "symbol": "\\mathrm{Attention}",
+          "meaning": "the attention sublayer (LSH or full)"
+        },
+        {
+          "symbol": "\\mathrm{FeedForward}",
+          "meaning": "the position-wise feed-forward sublayer"
+        }
+      ]
+    },
+    {
+      "latex": "X_2 = Y_2 - G(Y_1), \\quad X_1 = Y_1 - F(X_2)",
+      "explanation": "Inverting the reversible block: subtract the residuals instead of reading stored activations. During backprop the network walks from output to input, recomputing each layer's inputs on the fly from the single stored copy of the activations. This deletes the factor of $n_l$ from activation memory; the general form uses $F$ for the attention branch and $G$ for the feed-forward branch.",
+      "intuition": "Walk backwards by subtraction; no per-layer snapshots need to be stored.",
+      "symbols": [
+        {
+          "symbol": "F",
+          "meaning": "attention branch of a general reversible layer"
+        },
+        {
+          "symbol": "G",
+          "meaning": "feed-forward branch of a general reversible layer"
+        },
+        {
+          "symbol": "Y_1, Y_2",
+          "meaning": "block outputs, already held in memory"
+        },
+        {
+          "symbol": "X_1, X_2",
+          "meaning": "block inputs recovered for the backward pass"
+        }
+      ]
+    },
+    {
+      "latex": "Y_2 = [Y_2^{(1)}; \\ldots; Y_2^{(c)}] = [X_2^{(1)} + \\mathrm{FeedForward}(Y_1^{(1)}); \\ldots; X_2^{(c)} + \\mathrm{FeedForward}(Y_1^{(c)})]",
+      "explanation": "Chunked feed-forward. The wide hidden state ($d_{ff} = 4K$ or more) is split into $c$ chunks and processed one chunk at a time; the reverse pass (8) and the backward pass chunk the same way, and for large vocabularies the output log-probabilities and loss are chunked too. This deletes the $d_{ff}$ factor from activation memory; idle layer parameters can swap to CPU memory because Reformer's batch-times-length amortizes the transfer.",
+      "intuition": "The fat layer is position-independent, so process its hidden state in slices instead of all at once.",
+      "symbols": [
+        {
+          "symbol": "Y_2^{(k)}",
+          "meaning": "k-th chunk of the block's second output half"
+        },
+        {
+          "symbol": "X_2^{(k)}, Y_1^{(k)}",
+          "meaning": "corresponding input chunks"
+        },
+        {
+          "symbol": "c",
+          "meaning": "number of chunks the feed-forward is split into"
+        },
+        {
+          "symbol": "[\\cdot; \\ldots; \\cdot]",
+          "meaning": "stacking of chunk results"
+        }
+      ]
+    }
+  ],
+  "experiments": "Three experiment families. (1) Synthetic duplication task: predict the second half of 0w0w with w of length 511 (N = 127 symbols), a 1-layer Transformer with $d_{model} = d_{ff} = 256$, 4 heads, 150K steps, trained and evaluated with full or LSH attention of 1, 2, 4, 8 rounds (Table 2). (2) Ablations on enwik8 (64K-token chunks) and imagenet64 generation (12K-token sequences): shared-QK vs regular, reversible vs standard Transformer, 3-layer models with $d_{model} = 1024$, $d_{ff} = 4096$, 8 heads, batch 8, Adafactor on 8 devices (Figure 3); LSH rounds vs bits/dim on imagenet64 (Figure 4); layer scaling 3-20 layers and attention speed vs sequence length on enwik8 (Figure 5). (3) WMT 2014 English-German with reversible encoder-decoder Transformers at base and big size (Table 4). Headline: a 12-layer Reformer reaches 1.19 bits/dim on enwik8 after 20K steps (dropout 0.1) and 1.05 bits/dim with longer tuned training, on a single core.",
+  "limitations": "LSH attention is an approximation: bucket collisions can separate genuinely similar pairs, so accuracy depends on the number of hash rounds, and the paper's own duplication task shows degradation when a many-round model is evaluated with few rounds. Reversible layers and shared-QK change the model (even if curves look identical), and the self-attention exclusion is an extra rule plain Transformers do not need. The speed measurements hold total tokens fixed on synthetic data; real end-to-end training speedups depend on implementation. Chunking and CPU parameter swapping trade memory for compute and transfer bandwidth, and the WMT setup deliberately skips LSH because sentences are shorter than the 128-token chunk.",
+  "impact": "Reformer established the recipe for memory-bounded sequence models that nearly all long-context work descends from: approximate or sparse attention plus activation-memory tricks (reversibility, checkpointing variants, chunking). Its hashing attention inspired a family of nearest-neighbour and bucket-based attention models, its reversible blocks are used wherever activation memory binds, and its 64K-token enwik8 runs popularized byte-level long-context training. The complexity tables (Tables 1 and 3) remain a standard reference point when comparing attention variants.",
+  "reading_guide": "Read Section 2 first for the hash and the bucket-sort-chunk pipeline (Figure 2 is the whole mechanism), then Section 3 for the reversible block and chunking, then Table 2 and Figure 4 to see how much accuracy hashing rounds buy. Skip the related-work section on a first pass. Table 3 is the payoff: one row shows the full memory reduction from plain Transformer to Reformer.",
+  "discussion_questions": [
+    "Why does normalizing keys to unit length matter for bucket balance, and what would break if keys kept their norms?",
+    "Why forbid self-attention in shared-QK attention, and is the rule still sensible when Q and K come from different projections?",
+    "If you increased evaluation rounds but kept training rounds fixed, what would the duplication task predict about generalization?",
+    "Reversibility trades compute for memory - under what batch-size and layer-count regime would that trade lose to plain gradient checkpointing?",
+    "Would LSH attention help a model whose attention is already local, like an audio frame-level model?"
+  ],
+  "glossary": [
+    {
+      "term": "locality-sensitive hashing (LSH)",
+      "explanation": "A hashing scheme where nearby vectors receive the same hash with high probability and distant ones do not; here used to find attention neighbours in sublinear time."
+    },
+    {
+      "term": "hash bucket",
+      "explanation": "The set of vectors mapped to the same hash value; attention is restricted to pairs inside one bucket."
+    },
+    {
+      "term": "shared-QK attention",
+      "explanation": "Attention where queries and keys come from the same linear projection and keys are unit-length, so hashing sees one space."
+    },
+    {
+      "term": "reversible layer (RevNet block)",
+      "explanation": "A residual block on pairs of activations whose inverse is exact subtraction, letting backprop recompute inputs instead of storing them."
+    },
+    {
+      "term": "chunking",
+      "explanation": "Processing a wide activation tensor in consecutive slices so peak memory is set by one chunk, not the whole tensor."
+    },
+    {
+      "term": "enwik8",
+      "explanation": "Byte-level Wikipedia text benchmark; the paper trains on 64K-token chunks of it."
+    },
+    {
+      "term": "bits per dimension (bpd)",
+      "explanation": "Compression-style loss on enwik8: bits needed per scalar, lower is better."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2001.04451",
+    "https://github.com/google/trax/tree/master/trax/models/reformer"
+  ],
+  "verified": true,
+  "one_liner": "A Transformer that hashes attention into locality-sensitive buckets and reverses residual layers, so 64K-token models train on one accelerator with one stored activation copy.",
+  "keywords": [
+    {
+      "term": "LSH attention",
+      "meaning": "Attention restricted to locality-sensitive hash buckets.",
+      "foundation": "attention"
+    },
+    {
+      "term": "reversible layer",
+      "meaning": "Residual block invertible by subtraction; no stored activations.",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "shared-QK attention",
+      "meaning": "Queries and keys from one projection, keys unit-length.",
+      "foundation": null
+    },
+    {
+      "term": "chunking",
+      "meaning": "Process wide activations in slices to cap peak memory.",
+      "foundation": null
+    },
+    {
+      "term": "enwik8",
+      "meaning": "Byte-level Wikipedia benchmark of 64K-token chunks.",
+      "foundation": null
+    },
+    {
+      "term": "bits per dimension",
+      "meaning": "Compression-style per-scalar loss on enwik8.",
+      "foundation": "cross-entropy"
+    },
+    {
+      "term": "long-sequence modeling",
+      "meaning": "Training and inference on 12K-64K token contexts.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 7,
+    "full": 14
+  },
+  "read_first": [
+    "attention-neurips2017"
+  ],
+  "read_next": [
+    "flashattention-neurips2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"activations A\"] --> B[\"shared-QK projection, unit-length keys\"]\n  B --> C[\"angular LSH hash h(x) = argmax([xR; -xR])\"]\n  C --> D[\"sort by bucket, then position\"]\n  D --> E[\"chunked attention: own chunk + previous chunk\"]\n  E --> F[\"union over n_rounds independent hashes\"]\n  F --> G[\"reversible block: Y1 = X1 + Attn(X2), Y2 = X2 + FF(Y1)\"]\n  G --> H[\"chunked feed-forward, idle parameters swapped to CPU\"]\n  H --> I[\"Reformer: O(L log L) attention, one stored activation copy\"]\n"
+  },
+  "animation": {
+    "src": "assets/anim/reformer-iclr2020.js",
+    "caption": "Six scenes: the 64K-by-64K attention wall and its 16 GB matrix; angular hashing of unit vectors into buckets; sorting into chunks and the rectangle attention pattern; the multi-round union of hash sets; the reversible block's forward add and backward subtract with one stored activation copy; and the scorecard with the complexity reduction and the enwik8 bits-per-dim result."
+  },
+  "idea_in_5": "Transformer attention stores a length-by-length score matrix, so 64K tokens need gigabytes even at batch one. Reformer hashes queries and keys into buckets so each query only attends to its own bucket. Sorting by bucket and chunking makes that sparse pattern batchable. Reversible layers recompute activations during backprop, so memory no longer grows with depth. The result matches full attention while fitting 64K-token models on one accelerator.",
+  "analogy": "A library where finding a book means checking every shelf is full attention. Reformer labels shelves by topic hashes, so you browse only the two nearest shelves; and instead of photographing every shelf for the return trip, you remember how you walked there and retrace it.",
+  "toy_example": "Duplication task from the paper: the sequence 0 19 113 72 0 19 113 72 (symbols from 1 to 127) repeats a word w after a separator. Predicting the second copy requires looking far back, which sparse local attention cannot do. With LSH attention the copy positions hash into the same buckets as their originals, so each query finds its source by lookup; at real length 1024 (w of length 511) the 1-layer model still learns it, reaching 100% accuracy when evaluated with 8 hashes after 4-round training.",
+  "walkthrough": [
+    {
+      "title": "Measure the memory wall",
+      "what": "Count the costs: the 64K-by-64K score matrix is 16 GB; stored activations multiply by layer count; the 4x-wide feed-forward inflates them again.",
+      "why": "Names the three multipliers - length squared, layer count, feed-forward width - that each technique removes."
+    },
+    {
+      "title": "Share and normalize QK",
+      "what": "One projection produces queries and keys; keys are rescaled to unit length; a token cannot attend to itself unless it has no other target.",
+      "why": "Buckets then depend on direction alone and stay balanced; a self dot product would always win the softmax."
+    },
+    {
+      "title": "Hash into buckets",
+      "what": "A random matrix R maps each vector to the argmax of signed axis projections; similar vectors share buckets with high probability.",
+      "why": "Turns nearest-neighbour attention into a bucket lookup instead of an all-pairs score."
+    },
+    {
+      "title": "Sort by bucket and position",
+      "what": "Queries and keys are reordered by bucket, then by sequence position, so same-bucket pairs cluster near the matrix diagonal.",
+      "why": "Makes the sparse attention pattern contiguous, which is what batching needs."
+    },
+    {
+      "title": "Attend inside chunks",
+      "what": "Each sorted chunk of m positions attends to its own chunk and the previous one; the causal mask travels through the same sort.",
+      "why": "Restores batching and keeps any length-by-length matrix from ever forming."
+    },
+    {
+      "title": "Repeat with more hashes",
+      "what": "n_rounds independent hash functions run in parallel and their bucket sets are unioned; 8 rounds nearly match full attention.",
+      "why": "One hash misses similar pairs; rounds buy accuracy at linear cost and can be raised at evaluation time."
+    },
+    {
+      "title": "Reverse the block",
+      "what": "Y1 = X1 + Attn(X2) and Y2 = X2 + FF(Y1); backprop recovers each layer's inputs by subtracting residuals it already holds.",
+      "why": "Deletes the layer-count factor: one stored activation copy at any depth."
+    },
+    {
+      "title": "Chunk the fat layer",
+      "what": "Feed-forward hidden states and output log-probabilities are processed in c chunks; idle layer parameters swap to CPU memory.",
+      "why": "Deletes the feed-forward-width factor; the large batch-times-length amortizes parameter swaps."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: measure the wall - score matrix is [batch, l, l]; 64K^2 floats = 16 GB\n# Step 2: shared-QK - one projection for Q and K, keys unit length, no self-attention\ndef block(X1, X2):\n    Q = K = W_qk(X); Q = Q / norm(Q)          # Step 2\n    # Step 3: angular LSH buckets\n    h = lambda x: argmax(concat(x @ R, -x @ R))\n    # Step 4: sort by bucket, then position\n    order = argsort((h(Q), positions))\n    # Step 5: chunk attention - own chunk + previous chunk of m sorted slots\n    out = attend_chunked(Q, K, V, slots=order[order_pos], m=2*l//n_buckets)\n    # Step 6: multi-round union of bucket sets\n    out = sum(out_r for r in range(n_rounds) for h_r in hashes(r))\n    Y1 = X1 + attention(out)                  # Step 7: reversible block forward\n    Y2 = X2 + feed_forward(Y1)\n    return Y1, Y2\n# Step 8: backward - x2 = y2 - G(y1); x1 = y1 - F(x2); chunk FF and log-probs\n"
+  },
+  "results_tables": [
+    {
+      "caption": "Duplication-task accuracy: rows are the attention used for training, columns the number of parallel hashes used at evaluation.",
+      "columns": [
+        "Train \\ Eval",
+        "Full Attention",
+        "LSH-8",
+        "LSH-4",
+        "LSH-2",
+        "LSH-1"
+      ],
+      "rows": [
+        [
+          "Full Attention",
+          "100%",
+          "94.8%",
+          "92.5%",
+          "76.9%",
+          "52.5%"
+        ],
+        [
+          "LSH-4",
+          "0.8%",
+          "100%",
+          "99.9%",
+          "99.4%",
+          "91.9%"
+        ],
+        [
+          "LSH-2",
+          "0.8%",
+          "100%",
+          "99.9%",
+          "98.1%",
+          "86.8%"
+        ],
+        [
+          "LSH-1",
+          "0.8%",
+          "99.9%",
+          "99.6%",
+          "94.8%",
+          "77.9%"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Memory and time complexity per variant; l length, b batch, nh heads, nl layers, nc chunks, nr hash rounds, c = 128².",
+      "columns": [
+        "Model",
+        "Memory complexity",
+        "Time complexity"
+      ],
+      "rows": [
+        [
+          "Transformer",
+          "max(bld_ff, $bnhl^{2}$) nl",
+          "(bld_ff + $bnhl^{2}$) nl"
+        ],
+        [
+          "Reversible Transformer",
+          "max(bld_ff, $bnhl^{2}$)",
+          "(bnhld_ff + bnhl^2) nl"
+        ],
+        [
+          "Chunked Reversible Transformer",
+          "max(bld_model, $bnhl^{2}$)",
+          "(bnhld_ff + bnhl^2) nl"
+        ],
+        [
+          "LSH Transformer",
+          "max(bld_ff, bnhl nr c) nl",
+          "(bld_ff + bnhnr lc) nl"
+        ],
+        [
+          "Reformer",
+          "max(bld_model, bnhl nr c)",
+          "(bld_ff + bnhnr lc) nl"
+        ]
+      ],
+      "source": "Table 3 (Table 1 for attention-only variants)"
+    },
+    {
+      "caption": "BLEU on newstest2014 for English-German translation; sacreBLEU columns are detokenized scores.",
+      "columns": [
+        "Model",
+        "BLEU",
+        "sacreBLEU uncased",
+        "sacreBLEU cased"
+      ],
+      "rows": [
+        [
+          "Vaswani et al. (2017), base model",
+          "27.3",
+          "-",
+          "-"
+        ],
+        [
+          "Vaswani et al. (2017), big",
+          "28.4",
+          "-",
+          "-"
+        ],
+        [
+          "Ott et al. (2018), big",
+          "29.3",
+          "-",
+          "-"
+        ],
+        [
+          "Reversible Transformer (base, 100K steps)",
+          "27.6",
+          "27.4",
+          "26.9"
+        ],
+        [
+          "Reversible Transformer (base, 500K steps, no weight sharing)",
+          "28.0",
+          "27.9",
+          "27.4"
+        ],
+        [
+          "Reversible Transformer (big, 300K steps, no weight sharing)",
+          "29.1",
+          "28.9",
+          "28.4"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Long-sequence behaviour reported in the experiments section and figures.",
+      "columns": [
+        "Observation",
+        "Number",
+        "Where"
+      ],
+      "rows": [
+        [
+          "64K-by-64K full attention matrix in 32-bit floats",
+          "16 GB",
+          "Section 2"
+        ],
+        [
+          "12-layer Reformer on enwik8, 20K steps, dropout 0.1",
+          "1.19 bits/dim",
+          "Section 5"
+        ],
+        [
+          "12-layer Reformer on enwik8, longer tuned training",
+          "1.05 bits/dim",
+          "Section 5"
+        ],
+        [
+          "Hash rounds that almost match full attention on imagenet64",
+          "n_rounds = 8",
+          "Figure 4"
+        ],
+        [
+          "Typical chunk size after hashing and sorting",
+          "128 tokens",
+          "Section 5"
+        ]
+      ],
+      "source": "Sections 2 and 5; Figures 4 and 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "bits per dimension",
+      "meaning": "Average code length per scalar on enwik8 held-out data; a compression-style language-modeling loss.",
+      "better": "lower",
+      "context": "12-layer Reformer reaches 1.19 after 20K steps and 1.05 with longer tuning (Figure 5, left)."
+    },
+    {
+      "name": "BLEU",
+      "meaning": "N-gram overlap quality for English-German translation on newstest2014.",
+      "better": "higher",
+      "context": "Reversible big Transformer reaches 29.1 BLEU versus 28.4 for the standard big model (Table 4)."
+    },
+    {
+      "name": "duplication accuracy",
+      "meaning": "Share of copied symbols predicted correctly on the 0w0w task with w of length 511.",
+      "better": "higher",
+      "context": "A 4-hash trained model scores 100% when evaluated with 8 hashes; full-attention training transfers at 94.8% (Table 2)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Hashing attention cuts attention memory from quadratic to linearithmic in sequence length.",
+      "evidence": "LSH memory max(bnhldk, bnhlnr(4l/nc$)^{2}$) versus max(bnhldk, $bnhl^{2}$) for full attention; speed stays flat in length (Figure 5, right).",
+      "source": "Table 1, Figure 5"
+    },
+    {
+      "claim": "Reversible layers plus chunking remove the per-layer and feed-forward memory factors entirely.",
+      "evidence": "Reformer memory max(bldmodel, bnhlnrc) versus max(bldff, $bnhl^{2}$)nl for a plain Transformer; 20-layer models train on one core.",
+      "source": "Table 3, Section 5"
+    },
+    {
+      "claim": "Approximate attention costs little accuracy when enough hashes are used.",
+      "evidence": "LSH-4 trained duplication model reaches 100% evaluated with 8 hashes; 8 rounds nearly match full attention on imagenet64.",
+      "source": "Table 2, Figure 4"
+    }
+  ],
+  "remember": [
+    "Bucket queries and keys by angular LSH; attend only inside buckets.",
+    "Reversible layers recompute activations by subtraction; memory stops scaling with depth.",
+    "Chunk the feed-forward and swap idle parameters to CPU to fit fat layers."
+  ],
+  "self_check": [
+    {
+      "q": "Why must keys be unit length in LSH attention?",
+      "a": "Buckets are chosen by direction (argmax over signed projections), so equal-length keys keep bucket sizes balanced and the dot product becomes a cosine similarity - which is also why a token's self-dot, always maximal at 1, must be masked out."
+    },
+    {
+      "q": "What breaks if the chunk window in equation 5 drops the previous chunk?",
+      "a": "Each chunk would see only its own sorted slots, halving the neighbourhood; pairs straddling a chunk boundary could never meet, so the bucket approximation degrades even at the same number of buckets."
+    },
+    {
+      "q": "Why does reversibility not slow training much despite recomputation?",
+      "a": "The forward pass is unchanged and backprop only re-derives inputs it already has by subtraction; the memory freed lets far larger models and batches run per device, which amortizes the recomputation."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Scaled dot-product attention",
+      "one_line": "Score every query against every key and average the values.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Backpropagation and activation storage",
+      "one_line": "Gradients need each layer's forward activations, multiplying memory by depth.",
+      "learn": "gradient-descent"
+    },
+    {
+      "concept": "Embeddings and linear projections",
+      "one_line": "Tokens become vectors; projections build queries, keys and values.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "Feed-forward width vs model depth",
+      "one_line": "d_ff and $n_l$ are the two multipliers on activation memory.",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/reformer-iclr2020/fig2.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "Left pipeline: sequence of queries=keys, LSH bucketing by color, sorted, chunked for parallelism, attending within own chunk plus previous. Right: attention matrices (a) Normal (b) Bucketed (c) Q = K (d) Chunked.",
+      "caption": "Figure 2: Simplified depiction of LSH Attention showing the hash-bucketing, sorting, and chunking steps and the resulting causal attentions. (a-d) Attention matrices for these varieties of attention."
+    },
+    {
+      "file": "assets/figs/reformer-iclr2020/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Sphere-projected points x, y under three random rotations with colored quadrant regions. Red bucket codes: far-apart x, y read 0,2,1 vs 3,2,0 (no match); nearby x, y both read 0,2,1.",
+      "caption": "Figure 1: An angular locality sensitive hash uses random rotations of spherically projected points to establish buckets by an argmax over signed axes projections. In this highly simplified 2D depiction, two points x and y are unlikely to share the same hash buckets (above) for the three different angular hashes unless their spherical projections are close to one another (below)."
+    },
+    {
+      "file": "assets/figs/reformer-iclr2020/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Left: bpd vs steps on enwik8; 3 layers (gray) stalls near 1.55 while 12-20 layer curves converge near 1.2. Right: full attention (dashed) climbs past 4 seconds/step; LSHa variants stay below ~0.5.",
+      "caption": "Figure 5: Left: LSH attention performance as a function of number of layers on enwik8. Right: Speed of attention evaluation as a function of input length for full- and LSH- attention."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/reformer-iclr2020/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "The LSH attention pipeline: a sequence of queries and keys is hashed into buckets, sorted, chunked for parallelism, and each token attends only to nearby same-bucket tokens."
+      },
+      {
+        "caption": "Step 1 - every token plays both roles: query and key - before hashing.",
+        "focus": [
+          [
+            0.16,
+            0.08,
+            0.565,
+            0.185
+          ]
+        ]
+      },
+      {
+        "caption": "Step 2 - LSH hashing colors each token, so nearby points on the sphere tend to share a bucket.",
+        "focus": [
+          [
+            0.16,
+            0.19,
+            0.565,
+            0.28
+          ]
+        ]
+      },
+      {
+        "caption": "Step 3 - tokens are re-sorted by bucket, gathering similar tokens into neighboring blocks.",
+        "focus": [
+          [
+            0.15,
+            0.285,
+            0.57,
+            0.47
+          ]
+        ]
+      },
+      {
+        "caption": "Step 4 - the sorted sequence is chunked to parallelize the attention computation.",
+        "focus": [
+          [
+            0.15,
+            0.47,
+            0.57,
+            0.69
+          ]
+        ]
+      },
+      {
+        "caption": "Step 5 - each token attends only within its own bucket, in its own chunk and the previous chunk.",
+        "focus": [
+          [
+            0.15,
+            0.6,
+            0.57,
+            0.86
+          ]
+        ]
+      },
+      {
+        "caption": "The resulting causal attention: (a) normal connects every key, (b) bucketed keeps only same-bucket links.",
+        "focus": [
+          [
+            0.6,
+            0.02,
+            0.785,
+            0.545
+          ],
+          [
+            0.795,
+            0.02,
+            0.99,
+            0.545
+          ]
+        ]
+      },
+      {
+        "caption": "With $Q = K$ (c) the attention becomes symmetric, and (d) chunked attention adds the previous-chunk links - sparse attention for 64K-token models.",
+        "focus": [
+          [
+            0.6,
+            0.55,
+            0.785,
+            0.99
+          ],
+          [
+            0.795,
+            0.55,
+            0.99,
+            0.99
+          ]
+        ]
+      }
+    ]
+  }
+}

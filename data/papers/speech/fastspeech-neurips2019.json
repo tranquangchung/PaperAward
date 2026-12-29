@@ -1,0 +1,643 @@
+{
+  "id": "fastspeech-neurips2019",
+  "title": "FastSpeech: Fast, Robust and Controllable Text to Speech",
+  "authors": [
+    "Yi Ren",
+    "Yangjun Ruan",
+    "Xu Tan",
+    "Tao Qin",
+    "Sheng Zhao",
+    "Zhou Zhao",
+    "Tie-Yan Liu"
+  ],
+  "year": 2019,
+  "venue": "NeurIPS 2019",
+  "conference": "NeurIPS",
+  "award": null,
+  "tags": [
+    "tts",
+    "text-to-speech",
+    "non-autoregressive",
+    "transformer",
+    "mel-spectrogram",
+    "duration-prediction"
+  ],
+  "domain": "speech",
+  "difficulty": 2,
+  "arxiv_id": "1905.09263",
+  "pdf_url": "https://arxiv.org/pdf/1905.09263",
+  "code_url": "https://github.com/mwmyers88/FastSpeech",
+  "tldr": "FastSpeech generates mel-spectrograms in one parallel pass: a duration predictor, distilled from a teacher TTS model's attention, feeds a length regulator that expands phonemes to match mel length. Quality matches the autoregressive teacher at 269x faster mel generation.",
+  "why_it_matters": "FastSpeech proved that autoregressive decoding is not required for high-quality TTS. By replacing soft attention alignment with explicit, hard phoneme durations, it fixed the two chronic failures of seq2seq TTS - slow inference and skipped/repeated words - and added speed control for free. Its length regulator + duration predictor design became the template for FastSpeech 2, FastSpeech 2s, VITS-era duration models, and every later non-autoregressive speech system.",
+  "prerequisites": "Comfort with sequence-to-sequence models and self-attention, plus basic TTS vocabulary: phonemes, mel-spectrograms, vocoders. No prior knowledge of FastSpeech or of autoregressive TTS is needed.",
+  "problem": "Autoregressive neural TTS (Tacotron 2, Transformer TTS) generates mel-spectrogram frames one at a time, feeding each prediction back as input. This is slow - latency grows linearly with sentence length - and fragile: the decoder's soft attention alignment can drift, skipping or repeating words, especially on hard inputs like single letters, spellings, or repeated numbers (Transformer TTS errs on 34% of 50 such sentences). It also offers no knob for controlling speaking rate. FastSpeech asks: can we generate all mel frames in parallel while keeping quality, robustness, and gaining controllability?",
+  "method": "FastSpeech replaces the encoder-attention-decoder stack with a purely feed-forward network, the Feed-Forward Transformer (FFT), that maps a phoneme sequence directly to a mel-spectrogram in one pass. The central obstacle is length mismatch: a sentence of n phonemes must become a much longer mel sequence of m frames, and a feed-forward map cannot change sequence length. The paper solves this with two cooperating pieces - a length regulator and a duration predictor - plus a training recipe that extracts supervision for the predictor from an autoregressive teacher.\n\nArchitecture. The FFT stacks N=6 blocks on the phoneme side and N=6 blocks on the mel side, with the length regulator in between. Each FFT block is a Transformer block with one change: the position-wise 2-layer dense network is replaced by a 2-layer 1D convolution (kernel 3, channels 384-1536-384), because adjacent hidden states in phoneme and mel sequences are more tightly coupled than the dense layer assumes. Multi-head self-attention (2 heads, dimension 384), residual connections, layer normalization and dropout are kept. Phonemes come from an internal grapheme-to-phoneme tool with a 51-symbol vocabulary including punctuation; a final linear layer projects the 384-dim mel-side hidden states to 80-dim mel frames (frame size 1024, hop 256).\n\nLength regulator. Phoneme hidden states $\\mathcal{H}_{pho}=[h_1,...,h_n]$ are expanded according to a duration sequence $\\mathcal{D}=[d_1,...,d_n]$ with $\\sum_i d_i = m$: each $h_i$ is repeated $d_i$ times, producing $\\mathcal{H}_{mel}$ (Eq 1). A speed factor $\\alpha$ multiplies all durations, so $\\alpha=0.5$ speaks twice as fast and $\\alpha=1.3$ slows down; adjusting space-character durations controls pauses. With $\\mathcal{D}=[2,2,3,1]$ and $\\alpha=1$, $[h_1,h_2,h_3,h_4]$ expands to $[h_1,h_1,h_2,h_2,h_3,h_3,h_3,h_4]$ - a hard, monotone alignment with no attention involved, which is exactly why words cannot be skipped or repeated.\n\nDuration predictor. A 2-layer 1D convolution stack (kernel 3, 384-384-384, each conv followed by layer norm and dropout) plus a linear layer predicts one scalar duration per phoneme, stacked on the phoneme-side FFT blocks and trained with MSE loss in the logarithmic domain, which makes durations closer to Gaussian. Crucially, the predictor is only used at inference: during training the length regulator is fed ground-truth durations extracted from a teacher.\n\nTeacher and alignment extraction. The authors train an autoregressive Transformer TTS (6-layer encoder, 6-layer decoder, 1D-conv FFNs) on LJSpeech. From the trained teacher they read off alignments: the teacher's multi-head attention gives several alignments and not all of them are diagonal; they score each head with a focus rate F = (1/S) sum over the S mel frames of the max attention over phonemes, keep the most diagonal head, and count per phoneme how many mel frames arg-max to it: $d_i = \\sum_s [\\arg\\max_t a_{s,t} = i]$. These extracted durations train the student's predictor; the same teacher also generates mel-spectrograms for every training text (sequence-level knowledge distillation), and FastSpeech trains on those (text, teacher-mel) pairs.\n\nTraining and inference. FastSpeech and its duration predictor train jointly with the same optimizer as the teacher (Adam, beta = (0.9, 0.98), eps = 1e-9, 80k steps on 4 V100s, batch 16 per GPU). At inference the pipeline is: text to phonemes, phoneme-side FFT blocks, duration predictor, length regulator, mel-side FFT blocks, linear layer, then a WaveGlow vocoder. Everything except the duration predictor is feed-forward and parallel; total mel-generation latency is insensitive to sentence length. The whole design hinges on separating what the text implies from how long it takes. During training the teacher's attention supplies durations and mel targets, so the student never needs an aligner fitted at training time; the sequence-level KD objective then pulls the generated mel toward the teacher's distribution rather than toward a pointwise target. At inference neither the teacher nor ground-truth mel exists: phonemes go in, the duration predictor emits D, the length regulator expands the encoder states, and the mel-side FFT blocks render every frame in a single pass. Because duration is predicted from the phoneme embedding alone, sentences of different text lengths still batch trivially, and the same network speaks at any speed by rescaling D.",
+  "experiments": "### Setup\n\nLJSpeech: 13,100 English clips (~24 h), split 12,500 train / 300 val / 300 test. Text converted to phonemes with an internal G2P tool; waveform to 80-dim mel (frame 1024, hop 256). Baselines: ground truth, GT mel round-tripped through WaveGlow, Tacotron 2, Transformer TTS, Merlin (WORLD vocoder).\n\n### Main results\n\nMOS (Table 1, >=20 native-English testers): FastSpeech 3.84 vs Transformer TTS 3.88 and Tacotron 2 3.86 - essentially a tie - while GT mel round-trip scores 4.00 and raw GT 4.41. Latency (Table 2, batch 1, V100): mel generation 0.025 s vs 6.735 s for Transformer TTS = 269.40x speedup; end-to-end with WaveGlow 0.180 s vs 6.895 s = 38.30x. Figure 2 shows FastSpeech latency barely grows with mel length while the teacher's grows steeply. Robustness on 50 hard sentences (Table 3): FastSpeech 0 repeats / 0 skips / 0% error vs Transformer TTS 34% and Tacotron 2 24%. Speed control: scaling durations by alpha smoothly varies speech from 0.5x to 1.5x with stable pitch (Figure 3), and space-duration edits insert pauses (Figure 4).\n\n### Ablations\n\nCMOS (Table 4): replacing the FFT block's 1D convolution with dense layers costs -0.113; removing sequence-level knowledge distillation costs -0.325 - the distillation matters more than the convolution trick.",
+  "limitations": "FastSpeech v1 conditions only on text: duration is the sole speech variation signal, so pitch and energy stay tied to whatever the (distilled) teacher produced - FastSpeech 2 later showed adding explicit pitch/energy targets matters more than fixing duration alone. Quality is bounded by the teacher: the student nearly matches but does not beat Transformer TTS (3.84 vs 3.88 MOS), and the authors note matching quality across more languages/voices needs more unlabeled text for distillation. Duration prediction is deterministic and monotone, so natural duration variance (and prosody variety) is limited. Durations come from a heuristic focus-rate head selection rather than a principled alignment model. The paper reports no comparison with parallel-wavenet-style models or with ground-truth-alignment training.",
+  "impact": "FastSpeech is the founding paper of the duration-prediction family of TTS: FastSpeech 2 (2021), FastSpeech 2s, the length-regulator designs inside many industrial systems, and the 'predict durations, expand, render in parallel' pattern reused well beyond speech (e.g., non-autoregressive text generation, acoustic models in diffusion TTS). It also established sequence-level knowledge distillation as standard TTS practice and made hard-case robustness (0% vs 34% word errors) a headline metric. Its 269x mel-generation speedup made parallel TTS attractive for production.",
+  "reading_guide": "Figure 1 is the whole paper: read panels (a) and (c) first, then (d) - the teacher-alignment training loop. Section 3.2's worked example with D=[2,2,3,1] is the fastest way to understand the length regulator. Skip to Section 5 for the four tables; Table 3 (robustness) is the most surprising result.",
+  "discussion_questions": [
+    "Why does a hard, monotone duration alignment eliminate word skipping/repeating that soft attention suffers from?",
+    "What information is lost by conditioning on durations alone (no pitch/energy), and how does FastSpeech 2 recover it?",
+    "Is the focus-rate head-selection rule reliable, or could a bad teacher alignment silently corrupt the duration predictor?",
+    "Sequence-level distillation cost -0.325 CMOS when removed; would ground-truth mel training with a better alignment tool close that gap?"
+  ],
+  "glossary": [
+    {
+      "term": "non-autoregressive TTS",
+      "explanation": "Generating all mel-spectrogram frames in one parallel pass instead of one frame at a time; fast and robust, but output length and alignment must be planned explicitly."
+    },
+    {
+      "term": "length regulator",
+      "explanation": "Operator LR that repeats each phoneme hidden state $d_i$ times so the phoneme-length sequence becomes a mel-length sequence; scaling d by alpha changes speaking speed."
+    },
+    {
+      "term": "phoneme duration",
+      "explanation": "Number of mel-spectrogram frames a phoneme spans; FastSpeech predicts them in the log domain and uses them as the only alignment signal."
+    },
+    {
+      "term": "feed-forward Transformer (FFT) block",
+      "explanation": "Transformer block where the position-wise dense layer is swapped for a 2-layer 1D convolution, exploiting locality in phoneme and mel sequences."
+    },
+    {
+      "term": "focus rate",
+      "explanation": "Score F measuring how close an attention head is to a diagonal (monotone) alignment; the head with the largest F is chosen to extract durations."
+    },
+    {
+      "term": "sequence-level knowledge distillation",
+      "explanation": "Training the student on mel-spectrograms generated by the teacher instead of (or alongside) ground-truth recordings; worth -0.325 CMOS when removed."
+    },
+    {
+      "term": "Mel + WaveGlow",
+      "explanation": "Two-stage pipeline: predict 80-dim mel-spectrograms, then convert to waveform with the WaveGlow neural vocoder."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/1905.09263",
+    "https://proceedings.neurips.cc/paper_files/paper/2019/hash/f63f65b503e22cb970527f23c9ad7db1-Abstract.html",
+    "https://github.com/mwmyers88/FastSpeech"
+  ],
+  "one_liner": "Predict each phoneme's duration, repeat its hidden state that many times, render all mel frames in parallel, autoregressive TTS without slowness, skips, or repeats.",
+  "keywords": [
+    {
+      "term": "length regulator",
+      "meaning": "Repeats each phoneme hidden state dᵢ times to reach mel length.",
+      "foundation": "tts-pipeline"
+    },
+    {
+      "term": "duration predictor",
+      "meaning": "Small 1D-conv net predicting per-phoneme log durations; inference-only.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "non-autoregressive generation",
+      "meaning": "All mel frames produced in one parallel pass, no feedback loop.",
+      "foundation": "autoregressive-generation"
+    },
+    {
+      "term": "feed-forward Transformer",
+      "meaning": "Transformer block with 1D convolutions replacing dense layers.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "sequence-level distillation",
+      "meaning": "Student trains on teacher-generated mel, not ground truth.",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "focus rate",
+      "meaning": "Diagonality score used to pick the teacher attention head.",
+      "foundation": "attention"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "tacotron2-icassp2018"
+  ],
+  "read_next": [
+    "fastspeech2-iclr2021",
+    "parallelwavegan-icassp2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"Text -> phonemes\"] --> B[\"6 FFT blocks (phoneme side)\"]\n  B --> C[\"Duration predictor (log MSE)\"]\n  B --> D[\"Length regulator: repeat h_i d_i times (x alpha)\"]\n  C --> D\n  D --> E[\"6 FFT blocks (mel side)\"]\n  E --> F[\"Linear -> 80-dim mel\"]\n  F --> G[\"WaveGlow vocoder -> speech\"]\n  T[\"Teacher Transformer TTS\"] -. \"attention alignment -> durations\" .-> C\n  T -. \"generated mel (seq-level KD)\" .-> E"
+  },
+  "idea_in_5": "Autoregressive TTS is slow and its soft attention skips or repeats words. FastSpeech generates all mel frames in one parallel pass. A length regulator repeats each phoneme's hidden state a predicted number of times to match mel length. Durations are supervised by alignments extracted from a trained autoregressive teacher. Result: teacher-level quality, 269x faster mel generation, zero word errors on hard cases, and a speed knob.",
+  "analogy": "Like a choir director who writes the exact beat count for each singer before rehearsal (duration predictor), stacks photocopies of each singer's part accordingly (length regulator), and lets everyone sing simultaneously - no calling out notes one by one while hoping nobody loses their place.",
+  "toy_example": "Phonemes [h1,h2,h3,h4] with durations D=[2,2,3,1]. At normal speed alpha=1 the regulator emits [h1,h1,h2,h2,h3,h3,h3,h4] - 8 mel slots in parallel. Slow speech alpha=1.3 turns D into [3,3,4,1]; fast alpha=0.5 into [1,1,2,1]. Same model, different durations - that is the whole speed control.",
+  "walkthrough": [
+    {
+      "title": "Convert text to phonemes",
+      "what": "Grapheme-to-phoneme tool maps the sentence to phoneme IDs from a 51-symbol vocabulary including punctuation; embeddings are 384-dim.",
+      "why": "Phonemes remove spelling ambiguity and give a short, fixed input sequence to expand."
+    },
+    {
+      "title": "Train the autoregressive teacher",
+      "what": "A 6-layer-encoder/6-layer-decoder Transformer TTS (1D-conv FFNs) trains on LJSpeech for 80k steps on 4 V100s.",
+      "why": "The teacher supplies both alignment targets and distillation data; FastSpeech needs no manual alignment tool."
+    },
+    {
+      "title": "Pick the most diagonal attention head",
+      "what": "Score every teacher head with focus rate F; keep the head whose arg-max attention stays closest to the diagonal.",
+      "why": "Only near-diagonal heads give trustworthy monotone phoneme-to-mel correspondences."
+    },
+    {
+      "title": "Extract per-phoneme durations",
+      "what": "Count how many mel frames arg-max to each phoneme under the chosen head: $d_i =$ sum_s [argmax_t a_s,t = i].",
+      "why": "These hard counts are the ground-truth labels for the duration predictor."
+    },
+    {
+      "title": "Train FastSpeech with teacher mel",
+      "what": "Feed extracted durations into the length regulator; train the whole FFT plus duration predictor (log-domain MSE) on teacher-generated mel pairs.",
+      "why": "Sequence-level distillation transfers the teacher's prosody; it is worth -0.325 CMOS when removed."
+    },
+    {
+      "title": "Infer in parallel",
+      "what": "At inference the duration predictor replaces extracted durations; regulator expands phonemes, mel-side FFT blocks and a linear layer emit all 80-dim frames at once.",
+      "why": "No decoding loop: latency becomes independent of sentence length."
+    },
+    {
+      "title": "Control speed and pauses",
+      "what": "Scale all durations by alpha in [0.5, 1.5] for speed; lengthen space-character durations for word breaks.",
+      "why": "Controllability falls out of the architecture instead of needing a separate module."
+    }
+  ],
+  "pseudocode": "# Step 1: text -> phonemes\nP = g2p(text)                      # 51-symbol vocab, 384-dim embeddings\nH = phoneme_fft(P)                 # 6 FFT blocks: MHA(2 heads) + Conv1D(384-1536-384, k=3)\n\n# Step 2: teacher trained beforehand (Transformer TTS, 80k steps)\nA = teacher_attention(text, mel)   # several heads; keep head with max focus rate\nF = mean_s max_t A[s, t]           # focus rate; pick argmax head\n\n# Step 3: extract durations (training only)\nfor i in range(n):\n    d[i] = sum_s [ argmax_t A[s, t] == i ]\n\n# Step 4: length regulator\nD_hat = duration_predictor(H)      # log-domain MSE vs d (train) / free run (inference)\nH_mel = LR(H, D_hat, alpha)        # repeat h_i round(d_i * alpha) times\n\n# Step 5: mel-side rendering, fully parallel\nfor _ in range(6):\n    H_mel = fft_block(H_mel)       # residual + LN + dropout as in Transformer\nmel = linear(H_mel)                # 384 -> 80 dims, one shot\n\n# Step 6: vocode\nspeech = waveglow(mel)\n\n# Step 7: speed control - just rescale durations\nD' = [alpha * d_i for d_i in D_hat]  # alpha in [0.5, 1.5]; space chars = pauses",
+  "results_tables": [
+    {
+      "caption": "MOS with 95% confidence intervals on the LJSpeech test set (>=20 native testers per sample).",
+      "columns": [
+        "System",
+        "MOS"
+      ],
+      "rows": [
+        [
+          "GT",
+          "4.41 +- 0.08"
+        ],
+        [
+          "GT (Mel + WaveGlow)",
+          "4.00 +- 0.09"
+        ],
+        [
+          "Tacotron 2 (Mel + WaveGlow)",
+          "3.86 +- 0.09"
+        ],
+        [
+          "Merlin (WORLD)",
+          "2.40 +- 0.13"
+        ],
+        [
+          "Transformer TTS (Mel + WaveGlow)",
+          "3.88 +- 0.09"
+        ],
+        [
+          "FastSpeech (Mel + WaveGlow)",
+          "3.84 +- 0.08"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Inference latency (batch 1, 1x V100, ~560-frame mel) with 95% confidence intervals.",
+      "columns": [
+        "System",
+        "Latency (s)",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "Transformer TTS (Mel)",
+          "6.735 +- 3.969",
+          "/"
+        ],
+        [
+          "FastSpeech (Mel)",
+          "0.025 +- 0.005",
+          "269.40x"
+        ],
+        [
+          "Transformer TTS (Mel + WaveGlow)",
+          "6.895 +- 3.969",
+          "/"
+        ],
+        [
+          "FastSpeech (Mel + WaveGlow)",
+          "0.180 +- 0.078",
+          "38.30x"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Robustness on 50 particularly hard sentences (letters, spellings, repeated numbers, long sentences); each error counted at most once per sentence.",
+      "columns": [
+        "System",
+        "Repeats",
+        "Skips",
+        "Error Sentences",
+        "Error Rate"
+      ],
+      "rows": [
+        [
+          "Tacotron 2",
+          "4",
+          "11",
+          "12",
+          "24%"
+        ],
+        [
+          "Transformer TTS",
+          "7",
+          "15",
+          "17",
+          "34%"
+        ],
+        [
+          "FastSpeech",
+          "0",
+          "0",
+          "0",
+          "0%"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "CMOS ablations: 1D convolution in FFT blocks and sequence-level knowledge distillation.",
+      "columns": [
+        "System",
+        "CMOS"
+      ],
+      "rows": [
+        [
+          "FastSpeech",
+          "0"
+        ],
+        [
+          "FastSpeech without 1D convolution in FFT block",
+          "-0.113"
+        ],
+        [
+          "FastSpeech without sequence-level knowledge distillation",
+          "-0.325"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MOS",
+      "meaning": "Absolute quality rating 1-5 from >=20 native-English listeners.",
+      "better": "higher",
+      "context": "FastSpeech 3.84 vs Transformer TTS 3.88, Tacotron 2 3.86, GT 4.41"
+    },
+    {
+      "name": "Mel-generation latency",
+      "meaning": "Seconds to predict one mel-spectrogram (batch 1, V100).",
+      "better": "lower",
+      "context": "0.025 s vs 6.735 s autoregressive = 269.40x; end-to-end 38.30x"
+    },
+    {
+      "name": "Word error rate (hard cases)",
+      "meaning": "Share of 50 hard sentences with any repeated or skipped word.",
+      "better": "lower",
+      "context": "FastSpeech 0% vs Transformer TTS 34%, Tacotron 2 24%"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Parallel generation matches autoregressive quality within MOS noise.",
+      "evidence": "3.84 vs 3.88 for Transformer TTS and 3.86 for Tacotron 2 (Table 1).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Mel generation is 269x faster and stops scaling with length.",
+      "evidence": "0.025 s vs 6.735 s; latency-vs-length curve is flat for FastSpeech (Table 2, Fig 2).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Hard-alignment durations eliminate word errors on hard sentences.",
+      "evidence": "0% error vs 34% Transformer TTS and 24% Tacotron 2 on 50 hard cases (Table 3).",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Duration predictor + length regulator turn TTS into one parallel pass.",
+    "Teacher attention (most diagonal head) supplies hard duration labels.",
+    "Hard alignments kill skips/repeats; alpha rescales durations for speed."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't a plain feed-forward Transformer map phonemes to mel directly?",
+      "a": "Because the mel sequence is far longer than the phoneme sequence, and a feed-forward map preserves length. FastSpeech inserts the length regulator, which expands each phoneme hidden state $d_i$ times so the total equals the mel length m."
+    },
+    {
+      "q": "Where do the training targets for the duration predictor come from?",
+      "a": "From an autoregressive teacher: the head with the highest focus rate gives a near-diagonal alignment, and each phoneme's duration is the count of mel frames whose arg-max lands on it. The predictor itself only runs at inference."
+    },
+    {
+      "q": "Why is FastSpeech robust to skipped and repeated words?",
+      "a": "Alignment is hard and monotone by construction: a phoneme appears exactly $d_i$ times in a fixed order, so no attention can drift. Autoregressive decoders re-decide alignment at every step and can lose or duplicate words (34% vs 0% error on hard cases)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformers / self-attention",
+      "one_line": "Multi-head attention over the whole input; FFT blocks keep it, only swapping dense layers for 1D conv.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Autoregressive seq2seq TTS",
+      "one_line": "Tacotron-style frame-by-frame decoding with attention - the baseline FastSpeech replaces.",
+      "learn": "tts-pipeline"
+    },
+    {
+      "concept": "Mel-spectrograms and vocoders",
+      "one_line": "80-dim time-frequency targets per 256-sample hop; WaveGlow turns them into audio.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "Knowledge distillation",
+      "one_line": "Student trained on teacher outputs; here sequence-level (teacher-generated mel).",
+      "learn": "knowledge-distillation"
+    },
+    {
+      "concept": "Attention alignment / monotonicity",
+      "one_line": "Why decoder attention drifts and how diagonality is measured (focus rate).",
+      "learn": "attention-asr"
+    }
+  ],
+  "key_equations": [
+    {
+      "name": "Length regulator (Eq. 1)",
+      "latex": "H_{mel} = LR(H_{pho}, D, \\alpha) = \\bigoplus_{i=1}^{n} h_i^{\\prime}",
+      "explanation": "The whole trick of the architecture. n phoneme hidden states h_1..h_n from the feed-forward Transformer become the full mel-length hidden sequence by repeating $h_i$ exactly $D_i$ times (alpha scales durations for speed control). One parallel pass, no feedback loop.",
+      "intuition": "Like a choir director: each phoneme sings its assigned number of beats, then everyone moves on together.",
+      "symbols": [
+        {
+          "symbol": "H_{mel}",
+          "meaning": "mel-side hidden sequence, length m (total frames)"
+        },
+        {
+          "symbol": "H_{pho}",
+          "meaning": "phoneme-side hidden sequence, length n"
+        },
+        {
+          "symbol": "h_i",
+          "meaning": "hidden state of phoneme i"
+        },
+        {
+          "symbol": "D_i",
+          "meaning": "duration (frame count) assigned to phoneme i"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "speaking-rate scalar in [0.5, 1.5]"
+        },
+        {
+          "symbol": "LR",
+          "meaning": "length-regulator repeat operator"
+        },
+        {
+          "symbol": "m",
+          "meaning": "number of mel frames; m = sum_i D_i"
+        },
+        {
+          "symbol": "\\bigoplus",
+          "meaning": "concatenation of the repeated states"
+        }
+      ]
+    },
+    {
+      "name": "Focus rate",
+      "latex": "F = \\frac{1}{S} \\sum_{s=1}^{S} \\max_{1 \\leq t \\leq T} a_{s,t}",
+      "explanation": "For a candidate teacher head, average over the S mel frames the largest attention that frame puts on any phoneme. The head with maximum focus rate is the most diagonal - the cleanest monotonic alignment - and FastSpeech picks that head to extract durations from the teacher.",
+      "intuition": "The most 'laser-focused' head is the one staring straight at the diagonal, so trust its alignment.",
+      "symbols": [
+        {
+          "symbol": "F",
+          "meaning": "focus rate of one attention head; larger means more diagonal"
+        },
+        {
+          "symbol": "a_{s,t}",
+          "meaning": "attention weight in row s (mel frame), column t (phoneme), of the head alignment"
+        },
+        {
+          "symbol": "S",
+          "meaning": "length of the ground-truth mel-spectrogram (number of mel frames)"
+        },
+        {
+          "symbol": "T",
+          "meaning": "length of the phoneme sequence"
+        },
+        {
+          "symbol": "s",
+          "meaning": "mel-frame index, 1..S"
+        },
+        {
+          "symbol": "t",
+          "meaning": "phoneme index, 1..T"
+        }
+      ]
+    },
+    {
+      "name": "Hard duration extractor",
+      "latex": "d_i = \\sum_{s=1}^{S} \\big[ \\arg\\max_{t} a_{s,t} = i \\big]",
+      "explanation": "Training labels for the duration predictor. Each mel frame t is credited to the single phoneme that wins its arg-max attention; $d_i$ counts those frames, giving a hard, monotonic, integer alignment from the teacher.",
+      "intuition": "Every frame votes for one phoneme; count the votes - no fuzzy weighting.",
+      "symbols": [
+        {
+          "symbol": "d_i",
+          "meaning": "extracted duration of phoneme i (integer number of mel frames)"
+        },
+        {
+          "symbol": "a_{s,t}",
+          "meaning": "attention weight in row s (mel frame), column t (phoneme), of the chosen head"
+        },
+        {
+          "symbol": "S",
+          "meaning": "length of the ground-truth mel-spectrogram (number of mel frames)"
+        },
+        {
+          "symbol": "i",
+          "meaning": "phoneme index"
+        },
+        {
+          "symbol": "t",
+          "meaning": "phoneme index; the phoneme mel frame s attends to most (max over t of the attention weight)"
+        }
+      ]
+    },
+    {
+      "name": "Duration loss (log domain, train only)",
+      "latex": "\\mathcal{L}_{dur} = \\frac{1}{n} \\sum_{i=1}^{n} \\big( \\log(\\hat{d}_i + 1) - \\log(d_i + 1) \\big)^2",
+      "explanation": "The duration predictor is a 2-layer 1D-conv stack trained with MSE on log-duration targets. Log-compressing d tames the huge dynamic range (1 to hundreds of frames) so short and long phonemes are learned equally. At inference the predictor runs freely; no teacher or ground-truth durations are needed.",
+      "intuition": "Score predictions in 'octaves' of length, so being off by 100 frames is not 100x worse than off by one.",
+      "symbols": [
+        {
+          "symbol": "\\hat{d}_i",
+          "meaning": "duration predicted for phoneme i"
+        },
+        {
+          "symbol": "d_i",
+          "meaning": "extracted ground-truth duration"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of phonemes in the sentence"
+        },
+        {
+          "symbol": "\\mathcal{L}_{dur}",
+          "meaning": "mean squared error in log domain"
+        }
+      ]
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/fastspeech-neurips2019/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Whole model: phoneme embeddings feed FFT blocks, a length regulator expands frames by predicted durations, and a duration predictor trains with MSE loss.",
+      "caption": "Figure 1: The overall architecture for FastSpeech. (a). The feed-forward Transformer. (b). The feed-forward Transformer block. (c). The length regulator. (d). The duration predictor. MSE loss denotes the loss between predicted and extracted duration, which only exists in the training process."
+    },
+    {
+      "file": "assets/figs/fastspeech-neurips2019/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "FastSpeech latency is flat (~0.025 s) while Transformer TTS grows linearly with mel length - the parallelism payoff.",
+      "caption": "Figure 2: Inference time (second) vs. mel-spectrogram length for FastSpeech and Transformer TTS."
+    },
+    {
+      "file": "assets/figs/fastspeech-neurips2019/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Same text at 1.5x, 1.0x, 0.5x speed: durations rescaled by alpha, pitch and quality unchanged.",
+      "caption": "Figure 3: The mel-spectrograms of the voice with 1.5x, 1.0x and 0.5x speed respectively. The input text is \"For a while the preacher addresses himself to the congregation at large, who listen attentively\"."
+    },
+    {
+      "file": "assets/figs/fastspeech-neurips2019/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Before and after inserting pauses: the right plot adds two red-boxed silence regions after specific words, stretching the utterance without changing its content.",
+      "caption": "Figure 4: The mel-spectrograms before and after adding breaks between words. The corresponding text is \"that he appeared to feel deeply the force of the reverend gentleman’s observations, especially when the chaplain spoke of\". We add breaks after the words \"deeply\" and \"especially\" to improve the prosody. The red boxes in Figure 4b correspond to the added breaks."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/fastspeech-neurips2019.js",
+    "caption": "5 animated steps: Step 1 — autoregressive TTS decodes one mel frame at a time: slow, and on hard sentences it repeats or skips words. ... Step 5 — headline: FastSpeech ties autoregressive MOS within noise while being 269x faster with zero hard-case errors."
+  },
+  "must_read": {
+    "reason": "Founding non-autoregressive TTS paper: durations replace decoding, 269x faster mel; basis of FastSpeech 2.",
+    "citations": 1384,
+    "citations_source": "https://api.openalex.org/works/arxiv:1905.09263",
+    "checked": "2026-12-24"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/fastspeech-neurips2019/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "FastSpeech architecture: (a) the feed-forward Transformer generates mel non-autoregressively, (b) its FFT block, (c) the length regulator expands phonemes, (d) a duration predictor learns from a teacher TTS.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "First train an autoregressive teacher TTS. The duration extractor reads its attention map and prints one duration per phoneme, e.g. $D=\\{2,2,3,1\\}$.",
+        "focus": [
+          [
+            0.85,
+            0.25,
+            0.98,
+            0.69
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "FastSpeech copies this path: a duration predictor (pink stack) is trained with an MSE loss to match the teacher-extracted durations, so inference needs no attention.",
+        "focus": [
+          [
+            0.525,
+            0.34,
+            0.712,
+            0.555
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Inference is fully parallel: phonemes are embedded, positional encodings are added, and N feed-forward Transformer blocks transform the sequence.",
+        "focus": [
+          [
+            0.005,
+            0.54,
+            0.305,
+            0.8
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The length regulator repeats each phoneme $D$ times: 2+2+3+1 turns four phonemes into eight frames, matching the mel length without autoregression.",
+        "focus": [
+          [
+            0.05,
+            0.455,
+            0.24,
+            0.535
+          ],
+          [
+            0.52,
+            0.21,
+            0.685,
+            0.75
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Each FFT block: multi-head self-attention, convolution, and add-and-norm layers with residual connections. FastSpeech stacks N of them before and after the regulator.",
+        "focus": [
+          [
+            0.305,
+            0.225,
+            0.49,
+            0.75
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The upper stack and a linear layer predict the whole mel-spectrogram in one pass: teacher-level quality at 269x faster synthesis.",
+        "focus": [
+          [
+            0.05,
+            0.15,
+            0.245,
+            0.23
+          ],
+          [
+            0.09,
+            0.005,
+            0.19,
+            0.115
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  }
+}

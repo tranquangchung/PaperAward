@@ -1,0 +1,992 @@
+{
+  "id": "dino-detr-iclr2022",
+  "title": "DINO: DETR with Improved DeNoising Anchor Boxes for End-to-End Object Detection",
+  "authors": [
+    "Hao Zhang",
+    "Feng Li",
+    "Shilong Liu",
+    "Lei Zhang",
+    "Hang Su",
+    "Jun Zhu",
+    "Lionel M. Ni",
+    "Heung-Yeung Shum"
+  ],
+  "year": 2022,
+  "venue": "ICLR 2022",
+  "conference": "ICLR",
+  "domain": "vision",
+  "difficulty": 4,
+  "arxiv_id": "2203.03605",
+  "code_url": "https://github.com/IDEACVR/DINO",
+  "pdf_url": "https://arxiv.org/pdf/2203.03605",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "object detection",
+    "DETR",
+    "transformer",
+    "denoising training",
+    "end-to-end"
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 35
+  },
+  "tldr": "DINO speeds up DETR training with contrastive denoising (positive and negative noised ground-truth queries), mixed query selection from encoder features, and look-forward-twice box refinement, reaching 49.4 AP in 12 epochs and 63.3 AP on COCO test-dev with SwinL.",
+  "one_liner": "Contrastive denoising plus encoder-initialized anchors turn DETR into a fast-converging, NMS-free detector that tops the COCO leaderboard.",
+  "why_it_matters": "DETR-family detectors promised anchor-free, NMS-free, end-to-end detection but needed hundreds of epochs to converge and trailed convolutional detectors. DINO closed that gap permanently: 49.4 AP in 12 epochs with ResNet-50 and 63.3 AP on COCO test-dev with a public Swin-L backbone and public data made the Transformer detector the mainstream choice on the COCO leaderboard, and its denoising and query-selection tricks became defaults in later DETR descendants.",
+  "prerequisites": "## Background needed\n\n- **Object detection**: bounding boxes, COCO AP / AP50 / APS metrics, anchors vs anchor-free heads\n- **DETR**: object queries, bipartite (Hungarian) matching loss, set prediction without NMS\n- **Deformable DETR**: deformable attention, reference points, query selection, iterative box refinement\n- **DAB-DETR / DN-DETR**: queries as 4D anchor boxes; denoising training with noised ground truths\n\n## Nice to have\n\n- Focal loss, L1 and GIoU regression losses\n- Multi-scale feature extraction (ResNet / Swin backbones)\n- Test-time augmentation and ensembling basics",
+  "problem": "DETR-like detectors converge extremely slowly and predict small objects poorly. The cause is the bipartite matching loss: every epoch the optimal assignment between queries and ground truths is recomputed, so a query's learning target jumps between objects and gradients stay noisy. Denoising training (DN-DETR) partially fixed this by feeding noised ground-truth boxes into the decoder as an auxiliary reconstruction task, but DN queries are all 'positive' examples near ground truth, so the model never learns to reject anchors sitting on nearby background, producing duplicate and far-away predictions. Static or purely selected decoder queries also ignore image content at initialization, and gradient detachment between decoder layers freezes early box refinements.",
+  "idea_in_5": "DETR-like detectors converge slowly because bipartite matching keeps reassigning queries every epoch. Denoising training feeds noised ground-truth boxes to the decoder so it learns to reconstruct them. DINO makes this contrastive: half the noised anchors are positives to rebuild, half are negatives to reject as 'no object'. Mixed query selection initializes only positional queries from top-K encoder features, keeping content queries learnable. Look forward twice routes later-layer box losses back into earlier layers, fixing bad anchor refinement.",
+  "analogy": "Like an archer who practices with targets placed slightly off-center: close misses must be corrected (positives), obvious misses must be called misses (negatives); the coach also grades the previous shot when judging the next one.",
+  "sources": [
+    "https://arxiv.org/abs/2203.03605",
+    "https://github.com/IDEACVR/DINO"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  IMG[Image] --> BB[Backbone ResNet-50 or Swin-L<br/>multi-scale features]\n  BB --> ENC[Transformer encoder x6]\n  ENC --> QS[Mixed query selection<br/>top-K scores become anchor boxes<br/>content queries stay learnable]\n  GT[Ground-truth boxes] --> CDN[CDN groups<br/>positive + negative noised anchors]\n  QS --> DEC[Transformer decoder x6<br/>deformable attention<br/>iterative anchor refinement]\n  CDN --> DEC\n  DEC --> LFT[Look forward twice<br/>layer i loss also trains layer i-1 box]\n  LFT --> OUT[Boxes + classes<br/>end-to-end, no NMS]"
+  },
+  "toy_example": "Ground-truth box $b = (x, y, w, h) = (0.50, 0.50, 0.40, 0.20)$ with $\\lambda_1 = 0.5$, $\\lambda_2 = 1.0$. A positive query must satisfy $|\\Delta x| < \\frac{0.5 \\cdot 0.40}{2} = 0.10$ and $|\\Delta w| < 0.5 \\cdot 0.40 = 0.20$; a negative query draws $|\\Delta x|$ between $0.10$ and $\\frac{1.0 \\cdot 0.40}{2} = 0.20$. For ATD: two ground truths matched to anchors with L1 gaps $0.06$ and $0.09$ give $\\mathrm{ATD}(1) = 0.09$ (the worst pair) and $\\mathrm{ATD}(2) = (0.06 + 0.09)/2 = 0.075$.",
+  "method": "DETR predicts objects as a set: object queries attend to encoder features and a Hungarian bipartite matching loss assigns each query to a ground-truth box, so neither anchors nor NMS are needed. Its weakness is convergence speed, because the matching is recomputed every epoch and a query's target can jump between objects. Two predecessors addressed this. DAB-DETR reinterpreted each query's positional part as an explicit 4D anchor box $(x, y, w, h)$ that decoder layers refine iteratively. DN-DETR added denoising (DN) training: noised copies of ground-truth boxes are fed into the decoder and the model must reconstruct the originals, which stabilizes the matching signal. Deformable DETR contributed deformable attention (sparse sampling around reference points), query selection (initializing queries from top-K encoder features), and the 'look forward once' gradient detachment between decoder layers. DINO keeps all of these as its baseline and adds three changes: contrastive denoising, mixed query selection, and look forward twice.\n\nPipeline. As in Figure 2, a backbone (ResNet-50 pretrained on ImageNet-1k, or Swin-L pretrained on ImageNet-22k) extracts multi-scale features, which are flattened and passed through a 6-layer Transformer encoder. Mixed query selection then scores encoder features with classification logits, keeps the top-K positions, and converts them into initial decoder anchor boxes; only the positional queries are initialized this way, while content queries remain free learnable embeddings. The selected features also feed an auxiliary detection head, giving intermediate supervision exactly as in Deformable DETR. Six decoder layers then update anchors and content with deformable attention over the encoder output, and prediction heads turn refined anchors and content into boxes and classes.\n\nContrastive denoising (CDN). DN-DETR's noise scale $\\lambda$ keeps noised anchors close to ground truth, so the model never learns to reject an anchor that sits on background near an object. CDN introduces two scales with $\\lambda_1 < \\lambda_2$. Positive queries are noised within $\\lambda_1$ and trained with L1 + GIoU reconstruction losses plus focal classification loss; negative queries are noised between $\\lambda_1$ and $\\lambda_2$ and trained with focal loss to predict 'no object'. Each ground-truth box contributes one positive and one negative query, so a CDN group holds $2n$ queries for $n$ objects, and several groups per image increase the effect. Because hard negatives close to ground truth are the useful ones, $\\lambda_2$ is kept small. The authors also fix the total number of denoising queries and vary the number of groups per image according to its object count (dynamic DN groups), removing DN-DETR's batch-padding waste. The benefit is measurable: the Average Top-K Distance (ATD) metric shows CDN matches small objects to better anchors, worth +1.3 AP on small objects at 12 epochs, and qualitative results show duplicate predictions (one person detected three times) disappearing when DN queries are replaced by CDN queries.\n\nMixed query selection. Static queries ignore image content entirely, while pure query selection (Deformable DETR's 'two-stage') initializes both positional and content queries from the selected top-K features. DINO observes that selected features are unrefined and can be ambiguous (part of an object, or several objects at once), so it initializes only the positional queries (anchor boxes) from the selected positions and leaves content queries learnable, letting the decoder pool content from the whole encoder instead of from one preliminary feature.\n\nLook forward twice. Iterative refinement detaches gradients between layers, so layer $i$ is trained only by its own box prediction $\\Delta b_i$. DINO instead applies each offset twice: once to build $b'_i = \\mathrm{Update}(b_{i-1}, \\Delta b_i)$, and once in layer $i$'s prediction $b_i^{\\mathrm{pred}} = \\mathrm{Update}(b'_{i-1}, \\Delta b_i)$, which uses the undetached previous box. The prediction loss of layer $i$ therefore also trains layer $i-1$, correcting bad early boxes instead of merely learning offsets on top of frozen ones.\n\nTraining. Losses are focal ($\\alpha = 0.25$, $\\gamma = 2$) for classification plus L1 (weight 5.0) and GIoU (weight 2.0) for boxes, with auxiliary losses after every decoder layer and after query selection. The model uses 900 decoder queries (300 queries with 3 patterns). AdamW with initial learning rate $1 \\times 10^{-4}$, weight decay $1 \\times 10^{-4}$, and batch size 16 on A100 GPUs; ResNet-50 models train for 12, 24, or 36 epochs with learning-rate drops at epochs 11, 20, 30. The Swin-L model is first pre-trained on Objects365 (26 epochs on 64 A100 GPUs), then fine-tuned on COCO (18 epochs on 16 A100 GPUs) with 1.5x image size (about +0.5 AP) and 1000 denoising queries.",
+  "keywords": [
+    {
+      "term": "end-to-end object detection",
+      "meaning": "One set-prediction model outputs final boxes; no anchors, NMS or hand-designed post-processing.",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "contrastive denoising (CDN)",
+      "meaning": "Denoising training with both reconstructable positive and rejectable negative noised anchors.",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "denoising queries",
+      "meaning": "Noised ground-truth boxes fed to the decoder to stabilize bipartite-matching-based training.",
+      "foundation": "data-augmentation"
+    },
+    {
+      "term": "mixed query selection",
+      "meaning": "Top-K encoder features initialize only positional queries; content queries stay learnable.",
+      "foundation": "encoder-decoder"
+    },
+    {
+      "term": "look forward twice",
+      "meaning": "Gradient routing where layer i's prediction uses layer i-1's undetached box.",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "deformable attention",
+      "meaning": "Sparse attention sampling a few learned points around each query's reference point.",
+      "foundation": "multi-head-attention"
+    },
+    {
+      "term": "COCO average precision",
+      "meaning": "Precision averaged over IoU thresholds 0.5:0.95; APS measures only small objects.",
+      "foundation": "iou-map"
+    }
+  ],
+  "experiments": "COCO val2017 with ResNet-50 (ImageNet-1k pre-trained): DINO-5scale reaches 49.4 AP in 12 epochs versus 43.4 for DN-Deformable-DETR (+6.0), and small-object AP jumps from 24.8 to 32.3 (+7.5); at 24 epochs DINO-5scale hits 51.3 AP, beating DN-Deformable-DETR's 48.6 AP at 50 epochs. Ablations (Table 4) isolate each component: optimized DN-DETR 44.9, +pure query selection 46.5, +mixed query selection 47.0, +look forward twice 47.4, +contrastive DN 47.9 AP. With Swin-L pre-trained on Objects365, DINO-SwinL (218M parameters) reaches 63.2 AP on val2017 and 63.3 AP on test-dev, above SwinV2-G's 61.9/63.1 with 3.0B parameters and Florence-CoSwin-H's 62.0/62.4 with 900M pre-training images. Training-efficiency Table 5 shows DINO needs only 12 epochs (~55 min/epoch, 16 GB) where DETR needs 300.",
+  "limitations": "Inference is slower than convolutional detectors for the 5-scale model (10 FPS on one A100 versus Faster R-CNN's 21 FPS), though the 4-scale model reaches 24 FPS; the 5-scale model costs 860 GFLOPS. CDN adds two noise-scale hyperparameters ($\\lambda_1, \\lambda_2$) plus group and query counts that must be tuned. Gains were demonstrated on COCO and Objects365 only, and the Swin-L result depends on Objects365 pre-training, which is not always available. Test-time augmentation yields little improvement over the plain model, so leaderboard comparisons without TTA still rely on the base pipeline.",
+  "impact": "DINO made DETR-like models mainstream on COCO: the first end-to-end Transformer detector to top the test-dev leaderboard, with a small model and public data. Its contrastive denoising, mixed query selection and look-forward-twice tricks became default recipe pieces in later detectors (including Grounding DINO and open-vocabulary/visual-language detectors), and denoising training is now standard practice for speeding up any set-prediction model.",
+  "reading_guide": "Read Section 1 for the three failure modes DINO attacks. Section 3.1 defines positional vs content queries and the DN baseline; Sections 3.3-3.5 are the three contributions (CDN with Fig. 3, mixed query selection with Fig. 5, look forward twice with Eq. 2 and Fig. 6). Table 1 and Table 4 give the headline numbers and the component ablation; Table 3 is the leaderboard claim. Appendix D.1 (dynamic DN groups) and D.3 (hyperparameters) matter for reproduction.",
+  "discussion_questions": [
+    "Why do negative CDN queries need noise strictly below $\\lambda_2$, and what would happen with much larger $\\lambda_2$?",
+    "Mixed query selection keeps content queries learnable while pure query selection copies selected features into them; design an experiment that isolates why copying unrefined features hurts.",
+    "Look forward twice routes gradients from layer $i$'s loss into layer $i-1$; what instability could appear if every layer looked back twice instead?",
+    "CDN removes duplicate detections without NMS; quantify how much of DETR's duplicate-box problem set losses alone already solve.",
+    "ATD measures anchor-to-ground-truth distance for matched pairs; propose a metric that also captures background anchors near objects.",
+    "Why does DINO degrade less than Dynamic DETR when decoder layers are cut from 6 to 2 (Table 6)?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Extract multi-scale features",
+      "what": "Backbone (ResNet-50 or Swin-L) produces feature maps at strides 8-64; they are flattened with positional embeddings into encoder tokens.",
+      "why": "Multi-scale features give small objects enough resolution before any transformer operation."
+    },
+    {
+      "title": "Encode with 6 transformer layers",
+      "what": "The encoder refines all tokens with self-attention; no object queries participate at this stage.",
+      "why": "Global context before selection avoids picking anchors from raw, unrefined features."
+    },
+    {
+      "title": "Mixed query selection",
+      "what": "Top-K encoder positions by classification score become decoder anchor boxes; content queries stay learnable embeddings.",
+      "why": "Positional priors converge fast while content stays free to pool richer features."
+    },
+    {
+      "title": "Auxiliary head on selected features",
+      "what": "An extra detection head on the top-K features adds intermediate box and class losses during training.",
+      "why": "It supervises encoder-side selection early, exactly as in Deformable DETR's two-stage."
+    },
+    {
+      "title": "Build CDN groups",
+      "what": "For each ground-truth box add one positive (noise below $\\lambda_1$) and one negative (noise between $\\lambda_1$ and $\\lambda_2$) anchor query.",
+      "why": "Teaches reconstruction and rejection together, resolving anchor confusion near objects."
+    },
+    {
+      "title": "Decode with deformable attention",
+      "what": "Six decoder layers refine anchors and content queries via sparse multi-scale attention around reference points.",
+      "why": "Sparse sampling keeps cost low and lets boxes update iteratively per layer."
+    },
+    {
+      "title": "Look forward twice",
+      "what": "Layer i's prediction uses the undetached box from layer i-1, so its loss also trains layer i-1.",
+      "why": "Bad early boxes get corrected by later-layer gradients instead of frozen offsets."
+    },
+    {
+      "title": "Set-prediction output, no NMS",
+      "what": "Final heads output boxes and classes; bipartite matching loss trains end-to-end; the CDN branch is dropped at inference.",
+      "why": "End-to-end training removes anchors, NMS and hand-designed post-processing."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: multi-scale backbone features (ResNet-50 or Swin-L)\nfeats = [proj(f) for f in backbone_stages(image)]   # strides 8..64\n# Step 2: 6-layer transformer encoder over flattened features\ntok = encoder(flatten(feats) + pos_embed)\n# Step 3: mixed query selection - positional queries only\nscores = cls_head(tok)                    # objectness score per position\nidx = topk(scores, K)\nanchors = boxes_from(tok[idx])            # init 4D anchor boxes\ncontent = learnable_queries()             # content queries stay free\n# Step 4: auxiliary supervision on the selected features\nloss += det_head(tok[idx])                # intermediate box + class loss\n# Step 5: CDN groups - positives (noise < lam1) + negatives (lam1..lam2)\nfor gt in gts(image):\n    cdn += [noise(gt, lam1), noise(gt, lam2)]   # 2 queries per GT box\n# Step 6: 6 decoder layers with deformable attention\nfor layer in decoder:\n    anchors, content = layer(anchors, content, tok)   # sparse sampling\n# Step 7: look forward twice - layer i prediction uses undetached b_{i-1}\nb_pred[i] = update(b_undetached[i-1], delta[i])\n# Step 8: set prediction: bipartite matching loss + CDN loss; no NMS\nloss = hungarian_loss(preds, gts) + cdn_loss(cdn, gts) + loss"
+  },
+  "key_equations": [
+    {
+      "latex": "|\\Delta x| < \\frac{\\lambda w}{2},\\qquad |\\Delta y| < \\frac{\\lambda h}{2},\\qquad |\\Delta w| < \\lambda w,\\qquad |\\Delta h| < \\lambda h",
+      "intuition": "Noise near the GT box stays small so the model must reconstruct it (positive); noise between λ₁ and λ₂ teaches it to say 'no object' (negative).",
+      "explanation": "Denoising noise bounds on a noised anchor. $\\Delta x, \\Delta y$ shift the box center and $\\Delta w, \\Delta h$ scale it; $(x, y, w, h)$ is the ground-truth box and $w, h$ its width and height. DN-DETR uses one scale $\\lambda$; CDN uses $\\lambda$ drawn below $\\lambda_1$ for positive queries and between $\\lambda_1$ and $\\lambda_2$ for negative ones, so positives are reconstructable and negatives are hard-but-rejectable.",
+      "symbols": [
+        {
+          "symbol": "\\Delta x, \\Delta y",
+          "meaning": "center shift of the noised box"
+        },
+        {
+          "symbol": "\\Delta w, \\Delta h",
+          "meaning": "width/height change of the noised box"
+        },
+        {
+          "symbol": "(x, y, w, h)",
+          "meaning": "ground-truth box (center, size)"
+        },
+        {
+          "symbol": "\\lambda_1",
+          "meaning": "inner noise scale; positives stay below it"
+        },
+        {
+          "symbol": "\\lambda_2",
+          "meaning": "outer noise scale; negatives stay below it"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{ATD}(k) = \\frac{1}{k} \\sum \\mathrm{topK}\\left( \\{ \\| b_i - a_i \\|_1 \\}_{i=0}^{N-1},\\, k \\right)",
+      "intuition": "Average L1 gap between each ground-truth box and the anchor matched to it, keeping only the k worst pairs where confusion bites.",
+      "explanation": "Average Top-K Distance (Eq. 1). For $N$ ground-truth boxes $b_i$, find the anchor $a_i$ whose refined prediction is matched to $b_i$; $\\| b_i - a_i \\|_1$ is their L1 box distance. topK keeps the $k$ largest distances and ATD averages them, measuring how far anchors must travel in the worst matching cases, where duplicate or wrong-anchor selections happen.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{ATD}(k)",
+          "meaning": "average of the k worst anchor gaps"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of ground-truth boxes"
+        },
+        {
+          "symbol": "b_i",
+          "meaning": "ground-truth box i"
+        },
+        {
+          "symbol": "a_i",
+          "meaning": "initial anchor matched to bᵢ"
+        },
+        {
+          "symbol": "\\| \\cdot \\|_1",
+          "meaning": "L1 distance between boxes"
+        },
+        {
+          "symbol": "\\mathrm{topK}(x, k)",
+          "meaning": "the k largest values of x"
+        }
+      ]
+    },
+    {
+      "latex": "\\begin{aligned} \\Delta b_i &= \\mathrm{Layer}_i(b_{i-1}) \\\\ b'_i &= \\mathrm{Update}(b_{i-1}, \\Delta b_i) \\\\ b_i &= \\mathrm{Detach}(b'_i) \\\\ b_i^{\\mathrm{pred}} &= \\mathrm{Update}(b'_{i-1}, \\Delta b_i) \\end{aligned}",
+      "intuition": "Each layer's offset is applied twice, so layer i's prediction loss also trains layer i−1's box, fixing bad early boxes.",
+      "explanation": "Look forward twice (Eq. 2). Layer $i$ predicts offset $\\Delta b_i$ from input box $b_{i-1}$; $\\mathrm{Update}$ refines a box by an offset (Deformable DETR's box update). $b_i = \\mathrm{Detach}(b'_i)$ is the detached copy fed onward, but the prediction of layer $i$ uses the undetached $b'_{i-1}$, so gradients from layer $i$'s auxiliary loss flow into layer $i-1$ as well.",
+      "symbols": [
+        {
+          "symbol": "\\Delta b_i",
+          "meaning": "box offset predicted by layer i"
+        },
+        {
+          "symbol": "b_{i-1}",
+          "meaning": "input box of layer i"
+        },
+        {
+          "symbol": "b'_i",
+          "meaning": "undetached refined box of layer i"
+        },
+        {
+          "symbol": "\\mathrm{Update}(\\cdot, \\cdot)",
+          "meaning": "refine box by offset (Deformable DETR)"
+        },
+        {
+          "symbol": "\\mathrm{Detach}",
+          "meaning": "stop gradient flow through this copy"
+        },
+        {
+          "symbol": "b_i^{\\mathrm{pred}}",
+          "meaning": "layer i's supervised prediction box"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{b} = \\frac{1}{\\sum_{i=0}^{n-1} I^i} \\sum_{i=0}^{n-1} I^i w^i s^i_{\\mathrm{idx}(i)} b^i_{\\mathrm{idx}(i)}",
+      "intuition": "Test-time augmentation without NMS: each main prediction averages the single most overlapping box from every other augmented view.",
+      "explanation": "One-to-one ensembling (Eq. 3, appendix). With $n$ augmented views, view $i$ predicts boxes $b^i_j$ with scores $s^i_j$; for each prediction of the main view 0, $\\mathrm{idx}(i)$ selects the highest-IoU prediction among the other views above a threshold, and $I^i$ counts it only if such a box exists. The selected boxes are averaged with score weights $w^i$, avoiding NMS-style deletion of true positives.",
+      "symbols": [
+        {
+          "symbol": "n",
+          "meaning": "number of augmented views (TTA)"
+        },
+        {
+          "symbol": "w^i",
+          "meaning": "pre-defined weight of augmentation i"
+        },
+        {
+          "symbol": "s^i_{\\mathrm{idx}(i)}",
+          "meaning": "score of the selected box in view i"
+        },
+        {
+          "symbol": "I^i",
+          "meaning": "1 if a matching box exists in view i"
+        },
+        {
+          "symbol": "\\mathrm{idx}(i)",
+          "meaning": "index of highest-IoU box in view i"
+        },
+        {
+          "symbol": "\\hat{b}",
+          "meaning": "final ensembled box"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "AP",
+      "meaning": "COCO average precision over IoU thresholds 0.5:0.95",
+      "better": "higher",
+      "context": "49.4 AP in 12 epochs with ResNet-50 versus DN-DETR's 43.4 at the same 12 epochs (Table 1)"
+    },
+    {
+      "name": "APS",
+      "meaning": "average precision on objects smaller than 32x32 pixels",
+      "better": "higher",
+      "context": "32.3 vs DN-Deformable-DETR's 24.8 at 12 epochs, a +7.5 AP gain of the full DINO method (Table 1); CDN alone adds +1.3 AP on small objects (Fig. 4c)"
+    },
+    {
+      "name": "FPS",
+      "meaning": "inference frames per second on one A100 GPU",
+      "better": "higher",
+      "context": "24 FPS (4-scale) and 10 FPS (5-scale) on one A100; end-to-end, 5-scale is slower than Faster R-CNN's 21 (Table 1)"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "COCO val2017, 12-epoch (1x) training, ResNet-50 backbone. DINO uses 900 queries; asterisk marks mmdetection-measured FPS.",
+      "columns": [
+        "Model",
+        "Epochs",
+        "AP",
+        "AP50",
+        "AP75",
+        "APS",
+        "APM",
+        "APL",
+        "GFLOPS",
+        "Params",
+        "FPS"
+      ],
+      "source": "Table 1",
+      "rows": [
+        [
+          "Faster-RCNN (5scale)",
+          "12",
+          "37.9",
+          "58.8",
+          "41.1",
+          "22.4",
+          "41.1",
+          "49.1",
+          "207",
+          "40M",
+          "21*"
+        ],
+        [
+          "DETR (DC5)",
+          "12",
+          "15.5",
+          "29.4",
+          "14.5",
+          "4.3",
+          "15.1",
+          "26.7",
+          "225",
+          "41M",
+          "20"
+        ],
+        [
+          "Deformable DETR (4scale)",
+          "12",
+          "41.1",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "196",
+          "40M",
+          "24"
+        ],
+        [
+          "DN-Deformable-DETR (4scale)",
+          "12",
+          "43.4",
+          "61.9",
+          "47.2",
+          "24.8",
+          "46.8",
+          "59.4",
+          "265",
+          "48M",
+          "23"
+        ],
+        [
+          "DINO-4scale",
+          "12",
+          "49.0 (+5.6)",
+          "66.6",
+          "53.5",
+          "32.0 (+7.2)",
+          "52.3",
+          "63.0",
+          "279",
+          "47M",
+          "24"
+        ],
+        [
+          "DINO-5scale",
+          "12",
+          "49.4 (+6.0)",
+          "66.9",
+          "53.8",
+          "32.3 (+7.5)",
+          "52.5",
+          "63.9",
+          "860",
+          "47M",
+          "10"
+        ]
+      ]
+    },
+    {
+      "caption": "COCO val2017 with longer training (24, 36 epochs) versus prior models at 50-500 epochs, ResNet-50 backbone.",
+      "columns": [
+        "Model",
+        "Epochs",
+        "AP",
+        "AP50",
+        "AP75",
+        "APS",
+        "APM",
+        "APL"
+      ],
+      "source": "Table 2",
+      "rows": [
+        [
+          "Faster-RCNN",
+          "108",
+          "42.0",
+          "62.4",
+          "44.2",
+          "20.5",
+          "45.8",
+          "61.1"
+        ],
+        [
+          "DETR (DC5)",
+          "500",
+          "43.3",
+          "63.1",
+          "45.9",
+          "22.5",
+          "47.3",
+          "61.1"
+        ],
+        [
+          "Deformable DETR",
+          "50",
+          "46.2",
+          "65.2",
+          "50.0",
+          "28.8",
+          "49.2",
+          "61.7"
+        ],
+        [
+          "DN-Deformable-DETR",
+          "50",
+          "48.6",
+          "67.4",
+          "52.7",
+          "31.0",
+          "52.0",
+          "63.7"
+        ],
+        [
+          "DINO-4scale",
+          "24",
+          "50.4 (+1.8)",
+          "68.3",
+          "54.8",
+          "33.3",
+          "53.7",
+          "64.8"
+        ],
+        [
+          "DINO-5scale",
+          "24",
+          "51.3 (+2.7)",
+          "69.1",
+          "56.0",
+          "34.5",
+          "54.2",
+          "65.8"
+        ],
+        [
+          "DINO-4scale",
+          "36",
+          "50.9 (+2.3)",
+          "69.0",
+          "55.3",
+          "34.6",
+          "54.1",
+          "64.6"
+        ],
+        [
+          "DINO-5scale",
+          "36",
+          "51.2 (+2.6)",
+          "69.0",
+          "55.8",
+          "35.0",
+          "54.3",
+          "65.3"
+        ]
+      ]
+    },
+    {
+      "caption": "MS-COCO leaderboard comparison. 'End-to-end' means free of RPN and NMS; IN = ImageNet, O365 = Objects365 pre-training.",
+      "columns": [
+        "Method",
+        "Params",
+        "Detection pre-train",
+        "val2017 w/o TTA",
+        "val2017 w/ TTA",
+        "test-dev w/o TTA",
+        "test-dev w/ TTA"
+      ],
+      "source": "Table 3",
+      "rows": [
+        [
+          "SwinL",
+          "284M",
+          "O365",
+          "57.1",
+          "58.0",
+          "57.7",
+          "58.7"
+        ],
+        [
+          "DyHead",
+          ">=284M",
+          "Unknown*",
+          "58.4",
+          "-",
+          "60.6",
+          "-"
+        ],
+        [
+          "Soft Teacher+SwinL",
+          "284M",
+          "O365",
+          "60.1",
+          "60.7",
+          "-",
+          "61.3"
+        ],
+        [
+          "GLIP",
+          ">=284M",
+          "FourODs, GoldG+",
+          "60.8",
+          "-",
+          "61.5",
+          "-"
+        ],
+        [
+          "Florence-CoSwin-H",
+          ">=637M",
+          "FLD-9M",
+          "62.0",
+          "-",
+          "62.4",
+          "-"
+        ],
+        [
+          "SwinV2-G",
+          "3.0B",
+          "O365",
+          "61.9",
+          "62.5",
+          "-",
+          "63.1"
+        ],
+        [
+          "DINO-SwinL (ours)",
+          "218M",
+          "O365",
+          "63.1",
+          "63.2",
+          "63.2",
+          "63.3"
+        ]
+      ]
+    },
+    {
+      "caption": "Component ablation on COCO val2017, 12 epochs, ResNet-50. QS = query selection, CDN = contrastive denoising, LFT = look forward twice.",
+      "columns": [
+        "Row",
+        "QS",
+        "CDN",
+        "LFT",
+        "AP",
+        "AP50",
+        "AP75",
+        "APS",
+        "APM",
+        "APL"
+      ],
+      "source": "Table 4",
+      "rows": [
+        [
+          "1. DN-DETR",
+          "No",
+          "",
+          "",
+          "43.4",
+          "61.9",
+          "47.2",
+          "24.8",
+          "46.8",
+          "59.4"
+        ],
+        [
+          "2. Optimized DN-DETR",
+          "No",
+          "",
+          "",
+          "44.9",
+          "62.8",
+          "48.6",
+          "26.9",
+          "48.2",
+          "60.0"
+        ],
+        [
+          "3. Strong baseline (+pure QS)",
+          "Pure",
+          "",
+          "",
+          "46.5",
+          "64.2",
+          "50.4",
+          "29.6",
+          "49.8",
+          "61.0"
+        ],
+        [
+          "4. +mixed query selection",
+          "Mixed",
+          "",
+          "",
+          "47.0",
+          "64.2",
+          "51.0",
+          "31.1",
+          "50.1",
+          "61.5"
+        ],
+        [
+          "5. +look forward twice",
+          "Mixed",
+          "",
+          "yes",
+          "47.4",
+          "64.8",
+          "51.6",
+          "29.9",
+          "50.8",
+          "61.9"
+        ],
+        [
+          "6. DINO (+contrastive DN)",
+          "Mixed",
+          "yes",
+          "yes",
+          "47.9",
+          "65.3",
+          "52.1",
+          "31.2",
+          "50.9",
+          "61.9"
+        ]
+      ]
+    },
+    {
+      "caption": "Training efficiency on 8 A100 GPUs with ResNet-50; all results measured by the authors.",
+      "columns": [
+        "Model",
+        "Batch/GPU",
+        "Training time",
+        "GPU mem.",
+        "Epochs",
+        "AP"
+      ],
+      "source": "Table 5",
+      "rows": [
+        [
+          "Faster RCNN*",
+          "8",
+          "~60 min/ep",
+          "13GB",
+          "108",
+          "42.0"
+        ],
+        [
+          "DETR",
+          "8",
+          "~16 min/ep",
+          "26GB",
+          "300",
+          "41.2"
+        ],
+        [
+          "Deformable DETR (vanilla)",
+          "2",
+          "~55 min/ep",
+          "16GB",
+          "50",
+          "45.4"
+        ],
+        [
+          "DINO (ours)",
+          "2",
+          "~55 min/ep",
+          "16GB",
+          "12",
+          "47.9"
+        ]
+      ]
+    },
+    {
+      "caption": "Encoder/decoder layer counts, COCO val2017, 12 epochs, 100 DN queries without negatives. Cutting decoder layers hurts most.",
+      "columns": [
+        "Encoder/Decoder",
+        "AP"
+      ],
+      "source": "Table 6",
+      "rows": [
+        [
+          "6/6",
+          "47.4"
+        ],
+        [
+          "4/6",
+          "46.2"
+        ],
+        [
+          "3/6",
+          "45.8"
+        ],
+        [
+          "2/6",
+          "45.4"
+        ],
+        [
+          "6/4",
+          "46.0"
+        ],
+        [
+          "6/2",
+          "44.4"
+        ],
+        [
+          "2/4",
+          "44.1"
+        ],
+        [
+          "2/2",
+          "41.2"
+        ]
+      ]
+    },
+    {
+      "caption": "Number and type of denoising queries on COCO validation. 100 CDN pairs = 100 positive + 100 negative queries.",
+      "columns": [
+        "Denoising queries",
+        "AP"
+      ],
+      "source": "Table 7",
+      "rows": [
+        [
+          "100 CDN",
+          "47.9"
+        ],
+        [
+          "1000 DN",
+          "47.6"
+        ],
+        [
+          "200 DN",
+          "47.4"
+        ],
+        [
+          "100 DN",
+          "47.4"
+        ],
+        [
+          "50 DN",
+          "46.7"
+        ],
+        [
+          "10 DN",
+          "46.0"
+        ],
+        [
+          "No DN",
+          "45.1"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Contrastive denoising plus mixed query selection lifts 12-epoch COCO AP by 6.0 over DN-DETR.",
+      "evidence": "DINO-5scale 49.4 AP vs DN-Deformable-DETR 43.4 AP at 12 epochs; APS jumps 24.8 to 32.3",
+      "source": "Table 1, COCO val2017"
+    },
+    {
+      "claim": "DINO-SwinL tops COCO test-dev at 63.3 AP with 218M parameters and public data only.",
+      "evidence": "63.2 val / 63.3 test-dev vs SwinV2-G's 61.9 / 63.1 with 3.0B parameters and Florence's 900M images",
+      "source": "Table 3, COCO"
+    },
+    {
+      "claim": "Each added component raises 12-epoch AP stepwise from 44.9 (optimized DN-DETR) to 47.9.",
+      "evidence": "Optimized DN-DETR 44.9, +pure QS 46.5, +mixed QS 47.0, +look forward twice 47.4, +CDN 47.9",
+      "source": "Table 4, ablation"
+    }
+  ],
+  "remember": [
+    "CDN adds negative noised anchors trained to say 'no object', killing duplicate and far predictions.",
+    "Mixed query selection initializes only positional queries; content queries stay learnable.",
+    "Look forward twice lets layer i's loss also fix layer i-1's box."
+  ],
+  "self_check": [
+    {
+      "q": "Why does DN-DETR's denoising alone leave duplicate detections?",
+      "a": "All its denoising queries are noised ground truths (positives), so the model only ever learns to reconstruct anchors near objects and never practices rejecting an anchor on background beside an object; CDN adds exactly those negatives; the paper shows fewer duplicate and far-away anchors with them (Fig. 8, ATD in Fig. 4)."
+    },
+    {
+      "q": "What makes mixed query selection 'mixed' and why not copy content too?",
+      "a": "It initializes only positional queries (anchor boxes) from top-K encoder positions while content queries stay learnable. Copying selected features into content queries injects unrefined, ambiguous content (part objects, mixed objects), whereas learnable content can pool from the whole encoder."
+    },
+    {
+      "q": "In look forward twice, which gradient path is new compared with look forward once?",
+      "a": "Layer i's prediction box uses the undetached $b'_{i-1}$ instead of the detached $b_{i-1}$, so the auxiliary loss at layer i back-propagates into layer i-1's box parameters, correcting the input box itself and not only the offset."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "DETR",
+      "one_line": "Set-prediction detector with bipartite matching loss and no NMS",
+      "learn": null
+    },
+    {
+      "concept": "Deformable DETR",
+      "one_line": "Sparse multi-scale attention, query selection and iterative box refinement",
+      "learn": null
+    },
+    {
+      "concept": "DN-DETR denoising",
+      "one_line": "Reconstruct noised ground-truth boxes to stabilize matching-based training",
+      "learn": null
+    },
+    {
+      "concept": "Hungarian bipartite matching",
+      "one_line": "One-to-one optimal assignment that pairs predictions to ground truths",
+      "learn": null
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/dino-detr-iclr2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "The DINO detector: multi-scale image features feed a Transformer encoder, the decoder refines object queries, and contrastive denoising (CDN) speeds up training.",
+        "focus": []
+      },
+      {
+        "caption": "An image backbone extracts multi-scale features; learnable positional embeddings are added and flattened into the query sequence entering the encoder.",
+        "focus": [
+          [
+            0.03,
+            0.05,
+            0.36,
+            0.62
+          ],
+          [
+            0.03,
+            0.64,
+            0.24,
+            0.95
+          ]
+        ],
+        "arrows": [
+          [
+            0.3,
+            0.55,
+            0.41,
+            0.7
+          ]
+        ]
+      },
+      {
+        "caption": "Six Transformer encoder layers mix information across all positions, outputting features plus queries that become Key and Value for the decoder.",
+        "focus": [
+          [
+            0.395,
+            0.49,
+            0.615,
+            0.82
+          ]
+        ]
+      },
+      {
+        "caption": "Mixed query selection picks the top-K encoder features to initialize the content and positional queries of each detected object.",
+        "focus": [
+          [
+            0.395,
+            0.13,
+            0.615,
+            0.47
+          ]
+        ],
+        "arrows": [
+          [
+            0.51,
+            0.46,
+            0.51,
+            0.315
+          ]
+        ]
+      },
+      {
+        "caption": "Contrastive denoising: ground-truth boxes plus noise become positives (slight shift) and negatives (large shift), fed into the decoder alongside learnable queries.",
+        "focus": [
+          [
+            0.888,
+            0.19,
+            0.995,
+            0.84
+          ]
+        ]
+      },
+      {
+        "caption": "Decoder layers refine every query against the encoder's Key-Value features; the Matching box assigns predictions to ground truths — training needs no NMS.",
+        "focus": [
+          [
+            0.63,
+            0.19,
+            0.995,
+            0.9
+          ]
+        ]
+      },
+      {
+        "caption": "Trained end-to-end, DINO reaches 49.4 AP on COCO in just 12 training epochs and 63.3 AP on the test-dev set.",
+        "focus": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/dino-detr-iclr2022/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Left: DINO's AP-vs-epoch curve dominates ResNet-50 detectors, passing 50 AP in 24 epochs. Right: DINO-SwinL (pink star) sits top-left of the SOTA cloud, beating 3.0B-parameter SwinV2-G with 218M parameters.",
+      "caption": "Fig. 1. AP on COCO compared with other detection models. (a) Comparison to models with a ResNet-50 backbone w.r.t. training epochs. Models marked with DC5 use a dilated larger resolution feature map. Other models use multi-scale features. (b) Comparison to SOTA models w.r.t. pre-training data size and model size. SOTA models are from the COCO test-dev leaderboard. In the legend we list the backbone pre-training data size (first number) and detection pre-training data size (second number). *means the data size is not disclosed."
+    },
+    {
+      "file": "assets/figs/dino-detr-iclr2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Full pipeline: multi-scale features enter the encoder, Query Selection hands top-K positions to the decoder as Init Anchors while Content Queries stay learnable, and the CDN branch feeds GT+Noise positives/negatives through the decoder.",
+      "caption": "Fig. 2. The framework of our proposed DINO model. Our improvements are mainly in the Transformer encoder and decoder. The top-K encoder features in the last layer are selected to initialize the positional queries for the Transformer decoder, whereas the content queries are kept as learnable parameters. Our decoder also contains a Contrastive DeNoising (CDN) part with both positive and negative samples."
+    },
+    {
+      "file": "assets/figs/dino-detr-iclr2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "CDN groups: within each group, positive anchors (light) get reconstruction loss and negative anchors (dark) get 'no object'; the right inset shows the concentric squares of noise scales λ₁ and λ₂ around a GT box.",
+      "caption": "Fig. 3. The structure of CDN group and a demonstration of positive and negative examples. Although both positive and negative examples are 4D anchors that can be represented as points in 4D space, we illustrate them as points in 2D space on concentric squares for simplicity. Assuming the square center is a GT box, points inside the inner square are regarded as a positive example and points between the inner square and the outer square are viewed as negative examples."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "positional query",
+      "explanation": "The part of a decoder query that encodes where to look; DINO represents it as an explicit 4D anchor box refined per layer."
+    },
+    {
+      "term": "content query",
+      "explanation": "The part of a decoder query that encodes what to look for; DINO keeps it a free learnable embedding."
+    },
+    {
+      "term": "denoising (DN) queries",
+      "explanation": "Noised copies of ground-truth boxes fed to the decoder during training so it learns to reconstruct them directly."
+    },
+    {
+      "term": "contrastive denoising (CDN)",
+      "explanation": "Denoising with two noise scales: positives to reconstruct and hard negatives to reject as 'no object'."
+    },
+    {
+      "term": "query selection",
+      "explanation": "Initializing decoder queries from top-K scored encoder features of the last encoder layer (Deformable DETR's 'two-stage')."
+    },
+    {
+      "term": "look forward twice",
+      "explanation": "Box-update scheme where each layer's prediction uses the undetached box of the previous layer, passing gradients one layer further back."
+    },
+    {
+      "term": "ATD (Average Top-K Distance)",
+      "explanation": "Metric averaging the L1 distance between ground truths and their matched anchors, over the k worst pairs."
+    },
+    {
+      "term": "dynamic DN groups",
+      "explanation": "Fixing the total denoising query count while varying the number of CDN groups per image by its object count."
+    }
+  ],
+  "read_first": [
+    "detr-eccv2020",
+    "deformable-detr-iclr2021",
+    "swin-iccv2021"
+  ],
+  "read_next": [
+    "grounding-dino-eccv2024",
+    "faster-rcnn-neurips2015"
+  ]
+}

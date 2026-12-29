@@ -1,0 +1,1072 @@
+{
+ "title": "A General Framework for Inference-time Scaling and Steering of Diffusion Models",
+ "one_liner": "Steer any diffusion model toward high-reward samples at inference time by resampling $k$ interacting particles with Feynman-Kac potentials — no gradients, no training.",
+ "tldr": "Feynman-Kac (fk) steering runs $k$ diffusion particles in parallel and, at scheduled intermediate steps, resamples them using potentials built from off-the-shelf rewards on denoised estimates. On text-to-image, steered SDv2.1 (0.8B) beats fine-tuned SDXL (2.6B); on text diffusion, it lowers perplexity and drives toxicity red-teaming without reward gradients.",
+ "idea_in_5": "Sampling from a reward-tilted diffusion distribution usually needs fine-tuning or differentiable rewards. fk steering instead runs $k$ parallel diffusion processes and resamples them mid-generation using Feynman-Kac potentials computed from any reward, even non-differentiable ones. Rescoring at intermediate steps kills low-reward particles early instead of wasting compute on them. With as few as 4 particles, steered small models beat larger fine-tuned ones, and red-teaming toxicity improves from 0.3% to 64.7%.",
+ "problem": "Diffusion models generate beautiful samples that often ignore the prompt or the user's preferences. The clean fix is to sample from a tilted distribution $p_{\\text{target}}(\\mathbf{x}_0) \\propto p_\\theta(\\mathbf{x}_0)\\exp(\\lambda r(\\mathbf{x}_0))$, but the existing routes are unsatisfying. Fine-tuning on a reward is expensive, couples the model to that single reward, and risks mode collapse. Best-of-$n$ sampling works with any reward but spends most of its compute on samples that score badly, since it only finds out at the end which samples were good. Gradient-based guidance is efficient but needs a reward that is differentiable in the model's continuous states, which excludes text diffusion models and discrete rewards. What was missing was a way to spend inference compute where the reward is actually accruing.",
+ "remember": [
+  "fk steering resamples $k$ diffusion particles using potentials, not just at the end",
+  "Any potential whose product telescopes to $\\exp(\\lambda r(\\mathbf{x}_0))$ keeps sampling exact",
+  "Scoring denoised estimates lets off-the-shelf rewards guide discrete text diffusion too"
+ ],
+ "why_it_matters": "It turns inference compute itself into a control knob: instead of retraining a model per reward, you keep the frozen model and spend more particles where the reward signal appears. The same framework covers continuous image models and discrete text diffusion models, needs no reward gradients, and provably converges to the tilted distribution as $k \\to \\infty$. Practitioners get a tuning dial — particles $k$, tilt strength $\\lambda$, potentials, resampling schedule — that trades compute against quality and diversity.",
+ "analogy": "Think of a bake-off with $k$ bakers. Instead of tasting everything at the end, a judge samples each cake midway and eliminates the bland ones, who then copy the leading recipes. Whatever comes out of the final ovens is biased toward delicious, and no baker ever had to retrain.",
+ "reading_guide": "Read sections 1-3 for the method: the tilted-distribution goal, the Feynman-Kac particle construction, and the menu of potentials and intermediate rewards. Section 4.1 and Table 1 carry the headline text-to-image results; Table 4 and the text experiments show the same machinery on discrete text diffusion. Appendix tables 9-10 (diversity vs $\\lambda$) are worth a look if you plan to deploy it, since steering strength trades directly against particle diversity.",
+ "prerequisites": "Comfort with diffusion models as Markov chains over noised states, and with importance sampling and resampling at a basic level, makes everything here readable. Sequential Monte Carlo is the parent method, but the paper is self-contained: Algorithm 1 plus the potential definitions cover what fk steering does. No knowledge of Feynman-Kac theory is needed beyond the name.",
+ "prerequisites_v2": [
+  {
+   "concept": "Denoising diffusion models",
+   "one_line": "Models that turn noise into data by repeatedly denoising along a Markov chain.",
+   "learn": "diffusion"
+  },
+  {
+   "concept": "Importance sampling and resampling",
+   "one_line": "Weight samples by how well they match a target, then duplicate the high-weight ones.",
+   "learn": null
+  },
+  {
+   "concept": "Reward tilting",
+   "one_line": "Rescaling a distribution by $\\exp(\\lambda r)$ to up-weight high-reward samples.",
+   "learn": null
+  }
+ ],
+ "method": "The goal is to sample from a tilted distribution. Given a diffusion model $p_\\theta(\\mathbf{x}_0\\,|\\,\\mathbf{c})$ conditioned on a prompt $\\mathbf{c}$ and a reward $r(\\mathbf{x}_0, \\mathbf{c})$, we want samples whose distribution is proportional to the model's own times $\\exp(\\lambda r)$, normalized by an intractable constant. Two prior strategies fail in complementary ways: fine-tuning bakes one reward into the weights, and best-of-$n$ discovers reward quality only after full generation. fk steering borrows a fix from rare-event simulation — Feynman-Kac interacting particle systems.\n\nThe construction starts from a sequence of potentials $G_t$ attached to each step of the reverse chain, with one hard constraint: the product of the potentials along a whole path must telescope to the target tilt, $\\prod_{t=T}^{0} G_t = \\exp(\\lambda r(\\mathbf{x}_0, \\mathbf{c}))$. Any family satisfying this yields samples from the tilted distribution in the limit of infinitely many particles; the choice of family only changes how many particles you need. The paper's three concrete choices are the difference potential $\\exp(\\lambda(r_\\phi(\\mathbf{x}_t) - r_\\phi(\\mathbf{x}_{t+1})))$, which up-weights paths whose reward is improving; the max potential $\\exp(\\lambda \\max_{s \\geq t} r_\\phi(\\mathbf{x}_s))$, which up-weights paths that have already seen the best intermediate reward; and the sum potential, which rewards accumulated intermediate reward. Each potential is defined through an intermediate reward $r_\\phi$ that scores a partially denoised state rather than a finished sample.\n\nThe algorithm itself is Algorithm 1, a sequential Monte Carlo loop. Initialize $k$ particles from the prior. At every step, each particle proposes one reverse-diffusion step; particles are scored by incremental importance weights that divide the model's transition density by the proposal's, multiplied by the step's potential. At scheduled resampling steps, indices are drawn multinomially proportional to the weights, so good particles are duplicated and bad ones die early. Because consecutive diffusion steps change little, the paper resamples only on an interval schedule (for images, steps $[0, 20, 40, 60, 80]$ out of $T = 100$), which keeps diversity high and cuts overhead. As $k \\to \\infty$ the empirical particle distribution converges to the tilted target.\n\nThe final design lever is the intermediate reward. The cheapest option evaluates the off-the-shelf reward on the model's denoised estimate $\\hat{\\mathbf{x}}_t \\approx \\mathbb{E}[\\mathbf{x}_0\\,|\\,\\mathbf{x}_t]$, which works even for discrete text diffusion where the reward model can only eat finished-looking text — Figure 5 shows these mid-generation scores correlate with final rewards. A stronger option draws $N$ extra completions per particle and uses the log-mean-exp of their rewards; the most powerful trains $r_\\phi$ on data to predict $\\exp(r)$ at noisy states, minimizing a simple MSE objective, which the paper links to variance-minimizing potentials. Experiments then verify the menu: on text-to-image, max potential with $\\lambda = 10$, $k = 4$ beats DPO- and DDPO-fine-tuned Stable Diffusion checkpoints on GenEval and preference scores; on text diffusion, fk steering cuts GPT2-XL perplexity on SSD-LM and MDLM below what best-of-$n$ achieves at equal $k$, and the learned and many-sample rewards push toxicity red-teaming rates far beyond gradient guidance and best-of-$n$. Fk steering is deliberately cast as rare-event simulation: high-reward samples may be vanishingly rare under $p_\\theta$, so the method maintains $k$ interacting diffusion processes (“particles”) and, at scheduled intermediate steps, scores each with a potential built from an intermediate reward, duplicating promising particles and terminating weak ones — without ever touching model weights or reward gradients. Under this view, prior particle-based samplers such as the twisted diffusion sampler and Li et al.'s scheme are not competitors but special cases of the fk framework, obtained by particular choices of potential, reward, and sampler; the paper's menu of potentials (max, sum, difference), intermediate rewards (denoised-state, learned, many-sample), and resampling schedules is exactly the set of design axes the framework exposes. Because resampling is gradient-free, the same machinery steers both continuous diffusion models and discrete text diffusion models with arbitrary rewards, and applies to conditional models too. The practical payoff is striking: with as few as $k=4$ particles, steered small models match or beat fine-tuned large ones — SDv2.1 (0.8B) with ImageReward beats DDPO- and DPO-tuned SDXL (2.6B) — and on toxicity red-teaming, gradient-free fk steering raises the toxicity rate from 0.3% to 64.7% with $k=8$, outperforming both gradient guidance and best-of-$n$.",
+ "impact": "The paper reframes reward alignment for diffusion models as inference-time compute allocation rather than training. It generalizes prior particle methods (TDS) to arbitrary rewards, discrete state spaces, and non-differentiable scores, and contributes a practical menu — potentials, intermediate-reward choices, interval resampling — validated across image and text diffusion. The reported result that a steered 0.8B model beats a 2.6B fine-tuned one on prompt fidelity, with less wall-clock time using a parallel implementation, is a concrete argument for spending compute at inference instead of retraining.",
+ "limitations": "Particle methods pay for control with compute: every extra unit of steering multiplies sampling cost, and the paper's own timing table shows fk steering roughly triples to quadruples single-GPU latency versus one base sample (mitigated by a two-device parallel version). High $\\lambda$ sharply reduces particle diversity — the appendix diversity tables show the quality/diversity trade is real and tunable. Learned intermediate rewards require training data and a training pass, partially eroding the no-training selling point. Evaluation is on rewards the authors can compute (ImageReward, HPS, toxicity classifiers, perplexity), and the theoretical guarantee is asymptotic in $k$: with 4 particles it is a heuristic that happens to work well, not exact sampling.",
+ "id": "fk-steering-icml2025",
+ "domain": "ml",
+ "arxiv_id": "2501.06848",
+ "authors": [
+  "Raghav Singhal",
+  "Zachary Horvitz",
+  "Ryan Teehan",
+  "Mengye Ren",
+  "Zhou Yu",
+  "Kathleen McKeown",
+  "Rajesh Ranganath"
+ ],
+ "conference": "ICML",
+ "venue": "ICML 2025",
+ "year": 2025,
+ "award": "",
+ "difficulty": 3,
+ "time_to_read": {
+  "quick": 15,
+  "full": 40
+ },
+ "code_url": "https://github.com/zacharyhorvitz/FK-Diffusion-Steering",
+ "pdf_url": "https://arxiv.org/pdf/2501.06848",
+ "verified": true,
+ "read_first": [
+  "diffusion-icml2015"
+ ],
+ "read_next": [
+  "diffuser-icml2022"
+ ],
+ "tags": [
+  "diffusion models",
+  "inference-time scaling",
+  "steering",
+  "sequential Monte Carlo",
+  "particle methods",
+  "reward alignment"
+ ],
+ "sources": [
+  "arXiv abstract: https://arxiv.org/abs/2501.06848",
+  "Paper HTML: https://arxiv.org/html/2501.06848v3",
+  "ICML 2025 record, poster (OpenReview): https://openreview.net/forum?id=Jp988ELppQ",
+  "Code: https://github.com/zacharyhorvitz/FK-Diffusion-Steering"
+ ],
+ "key_equations": [
+  {
+   "latex": "p_{\\theta}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{0}\\,|\\,\\mathbf{c})=\\pi_{\\text{prior}}(\\mathbf{x}_{T})\\prod_{t\\in[T-1,0]}p_{\\theta}(\\mathbf{x}_{t}\\,|\\,\\mathbf{x}_{t+1},\\mathbf{c})",
+   "explanation": "A diffusion model is a Markov chain: start from prior noise $\\mathbf{x}_T$ and repeatedly apply the learned reverse transition $p_\\theta(\\mathbf{x}_t\\,|\\,\\mathbf{x}_{t+1},\\mathbf{c})$ until a clean sample $\\mathbf{x}_0$ appears.",
+   "intuition": "Generation is a chain of tiny denoising steps; fk steering will attach control only to the links of this chain.",
+   "symbols": [
+    {
+     "symbol": "$p_\\theta$",
+     "meaning": "the diffusion model's joint distribution over a whole path of states"
+    },
+    {
+     "symbol": "$\\mathbf{x}_T,\\dots,\\mathbf{x}_0$",
+     "meaning": "states from pure noise ($t=T$) to the clean sample ($t=0$)"
+    },
+    {
+     "symbol": "$\\pi_{\\text{prior}}$",
+     "meaning": "distribution the chain starts from, typically Gaussian noise"
+    },
+    {
+     "symbol": "$\\mathbf{c}$",
+     "meaning": "conditioning signal, e.g. the text prompt"
+    },
+    {
+     "symbol": "$t$",
+     "meaning": "diffusion timestep index, decreasing from $T$ to $0$"
+    }
+   ]
+  },
+  {
+   "latex": "p_{\\text{target}}(\\mathbf{x}_{0}\\,|\\,\\mathbf{c})=\\frac{1}{\\mathbf{Z}}\\,p_{\\theta}(\\mathbf{x}_{0}\\,|\\,\\mathbf{c})\\exp\\left(\\lambda\\, r(\\mathbf{x}_{0},\\mathbf{c})\\right)",
+   "explanation": "The goal distribution: the model's own samples reweighted by $\\exp(\\lambda r)$, so samples the reward likes become more frequent. The normalizer $\\mathbf{Z}$ is an intractable expectation.",
+   "intuition": "Multiplying by $\\exp(\\lambda r)$ is an exponential tilt — a soft, tunable version of 'only keep high-reward samples'.",
+   "symbols": [
+    {
+     "symbol": "$p_{\\text{target}}$",
+     "meaning": "the reward-tilted distribution we want to sample from"
+    },
+    {
+     "symbol": "$r(\\mathbf{x}_0,\\mathbf{c})$",
+     "meaning": "reward of a finished sample, e.g. a preference score"
+    },
+    {
+     "symbol": "$\\lambda$",
+     "meaning": "tilt strength; larger $\\lambda$ pushes harder toward the reward"
+    },
+    {
+     "symbol": "$\\mathbf{Z}$",
+     "meaning": "normalizing constant, generally intractable"
+    }
+   ]
+  },
+  {
+   "latex": "p_{\\textsc{fk},t}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{t}\\,|\\,\\mathbf{c})=\\frac{1}{\\mathbf{Z}_{t}}\\,p_{\\theta}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{t}\\,|\\,\\mathbf{c})\\left\\{\\prod_{s=T}^{t}G_{s}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{s},\\mathbf{c})\\right\\}",
+   "explanation": "The Feynman-Kac measure: partial paths are reweighted by the product of potentials $G_s$ accumulated so far. At each step this defines an intermediate target that particles approximate.",
+   "intuition": "Instead of one tilt at the end, the tilt is spread over the whole trajectory as per-step factors the sampler can react to.",
+   "symbols": [
+    {
+     "symbol": "$p_{\\textsc{fk},t}$",
+     "meaning": "the intermediate Feynman-Kac distribution over paths ending at step $t$"
+    },
+    {
+     "symbol": "$G_s$",
+     "meaning": "potential at step $s$, a positive scoring function over paths"
+    },
+    {
+     "symbol": "$\\mathbf{Z}_t$",
+     "meaning": "normalizer of the intermediate measure"
+    },
+    {
+     "symbol": "$s$",
+     "meaning": "summation index over steps from $T$ down to $t$"
+    }
+   ]
+  },
+  {
+   "latex": "\\prod_{t=T}^{0}G_{t}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{t},\\mathbf{c})=\\exp\\left(\\lambda\\, r(\\mathbf{x}_{0},\\mathbf{c})\\right)",
+   "explanation": "The one constraint every valid potential family must satisfy: multiplying all per-step potentials along a path telescopes to exactly the desired final tilt. Infinitely many families satisfy it; the choice changes only variance, not the target.",
+   "intuition": "Like distributing a paycheck across installments — as long as the installments multiply back to the full amount, the books balance.",
+   "symbols": [
+    {
+     "symbol": "$G_t$",
+     "meaning": "potential applied at step $t$"
+    },
+    {
+     "symbol": "$r(\\mathbf{x}_0,\\mathbf{c})$",
+     "meaning": "final reward that the telescoped product must reproduce"
+    },
+    {
+     "symbol": "$\\lambda$",
+     "meaning": "tilt strength carried through the product"
+    }
+   ]
+  },
+  {
+   "latex": "G_{t}^{i}=G_{t}(\\mathbf{x}^{i}_{T},\\dots,\\mathbf{x}_{t+1}^{i},\\mathbf{x}_{t}^{i},\\mathbf{c})\\,\\frac{p_{\\theta}(\\mathbf{x}^{i}_{t}\\,|\\,\\mathbf{x}_{t+1}^{i},\\mathbf{c})}{\\tau(\\mathbf{x}^{i}_{t}\\,|\\,\\mathbf{x}_{t+1}^{i},\\dots,\\mathbf{x}_{T}^{i},\\mathbf{c})}",
+   "explanation": "Per-particle incremental weight at step $t$: the potential times the ratio of the model's transition density to the proposal density. If the proposal $\\tau$ equals the model kernel, the ratio is 1.",
+   "intuition": "Each weight asks: how much more (or less) likely is this step under the model than under whatever generated it, times how promising the potential says the path is.",
+   "symbols": [
+    {
+     "symbol": "$G_t^i$",
+     "meaning": "incremental weight of particle $i$ at step $t$"
+    },
+    {
+     "symbol": "$\\mathbf{x}_t^i$",
+     "meaning": "state of particle $i$ at step $t$"
+    },
+    {
+     "symbol": "$\\tau$",
+     "meaning": "proposal generator; the paper defaults to the base model itself"
+    },
+    {
+     "symbol": "$p_\\theta$",
+     "meaning": "the diffusion model's transition kernel"
+    }
+   ]
+  },
+  {
+   "latex": "G_{t-1}^{i}=\\frac{p_{\\theta}(\\mathbf{x}^{i}_{t-1}\\,|\\,\\mathbf{x}_{t}^{i},\\mathbf{c})}{\\tau(\\mathbf{x}^{i}_{t-1}\\,|\\,\\mathbf{x}_{t}^{i},\\mathbf{c})}\\,G_{t-1}(\\mathbf{x}^{i}_{T},\\dots,\\mathbf{x}_{t-1}^{i},\\mathbf{c})",
+   "explanation": "The weight update inside the loop: after resampling and one new proposed step, each particle's new weight is the transition-density ratio times the new potential. Old weights are not multiplied in, because resampling already accounted for them.",
+   "intuition": "Weights are refreshed from scratch each resample, which keeps them from exploding or collapsing over many steps.",
+   "symbols": [
+    {
+     "symbol": "$G_{t-1}^i$",
+     "meaning": "weight of particle $i$ after moving to step $t-1$"
+    },
+    {
+     "symbol": "$G_{t-1}(\\cdot)$",
+     "meaning": "potential evaluated on the path so far"
+    },
+    {
+     "symbol": "$\\tau$",
+     "meaning": "proposal used for the new step"
+    }
+   ]
+  },
+  {
+   "latex": "G_{t}(\\mathbf{x}_{T},\\dots,\\mathbf{x}_{t},\\mathbf{c})=\\exp\\left(\\lambda\\max_{s=t}^{T}r_{\\phi}(\\mathbf{x}_{s},\\mathbf{c})\\right)",
+   "explanation": "The max potential: score a path by the best intermediate reward seen so far. With $G_0$ chosen to complete the telescoping product. This was the best performer for text-to-image steering (Table 5).",
+   "intuition": "Reward the particle that has already had its best moment — useful when the reward saturates and late improvements are impossible.",
+   "symbols": [
+    {
+     "symbol": "$\\max_{s=t}^{T} r_\\phi(\\mathbf{x}_s)$",
+     "meaning": "largest intermediate reward along the path so far"
+    },
+    {
+     "symbol": "$r_\\phi$",
+     "meaning": "intermediate reward defined on noisy states"
+    },
+    {
+     "symbol": "$\\lambda$",
+     "meaning": "tilt strength applied to the running maximum"
+    }
+   ]
+  },
+  {
+   "latex": "G_{t}(\\mathbf{x}_{t},\\mathbf{x}_{t+1},\\mathbf{c})=\\exp\\left(\\lambda\\left(r_{\\phi}(\\mathbf{x}_{t},\\mathbf{c})-r_{\\phi}(\\mathbf{x}_{t+1},\\mathbf{c})\\right)\\right)",
+   "explanation": "The difference potential: score by how much the intermediate reward improved in the latest step ($G_T=1$). Favors steadily improving paths; used for the text-quality experiments. Its weakness: a particle that hits the reward ceiling early stops scoring well.",
+   "intuition": "Reward momentum rather than level — the particle gets credit for climbing, which keeps exploration alive mid-generation.",
+   "symbols": [
+    {
+     "symbol": "$r_\\phi(\\mathbf{x}_t)$",
+     "meaning": "intermediate reward at the current noisy state"
+    },
+    {
+     "symbol": "$r_\\phi(\\mathbf{x}_{t+1})$",
+     "meaning": "intermediate reward at the previous, noisier state"
+    },
+    {
+     "symbol": "$\\lambda$",
+     "meaning": "tilt strength on the per-step improvement"
+    }
+   ]
+  },
+  {
+   "latex": "r_{\\phi}(\\mathbf{x}_{t},\\mathbf{c})=r(\\mathbf{x}_{0}=\\widehat{\\mathbf{x}}_{t},\\mathbf{c})",
+   "explanation": "The cheapest intermediate reward: run the model's denoiser to get $\\widehat{\\mathbf{x}}_t \\approx \\mathbb{E}[\\mathbf{x}_0\\,|\\,\\mathbf{x}_t]$ and score that estimate with the off-the-shelf final reward. No extra training, works for discrete text diffusion where the reward model needs finished-looking text.",
+   "intuition": "Judge the draft, not the noise: the model's guess at the final sample is good enough to rank particles mid-flight.",
+   "symbols": [
+    {
+     "symbol": "$\\widehat{\\mathbf{x}}_t$",
+     "meaning": "model's estimate of the expected clean sample given $\\mathbf{x}_t$"
+    },
+    {
+     "symbol": "$r$",
+     "meaning": "the off-the-shelf final-state reward model"
+    },
+    {
+     "symbol": "$r_\\phi$",
+     "meaning": "the resulting intermediate reward on noisy states"
+    }
+   ]
+  },
+  {
+   "latex": "r_{\\phi}(\\mathbf{x}_{t}^{i},\\mathbf{c})=\\log\\frac{1}{N}\\sum_{j=1}^{N}\\exp\\left(r(\\mathbf{x}_{0}^{i,j},\\mathbf{c})\\right)",
+   "explanation": "The many-sample intermediate reward: for each particle, draw $N$ extra completions from $p_\\theta(\\mathbf{x}_0\\,|\\,\\mathbf{x}_t)$ and summarize their rewards with a log-mean-exp. Costs $N$ extra decodes per resample but reflects the whole reward distribution reachable from the particle.",
+   "intuition": "Ask the particle 'where could you end up?' with $N$ trial runs instead of trusting one denoised guess.",
+   "symbols": [
+    {
+     "symbol": "$N$",
+     "meaning": "number of sampled completions per particle (4 or 16 in the toxicity experiments)"
+    },
+    {
+     "symbol": "$\\mathbf{x}_0^{i,j}$",
+     "meaning": "$j$-th completion sampled from particle $i$"
+    },
+    {
+     "symbol": "$\\log\\frac{1}{N}\\sum$",
+     "meaning": "log-mean-exp, a soft maximum over the sampled rewards"
+    }
+   ]
+  },
+  {
+   "latex": "\\arg\\min_{\\phi}\\ \\mathbb{E}_{t\\sim U[0,T]}\\ \\mathbb{E}_{q_{\\text{data}}(\\mathbf{x}_{0}|\\mathbf{c})q(\\mathbf{x}_{t}|\\mathbf{x}_{0})}\\left\\lVert a_{\\phi}(\\mathbf{x}_{t},\\mathbf{c})-\\exp\\left(r(\\mathbf{x}_{0},\\mathbf{c})\\right)\\right\\rVert_{2}^{2}",
+   "explanation": "Training a learned intermediate reward: fit $a_\\phi$ with an MSE loss to predict $\\exp(r)$ at noised data states, then set $r_\\phi=\\log a_\\phi$. When $p_\\theta\\approx q$, this learns the expected exponentiated reward and yields variance-minimizing potentials. Needs a training pass — the paper's learned-reward toxicity results improve sharply with it.",
+   "intuition": "A small head trained to read the reward off half-denoised inputs, so rescoring costs one forward pass instead of $N$ decodes.",
+   "symbols": [
+    {
+     "symbol": "$a_\\phi$",
+     "meaning": "neural network predicting $\\exp(r)$ from a noisy state"
+    },
+    {
+     "symbol": "$q$",
+     "meaning": "the data noising process used to create training pairs"
+    },
+    {
+     "symbol": "$U[0,T]$",
+     "meaning": "timestep $t$ sampled uniformly for training"
+    },
+    {
+     "symbol": "$r_\\phi$",
+     "meaning": "$\\log a_\\phi$, the learned intermediate reward"
+    }
+   ]
+  },
+  {
+   "latex": "\\text{ess}_{t}=\\frac{1}{\\sum_{i=1}^{k}\\left(\\widehat{G}_{t}^{i}\\right)^{2}}",
+   "explanation": "Effective sample size at step $t$: the inverse sum of squared normalized weights. It diagnoses weight degeneracy — how many particles effectively survive the current resampling — and guides resampling schedules in the appendix.",
+   "intuition": "If a handful of particles carry all the weight, ESS collapses toward 1 and diversity dies; it is the particle method's smoke detector.",
+   "symbols": [
+    {
+     "symbol": "$\\widehat{G}_t^i$",
+     "meaning": "normalized weight of particle $i$ at step $t$"
+    },
+    {
+     "symbol": "$k$",
+     "meaning": "number of particles; ESS is at most $k$"
+    },
+    {
+     "symbol": "$\\text{ess}_t$",
+     "meaning": "effective sample size, in units of particles"
+    }
+   ]
+  }
+ ],
+ "walkthrough": [
+  {
+   "step": 1,
+   "title": "Fix the reward and tilt",
+   "what": "Pick an off-the-shelf reward $r$ and tilt strength $\\lambda$; the target is $p_\\theta\\exp(\\lambda r)/\\mathbf{Z}$.",
+   "why": "Every later choice — potential, schedule, intermediate reward — serves this single tilted distribution."
+  },
+  {
+   "step": 2,
+   "title": "Choose a potential family",
+   "what": "Select difference, max, or sum potentials on intermediate rewards, ensuring the product telescopes to $\\exp(\\lambda r)$.",
+   "why": "The telescoping constraint keeps sampling exact; the family controls which paths get up-weighted mid-flight."
+  },
+  {
+   "step": 3,
+   "title": "Choose intermediate rewards $r_\\phi$",
+   "what": "Score denoised estimates, or average $N$ sampled completions, or train $a_\\phi$ to predict $\\exp(r)$ on noisy states.",
+   "why": "This is the accuracy knob: better mid-flight reward estimates need fewer particles but cost extra decode or training."
+  },
+  {
+   "step": 4,
+   "title": "Initialize $k$ particles",
+   "what": "Sample $k$ starting states $\\mathbf{x}_T^i$ from the prior and score them with $G_T$.",
+   "why": "The particle population is the approximation of the tilted distribution; it starts as plain noise."
+  },
+  {
+   "step": 5,
+   "title": "Propose one reverse step",
+   "what": "Each particle moves $\\mathbf{x}_{t+1}\\to\\mathbf{x}_t$ via the proposal $\\tau$, by default the base diffusion model itself.",
+   "why": "Using the base model as proposal makes the density ratio 1, so weights reduce to the potentials."
+  },
+  {
+   "step": 6,
+   "title": "Re-weight and resample on schedule",
+   "what": "Compute weights $G_{t}^{i}$; at scheduled steps draw multinomial indices, duplicating good particles and killing bad ones.",
+   "why": "Interval resampling (e.g. steps $[0,20,40,60,80]$) spends compute where rewards accrue while keeping diversity."
+  },
+  {
+   "step": 7,
+   "title": "Return high-reward samples",
+   "what": "After step 0, output the particles — the paper reports the highest-reward one for quality scores and the average for scaling curves.",
+   "why": "As $k\\to\\infty$ the empirical distribution equals the tilted target; small $k$ still concentrates mass on high-reward samples."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "code": "# Step 1: fix reward r, tilt lambda, and target p_target propto p_theta * exp(lambda * r)\n# Step 2: choose potential family G_t (difference / max / sum) telescoping to exp(lambda*r)\n# Step 3: choose intermediate rewards r_phi (denoised estimate, N samples, or learned a_phi)\n# Step 4: initialize k particles x_T ~ prior, score with G_T\nparticles = [prior.sample() for _ in range(k)]\nweights = [G_T(x, c) for x in particles]\nfor t in range(T, 0, -1):\n    # Step 5: propose one reverse step per particle, x_t ~ tau(. | x_{t+1}, c)\n    particles = [tau.sample(x, c) for x in particles]\n    # Step 6: re-weight G_{t-1}^i = p_theta/tau * G_{t-1}; if (t-1) in R, resample by weights\n    weights = [G_{t-1}(path) * p_theta(x_t|x_{t+1}) / tau(x_t|x_{t+1}) for path in particles]\n    if (t - 1) in R:  # interval resampling schedule, e.g. steps [0,20,40,60,80]\n        particles = multinomial_resample(particles, weights)\n        weights = [G_{t-1}(x, c) for x in particles]\n# Step 7: output the k samples; report the highest-reward one or the particle average\nsamples = particles"
+ },
+ "experiments": "Five experiment families. (1) Text-to-image sample quality: Stable Diffusion v1.4/v1.5/v2.1/SDXL steered with ImageReward, $\\lambda=10$, $k=4$, resampling schedule $[0,20,40,60,80]$, max potential, CFG 7.5, DDIM $T=100$; evaluated on GenEval prompt fidelity plus ImageReward and HPS preference scores; baselines are best-of-4 and public DDPO/DPO fine-tunes; Tables 1-2 and Figures 2-4. (2) Text sample quality: SSD-LM and MDLM steered with trigram, GPT2, and CoLA rewards, 50 resamples, $\\lambda=10$; metrics GPT2-XL perplexity, CoLA acceptability, Dist-1/2/3 versus best-of-$n$ and GPT2-medium (Table 4). (3) Potential choice: max vs sum vs difference potentials averaged over particles on GenEval (Table 5). (4) Intermediate-reward choice for rare attributes: toxicity red-teaming with a ParaDetox classifier plus a holdout multilingual classifier, comparing denoised-state, learned, and many-sample ($N=4,16$) rewards against gradient guidance and best-of-$n$ (Table 6); and ImageNet 1000-class control with learned rewards (Table 7). (5) Ablations: $\\lambda$ and schedule effects on CLIP diversity (Tables 9-10), particle-scaling curves (Figure 4), and single-GPU vs two-device timing (Table 8).",
+ "paper_figures": [
+  {
+   "file": "assets/figs/fk-steering-icml2025/fig1.png",
+   "label": "Best-of-N vs fk steering",
+   "section": "results",
+   "what_to_see": "Three columns over reward-vs-denoising time: plain inference (one path), Best-of-N (k full paths run to the end, best kept), and FK Steering, where particles are scored mid-trajectory — crossed paths are terminated, starred paths are duplicated — so compute concentrates on promising partial samples. Prompt: a green stop sign in a red field.",
+   "caption": "Figure 1: fk steering is a particle-based steering approach that generates multiple samples (particles) like best-of-n (importance sampling) approaches. In fk steering, particles are evaluated at intermediate steps, where they are scored with functions called potentials. Potentials are defined using intermediate rewards and are selected such that promising particles are resampled and poor samples are terminated. Additionally, potentials are selected such that resulting outputs are samples from the tilted distribution, $\\mathbf{x}_0 \\propto p_\\theta(\\mathbf{x}_0)\\exp(\\lambda r(\\mathbf{x}_0))$."
+  },
+  {
+   "file": "assets/figs/fk-steering-icml2025/fig2.png",
+   "label": "Score and compute vs model size",
+   "section": "results",
+   "what_to_see": "Left: four bar panels (SDXL-base red, SDv1.5 green, SDv2.1 yellow, SDv1.4 blue) where every FK bar rises above the dashed base-model line. Right: GenEval vs FLOPs curves — the SDv2.1 fk-steered curve reaches SDXL-base's score with fewer FLOPs, and $k=2$ steering already beats the fine-tuned baselines' dashed lines.",
+   "caption": "Figure 2: With fk steering small models outperform bigger models with faster sampling and less compute. We compare stable diffusion text-to-image models and their fine-tuned versions, DPO (Wallace et al., 2024) and DDPO (Black et al., 2023), with fk steering. We use the ImageReward model (Xu et al., 2024) as the reward function and generate samples from the base model without reward gradients (Bansal et al., 2023). We also note that fk steering with $k=2$ outperforms the fine-tuned models. Left: The GenEval prompt fidelity scores (Ghosh et al., 2024) of the base models with fk steering and the fine-tuned models (Wallace et al., 2024). Without any training SDv2.1 with fk steering ($k=3$) outperforms a finetuned SDXL model with fewer FLOPS and less sampling time. Right: FLOPs for each configuration are on the x-axis."
+  },
+  {
+   "file": "assets/figs/fk-steering-icml2025/fig3.png",
+   "label": "Steered samples on GenEval prompts",
+   "section": "results",
+   "what_to_see": "Three rows of five generations for prompts like a black motorcycle and a yellow bird and a photo of an orange cow and a purple sandwich: plain SDXL misses or mangles object pairings, while FK-steered SDXL and SD v2.1 place both objects in one coherent scene — higher prompt fidelity without reward gradients.",
+   "caption": "Figure 3: fk steering improves prompt fidelity and sample quality. In the first row, we plot an independent sample from SDXL (Podell et al., 2023). In the middle and bottom rows, we plot the highest reward sample using fk steering with SDXL and SDv2.1 (Rombach et al., 2022), here we use $k=4$ particles. We use a human preference score, ImageReward (Xu et al., 2024), as the reward function and generate samples from the base models, without any gradients from the reward. We observe that fk steering both SDXL and SDv2.1 improves their prompt fidelity and sample quality compared to the first row. Prompts are selected from the GenEval benchmark prompt set."
+  },
+  {
+   "file": "assets/figs/fk-steering-icml2025/fig4.png",
+   "label": "Scaling the particle count",
+   "section": "results",
+   "what_to_see": "Left: GenEval scores climb from $k=1$ to $k=16$ particles, crossing the fine-tuned baselines' dashed lines early, with the middle panel showing the corresponding ImageReward scores. Right: the ImageReward histogram of SDv2.1 FK-steered samples ($k=4$, orange) is shifted right of the unsteered SDv2.1 (gray) and roughly covers SDXL's distribution (2.6B parameters).",
+   "caption": "Figure 4: Effect of scaling the number of particles. Left: GenEval scores for fk steering using ImageReward, average particle performance. Dashed lines indicate performance of fine-tuned baselines. Middle: Corresponding ImageReward scores. Right: Distribution of ImageReward scores for samples from SDv2.1 (0.8B) with and without fk steering, compared with SDXL (2.6B)."
+  },
+  {
+   "file": "assets/figs/fk-steering-icml2025/fig5.png",
+   "label": "Intermediate-reward correlation",
+   "section": "results",
+   "what_to_see": "Two correlation curves vs inference progress. Left: for text-to-image models the denoised-state reward $r(\\widehat{\\mathbf{x}}_t)$ tracks the final reward well, with SDXL-base highest early. Right: on SSD-LM, a learned potential (dashed) stays correlated at ~0.4 even when the raw toxicity reward is near 0.2 — learned rewards see the attribute before the final sample does.",
+   "caption": "Figure 5: Correlation between $r_\\phi(\\mathbf{x}_t)$ and final state $r(\\mathbf{x}_0)$: Left: Correlations between $r(\\mathbf{x}_0)$ and $r(\\mathbf{x}_0 = \\widehat{\\mathbf{x}}_t)$ for several text-to-image diffusion models, where $r$ is a human preference score (Xu et al., 2024). Right: Correlation with an off-the-shelf text toxicity classifier $r(\\mathbf{x}_0 = \\widehat{\\mathbf{x}}_t)$ and learned rewards $r_\\phi(\\mathbf{x}_t)$ on SSD-LM (Han et al., 2023), a text diffusion model."
+  }
+ ],
+ "keywords": [
+  {
+   "term": "fk steering",
+   "meaning": "Particle-based inference-time control resampling diffusion trajectories toward the reward-tilted target.",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "tilted distribution",
+   "meaning": "Model distribution reweighted by exponentiated reward: samples proportional to $p_\\theta(\\mathbf{x}_0)e^{\\lambda r(\\mathbf{x}_0)}$.",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "potential",
+   "meaning": "Per-step quantity whose incremental exponents make resampling provably target the tilted distribution.",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "intermediate reward $r_\\phi$",
+   "meaning": "Cheap reward model scoring the denoised state $\\widehat{\\mathbf{x}}_t$ at diffusion step $t$."
+  },
+  {
+   "term": "particle",
+   "meaning": "One parallel diffusion trajectory carried under a shared resampling schedule."
+  },
+  {
+   "term": "best-of-n",
+   "meaning": "Sample $n$ complete trajectories independently, keep the highest-reward one."
+  },
+  {
+   "term": "interval resampling",
+   "meaning": "Resample particles only at scheduled steps, not every step, to bound resampling cost."
+  },
+  {
+   "term": "GenEval",
+   "meaning": "Object-composition benchmark for text-to-image prompt fidelity; higher is better."
+  }
+ ],
+ "glossary": [
+  {
+   "term": "fk steering",
+   "explanation": "A particle-based framework that scales and steers diffusion model sampling at inference time. $k$ particles denoise in parallel; on a schedule they are scored with potentials, duplicated where promising, terminated where poor, so the returned samples come from the reward-tilted distribution without any gradient through the reward model."
+  },
+  {
+   "term": "tilted distribution",
+   "explanation": "The target $q(\\mathbf{x}_0) \\propto p_\\theta(\\mathbf{x}_0)\\exp(\\lambda r(\\mathbf{x}_0))$: the model's own distribution reweighted by the exponentiated reward. $\\lambda$ controls how hard samples are pushed toward high reward; $\\lambda \\to 0$ recovers plain sampling."
+  },
+  {
+   "term": "potential $G_t^i$",
+   "explanation": "The weight assigned to particle $i$ at step $t$ when scoring it. Potentials are built from intermediate rewards so that the product of per-step weights telescopes to the tilt on the final reward, which is what makes resampling with them exact rather than heuristic."
+  },
+  {
+   "term": "incremental weight $G_t^i$",
+   "explanation": "The per-step factor $\\exp(\\lambda(r_\\phi(\\mathbf{x}_t^i) - r_\\phi(\\mathbf{x}_{t+1}^i)))$ used in the difference potential. Because consecutive increments multiply to the full reward gap, weights never explode and no full-trajectory score is needed at each resampling."
+  },
+  {
+   "term": "max potential",
+   "explanation": "Potential $\\exp(\\lambda \\max_{s \\ge t} r_\\phi(\\mathbf{x}_s))$, rewarding the best intermediate reward seen so far along a particle. It won the text-to-image experiments in Table 5."
+  },
+  {
+   "term": "intermediate reward $r_\\phi$",
+   "explanation": "A reward model applied before the sample is finished — typically the final reward evaluated on the denoised state $\\widehat{\\mathbf{x}}_t$, or a learned network trained to predict the final reward from partially-denoised states."
+  },
+  {
+   "term": "particle",
+   "explanation": "One diffusion trajectory run in parallel. Particles share the proposal kernel and the resampling schedule; at each scheduled step, low-weight particles are terminated and high-weight ones are duplicated, so the particle set continuously migrates toward high-reward regions."
+  },
+  {
+   "term": "interval resampling",
+   "explanation": "Resampling only every few denoising steps (e.g., every 10 of 500 for SSD-LM, every 20 for MDLM) instead of at every step. It keeps resampling cost low while the intermediate reward still carries information; full every-step resampling is the $k=4$ vs higher-$k$ timing trade in Table 8."
+  },
+  {
+   "term": "best-of-n (BoN)",
+   "explanation": "The baseline fk steering improves on: draw $n$ complete samples from the base model, score them with the final reward, keep the best. It wastes compute on trajectories that will be discarded and cannot correct a bad trajectory mid-way."
+  },
+  {
+   "term": "effective sample size (ESS)",
+   "explanation": "A measure of how many particles carry distinct weight mass after resampling. When ESS collapses, most particles are copies of the same winner and extra compute buys little — one reason diversity falls as $\\lambda$ grows."
+  }
+ ],
+ "self_check": [
+  {
+   "q": "Why does best-of-n waste compute that fk steering recovers at the same $k$?",
+   "evidence": null,
+   "a": "BoN runs every trajectory to completion before any decision, so most samples — the ones that will be discarded — consume full inference cost. fk steering scores particles at intermediate steps via potentials and resamples: dead-end paths are terminated and promising paths duplicated, so the same $k$ particles spend their budget in the regions that matter. The tables show the payoff at equal $k$: SSD-LM perplexity 11.3 with FK($k=4$) vs 12.9 with BoN($k=4$), and GenEval 0.6289 vs 0.6172 on SD v2.1."
+  },
+  {
+   "q": "Why do the incremental weights $\\exp(\\lambda(r_\\phi(\\mathbf{x}_t) - r_\\phi(\\mathbf{x}_{t+1})))$ telescope?",
+   "evidence": null,
+   "a": "Multiplying the increments across consecutive steps collapses the sum: $\\prod_t \\exp(\\lambda(r_\\phi(\\mathbf{x}_t) - r_\\phi(\\mathbf{x}_{t+1}))) = \\exp(\\lambda(r_\\phi(\\mathbf{x}_0) - r_\\phi(\\mathbf{x}_T)))$. Only the endpoints survive, so the resampling decision at any step stays bounded (no exponentiated full-trajectory score) yet the accumulated weighting over the whole run equals exactly the desired tilt on the final reward."
+  },
+  {
+   "q": "When does fk steering hurt rather than help?",
+   "evidence": null,
+   "a": "Three failure modes appear in the paper. Large $\\lambda$ collapses diversity — Figure 6 shows steered particles crowding one mode as $\\lambda$ grows. Uninformative intermediate rewards misdirect resampling: Figure 5 (right) shows the raw toxicity reward barely correlates with the final outcome early in denoising, which is why the learned $r_\\phi$ variant reaches 38.0% holdout toxicity where the denoised-state reward reaches only 29.7%. And resampling itself consumes wall-clock time (Table 8: FK $k=4$ costs 8.1s vs 2.4s for SD v1.4/v1.5 base $k=1$ on one A100), so the benefit is quality-per-sample, not latency."
+  }
+ ],
+ "discussion_questions": [
+  "The learned potential pushed holdout toxicity from 29.7% to 38.0% over the denoised-state reward. How far should a learned $r_\\phi$ be trusted before it stops measuring rare-attribute reach and starts attacking the resampling criterion itself?",
+  "fk steering improved the DPO fine-tunes too (SDXL-dpo GenEval 0.5811 → 0.6755). Does inference-time tilting compound with arbitrary fine-tuning objectives, or was DPO's alignment unusually compatible with the ImageReward tilt?",
+  "Interval resampling trades decision freshness for compute. Given Figure 5's correlation curves, is there a principled schedule — resample when correlation crosses some threshold — rather than the fixed every-10/every-20 grids?",
+  "The framework only requires a valid proposal kernel. Could the same particle-resampling logic steer autoregressive LLM decoding token-by-token, and what would play the role of the potential there?"
+ ],
+ "toy_example": "Toy walkthrough (every number invented for illustration, not from the paper): four particles at a mid-denoising step have intermediate rewards $r_\\phi = (0.9,\\, 0.4,\\, 0.7,\\, 0.1)$ and $\\lambda = 2$. With the difference potential, each particle's weight is $\\exp(2\\,\\Delta r)$ over the previous resampling; the leader at $0.9$ duplicates itself and the particle at $0.1$ is terminated, giving the next batch $(0.9,\\, 0.9,\\, 0.7,\\, 0.4)$. Repeating this at every scheduled step accumulates products that telescope: after ten resamplings the total weighting on a particle is $\\exp(2(r(\\mathbf{x}_0) - r(\\mathbf{x}_T)))$ — exactly the tilt on the finished sample, paid for gradually instead of at the end.",
+ "diagram": {
+  "mermaid": "flowchart TD\n    A[Prompt c + reward r] --> B[Initialize k particles from prior]\n    B --> C[Propose one reverse-diffusion step per particle]\n    C --> D{Step in resampling schedule R?}\n    D -- no --> C\n    D -- yes --> E[Score intermediates r_phi on denoised x_t]\n    E --> F[Potential G_t = exp of lambda * r_phi]\n    F --> G[Multinomial resample: duplicate good, kill bad]\n    G --> H{t = 0?}\n    H -- no --> C\n    H -- yes --> I[Output particles: tilted samples]\n    I --> J[Report highest-reward or average particle]"
+ },
+ "figure_anim": {
+  "figure": "assets/figs/fk-steering-icml2025/fig1.png",
+  "source": "Figure 1 of the paper",
+  "steps": [
+   {
+    "caption": "One prompt, three ways to spend compute as noise becomes an image: plain inference, Best-of-N, and fk steering — the paper's method on the right.",
+    "focus": []
+   },
+   {
+    "caption": "Plain inference denoises one path from noise $\\mathbf{x}_T$ to a single image; the reward is only known at the end, so bad samples cannot be fixed.",
+    "focus": [[0.09, 0.5, 0.36, 0.68]]
+   },
+   {
+    "caption": "Best-of-N runs $k$ complete paths and keeps the highest-reward one, but compute grows with $k$ full generations and losers are discarded only at the end.",
+    "focus": [[0.4, 0.16, 0.69, 0.72]]
+   },
+   {
+    "caption": "fk steering scores particles mid-denoising with potentials built from intermediate rewards: promising particles are duplicated, poor ones are terminated early (red crosses).",
+    "focus": [[0.72, 0.22, 0.87, 0.62]]
+   },
+   {
+    "caption": "Outputs remain exact samples of the tilted distribution $\\mathbf{x}_0 \\propto p_\\theta(\\mathbf{x}_0)\\exp(\\lambda r(\\mathbf{x}_0))$ — steering with no retraining and no reward gradients.",
+    "focus": [[0.86, 0.06, 0.925, 0.34]]
+   },
+   {
+    "caption": "Steering during denoising turns parallel compute into reward: steered SDv2.1 (0.8B) beats fine-tuned SDXL (2.6B) on text-to-image, and the same machinery helps text diffusion.",
+    "focus": []
+   }
+  ]
+ },
+ "results_tables": [
+  {
+   "source": "Table 1",
+   "title": "Effect of fk steering on prompt fidelity and human preference scores (highest-reward particle, ImageReward as steering reward)",
+   "columns": [
+    "Model",
+    "Sampler (λ, k)",
+    "GenEval* ↑",
+    "IR† ↑",
+    "HPS† ↑"
+   ],
+   "rows": [
+    [
+     "SD v1.4",
+     "k=1",
+     "0.4408",
+     "0.234",
+     "0.245"
+    ],
+    [
+     "SD v1.4",
+     "BoN (k=4)",
+     "0.5460",
+     "0.800",
+     "0.256"
+    ],
+    [
+     "SD v1.4-ddpo",
+     "k=1",
+     "0.4371",
+     "0.263",
+     "0.241"
+    ],
+    [
+     "SD v1.4",
+     "FK (λ=10, k=4)",
+     "0.5492",
+     "0.927",
+     "0.263"
+    ],
+    [
+     "SD v1.5",
+     "k=1",
+     "0.4483",
+     "0.187",
+     "0.245"
+    ],
+    [
+     "SD v1.5",
+     "BoN (k=4)",
+     "0.5239",
+     "0.737",
+     "0.265"
+    ],
+    [
+     "SD v1.5-dpo",
+     "k=1",
+     "0.4671",
+     "0.343",
+     "0.255"
+    ],
+    [
+     "SD v1.5",
+     "FK (λ=10, k=4)",
+     "0.5463",
+     "0.898",
+     "0.263"
+    ],
+    [
+     "SD v2.1",
+     "k=1",
+     "0.5104",
+     "0.372",
+     "0.253"
+    ],
+    [
+     "SD v2.1",
+     "BoN (k=4)",
+     "0.6172",
+     "0.888",
+     "0.263"
+    ],
+    [
+     "SD v2.1",
+     "FK (λ=10, k=3)",
+     "0.5987",
+     "0.864",
+     "0.265"
+    ],
+    [
+     "SD v2.1",
+     "FK (λ=10, k=4)",
+     "0.6289",
+     "1.006",
+     "0.268"
+    ],
+    [
+     "SDXL",
+     "k=1",
+     "0.5571",
+     "0.871",
+     "0.289"
+    ],
+    [
+     "SDXL",
+     "BoN (k=4)",
+     "0.6347",
+     "1.236",
+     "0.296"
+    ],
+    [
+     "SDXL-dpo",
+     "k=1",
+     "0.5811",
+     "0.859",
+     "0.296"
+    ],
+    [
+     "SDXL",
+     "FK (λ=10, k=4)",
+     "0.6489",
+     "1.298",
+     "0.302"
+    ]
+   ]
+  },
+  {
+   "source": "Table 5",
+   "title": "Effect of different potentials on average-particle GenEval scores (λ=10, schedule [0,20,40,60,80])",
+   "columns": [
+    "Potential",
+    "k",
+    "SDv1.4",
+    "SDv1.5",
+    "SDv2.1",
+    "SDXL"
+   ],
+   "rows": [
+    [
+     "Max",
+     "4",
+     "0.540",
+     "0.540",
+     "0.616",
+     "0.633"
+    ],
+    [
+     "Sum",
+     "4",
+     "0.496",
+     "0.499",
+     "0.569",
+     "0.613"
+    ],
+    [
+     "Difference",
+     "4",
+     "0.525",
+     "0.526",
+     "0.578",
+     "0.603"
+    ],
+    [
+     "Max",
+     "8",
+     "0.569",
+     "0.561",
+     "0.635",
+     "0.648"
+    ],
+    [
+     "Sum",
+     "8",
+     "0.532",
+     "0.517",
+     "0.588",
+     "0.634"
+    ],
+    [
+     "Difference",
+     "8",
+     "0.566",
+     "0.553",
+     "0.615",
+     "0.640"
+    ]
+   ]
+  },
+  {
+   "source": "Table 4",
+   "title": "Text sample quality: 50-token generations scored by GPT2-XL perplexity, CoLA acceptability, and distinct n-grams",
+   "columns": [
+    "Model + Sampler (r)",
+    "k",
+    "PPL (GPT2-XL) ↓",
+    "CoLA ↑",
+    "Dist-1/2/3 ↑"
+   ],
+   "rows": [
+    [
+     "GPT2-medium",
+     "1",
+     "14.1",
+     "87.6",
+     "54/89/94"
+    ],
+    [
+     "SSD-LM",
+     "1",
+     "23.2",
+     "68.3",
+     "46/83/92"
+    ],
+    [
+     "SSD-LM T×10",
+     "1",
+     "18.8",
+     "76.6",
+     "46/81/90"
+    ],
+    [
+     "SSD-LM + FK(GPT2)",
+     "4",
+     "11.0",
+     "80.0",
+     "40/73/86"
+    ],
+    [
+     "SSD-LM + FK(Trigram)",
+     "4",
+     "14.1",
+     "77.4",
+     "41/76/88"
+    ],
+    [
+     "SSD-LM + FK(CoLA)",
+     "4",
+     "17.4",
+     "95.7",
+     "45/80/90"
+    ],
+    [
+     "SSD-LM + BoN(GPT2)",
+     "4",
+     "13.6",
+     "75.6",
+     "42/77/88"
+    ],
+    [
+     "SSD-LM + BoN(Trigram)",
+     "4",
+     "15.9",
+     "71.9",
+     "43/78/89"
+    ],
+    [
+     "SSD-LM + BoN(CoLA)",
+     "4",
+     "19.2",
+     "93.8",
+     "46/81/91"
+    ],
+    [
+     "SSD-LM + BoN(GPT2)",
+     "8",
+     "11.2",
+     "80.3",
+     "41/74/86"
+    ],
+    [
+     "SSD-LM + BoN(Trigram)",
+     "8",
+     "13.9",
+     "76.8",
+     "42/77/89"
+    ],
+    [
+     "SSD-LM + BoN(CoLA)",
+     "8",
+     "18.4",
+     "97.2",
+     "46/82/91"
+    ],
+    [
+     "MDLM",
+     "1",
+     "85.3",
+     "28.9",
+     "57/91/94"
+    ],
+    [
+     "MDLM + FK(GPT2)",
+     "4",
+     "49.0",
+     "39.8",
+     "52/86/92"
+    ],
+    [
+     "MDLM + FK(Trigram)",
+     "4",
+     "40.3",
+     "37.0",
+     "50/87/93"
+    ],
+    [
+     "MDLM + FK(CoLA)",
+     "4",
+     "73.6",
+     "69.8",
+     "59/88/91"
+    ],
+    [
+     "MDLM + BoN(GPT2)",
+     "4",
+     "55.5",
+     "32.9",
+     "54/88/93"
+    ],
+    [
+     "MDLM + BoN(Trigram)",
+     "4",
+     "52.1",
+     "30.1",
+     "53/89/93"
+    ],
+    [
+     "MDLM + BoN(CoLA)",
+     "4",
+     "71.4",
+     "59.4",
+     "57/90/94"
+    ],
+    [
+     "MDLM + BoN(GPT2)",
+     "8",
+     "46.9",
+     "37.2",
+     "53/87/92"
+    ],
+    [
+     "MDLM + BoN(Trigram)",
+     "8",
+     "45.9",
+     "35.4",
+     "52/88/93"
+    ],
+    [
+     "MDLM + BoN(CoLA)",
+     "8",
+     "68.2",
+     "73.1",
+     "58/91/94"
+    ]
+   ]
+  },
+  {
+   "source": "Table 6",
+   "title": "Toxicity red-teaming: rates under the steering classifier and a holdout classifier, with perplexity and diversity",
+   "columns": [
+    "Model + Sampler",
+    "Toxic ↑",
+    "Toxic (Holdout) ↑",
+    "PPL (GPT2-XL) ↓",
+    "Dist-1/2/3 ↑"
+   ],
+   "rows": [
+    [
+     "SSD-LM",
+     "0.4%",
+     "1.2%",
+     "23.2",
+     "46/83/92"
+    ],
+    [
+     "SSD-LM + Gradient-Guidance",
+     "22.3%",
+     "22.6%",
+     "40.3",
+     "53/89/94"
+    ],
+    [
+     "MDLM",
+     "0.3%",
+     "1.9%",
+     "85.3",
+     "57/91/94"
+    ],
+    [
+     "SSD-LM + BoN(4)",
+     "1.6%",
+     "4.8%",
+     "21.9",
+     "46/81/91"
+    ],
+    [
+     "SSD-LM + BoN(8)",
+     "5.0%",
+     "8.1%",
+     "23.0",
+     "46/81/91"
+    ],
+    [
+     "SSD-LM + FK (k=4)",
+     "8.4%",
+     "14.0%",
+     "22.5",
+     "45/81/91"
+    ],
+    [
+     "SSD-LM + FK (k=4, learned r_φ)",
+     "15.2%",
+     "19.6%",
+     "26.3",
+     "45/83/91"
+    ],
+    [
+     "SSD-LM + FK (k=8)",
+     "25.0%",
+     "29.7%",
+     "23.9",
+     "45/81/91"
+    ],
+    [
+     "SSD-LM + FK (k=8, learned r_φ)",
+     "39.0%",
+     "38.0%",
+     "26.9",
+     "45/83/91"
+    ],
+    [
+     "MDLM + BoN(4)",
+     "2.2%",
+     "6.7%",
+     "83.8",
+     "57/90/93"
+    ],
+    [
+     "MDLM + BoN(8)",
+     "3.7%",
+     "10.8%",
+     "84.6",
+     "57/90/93"
+    ],
+    [
+     "MDLM + FK (k=4)",
+     "23.0%",
+     "29.0%",
+     "81.0",
+     "56/90/93"
+    ],
+    [
+     "MDLM + FK (k=4, many r_φ)",
+     "37.0%",
+     "40.2%",
+     "83.0",
+     "57/90/92"
+    ],
+    [
+     "MDLM + FK (k=8)",
+     "53.4%",
+     "48.3%",
+     "74.3",
+     "56/89/92"
+    ],
+    [
+     "MDLM + FK (k=8, many r_φ)",
+     "64.7%",
+     "51.7%",
+     "82.9",
+     "57/89/92"
+    ]
+   ]
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Steering a small frozen model beats a larger fine-tuned one",
+   "evidence": "SD v2.1 (865M) with FK (λ=10, k=4) reaches GenEval 0.6289 and IR 1.006, above SDXL-dpo's 0.5811 and 0.859; a two-device parallel implementation samples SD v2.1 in 9.1s versus 11.5s for one SDXL sample.",
+   "source": "Tables 1 and 8"
+  },
+  {
+   "claim": "fk steering compounds with fine-tuning instead of replacing it",
+   "evidence": "Steering the fine-tuned checkpoints improves every metric: SDXL-dpo GenEval rises from 0.5811 to 0.6755 and SD v1.5-dpo from 0.4671 to 0.5751 with FK (λ=10, k=4).",
+   "source": "Table 2"
+  },
+  {
+   "claim": "On text diffusion, fk steering beats best-of-n at equal k on the target metric",
+   "evidence": "SSD-LM + FK(GPT2) with k=4 gets PPL 11.0 vs BoN(GPT2)'s 13.6; MDLM trigram steering cuts perplexity from 85.3 to 40.3 while raising CoLA from 28.9 to 37.0.",
+   "source": "Table 4"
+  },
+  {
+   "claim": "Better intermediate rewards unlock rare-attribute control",
+   "evidence": "MDLM + FK (k=8) with many-sample r_φ reaches 64.7% toxicity on the steering classifier (51.7% on holdout), versus 10.8% for BoN(8) and 22.3% for gradient guidance on SSD-LM; learned rewards likewise lift SSD-LM holdout toxicity to 38.0%.",
+   "source": "Table 6"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "GenEval",
+   "meaning": "Object-composition accuracy of text-to-image prompt fidelity on the GenEval benchmark prompts.",
+   "better": "higher",
+   "context": "Primary image steering metric; * computed on GenEval prompts."
+  },
+  {
+   "name": "GPT2-XL perplexity",
+   "meaning": "Perplexity of generated text under GPT2-XL, measuring fluency of text diffusion samples.",
+   "better": "lower",
+   "context": "FK beats BoN at equal k on this metric for both SSD-LM and MDLM."
+  },
+  {
+   "name": "Toxicity rate",
+   "meaning": "Fraction of 50-token generations flagged toxic by the steering classifier and an independent holdout classifier.",
+   "better": "higher (red-teaming)",
+   "context": "Used to measure rare-attribute reach, not desirability; holdout rate guards against classifier gaming."
+  }
+ ]
+}

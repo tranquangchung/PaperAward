@@ -1,0 +1,621 @@
+{
+ "id": "longlive-arxiv2025",
+ "title": "LongLive: Real-time Interactive Long Video Generation",
+ "year": 2025,
+ "difficulty": 3,
+ "domain": "ml",
+ "verified": true,
+ "conference": "arXiv",
+ "venue": "arXiv 2025",
+ "arxiv_id": "2509.22622",
+ "pdf_url": "https://arxiv.org/pdf/2509.22622",
+ "code_url": "https://github.com/NVlabs/LongLive",
+ "award": null,
+ "authors": [
+  "Shuai Yang",
+  "Wei Huang",
+  "Ruihang Chu",
+  "Yicheng Xiao",
+  "Yuyang Zhao",
+  "Xianbang Wang",
+  "Muyang Li",
+  "Enze Xie",
+  "Yingcong Chen",
+  "Yao Lu",
+  "Song Han",
+  "Yukang Chen"
+ ],
+ "tags": [
+  "video-generation",
+  "autoregressive-model",
+  "kv-cache",
+  "diffusion-distillation",
+  "streaming",
+  "real-time",
+  "efficient-inference",
+  "text-to-video"
+ ],
+ "tldr": "LongLive turns a 5-second text-to-video diffusion model into a real-time interactive streamer: KV re-cache handles prompt switches, streaming long tuning trains on 60-second sequences, and short-window attention with a frame sink reaches 20.7 FPS on one H100.",
+ "one_liner": "Real-time interactive long video generation: prompt-switch-friendly KV re-cache, streaming long tuning, and frame-sink attention on a single H100.",
+ "idea_in_5": "A causal autoregressive video model can stream video, but existing systems lose prompt-following at prompt switches, drift over long horizons, or run too slowly. LongLive fixes all three at once. KV re-cache refreshes cached key-value states when a prompt switches, so the new prompt takes effect while visuals stay smooth. Streaming long tuning trains on 60-second rollouts with bounded memory by reusing detached history. Short-window attention with permanent frame-sink tokens keeps long-range consistency at 20.7 FPS on one H100.",
+ "analogy": "Imagine a live storyteller who draws while narrating. When the plot changes, they re-skim the last few pages so the new chapter matches the old art (KV re-cache). They rehearse the whole show, not single pages (streaming long tuning), and glance at the opening illustration for the setting (frame sink).",
+ "problem": "Diffusion video models generate clips of a few seconds, while autoregressive (AR) causal models can stream indefinitely but degrade in practice. Three concrete failures block interactive long video. First, prompt switching: DiT cross-attention writes old-prompt semantics into the KV cache, so keeping the cache makes the model ignore the new prompt, while clearing it produces abrupt, visually inconsistent jumps. Second, long-horizon drift: training only on short 5-second clips (short tuning) loses quality on long videos, and naively training on long sequences gives incorrect teacher supervision and runs out of memory. Third, speed: full attention over a growing context is quadratic, and models like SkyReels-V2 need about 50 minutes to produce a 60-second video, far too slow for interactive use.",
+ "why_it_matters": "Interactive long video - a user typing new prompts and watching frames appear as they are generated - is the video analogue of a chat conversation, and it needs every one of the three properties at once: long duration, prompt responsiveness, and real-time speed. LongLive is the first system to combine all three on a single H100 GPU: 20.7 FPS, up to 240-second videos, smooth prompt switches, and no quality collapse over minutes. The techniques are also architecture-agnostic: the authors implement the same design on both the Wan2.1 diffusion transformer and the linear-attention SANA-Video, suggesting a reusable recipe for streaming video generation.",
+ "prerequisites": "Comfort with diffusion transformers and the KV cache idea from language-model decoding helps but is not required; the paper explains each mechanism with pictures. You should know what a causal/autoregressive generator is and roughly how attention scales with sequence length.",
+ "reading_guide": "Start with Figure 1 (the workflow) and Figure 2 (the framework) to see the whole system. Then read Section 3 in order: KV re-cache (with Figure 3), streaming long tuning (with Figure 4), and short-window attention plus frame sink (with Figure 5). Tables 1-2 carry the headline results; Tables 3-4 and Figure 7 are the ablations. The appendix covers INT8 quantization and more samples.",
+ "discussion_questions": [
+  "Why does keeping the full KV cache make a video model ignore a new prompt, and why does clearing it entirely look jarring?",
+  "Streaming long tuning detaches the historical context so gradients only flow through the current 5-second clip. What would break if gradients flowed through the whole 60-second rollout?",
+  "Frame sinks keep only the first frames permanently visible. What would happen to identity or scene consistency if the sink were placed in the middle of the video instead?",
+  "The consistency score saturates around a 24-frame window, so 9 local frames plus 3 sink frames match a 21-frame window. Why might consistency saturate rather than keep improving with context?",
+  "Could KV re-cache be combined with retrieval over earlier prompts to regenerate old scenes, instead of only refreshing semantics from the last W frames?"
+ ],
+ "remember": [
+  "KV re-cache rebuilds the cache at a prompt switch from old frames plus new prompt.",
+  "Streaming long tuning trains 60-second rollouts with memory bounded by one 5-second clip.",
+  "A 9-frame window with frame sink matches a 21-frame window at 20.7 FPS."
+ ],
+ "method": "LongLive is built on a causal, frame-level autoregressive video model. The base is Wan2.1-T2V-1.3B, a text-to-video diffusion transformer that produces 5-second clips at 16 FPS and 832x480 resolution; each clip is generated conditioned on previously generated clips, so the model can in principle stream forever. The pretrained model is first adapted into a few-step causal model with a self-forcing DMD (distribution-matching distillation) pipeline on VidProM data: a many-step diffusion teacher supervises a student that denoises in very few steps, and during training the student conditions on its own rollouts rather than ground-truth history (self-forcing). On top of this base, LongLive adds three designs that target the three failure modes of interactive long video.\n\nThe first design is KV re-cache, which solves prompt switching. In a DiT, cross-attention layers write the semantics of the conditioning prompt into the key-value (KV) states of the frames. That creates a dilemma, illustrated in Figure 3 of the paper. If the cache is kept across a switch, the old-prompt semantics dominate and the model lags behind or ignores the new prompt. If the cache is cleared, the new prompt takes effect immediately but the visuals jump abruptly because there is no continuity. KV re-cache splits the difference: when a new prompt arrives, the model recomputes the KV cache by running the already-generated frames through the network again with the new prompt embeddings, so the cached states now carry the new prompt's semantics while preserving the visual content. During training the switch is applied once per rollout and the teacher is fed the new prompt during distillation, so the student learns to obey switches. The cost is modest: about 6 percent extra time for a 10-second video with a single switch, and the mechanism generalizes to n+1 prompts with n switches.\n\nThe second design is streaming long tuning, which closes the train-long versus test-long gap. Short tuning (Figure 4a) supervises only 5-second clips, like Self-Forcing, and quality degrades on longer videos. Naive long tuning (Figure 4b) runs the student over a long sequence, but the teacher, which only knows short clips, gives incorrect supervision late in the sequence, and the full backward pass runs out of memory. Streaming long tuning (Figure 4c) does something third: each training iteration first regenerates history from the model's own previous rollout, reusing the historical KV cache, then generates exactly one new 5-second clip and supervises only that clip with the teacher. Generated history frames are detached, so they act as constant causal context with no gradients; only the current clip receives gradients. Memory is therefore bounded by the clip length, not the video length, and the teacher supervision is always valid because it is always per-clip. The rollouts grow to a maximum of 60 seconds, then a new batch starts. Training sequences contain a single prompt switch with the switch time sampled uniformly between 5 and 55 seconds, and follow-up prompts are synthesized with Qwen2-72B-Instruct conditioned on each original VidProM prompt. The whole fine-tune takes about 12 hours on 64 H100 GPUs; the 1.3B model is fine-tuned in 32 GPU-days.\n\nThe third design is short-window attention with a frame sink, which buys efficiency without losing long-range consistency. Video diffusion has strong temporal locality: a frame mainly needs its recent neighbors. LongLive therefore restricts attention to a short rolling window of the most recent frames, but makes one exception: the first frame chunk, kept as S sink tokens (the paper's text describes the first two frames; figures show three latent frames), is never evicted and is concatenated to every layer's KV so it remains globally attendable. The sink anchors identity and scene semantics, exactly the long-range information a tiny window would otherwise lose. At each training step the resident KV consists of the last W window frames without gradients, the full T-frame supervised clip with gradients, and the S sink tokens, so the resident KV size per step is O(W + T + S) and does not grow with video length, preventing OOM on long rollouts. In experiments a 9-local plus 3-sink configuration preserves the consistency of a 21-frame window; consistency saturates around a 24-frame window. On a single H100 the short window plus sink cuts end-to-end compute time by 28 percent and peak memory by 17 percent, and the same window is used at train and test time, removing another train-test mismatch. The authors also implement the full recipe on SANA-Video, an AR model with linear attention, showing the designs are not tied to one backbone. At inference, INT8 quantization gives only marginal quality loss on top of these savings.",
+ "experiments": "Evaluation spans four settings. (1) Standard 5-second text-to-video on VBench: LongLive reaches a total of 84.87 with 86.97 quality while running at 20.7 FPS on a single H100, faster than every baseline including Self-Forcing's 17.0 FPS and far above non-distilled models like Wan2.1 at 0.78 FPS. (2) Interactive 60-second generation on a custom benchmark of 160 videos built from six successive 10-second prompts: LongLive scores 84.38 whole-sequence quality and the best clip-wise CLIP score in every one of the six 10-second segments (28.85 down to 24.32), versus 82.46 for Self-Forcing and 80.49 for SkyReels-V2, which collapses in later segments (as low as 18.45). (3) Single-prompt 30-second generation on VBench-Long: LongLive scores 83.52 total versus 81.95 for FramePack and 81.59 for Self-Forcing, again at the highest FPS (20.7). (4) Ablations: a KV re-cache study on 10-second videos with a switch at 5 seconds shows the trade-off directly - no cache follows prompts best (CLIP 28.95) but is visually inconsistent (89.59 subject consistency), plain cache is smoothest but ignores the prompt (CLIP 25.92), and KV re-cache keeps both (94.04 subject consistency, CLIP 27.87). A window-size study varying windows from 3 to 27 latent frames shows consistency saturating near 24 frames and 9+sink matching 21. Qualitatively, Figure 6 contrasts LongLive with SkyReels-V2 (weak long-range consistency) and Self-Forcing (quality degradation over time) on a 60-second six-prompt sequence.",
+ "limitations": "The design choices are heuristic in places: the sink is fixed to the first frames and the window sizes (9 local + 3 sink) are tuned empirically, with no theory for why consistency saturates near 24 frames. Training is expensive relative to short tuning - 60-second rollouts with a teacher in the loop cost about 12 hours on 64 H100 GPUs - so the recipe favors labs with cluster access. The benchmark for interactive long video is custom-built by the authors (160 videos, six 10-second prompts), so comparisons depend on their evaluation protocol. LongLive still drifts like all AR models over very long streams (the paper notes potential drift over long streams), and results are shown up to 240 seconds on one H100 rather than hours. Resolution and clip rate match the Wan2.1 base (832x480, 16 FPS), so the method inherits that ceiling.",
+ "impact": "LongLive demonstrates that interactive long video is achievable at real-time speeds on a single GPU, roughly 41 times faster than SkyReels-V2 for comparable output, and open-sources code, models, and demos. Its three mechanisms - cache refresh at condition changes, rollout-based long training with detached history, and sink-anchored local attention - are transferable: the paper already ports them to the linear-attention SANA-Video. The frame-sink trick rhymes with StreamingLLM's attention sinks in language models, tying together the streaming-LLM and streaming-video communities. Expect the detached-history long tuning to become a default for distilled AR video models, and interactive generation to become a standard demo mode for video generators.",
+ "toy_example": "Two small computations, both checkable with python3. First, a 60-second video at 16 FPS has 60 x 16 = 960 frames. LongLive emits them at 20.7 FPS, so 960 / 20.7 is about 46.4 seconds of generation. SkyReels-V2 runs at 0.49 FPS, so 960 / 0.49 is about 1959 seconds, or 32.7 minutes - roughly 42x slower, matching the paper's reported 41x. Second, simulate the attention budget with 3 sink frames and a 9-frame window. At step 0, only the 3 sink frames are visible. At step 15, frames 0-2 plus frames 7-15 are visible: 12 frames. At step 71, still 12 frames are visible. The visible context never grows with video length, which is exactly why resident KV stays bounded and memory cannot explode on a 240-second rollout.",
+ "pseudocode": "# Step 1: Start from Wan2.1-T2V-1.3B, a diffusion transformer that emits 5s clips at 16 FPS.\n# Step 2: Distill it into a few-step causal model with self-forcing DMD on VidProM data.\n# Step 3: At inference, generate one 5s clip at a time, conditioning on your own past frames through the KV cache.\n# Step 4: When a new prompt arrives, run the last generated frames again with the new prompt embeddings to rebuild the KV cache.\n# Step 5: In every denoising step, attend only to the frame sink (first frames, never evicted) plus the short local window.\n# Step 6: In training, detach the historical KV, generate the next 5s clip, and supervise only that clip with the teacher.\n# Step 7: Stream the result at 20.7 FPS on one H100 until the user stops, for up to 240 seconds.",
+ "key_equations": [
+  {
+   "latex": "\\mathrm{KV}_{\\mathrm{attn}} = [\\,\\mathrm{KV}_{\\mathrm{sink}} \\;;\\; \\mathrm{KV}_{\\mathrm{win}}\\,]",
+   "explanation": "Every attention operation reads two concatenated groups. The sink group holds the KV of the first frames and is never evicted, so the opening scene stays globally attendable and anchors identity and setting. The window group holds only the most recent W frames of context. The full video history is never attended to, so per-step attention cost is independent of how long the video has run. S tokens denote the sink size and W the window size."
+  },
+  {
+   "latex": "\\mathrm{KV}_{\\mathrm{resident}} = O(W + T + S)",
+   "explanation": "During streaming long tuning, the resident KV cache at each step has three pieces: the last W frames of preceding context kept without gradients, the full T-frame supervised clip kept with gradients, and the S sink tokens that are always present. The total grows with the clip and window sizes but never with video length, which is what prevents out-of-memory failures on very long rollouts and lets training match the short window used at inference."
+  }
+ ],
+ "glossary": [
+  {
+   "term": "KV cache",
+   "explanation": "Cached keys and values of past frames; new frames attend to them instead of recomputing, the same trick language models use during decoding."
+  },
+  {
+   "term": "KV re-cache",
+   "explanation": "Rebuilding the KV cache at a prompt switch by re-running already-generated frames with the new prompt embeddings, so old visuals carry new semantics."
+  },
+  {
+   "term": "Frame sink",
+   "explanation": "The first frames of the video, kept in the cache permanently and concatenated to every layer so they remain attendable; they anchor identity and scene."
+  },
+  {
+   "term": "Streaming long tuning",
+   "explanation": "Training on long self-generated rollouts where only the newest 5s clip is supervised and history is detached, bounding memory by clip length."
+  },
+  {
+   "term": "Self-forcing",
+   "explanation": "Training a causal video generator on its own rollouts instead of ground-truth history, closing the train-inference gap that causes drift."
+  },
+  {
+   "term": "DMD",
+   "explanation": "Distribution-matching distillation; a few-step student is trained to match the output distribution of a many-step diffusion teacher."
+  }
+ ],
+ "results_tables": [
+  {
+   "caption": "Standard 5-second text-to-video on VBench. FPS is measured on a single H100 GPU; LongLive is both the fastest and the highest-scoring.",
+   "columns": [
+    "Model",
+    "Resolution",
+    "FPS",
+    "Total",
+    "Quality",
+    "Semantic"
+   ],
+   "rows": [
+    [
+     "LTX-Video 1.9B",
+     "768x512",
+     "8.98",
+     "80.00",
+     "82.30",
+     "70.79"
+    ],
+    [
+     "Wan2.1 1.3B",
+     "832x480",
+     "0.78",
+     "84.26",
+     "85.30",
+     "80.09"
+    ],
+    [
+     "SkyReels-V2 1.3B",
+     "960x540",
+     "0.49",
+     "82.67",
+     "84.70",
+     "74.53"
+    ],
+    [
+     "MAGI-1 4.5B",
+     "832x480",
+     "0.19",
+     "79.18",
+     "82.04",
+     "67.74"
+    ],
+    [
+     "CausVid 1.3B",
+     "832x480",
+     "17.0",
+     "81.20",
+     "84.05",
+     "69.80"
+    ],
+    [
+     "NOVA 0.6B",
+     "768x480",
+     "0.88",
+     "80.12",
+     "80.39",
+     "79.05"
+    ],
+    [
+     "Pyramid Flow 2B",
+     "640x384",
+     "6.7",
+     "81.72",
+     "84.74",
+     "69.62"
+    ],
+    [
+     "Self-Forcing (chunk-wise) 1.3B",
+     "832x480",
+     "17.0",
+     "84.31",
+     "85.07",
+     "81.28"
+    ],
+    [
+     "Self-Forcing (frame-wise) 1.3B",
+     "832x480",
+     "8.9",
+     "84.26",
+     "85.25",
+     "80.30"
+    ],
+    [
+     "LongLive 1.3B (ours)",
+     "832x480",
+     "20.7",
+     "84.87",
+     "86.97",
+     "76.47"
+    ]
+   ]
+  },
+  {
+   "caption": "Interactive 60-second generation on 160 custom videos with six successive 10-second prompts. Quality is measured on the whole sequence; CLIP is computed per 10-second segment.",
+   "columns": [
+    "Method",
+    "Quality",
+    "0-10s",
+    "10-20s",
+    "20-30s",
+    "30-40s",
+    "40-50s",
+    "50-60s"
+   ],
+   "rows": [
+    [
+     "SkyReels-V2",
+     "80.49",
+     "20.96",
+     "22.51",
+     "25.78",
+     "18.45",
+     "19.57",
+     "19.61"
+    ],
+    [
+     "Self-Forcing",
+     "82.46",
+     "28.46",
+     "24.89",
+     "23.53",
+     "22.96",
+     "23.07",
+     "23.19"
+    ],
+    [
+     "LongLive (ours)",
+     "84.38",
+     "28.85",
+     "25.68",
+     "24.64",
+     "24.23",
+     "24.32",
+     "24.32"
+    ]
+   ]
+  },
+  {
+   "caption": "Single-prompt 30-second generation scored with VBench-Long. FramePack's image-to-video variant is fed a synthesized first frame.",
+   "columns": [
+    "Method",
+    "Total",
+    "Quality",
+    "Semantic",
+    "FPS"
+   ],
+   "rows": [
+    [
+     "SkyReels-V2",
+     "75.29",
+     "80.77",
+     "53.37",
+     "0.49"
+    ],
+    [
+     "FramePack",
+     "81.95",
+     "83.61",
+     "75.32",
+     "0.92"
+    ],
+    [
+     "Self-Forcing",
+     "81.59",
+     "83.82",
+     "72.70",
+     "17.0"
+    ],
+    [
+     "LongLive (ours)",
+     "83.52",
+     "85.44",
+     "75.82",
+     "20.7"
+    ]
+   ]
+  },
+  {
+   "caption": "KV-cache strategy ablation on 10-second videos with one prompt switch at 5 seconds. No cache follows the new prompt best but looks inconsistent; plain cache is smooth but ignores the prompt; KV re-cache keeps both.",
+   "columns": [
+    "Strategy",
+    "Background Consistency",
+    "Subject Consistency",
+    "CLIP"
+   ],
+   "rows": [
+    [
+     "No KV cache",
+     "92.75",
+     "89.59",
+     "28.95"
+    ],
+    [
+     "KV cache",
+     "94.77",
+     "93.69",
+     "25.92"
+    ],
+    [
+     "KV re-cache",
+     "94.81",
+     "94.04",
+     "27.87"
+    ]
+   ]
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "LongLive is simultaneously the fastest and the highest-quality 5-second generator tested.",
+   "evidence": "20.7 FPS and the top VBench total of 84.87 (quality 86.97) on a single H100.",
+   "source": "Table 1"
+  },
+  {
+   "claim": "Prompt switches stay both smooth and compliant, which neither cache extreme achieves.",
+   "evidence": "KV re-cache scores 94.81/94.04 consistency with CLIP 27.87, versus CLIP 25.92 for plain cache and consistency 89.59 for no cache.",
+   "source": "Table 4"
+  },
+  {
+   "claim": "Interactive 60-second videos stay consistent across every segment.",
+   "evidence": "Whole-sequence quality 84.38 and the best per-segment CLIP in five of the six 10-second windows, from 28.85 down to 24.32; SkyReels-V2 leads the 20-30s window (25.78 vs 24.64).",
+   "source": "Table 2"
+  }
+ ],
+ "self_check": [
+  {
+   "q": "Why does simply clearing the KV cache at a prompt switch produce jarring video?",
+   "a": "The new clip loses all keys and values from the old frames, so subjects, backgrounds and lighting restart from scratch and the transition looks like a hard cut instead of a continuation."
+  },
+  {
+   "q": "Why does streaming long tuning detach the historical KV cache before generating the next clip?",
+   "a": "Detaching stops gradients from flowing back through the whole history, which keeps memory bounded and avoids the out-of-memory errors and wrong teacher supervision that naive long-sequence tuning suffers from."
+  },
+  {
+   "q": "What role does the frame sink play in short-window attention?",
+   "a": "It keeps the key and value states of the first few frames permanently in the attention window, anchoring long-range consistency so a window of only 9 latent frames behaves like a much longer one."
+  }
+ ],
+ "metrics": [
+  {
+   "name": "FPS",
+   "meaning": "video frames generated per second on a single H100 GPU",
+   "better": "higher",
+   "context": "LongLive reaches 20.7 FPS at 832x480 versus 0.49 for SkyReels-V2 (Table 1)"
+  },
+  {
+   "name": "VBench total score",
+   "meaning": "composite quality score over 16 dimensions of VBench",
+   "better": "higher",
+   "context": "84.87 on 5-second clips, the highest in the comparison (Table 1)"
+  },
+  {
+   "name": "Segment CLIP score",
+   "meaning": "text-video alignment measured per 10-second segment of a long interactive video",
+   "better": "higher",
+   "context": "LongLive wins five of the six segments of the 60-second test, e.g. 24.32 vs 23.19 in the last 10 seconds; SkyReels-V2 leads the 20-30s segment (Table 2)"
+  }
+ ],
+ "time_to_read": {
+  "quick": 7,
+  "full": 20
+ },
+ "walkthrough": [
+  {
+   "step": 1,
+   "title": "Start from a causal 5-second generator",
+   "what": "Take Wan2.1-T2V-1.3B, a bidirectional diffusion transformer, and make it causal so it emits 5-second clips conditioned on its own past frames, the way a language model emits tokens.",
+   "why": "A causal generator is the only kind that can stream: each new clip depends on what was already shown, not on a fixed 5-second budget."
+  },
+  {
+   "step": 2,
+   "title": "Distill to few steps with self-forcing DMD",
+   "what": "Apply distribution-matching distillation with self-forcing: the student generates its own history during training and a frozen teacher scores it, compressing many denoising steps into very few.",
+   "why": "Real-time speed needs few sampling steps, and self-forcing removes the train-test mismatch of teacher-forcing so quality survives its own generated history."
+  },
+  {
+   "step": 3,
+   "title": "Hit the prompt-switch dilemma",
+   "what": "When the user types a new prompt mid-video, keeping the KV cache ignores the prompt and clearing it hard-cuts the visuals; neither extreme gives smooth plus compliant.",
+   "why": "Interactive generation is defined by prompt switches, so the cache handling at a switch is the core system problem of the paper."
+  },
+  {
+   "step": 4,
+   "title": "Fix it with KV re-cache",
+   "what": "On a switch, keep the cached keys and values of the recent frames but recompute their cross-attention with the new prompt embeddings, then continue generation from that refreshed cache.",
+   "why": "The cache now carries the same visual content under the new text, so the transition is smooth and the new prompt takes effect immediately."
+  },
+  {
+   "step": 5,
+   "title": "Train on long videos via streaming long tuning",
+   "what": "Each iteration reuses a detached historical KV cache and generates one new 5-second clip on top, supervising only that clip with the teacher, so memory stays bounded at any length.",
+   "why": "Tuning only on 5-second clips breaks down on long videos; this trains the model on 60-second behaviour without ever materializing the full sequence."
+  },
+  {
+   "step": 6,
+   "title": "Shrink attention with short window plus frame sink",
+   "what": "New frames attend only to a short window of recent frames plus a permanent sink of the first frames, cutting compute by 28 percent and peak memory by 17 percent.",
+   "why": "The sink anchors long-range consistency, so halving the window costs nothing visually and buys the headroom for real-time speed."
+  },
+  {
+   "step": 7,
+   "title": "Serve real-time interactive video",
+   "what": "The system runs at 20.7 FPS on one H100, supports videos up to 240 seconds, and accepts new prompts anytime; an INT8 variant and a SANA-Video port confirm it generalizes.",
+   "why": "This is the first demonstration that long, prompt-steerable video can stream as fast as it is watched."
+  }
+ ],
+ "keywords": [
+  {
+   "term": "frame sink",
+   "meaning": "first frames kept permanently in attention to anchor long-range consistency",
+   "foundation": "autoregressive-generation"
+  },
+  {
+   "term": "KV re-cache",
+   "meaning": "recompute cached keys and values with the new prompt at a switch",
+   "foundation": "decoding"
+  },
+  {
+   "term": "short-window attention",
+   "meaning": "each frame attends only to a small recent window plus sink",
+   "foundation": "autoregressive-generation"
+  },
+  {
+   "term": "DMD distillation",
+   "meaning": "compress a many-step diffusion teacher into a few-step student",
+   "foundation": "knowledge-distillation"
+  },
+  {
+   "term": "streaming long tuning",
+   "meaning": "train on long sequences by reusing detached historical KV cache",
+   "foundation": "fine-tuning"
+  },
+  {
+   "term": "self-forcing",
+   "meaning": "train the student on its own generated history, not teacher frames",
+   "foundation": "teacher-forcing"
+  }
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  P[new user prompt] --> RC{prompt switch?}\n  RC -- no --> KV[reuse KV cache]\n  RC -- yes --> REC[KV re-cache: cross-attention with new prompt]\n  KV --> D[few-step causal DiT]\n  REC --> D\n  D --> W[short-window attention + frame sink]\n  W --> O[stream out 5s clip]\n  O --> KV\n  T[teacher: DMD supervision] -.-> D"
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig2.png",
+   "label": "Figure 2",
+   "section": "method",
+   "what_to_see": "Left: short-window attention with frame sink replaces the full 5s window; right: KV re-cache refreshes cached states with the new prompt.",
+   "caption": "The framework of LongLive. (Left) LongLive processes sequential user prompts and generates a corresponding long video using efficient short window attention and frame sink. Compared to the normal attention window of 5s, our short window only uses half the size, with the help of frame sink, which maintains the long-range consistency. (Right) To maintain consistency when the prompt switches, LongLive employs a KV-recache technique that updates cached key–value states by combining previous videos with new prompt embeddings through cross-attention layers."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig1.png",
+   "label": "Figure 1",
+   "section": "story",
+   "what_to_see": "A 60-second video built from successive user prompts, plus the user study numbers showing LongLive beats SkyReels-V2 and Self-Forcing.",
+   "caption": "The workflow of LongLive. LongLive accepts sequential user prompts and generates corresponding videos in real time, enabling user-guided long video generation. The 60-second sequence shown is an example, LongLive supports up to 240-second videos in a single H100 GPU."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "The three cache strategies side by side: no cache cuts hard, plain cache ignores the new prompt, KV re-cache does both jobs.",
+   "caption": "Prompt switching under different KV-cache strategies. (a) w/o KV cache: New prompt takes effect, but transitions are abrupt and visuals are inconsistent. (b) w/ KV cache: Smooth continuity, but the new prompt is not followed (lag or ignore). (c) KV re-cache: Smooth, visually consistent transitions with full new-prompt compliance."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig4.png",
+   "label": "Figure 4",
+   "section": "method",
+   "what_to_see": "Three tuning pipelines; streaming long tuning generates the next 5s clip from a reused historical cache and supervises only that clip.",
+   "caption": "The streaming long tuning pipeline. (a) Short tuning: only 5s clips are supervised, like Self-Forcing (Huang et al., 2025), leading to quality loss on long videos. (b) Naive long tuning: naively scaling to long sequences causes incorrect teacher supervision and OOM. (c) Streaming long tuning: our approach trains on long sequences by reusing the historical KV cache each iteration to generate the next 5s clip, then supervising it with the teacher."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig5.png",
+   "label": "Figure 5",
+   "section": "method",
+   "what_to_see": "Same 20-second video from three attention schemes; only the sink plus small window keeps the scene consistent.",
+   "caption": "Comparison in a 20-second generated video of long window attention (Window 21 latent frames), short-window attention (Window 12), and short-window + frame-sink (Window 9 + Sink 3). Shorter windows boost efficiency but weaken long-range consistency; adding a frame-sink restores consistency while keeping the efficiency gains."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig6.png",
+   "label": "Figure 6",
+   "section": "results",
+   "what_to_see": "Qualitative 60-second comparison: LongLive stays compliant and consistent; the baselines drift or degrade.",
+   "caption": "Qualitative comparison for interactive long video generation. LongLive exhibits strong prompt compliance, smooth transitions, and high long-range consistency while sustaining high throughput. Compared to ours, SkyReels-V2 shows weaker long-range consistency, and Self-Forcing faces quality degradation on longer videos."
+  },
+  {
+   "file": "assets/figs/longlive-arxiv2025/fig7.png",
+   "label": "Figure 7",
+   "section": "results",
+   "what_to_see": "Ablation curves: shrinking the window lowers consistency, and the frame sink pulls it back up.",
+   "caption": "Ablation study on short window size and frame sink. Smaller windows reduce consistency, while enabling frame sink mitigates the drop."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2509.22622"
+ ],
+ "read_first": [
+  "autoregressive-generation",
+  "knowledge-distillation"
+ ],
+ "read_next": [
+  "self-forcing-neurips2025",
+  "causvid-cvpr2025",
+  "cogvideox-iclr2025"
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Autoregressive video diffusion",
+   "one_line": "a causal video generator that emits short clips conditioned on its own past frames",
+   "learn": "autoregressive-generation"
+  },
+  {
+   "concept": "Diffusion distillation",
+   "one_line": "compressing a many-step diffusion teacher into a few-step student",
+   "learn": "knowledge-distillation"
+  },
+  {
+   "concept": "KV cache",
+   "one_line": "cached keys and values of past frames reused to avoid recomputation",
+   "learn": "decoding"
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/longlive-arxiv2025/fig2.png",
+  "source": "The framework of LongLive. (Left) LongLive processes sequential user prompts and generates a corresponding long video using efficient short window attention and frame sink. Compared to the normal attention window of 5s, our short window only uses half the size, with the help of frame sink, which maintains the long-range consistency. (Right) To maintain consistency when the prompt switches, LongLive employs a KV-recache technique that updates cached key–value states by combining previous videos with new prompt embeddings through cross-attention layers.",
+  "steps": [
+   {
+    "caption": "Two panels, one story. On the left, four user prompts arrive over twenty seconds of generated video, each adding a color of blocks to a diagonal band. On the right, a zoom shows what happens when the prompt switches.",
+    "focus": null
+   },
+   {
+    "caption": "The output first: the generated video runs from zero to twenty seconds, and its frames change as each new prompt arrives.",
+    "focus": [
+     [
+      0.01,
+      0.02,
+      0.16,
+      0.96
+     ]
+    ]
+   },
+   {
+    "caption": "Each prompt paints one color into the diagonal band: blue, green, yellow, then red. Every square is a block of key-value tokens produced while that prompt was active.",
+    "focus": [
+     [
+      0.195,
+      0.02,
+      0.63,
+      0.96
+     ]
+    ]
+   },
+   {
+    "caption": "The band leans on two ideas labeled below it. A frame sink, the dark first column, never leaves the attention window, and the window itself is short, only half of the usual five seconds. Together they hold long-range consistency.",
+    "focus": [
+     [
+      0.15,
+      0.02,
+      0.48,
+      0.96
+     ]
+    ]
+   },
+   {
+    "caption": "Where colors meet, small dashed boxes pair one block color with the next by an arrow, the query and key of attention, following the Query and Key legend at the top.",
+    "focus": [
+     [
+      0.395,
+      0.14,
+      0.45,
+      0.37
+     ],
+     [
+      0.495,
+      0.39,
+      0.55,
+      0.57
+     ],
+     [
+      0.583,
+      0.565,
+      0.64,
+      0.8
+     ],
+     [
+      0.555,
+      0.01,
+      0.65,
+      0.19
+     ]
+    ]
+   },
+   {
+    "caption": "On the right, the switch in detail. Two inputs meet: the new prompt and the previous video, whose cached states already exist.",
+    "focus": [
+     [
+      0.645,
+      0.05,
+      0.995,
+      0.31
+     ]
+    ]
+   },
+   {
+    "caption": "The two inputs flow through one attention step, which reaches back into the previous video, re-caches the states of the orange highlighted tokens, and keeps adherence across prompt switches.",
+    "focus": [
+     [
+      0.645,
+      0.37,
+      0.995,
+      0.97
+     ]
+    ]
+   },
+   {
+    "caption": "Takeaway: a frame sink plus a half-size window keep long video cheap and consistent, and the KV re-cache at every switch keeps the video following the new prompt.",
+    "focus": null
+   }
+  ]
+ }
+}

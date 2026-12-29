@@ -1,0 +1,799 @@
+{
+  "id": "sparsegpt-icml2023",
+  "title": "SparseGPT: Massive Language Models Can Be Accurately Pruned in One-Shot",
+  "authors": [
+    "Elias Frantar",
+    "Dan Alistarh"
+  ],
+  "year": 2023,
+  "conference": "ICML",
+  "venue": "ICML 2023",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "compression",
+    "pruning",
+    "sparsity",
+    "llm",
+    "quantization",
+    "efficient-inference"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2301.00774",
+  "pdf_url": "https://arxiv.org/pdf/2301.00774",
+  "code_url": "https://github.com/IST-DASLab/sparsegpt",
+  "tldr": "Prune GPT-3-scale models to 50% sparsity in a single pass, with no retraining: a Hessian-aware column-by-column weight update makes 175B-parameter OPT and BLOOM models nearly lossless at half the weights.",
+  "why_it_matters": "Before SparseGPT, pruning a 175B model was either hopeless or required billions of training tokens. This paper made massive one-shot pruning a ~4-hour GPU job on a single A100, and the resulting weights - often combined with 4-bit quantization - became a standard step in compressing and serving huge language models.",
+  "prerequisites": "Transformers and linear layers; basic matrix algebra (inverses, Gaussian elimination); what perplexity and zero-shot accuracy are.",
+  "problem": "Pruning removes weights to save memory and compute, but standard recipes (magnitude pruning, iterative pruning) collapse on LLMs: zeroing the smallest weights of OPT-175B sends perplexity from 8.35 to tens of thousands, and iterative pruning needs costly fine-tuning passes that scale with model size. Optimal Brain Surgeon (OBS) gives near-optimal single-weight updates but requires inverting a $d \\times d$ Hessian per weight - $O(d^4)$ per row - which is infeasible when $d$ is hidden-size-thousands and the model has 175B weights. The question: can you delete half of GPT-3's weights in one shot, keep perplexity almost unchanged, and never touch gradient descent again?",
+  "method": "SparseGPT reframes one-shot pruning as a sequence of exactly solvable small regression problems and solves them with a cascade of Hessian inverses obtained by Gaussian elimination, never forming a single large matrix inverse.\n\nThe layer-wise goal. For each linear layer with weights $W$ and calibration inputs $X$, keep a binary mask $M$ and find compressed weights that preserve the layer's input-output map: minimize the reconstruction error between the dense output and the masked output. Unlike fine-tuning, this is a pure least-squares problem - no labels, no gradients through the rest of the network - so it can be solved weight by weight.\n\nThe OBS update. Processing weights in some order, when the algorithm reaches weight $w_m$ it applies the classic OBS step: set $w_m$ to zero and correct every remaining weight $w_i$ in the row by a data-dependent amount. The correction uses the inverse Hessian $H^{-1} = (XX^T)^{-1}$ accumulated from the calibration data, and it comes with a guaranteed error estimate - the increase in loss from pruning that weight. This is what magnitude pruning lacks: OBS knows which weights the data says are expensive to delete, and how much other weights must move to compensate.\n\nThe row-wise bottleneck. Naively, each row needs its own masked Hessian inverse - cost $O(d_{\\text{row}} d_{\\text{col}}^3)$, quartic in hidden size. The key insight is to process weights column by column across ALL rows simultaneously, like block-wise coordinate descent. All rows share the same input $X$, so the algorithm keeps one small Hessian per active column subset $U_j$ (the not-yet-processed columns) and updates the frozen/pruned columns' contributions once, globally.\n\nGaussian elimination instead of inversion. Maintaining $(H_{U_j})^{-1}$ exactly is still too slow, so SparseGPT derives a recurrence: the inverse for the next subset $U_{j+1} = U_j \\setminus \\{j\\}$ is obtained from the current one by a rank-one-style elimination step on the first row and column, then discarding them. One full column of the weight matrix is pruned using a single such elimination sequence, so the whole layer costs $O(d_{\\text{col}}^3 + d_{\\text{row}} d_{\\text{col}}^2)$ - cubic in the column dimension only, which for transformers means the hidden-size dependence drops from fourth power to third and the constant becomes manageable.\n\nMask freezing and lazy updates. Once a column is pruned, its weights are frozen - later updates never touch them - and unmasked weights receive no update at all, only masked ones do. Weights are processed in blocks of size $B_s = 128$ columns; within a block, exact elimination is used, and the inverse is computed lazily in batches (Cholesky on $XX^T + \\lambda I$) so GPU throughput stays high. A small number of calibration samples - a small multiple of $d_{\\text{col}}$, in practice 128 segments of 2048 tokens from C4 - is already sufficient; a dampening term (0.01 times the average Hessian diagonal) stabilizes the inverse.\n\nStructured and joint compression. The same machinery handles semi-structured masks: the 2:4 pattern (two of every four weights nonzero) is enforced by choosing, per group of four, the mask whose OBS error is smallest, at a block level. And because pruning and quantization both correct weights against the same Hessian, they compose: quantizing a column first and then pruning it (or vice versa) uses the identical update equation, giving 50%-sparse + 4-bit models at 3-bit storage cost.\n\nTwo more engineering choices keep the whole procedure memory-safe. First, updates are applied lazily in batches: a block of columns is fully processed against a stored inverse, and only then is the Hessian reduced and a new inverse computed, so the algorithm never holds several large matrices at once. Second, for the widest layers the algorithm prunes in column subsets (iterative blocking), trading a small amount of accuracy for a bounded memory footprint - the paper shows this keeps 175B-scale layers within a single 80GB GPU without visible quality loss.\\n\\nThe result is a method that is entirely local (each layer solved independently), one-shot (no retraining), and fast: OPT-175B and BLOOM-176B compress in under 4.5 hours on a single 80GB GPU, at 50% unstructured sparsity with negligible perplexity increase.",
+  "key_equations": [
+    {
+      "name": "Layer-wise pruning objective",
+      "latex": "\\hat{W}_{\\ell} = \\arg\\min_{W} \\| W_{\\ell} X_{\\ell} - (W \\odot M_{\\ell}) X_{\\ell} \\|_2^2",
+      "explanation": "For every layer, find compressed weights whose output on real calibration inputs matches the dense layer's output as closely as possible, subject to the sparsity pattern in the mask.",
+      "intuition": "Do not chase training loss - just make each layer keep behaving like the original layer on realistic inputs.",
+      "symbols": [
+        {
+          "symbol": "W_{\\ell}",
+          "meaning": "original dense weights of layer l"
+        },
+        {
+          "symbol": "X_{\\ell}",
+          "meaning": "calibration input activations to layer l, shape n x d_col"
+        },
+        {
+          "symbol": "M_{\\ell}",
+          "meaning": "binary mask; 1 where the weight survives, 0 where it is pruned"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "elementwise (Hadamard) product"
+        },
+        {
+          "symbol": "\\hat{W}_{\\ell}",
+          "meaning": "the compressed weights produced by SparseGPT"
+        }
+      ]
+    },
+    {
+      "name": "OBS single-weight update",
+      "latex": "\\delta_m = -\\frac{w_m}{[H^{-1}]_{mm}} H^{-1}_{:,m}",
+      "explanation": "When weight w_m is zeroed, every other weight i in the row is shifted by this amount, where H = $XX^{T}$ is the Hessian of the layer's squared loss. The update is exact for the quadratic objective and depends on the data, not just the weight value.",
+      "intuition": "Delete the weight, then nudge its neighbours just enough that the layer output barely moves.",
+      "symbols": [
+        {
+          "symbol": "\\delta_m",
+          "meaning": "update applied to all remaining weights when weight m is pruned"
+        },
+        {
+          "symbol": "w_m",
+          "meaning": "the weight currently being pruned"
+        },
+        {
+          "symbol": "H",
+          "meaning": "Hessian $XX^{T}$ of the layer reconstruction loss"
+        },
+        {
+          "symbol": "H^{-1}",
+          "meaning": "inverse Hessian accumulated over calibration data"
+        },
+        {
+          "symbol": "[H^{-1}]_{mm}",
+          "meaning": "the m-th diagonal entry of the inverse Hessian"
+        },
+        {
+          "symbol": "H^{-1}_{:,m}",
+          "meaning": "the m-th column of the inverse Hessian"
+        }
+      ]
+    },
+    {
+      "name": "Pruning error estimate",
+      "latex": "\\epsilon_m = \\frac{w_m^2}{[H^{-1}]_{mm}}",
+      "explanation": "Each OBS deletion has a closed-form cost: the guaranteed increase in the layer's reconstruction loss from removing weight m. SparseGPT uses these per-weight costs to pick which weights to prune under a budget or mask pattern.",
+      "intuition": "Every deleted weight has a price tag in loss; choose the deletions whose tags are cheapest.",
+      "symbols": [
+        {
+          "symbol": "\\epsilon_m",
+          "meaning": "loss increase caused by pruning weight m"
+        },
+        {
+          "symbol": "w_m",
+          "meaning": "the pruned weight's value"
+        },
+        {
+          "symbol": "[H^{-1}]_{mm}",
+          "meaning": "m-th diagonal entry of the inverse Hessian"
+        }
+      ]
+    },
+    {
+      "name": "Column-subset recurrence",
+      "latex": "U_1 = \\{1, \\ldots, d_{\\text{col}}\\}, \\qquad U_{j+1} = U_j \\setminus \\{j\\}",
+      "explanation": "The algorithm processes columns in a fixed order; U_j is the set of columns not yet processed. Pruning column j only needs the Hessian restricted to U_j, which shrinks by one column at each step.",
+      "intuition": "Shrink the problem by one column per step instead of inverting one big Hessian per weight.",
+      "symbols": [
+        {
+          "symbol": "U_j",
+          "meaning": "index set of columns still unpruned at step j"
+        },
+        {
+          "symbol": "d_{\\text{col}}",
+          "meaning": "number of columns (input features) of the weight matrix"
+        }
+      ]
+    },
+    {
+      "name": "Gaussian-elimination inverse update",
+      "latex": "(H_{U_{j+1}})^{-1} = \\left( B - \\frac{1}{[B]_{11}} B_{:,1} B_{1,:} \\right)_{2:,2:}, \\quad B = H_{U_j}^{-1}",
+      "explanation": "Instead of recomputing an inverse for the smaller subset, one elimination step on the current inverse (remove row 1 and column 1 after normalizing by the pivot) yields the inverse for the next subset. A whole column of weights is pruned per elimination, so the full layer cost is O(d_$col^{3}$ + d_row d_$col^{2}$).",
+      "intuition": "One cheap elimination step replaces one expensive matrix inversion, over and over.",
+      "symbols": [
+        {
+          "symbol": "B",
+          "meaning": "the current inverse Hessian for subset U_j"
+        },
+        {
+          "symbol": "[B]_{11}",
+          "meaning": "pivot: top-left entry of B"
+        },
+        {
+          "symbol": "B_{:,1}",
+          "meaning": "first column of B"
+        },
+        {
+          "symbol": "B_{1,:}",
+          "meaning": "first row of B"
+        },
+        {
+          "symbol": "H_{U_{j+1}}^{-1}",
+          "meaning": "inverse Hessian restricted to the remaining columns"
+        }
+      ]
+    },
+    {
+      "name": "Weight freezing",
+      "latex": "\\text{compress}(w_j)_i = \\begin{cases} 0 & \\text{if } j \\notin M_i \\\\ w_j^i & \\text{otherwise} \\end{cases}",
+      "explanation": "A column that has been fully processed is frozen: pruned entries stay zero and the remaining entries never receive further updates. Freezing is what keeps the lazy column-wise scheme consistent and cheap.",
+      "intuition": "Once a column is done, it is final - later steps never revisit it.",
+      "symbols": [
+        {
+          "symbol": "w_j",
+          "meaning": "the j-th column of the weight matrix"
+        },
+        {
+          "symbol": "M_i",
+          "meaning": "mask row for output neuron i"
+        },
+        {
+          "symbol": "\\text{compress}",
+          "meaning": "the final compressed weight after all updates"
+        }
+      ]
+    },
+    {
+      "name": "Joint sparsification and quantization",
+      "latex": "E_{:, j \\setminus i} \\leftarrow \\frac{W_{:,j} - M_{:,j} \\cdot \\text{quant}(W_{:,j})}{[H^{-1}]_{jj}}",
+      "explanation": "Quantization errors can be fed through the exact same OBS-style correction as pruning errors: quantize a column, then compensate the surviving weights. Storing 50%-sparse 4-bit weights costs the same memory as dense 3-bit weights, and scores better.",
+      "intuition": "Sparsity and quantization are the same 'perturb the weights, then fix the rest' operation, so they stack for free.",
+      "symbols": [
+        {
+          "symbol": "W_{:,j}",
+          "meaning": "column j of the weight matrix"
+        },
+        {
+          "symbol": "M_{:,j}",
+          "meaning": "mask column j (1 = kept)"
+        },
+        {
+          "symbol": "\\text{quant}",
+          "meaning": "the quantized version of a weight column"
+        },
+        {
+          "symbol": "E_{:, j \\setminus i}",
+          "meaning": "error-compensation update for the non-quantized entries of column j"
+        },
+        {
+          "symbol": "[H^{-1}]_{jj}",
+          "meaning": "j-th diagonal entry of the inverse Hessian"
+        }
+      ]
+    }
+  ],
+  "experiments": "Perplexity sweep on OPT-175B (Table 1, Figure 1): dense is 8.35 on raw-WikiText2; magnitude pruning at 50% explodes to 4.3e4, while SparseGPT 50% lands at 8.21 - a 0.14 increase. Across the whole OPT family (125M to 175B) the pattern holds: 13B goes 10.13 dense vs 11.17 sparse, 66B 9.34 vs 9.32, and 60% unstructured sparsity is already near-negligible. Semi-structured masks cost more but stay usable: 2:4 at 175B is 8.74, 4:8 is 8.45. On PTB (Table 3) and a C4 subset (Table 4) the ordering is identical, and AdaPrune - the previous one-shot competitor - is far worse (32.52 vs 17.46 at 1.3B, 50%). Downstream quality (Table 2, OPT-175B ZeroShot): dense averages 70.29 across Lambada/PIQA/ARC-e/ARC-c/StoryCloze, SparseGPT 50% averages 70.52, while magnitude-50% collapses to 31.10. Joint compression: 50% + 4-bit beats GPTQ 3-bit at equal storage for every OPT size above 2.7B (175B: 8.29 vs 8.68), and 50% + 3-bit hits 8.60 versus GPTQ's 8.94 2.5-bit record. Practical speedups (Tables 7-8): DeepSparse gives 1.57x/1.82x/2.16x on CPU at 40/50/60% sparsity for OPT-2.7B, and 2:4 CUTLASS kernels run 1.54-1.79x faster than dense cuBLAS on OPT-175B shapes. Partial 2:4 (Tables 5-6): pruning half of OPT-175B's layers to 2:4 actually improves raw-WikiText2 perplexity (8.22 vs 8.34 dense) because later layers are more sensitive; skipping the last third is the best placement.",
+  "limitations": "The method needs calibration data drawn from the same distribution as evaluation, and the largest-model perplexity decrease on PTB/C4 subsets shows results can be dataset-specific. Unstructured 50% sparsity gives memory savings immediately but only modest GPU speedups without dedicated kernels (the paper's own 2:4 numbers are 1.54-1.79x, not 2x end-to-end). Layer-wise reconstruction ignores how errors interact across layers over long sequences, and the paper reports no long-context or instruction-following evaluation beyond ZeroShot tasks. Dampening and mask-blocksize are hyperparameters, though ablations show they are forgiving (0.01 works across two orders of magnitude).",
+  "impact": "SparseGPT made one-shot pruning of hundred-billion-parameter models a standard tool: the IST-DASLab sparsegpt repository is widely used to compress OPT/BLOOM/LLaMA-class checkpoints, and the Hessian-free 'prune-then-compensate' trick generalizes to quantization (its successors feed directly into modern weight-only quantization pipelines). It shifted the compression narrative from 'pruning needs training' to 'pruning is one linear-algebra pass', and its 2:4 + 4-bit results fed the hardware-friendly sparse-tensor-core ecosystem on Ampere GPUs and later.",
+  "reading_guide": "Read the intro and Figure 1 first - the whole claim fits in one plot. Then Section 3 for the OBS background (Equations 1-3), and Section 4 for the two ideas that make it practical: column-wise processing with the elimination recurrence (Equations 4-5) and weight freezing. Algorithm 1 on page 5 is the complete method in 20 lines. Skip to Table 1 and Table 2 for the headline numbers, Appendix A for the ablations that justify the default hyperparameters (128 samples, 0.01 dampening, blocksize 128), and Appendix E for the honest speedup measurements.",
+  "discussion_questions": [
+    "Why does the elimination recurrence keep the cost cubic in d_col but only quadratic in d_row, and why does that matter specifically for transformer shapes?",
+    "The paper prunes column by column across all rows at once. What would break if each row were pruned independently with its own Hessian?",
+    "Partial 2:4 pruning of half the layers improved perplexity over dense (8.22 vs 8.34). What does that suggest about what the calibration data is actually correcting?",
+    "50% + 4-bit beats 3-bit at equal storage for large models but not for small ones. Which property of scale makes error compensation easier?",
+    "SparseGPT corrects weights to preserve layer outputs on calibration inputs. Why might that objective diverge from preserving final perplexity on long generations?"
+  ],
+  "glossary": [
+    {
+      "term": "one-shot pruning",
+      "explanation": "Compressing a trained model in a single pass with no further training or fine-tuning."
+    },
+    {
+      "term": "unstructured sparsity",
+      "explanation": "Weights may be zeroed individually anywhere in the matrix, unlike patterned masks like 2:4."
+    },
+    {
+      "term": "2:4 sparsity",
+      "explanation": "Semi-structured pattern where exactly two of every four consecutive weights are nonzero; supported by NVIDIA sparse tensor cores."
+    },
+    {
+      "term": "Hessian (layer-wise)",
+      "explanation": "$XX^{T}$, the curvature of the layer's reconstruction loss with respect to its weights, estimated from calibration activations."
+    },
+    {
+      "term": "OBS (Optimal Brain Surgeon)",
+      "explanation": "Classic second-order pruning rule: delete a weight, then optimally correct the remaining weights using the inverse Hessian."
+    },
+    {
+      "term": "error compensation",
+      "explanation": "Updating the surviving weights after each deletion so the layer output changes as little as possible."
+    },
+    {
+      "term": "dampening",
+      "explanation": "Adding a small multiple of the identity to the Hessian before inversion to keep it well-conditioned."
+    },
+    {
+      "term": "perplexity (PPL)",
+      "explanation": "Exponentiated average negative log-likelihood on a language modelling benchmark; lower is better."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2301.00774",
+    "https://proceedings.mlr.press/v202/frantar23a.html",
+    "https://github.com/IST-DASLab/sparsegpt"
+  ],
+  "one_liner": "Delete half of GPT-3's weights in one four-hour pass - no retraining - and perplexity barely moves.",
+  "keywords": [
+    {
+      "term": "one-shot pruning",
+      "meaning": "Compress a trained LLM to high sparsity in a single pass without any retraining.",
+      "foundation": null
+    },
+    {
+      "term": "OBS error compensation",
+      "meaning": "After zeroing a weight, nudge surviving weights via the inverse Hessian to preserve layer output.",
+      "foundation": null
+    },
+    {
+      "term": "Gaussian elimination recurrence",
+      "meaning": "Update the inverse Hessian one elimination step per column instead of re-inverting from scratch.",
+      "foundation": null
+    },
+    {
+      "term": "adaptive masks",
+      "meaning": "Pick which weights to prune (including 2:4 patterns) by comparing closed-form OBS deletion costs.",
+      "foundation": null
+    },
+    {
+      "term": "joint quantization",
+      "meaning": "Prune and quantize in one Hessian-correction pass; 50% + 4-bit fits in 3-bit storage.",
+      "foundation": null
+    },
+    {
+      "term": "sparsity acceleration",
+      "meaning": "Measured end-to-end speedups: DeepSparse on CPU and 2:4 CUTLASS kernels on A100-class GPUs.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "gptq-iclr2023",
+    "pruning-filters-iclr2017"
+  ],
+  "read_next": [
+    "lora-iclr2022",
+    "qlora-neurips2023",
+    "chinchilla-arxiv2022"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Linear layers and activation matrices",
+      "learn": null,
+      "one_line": "Every pruned object here is one dense matrix times a batch of activation vectors."
+    },
+    {
+      "concept": "Matrix inverses and Gaussian elimination",
+      "learn": null,
+      "one_line": "The whole algorithm is a clever bookkeeping trick on one inverse matrix."
+    },
+    {
+      "concept": "Language model perplexity",
+      "learn": null,
+      "one_line": "All headline results are tiny perplexity deltas at halved model size."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"128 calibration segments\"] --> H[\"Hessian XX^T + dampening\"]\n  H --> C[\"Column j: prune, OBS update\"]\n  C --> E[\"Gaussian elimination step\"]\n  E --> U[\"Update remaining columns\"]\n  U --> F[\"Freeze column\"]\n  F --> N[\"Next column\"]",
+    "caption": "SparseGPT compresses one layer at a time, column by column, correcting the surviving weights after every deletion."
+  },
+  "idea_in_5": "Pruning breaks LLMs because deleting weights silently changes the layer's output. OBS fixes one deletion optimally using the inverse Hessian, but inverting per weight costs quartic time. SparseGPT prunes column by column across all rows, sharing one shrinking Hessian updated by cheap Gaussian elimination steps. Each deleted weight's neighbours absorb the error, and finished columns freeze. Result: 175B models lose half their weights in about four hours on one GPU, almost losslessly.",
+  "analogy": "Think of a Jenga tower where every removed block must be compensated by nudging its neighbours. OBS knows exactly how much to nudge, but computing every nudge from scratch is impossibly slow; SparseGPT removes blocks one vertical column at a time, reusing one small calculation as the column shrinks.",
+  "toy_example": "Take a 4x4 weight matrix, a random 4x128 activation matrix, and a mask that keeps two of every four weights. SparseGPT prunes column 1 with the OBS formula, updates the remaining entries of that row using the shared inverse Hessian, eliminates column 1 from the Hessian, freezes the column, and moves to column 2 - all in one pass, no gradients. The final matrix reproduces the dense layer's outputs on the calibration data to within a fraction of a percent.",
+  "walkthrough": [
+    {
+      "title": "Collect calibration data",
+      "what": "Run the model on 128 segments of 2048 tokens from the C4 dataset and record every layer's input activations X.",
+      "why": "The Hessian $XX^{T}$ driving every update comes from real activations; 128 segments already suffice."
+    },
+    {
+      "title": "Choose the mask",
+      "what": "Decide which weights will be zeroed: uniform 50%, or a structured 2:4 / 4:8 pattern chosen blockwise by comparing OBS deletion costs.",
+      "why": "The mask fixes the sparsity budget; structured patterns pay a little perplexity for real GPU speedups."
+    },
+    {
+      "title": "Initialize the shared Hessian",
+      "what": "Compute the layer Hessian H = $XX^{T}$ (plus dampening 0.01 times the average diagonal) and its Cholesky factorization once per block of 128 columns.",
+      "why": "One d_col x d_col matrix is shared by every row of the weight matrix - this is what makes the method scale."
+    },
+    {
+      "title": "Prune one column with OBS",
+      "what": "For column j, zero the masked weights using the OBS update, with error compensation applied to the unpruned weights of the same row.",
+      "why": "Each deletion is exactly optimal for the layer's quadratic reconstruction loss, given the current state."
+    },
+    {
+      "title": "Eliminate and freeze",
+      "what": "Run one Gaussian-elimination step on the inverse Hessian to get the inverse for the remaining columns, freeze column j, and shift to column j+1.",
+      "why": "Freezing keeps updates consistent and the shrinking elimination keeps total cost at O(d_$col^{3}$ + d_row d_$col^{2}$) per layer."
+    },
+    {
+      "title": "Optionally quantize in the same pass",
+      "what": "Before pruning a column, quantize it to 4 bits and feed the quantization error through the same Hessian correction.",
+      "why": "Sparsity and quantization are the same perturbation-then-compensate operation, so 50% + 4-bit costs 3-bit storage and beats dense 3-bit."
+    },
+    {
+      "title": "Move to the next layer",
+      "what": "Repeat for every linear layer independently, then measure perplexity and zero-shot tasks - no fine-tuning anywhere.",
+      "why": "Locality is what allows 175B parameters to be processed on a single 80GB GPU in about four hours."
+    }
+  ],
+  "pseudocode": "# SparseGPT - compress one linear layer, one-shot\n# Step 1: gather calibration activations X (n x d_col) from 128 C4 segments\n# Step 2: fix mask M (uniform, or blockwise 2:4 / 4:8 by OBS cost)\n# Step 3: per block of B_s = 128 columns, form the shared Hessian\nfor block in column_blocks(W, B_s):\n    Hinv = cholesky_inverse(X[:, block] @ X[:, block].T + lambda*I)\n    for j in reversed(block):\n        # Step 4: prune masked weights of column j with the OBS update,\n        #         then error-compensate the surviving weights: delta_m = -(w_m/[Hinv]_mm) Hinv[:,m]\n        w[:, j], w[:, j \\ M[:, j]] = obs_prune_and_compensate(w[:, j], M[:, j], Hinv)\n        # Step 5: Gaussian elimination -> inverse for remaining columns; freeze column j\n        Hinv = eliminate(Hinv, pivot=j)   # frozen weights never update again\n    # Step 6 (optional): quantize column j and push its error through the same correction\n    if joint_quant: w[:, j] = quantize_with_correction(w[:, j], Hinv)\n# Step 7: move to the next layer - no retraining anywhere\nreturn W, M",
+  "results_tables": [
+    {
+      "caption": "Table 1: perplexity on raw-WikiText2 across the OPT family - magnitude collapses, SparseGPT barely moves",
+      "columns": [
+        "Params",
+        "Dense",
+        "Magnitude-50%",
+        "SparseGPT-50%",
+        "SparseGPT 4:8",
+        "SparseGPT 2:4"
+      ],
+      "rows": [
+        [
+          "2.7B",
+          "12.47",
+          "265.",
+          "13.48",
+          "14.98",
+          "17.18"
+        ],
+        [
+          "6.7B",
+          "10.86",
+          "969.",
+          "11.55",
+          "12.56",
+          "14.20"
+        ],
+        [
+          "13B",
+          "10.13",
+          "1.2e4",
+          "11.17",
+          "11.77",
+          "12.96"
+        ],
+        [
+          "30B",
+          "9.56",
+          "168.",
+          "9.79",
+          "10.30",
+          "10.90"
+        ],
+        [
+          "66B",
+          "9.34",
+          "4.2e3",
+          "9.32",
+          "9.65",
+          "10.09"
+        ],
+        [
+          "175B",
+          "8.35",
+          "4.3e4",
+          "8.21",
+          "8.45",
+          "8.74"
+        ]
+      ],
+      "source": "Table 1, main paper"
+    },
+    {
+      "caption": "Table 2: ZeroShot accuracy on OPT-175B - downstream quality survives 50% sparsity",
+      "columns": [
+        "Method",
+        "Spars.",
+        "Lambada",
+        "PIQA",
+        "ARC-e",
+        "ARC-c",
+        "StoryCloze",
+        "Avg."
+      ],
+      "rows": [
+        [
+          "Dense",
+          "0%",
+          "75.59",
+          "81.07",
+          "71.04",
+          "43.94",
+          "79.82",
+          "70.29"
+        ],
+        [
+          "Magnitude",
+          "50%",
+          "00.02",
+          "54.73",
+          "28.03",
+          "25.60",
+          "47.10",
+          "31.10"
+        ],
+        [
+          "SparseGPT",
+          "50%",
+          "78.47",
+          "80.63",
+          "70.45",
+          "43.94",
+          "79.12",
+          "70.52"
+        ],
+        [
+          "SparseGPT",
+          "4:8",
+          "80.30",
+          "79.54",
+          "68.85",
+          "41.30",
+          "78.10",
+          "69.62"
+        ],
+        [
+          "SparseGPT",
+          "2:4",
+          "80.92",
+          "79.54",
+          "68.77",
+          "39.25",
+          "77.08",
+          "69.11"
+        ]
+      ],
+      "source": "Table 2, main paper"
+    },
+    {
+      "caption": "Table 3: perplexity on PTB - the same ordering holds on a different benchmark",
+      "columns": [
+        "Params",
+        "Dense",
+        "Magnitude",
+        "SparseGPT-50%",
+        "4:8",
+        "2:4"
+      ],
+      "rows": [
+        [
+          "2.7B",
+          "17.97",
+          "262.",
+          "20.45",
+          "23.02",
+          "26.88"
+        ],
+        [
+          "6.7B",
+          "15.77",
+          "613.",
+          "17.44",
+          "18.84",
+          "21.57"
+        ],
+        [
+          "13B",
+          "14.52",
+          "1.8e4",
+          "15.97",
+          "17.23",
+          "18.71"
+        ],
+        [
+          "30B",
+          "14.04",
+          "221.",
+          "14.98",
+          "15.68",
+          "16.62"
+        ],
+        [
+          "66B",
+          "13.36",
+          "4.0e3",
+          "14.15",
+          "14.68",
+          "15.41"
+        ],
+        [
+          "175B",
+          "12.01",
+          "2.3e3",
+          "12.37",
+          "12.78",
+          "13.24"
+        ]
+      ],
+      "source": "Table 3, Appendix B"
+    },
+    {
+      "caption": "Figure 6: joint 50% + 4-bit fits in 3-bit storage and beats GPTQ 3-bit on OPT-175B",
+      "columns": [
+        "Configuration",
+        "Storage-equivalent",
+        "OPT-175B PPL"
+      ],
+      "rows": [
+        [
+          "Dense",
+          "16-bit",
+          "8.35"
+        ],
+        [
+          "SparseGPT 50% + 4-bit",
+          "3-bit",
+          "8.29"
+        ],
+        [
+          "SparseGPT 2:4 + 4-bit",
+          "3-bit",
+          "8.55"
+        ],
+        [
+          "SparseGPT 4:8 + 4-bit",
+          "3-bit",
+          "8.85"
+        ],
+        [
+          "GPTQ 3-bit",
+          "3-bit",
+          "8.68"
+        ],
+        [
+          "SparseGPT 50% + 3-bit",
+          "2.5-bit",
+          "8.60"
+        ],
+        [
+          "GPTQ 2.5-bit",
+          "2.5-bit",
+          "8.94"
+        ]
+      ],
+      "source": "Figure 6 and Appendix B/C text"
+    },
+    {
+      "caption": "Table 5: partial 2:4 pruning - pruning the front half of OPT-175B's layers is free (even helpful)",
+      "columns": [
+        "Fraction of layers pruned 2:4",
+        "dense",
+        "1/2",
+        "2/3",
+        "3/4",
+        "4/5",
+        "full"
+      ],
+      "rows": [
+        [
+          "raw-WikiText2",
+          "8.34",
+          "8.22",
+          "8.38",
+          "8.49",
+          "8.52",
+          "8.74"
+        ],
+        [
+          "PTB",
+          "12.01",
+          "12.15",
+          "12.80",
+          "13.02",
+          "13.12",
+          "13.25"
+        ],
+        [
+          "C4-subset",
+          "10.13",
+          "10.22",
+          "10.41",
+          "10.52",
+          "10.59",
+          "10.92"
+        ]
+      ],
+      "source": "Tables 5-6, Appendix D"
+    },
+    {
+      "caption": "Tables 7-8: measured speedups with off-the-shelf sparse engines",
+      "columns": [
+        "Setting",
+        "Dense",
+        "Sparse",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "CPU DeepSparse, OPT-2.7B, 40%",
+          "-",
+          "-",
+          "1.57x"
+        ],
+        [
+          "CPU DeepSparse, OPT-2.7B, 50%",
+          "-",
+          "-",
+          "1.82x"
+        ],
+        [
+          "CPU DeepSparse, OPT-2.7B, 60%",
+          "-",
+          "-",
+          "2.16x"
+        ],
+        [
+          "GPU 2:4 CUTLASS, Q/K/V/Out (OPT-175B)",
+          "2.84ms",
+          "1.59ms",
+          "1.79x"
+        ],
+        [
+          "GPU 2:4 CUTLASS, FC1",
+          "10.26ms",
+          "6.15ms",
+          "1.67x"
+        ],
+        [
+          "GPU 2:4 CUTLASS, FC2",
+          "10.23ms",
+          "6.64ms",
+          "1.54x"
+        ]
+      ],
+      "source": "Tables 7-8, Appendix E"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Perplexity (raw-WikiText2)",
+      "meaning": "Average negative log-likelihood per token on WikiText2; the paper's primary quality measure",
+      "better": "lower",
+      "context": "OPT-175B at 50% sparsity: 8.21 vs 8.35 dense; magnitude pruning at the same sparsity explodes to 4.3e4"
+    },
+    {
+      "name": "ZeroShot average accuracy",
+      "meaning": "Mean over Lambada, PIQA, ARC-e, ARC-c, StoryCloze on the sparsified OPT-175B",
+      "better": "higher",
+      "context": "SparseGPT-50% averages 70.52 vs 70.29 dense; magnitude-50% collapses to 31.10"
+    },
+    {
+      "name": "Inference speedup",
+      "meaning": "End-to-end or kernel-level wall-clock gain from the sparsity pattern with existing engines",
+      "better": "higher",
+      "context": "1.82x on CPU (DeepSparse, OPT-2.7B, 50%); 1.54-1.79x on A100-class GPUs for 2:4 matmuls (CUTLASS vs cuBLAS)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "50% unstructured pruning is near-lossless at 175B scale, one-shot.",
+      "evidence": "OPT-175B perplexity 8.21 vs 8.35 dense; on BLOOM-176B magnitude pruning holds to about 30% sparsity while SparseGPT reaches 50% at a similar perplexity loss (the paper's 1.66x sparsity improvement)",
+      "source": "Table 1, Figure 1"
+    },
+    {
+      "claim": "Downstream zero-shot quality survives pruning that destroys magnitude baselines.",
+      "evidence": "OPT-175B ZeroShot average 70.52 (SparseGPT-50%) vs 70.29 dense and 31.10 magnitude-50%",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Sparsity and quantization compound: 50% + 4-bit beats 3-bit at equal storage.",
+      "evidence": "OPT-175B: 8.29 vs GPTQ 3-bit's 8.68; 50% + 3-bit reaches 8.60 vs GPTQ's 8.94 2.5-bit result",
+      "source": "Figure 6, Appendix B-C"
+    }
+  ],
+  "remember": [
+    "One shared Hessian, column by column: OBS deletion plus exact error compensation.",
+    "175B parameters lose half their weights in ~4 hours on one GPU, no retraining.",
+    "Quantization error is just another perturbation - the same update fixes it."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't magnitude pruning work on OPT-175B?",
+      "a": "It deletes weights without compensating the rest, so tiny local errors accumulate across 96 layers; perplexity jumps from 8.35 to 4.3e4 at 50%. SparseGPT's OBS updates keep each layer's output nearly intact."
+    },
+    {
+      "q": "What makes SparseGPT feasible where OBS was not?",
+      "a": "Processing all rows column-by-column against one shared, shrinking Hessian, updated by Gaussian elimination instead of per-weight inversions - dropping the cost from quartic to cubic in the column dimension."
+    },
+    {
+      "q": "Why do partial 2:4 models sometimes beat the fully pruned ones?",
+      "a": "Later layers are more sensitive to pruning, so pruning only the first half of layers keeps perplexity at 8.22 (even below dense 8.34 on WikiText2) while still freeing memory; skipping the last third is the best placement."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/sparsegpt-icml2023/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "caption": "Figure 1. Sparsity-vs-perplexity comparison of SparseGPT against magnitude pruning on OPT-175B, when pruning to different uniform per-layer sparsities.",
+      "what_to_see": "Perplexity vs sparsity. Blue Magnitude leaves the chart by 0.35, spiking past 11.7 at 0.3. Orange SparseOPT hugs the dotted Dense line through 0.5, then climbs to ~16.8 at 0.8."
+    },
+    {
+      "file": "assets/figs/sparsegpt-icml2023/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "caption": "Figure 4. [Left] Visualization of the SparseGPT reconstruction algorithm. Given a fixed pruning mask M, we incrementally prune weights in each column of the weight matrix W, using a sequence of Hessian inverses (HUj)−1, and updating the remainder of the weights in those rows, located to the \"right\" of the column being processed. Specifically, the weights to the \"right\" of a pruned weight (dark blue) will be updated to compensate for the pruning error, whereas the unpruned weights do not generate updates (light blue). [Right] Illustration of the adaptive mask selection via iterative blocking.",
+      "what_to_see": "Left: mask M, four W panels pruned left-to-right; 'update' arrows rewrite dark-blue cells. Below, orange grids shift their highlighted cell rightward via 'elimination'. Right: frozen vs 'not yet pruned' columns, red crosses."
+    },
+    {
+      "file": "assets/figs/sparsegpt-icml2023/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "caption": "Figure 6. Comparing joint 50% sparsity + 4-bit quantization with size-equivalent 3-bit on the OPT family for ≥2.7B params.",
+      "what_to_see": "Log-x plot, params from 2.7B to 175B. Pink (50% + 4bit) starts near 14.2, below brown 3bit GPTQ starting near 17.2, which spikes to 14.2 at 65B; both end near 8.4-8.8."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/sparsegpt-icml2023/fig4.png",
+    "source": "Figure 4 of the paper",
+    "steps": [
+      {
+        "caption": "SparseGPT prunes a fixed mask column by column, left to right, in a single pass. Each pruned weight (dark blue) is compensated by updating the weights to its right in its row; the orange grids below track the elimination steps."
+      },
+      {
+        "caption": "The left gray grid is the fixed pruning mask M: it decides which weights are pruned. The mask itself never changes during the one-pass reconstruction.",
+        "focus": [[0.095, 0.2, 0.185, 0.8]]
+      },
+      {
+        "caption": "Stage 1: the first column of W is pruned. The orange Hessian inverse below computes the compensation: weights to the right of the pruned cell (dark blue) are updated - the 'update' arrows - to offset the pruning error.",
+        "focus": [[0.2, 0.02, 0.3, 0.95]]
+      },
+      {
+        "caption": "Stages 2-4 repeat the sweep. Each pruned column's error is pushed rightward through the Hessian inverse - elimination - so the next compensation only sees weights that are still prunable. Unpruned (light blue) weights do not generate updates.",
+        "focus": [[0.315, 0.02, 0.615, 0.95]]
+      },
+      {
+        "caption": "Right: adaptive mask selection via iterative blocking. Some columns are frozen, others are still 'not yet pruned' and keep absorbing updates; red crosses mark the weights pruned in this block.",
+        "focus": [[0.65, 0.02, 0.87, 0.95]]
+      }
+    ]
+  },
+  "animation": {
+    "src": "assets/anim/sparsegpt-icml2023.js",
+    "caption": "6 scenes: (1) sparsity-vs-perplexity chart - magnitude pruning explodes to 4.3e4 PPL at 50% while SparseGPT holds 8.21; (2) the layer-wise regression objective and the OBS delete-and-compensate update; (3) animated column sweep - prune a column, update its row-neighbours, eliminate to shrink the Hessian, freeze; (4) semi-structured 2:4 masks plus joint sparsity+quantization; (5) results bars from Table 1 (OPT-175B perplexity) and Table 2 (ZeroShot average); (6) headline - 50% unstructured sparsity, PPL 8.21 vs 8.35 dense, one pass in ~4.5 h on a single 80GB A100."
+  }
+}

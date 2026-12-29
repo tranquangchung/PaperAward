@@ -1,0 +1,688 @@
+{
+  "id": "retro-icml2022",
+  "title": "Improving Language Models by Retrieving from Trillions of Tokens",
+  "authors": [
+    "Sebastian Borgeaud",
+    "Arthur Mensch",
+    "Jordan Hoffmann",
+    "Trevor Cai",
+    "Eliza Rutherford",
+    "Katie Millican",
+    "George van den Driessche",
+    "Jean-Baptiste Lespiau",
+    "Bogdan Damoc",
+    "Aidan Clark",
+    "Diego de Las Casas",
+    "Aurelia Guy",
+    "Jacob Menick",
+    "Roman Ring",
+    "Tom Hennigan",
+    "Saffron Huang",
+    "Loren Maggiore",
+    "Chris Jones",
+    "Albin Cassirer",
+    "Andy Brock",
+    "Michela Paganini",
+    "Geoffrey Irving",
+    "Oriol Vinyals",
+    "Simon Osindero",
+    "Karen Simonyan",
+    "Jack W. Rae",
+    "Erich Elsen",
+    "Laurent Sifre"
+  ],
+  "year": 2022,
+  "conference": "ICML",
+  "venue": "ICML 2022",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "language models",
+    "retrieval",
+    "pre-training",
+    "scaling",
+    "kNN-LM",
+    "question answering",
+    "The Pile",
+    "Wikitext103"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2112.04426",
+  "pdf_url": "https://arxiv.org/pdf/2112.04426",
+  "code_url": null,
+  "tldr": "Retro conditions every 64-token chunk on its k nearest neighbours, retrieved from a 1.75-trillion-token database with frozen BERT embeddings and fused by chunked cross-attention. A 7.5B Retro matches Gopher-280B and Jurassic-1-178B on The Pile with 25x fewer parameters.",
+  "why_it_matters": "Before Retro, the only lever for better language models was bigger weights: every fact had to be memorised in parameters, so cost grew with knowledge. Retro showed that reading from a retrieval database is an orthogonal axis - the same 7.5B model that a transformer of the same size could be, but conditioned on 1.75 trillion tokens at inference, beats models 25x its size on The Pile. It also made retrieval cheap enough to matter: chunk-level keys and approximate nearest-neighbour search cut storage and compute by a large linear factor versus token-level kNN-LM, and retrofitting showed any pre-trained transformer can gain the retrieval pathway by training under 10% of its weights on 3% of pre-training tokens.",
+  "prerequisites": "Transformer language modelling with causal self-attention; perplexity and bits-per-byte as evaluation metrics; the idea of approximate nearest-neighbour search over vector keys; basic scaling-law intuition (loss vs parameters).",
+  "problem": "A transformer stores all the knowledge it will ever use in its weights. Scaling that storage is expensive and slow: to know more, you must train a bigger model on more tokens, and at inference the model cannot consult anything outside its parameters. Token-level retrieval alternatives such as kNN-LM interpolate a language-model distribution with one computed from retrieved neighbouring tokens, but they need a key per token (1024 floats each - about 15 TB for a 4-billion-token Wikipedia), and they bolt retrieval on only at inference time, leaving the architecture itself retrieval-free. The question Retro asks: can a transformer be architected around retrieval from a database of trillions of tokens, so that the database - not the parameter count - carries the extra knowledge?",
+  "method": "## The retrieval-augmented transformer\n\nRetro is a causal transformer whose hidden states are conditioned on retrieved text. The training objective (Equation 1) is the usual next-token likelihood, but each chunk $u$ of $m$ consecutive tokens may also see the chunks retrieved for all previous chunks: $L(X \\mid \\theta, D) = \\sum_u \\sum_i \\ell_\\theta\\big(x_{(u-1)m+i} \\mid (x_j)_{j<(u-1)m+i}, (\\mathrm{Ret}_D(C_{u'}))_{u'<u}\\big)$, with $\\mathrm{Ret}_D(C_1) = \\emptyset$. Retrieval happens at chunk granularity, not per token, which is the key efficiency decision: one key and one lookup per $m$-token chunk instead of per token.\n\n## Building the key-value database\n\nThe database $D$ stores raw chunks of text tokens as values and frozen BERT embeddings of those chunks as keys. Freezing the embedder matters: if the encoder were trainable, every gradient step would change all trillion-scale keys and the index would have to be rebuilt constantly. Neighbours are found with SCaNN, an approximate nearest-neighbour library with $O(\\log T)$ query cost, and the index is precomputed offline. Neighbours from the same document as the query chunk are filtered out at query time so the model cannot cheat by retrieving its own continuation - causality of the information flow is preserved. On the training corpus, documents similar (MinHash 13-gram Jaccard similarity at least 0.8) to training documents are removed; for evaluation, the Wikitext103 validation and test articles are removed from the Wikipedia training data, and leakage is measured explicitly (Equation 5). The evaluation database holds 1.75T tokens (books sub-sampled to 4%); the training database holds 600B tokens; the text is MassiveText multilingual with a 128,000-word SentencePiece vocabulary.\n\n## The retrieval encoder\n\nRaw neighbour chunks are not fed straight into cross-attention. A small 2-layer transformer encoder (hidden size $d' = 896$, about 19M parameters) reads each retrieved chunk and compresses it into a single summary vector $E_u$, so the decoder attends to $k$ compact memories instead of $k \\times m$ tokens. The encoder is trained jointly with the decoder through the cross-attention that uses its outputs.\n\n## Chunked cross-attention\n\nEach Retro block (Equation 2) replaces one feed-forward sublayer of the standard block: $\\mathrm{Retro}(H, E) = F_{fw}(C_{ca}(\\mathrm{Attn}(H), E))$, versus $L_m(H) = F_{fw}(\\mathrm{Attn}(H))$ for the plain baseline block. The operator $C_{ca}$ (Equation 3) applies a cross-attention $C_a$ (Equation 4), $C_a(h, Y) = \\mathrm{softmax}(Y K Q^\\top h)\\, Y V$, between each chunk's hidden states (queries, after a projection $Q$) and the encoded neighbours (keys and values, after projections $K, V$), with multi-head attention and relative positional encodings. Because a chunk's neighbours must not leak into its own future, the neighbour summaries influence only the last token of the chunk plus the first $m-1$ tokens of the next chunk - a one-token overlap that keeps causality intact while letting information flow forward. Blocks are interleaved: a Retro block replaces a baseline block every third block from layer 6 on (for the smallest model, $C_{ca}$ is inserted at layers 6, 9, 12, adding 12M parameters).\n\n## Scale and cost\n\nRetro models are matched to baseline sizes: 172M, 425M, 1451M and 7532M non-embedding parameters versus 132M, 368M, 1.3B and 7.0B baselines - the retrieval machinery adds 8-30% parameters. The cost saving versus token-level retrieval is dramatic: kNN-LM needs 1024 floats per token (about 15 TB for a 4B-token Wikipedia), while Retro needs 215 Gb for the same Wikipedia database and 93 Tb for all of MassiveText - a 50x storage reduction that comes from chunk-level keys and frozen, precomputed embeddings.\n\n## Retrofitting and question answering\n\nA pre-trained transformer can be converted into a Retro model by freezing all its weights and training only the randomly initialised chunked cross-attention and retrieval encoder - under 10% of the 7B model's weights - on 6M sequences, 3% of the tokens of its pre-training. For Natural Questions, Retro is fine-tuned closed-source-free: the question is formatted as 'question: {q} \\n answer: {a}' padded to a chunk boundary, retrieval uses the top 20 DPR passages, and training runs 25,000 steps at batch 128 with a cosine lr from 1e-6 to 1e-7 after a 750-step ramp.",
+  "key_equations": [
+    {
+      "latex": "L(X \\mid \\theta, D) = \\sum_u \\sum_i \\ell_\\theta\\big(x_{(u-1)m+i} \\mid (x_j)_{j<(u-1)m+i},\\ (\\mathrm{Ret}_D(C_{u'}))_{u'<u}\\big), \\quad \\mathrm{Ret}_D(C_1) = \\emptyset",
+      "explanation": "Equation 1, the training objective. The sequence $X$ is cut into chunks $C_u$ of $m$ tokens; token $(u-1)m+i$ is predicted from two sources: all earlier tokens $x_j$ through self-attention, and the chunks retrieved for every earlier chunk $u' < u$ through $\\mathrm{Ret}_D$. The first chunk retrieves nothing, which is what makes the factorisation causal.",
+      "intuition": "Same next-token loss as any language model, except the context now includes 'what the library says about what came before'.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "the token sequence being modelled"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "all trainable parameters (decoder + retrieval encoder)"
+        },
+        {
+          "symbol": "D",
+          "meaning": "the retrieval database of chunk key-value pairs"
+        },
+        {
+          "symbol": "u, u'",
+          "meaning": "chunk indices; the sum runs over chunks"
+        },
+        {
+          "symbol": "i",
+          "meaning": "position of a token inside its chunk"
+        },
+        {
+          "symbol": "m",
+          "meaning": "chunk size in tokens (64 in the experiments)"
+        },
+        {
+          "symbol": "x_j",
+          "meaning": "the j-th token of the sequence"
+        },
+        {
+          "symbol": "\\ell_\\theta",
+          "meaning": "per-token negative log-likelihood under the model"
+        },
+        {
+          "symbol": "\\mathrm{Ret}_D(C_{u'})",
+          "meaning": "the k neighbour chunks retrieved for chunk u'"
+        },
+        {
+          "symbol": "C_{u'}",
+          "meaning": "the chunk at index u', used as the retrieval query"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Retro}(H, E) = F_{fw}\\big(C_{ca}(\\mathrm{Attn}(H), E)\\big), \\qquad L_m(H) = F_{fw}\\big(\\mathrm{Attn}(H)\\big)",
+      "explanation": "Equation 2 contrasts the two block types. A baseline block $L_m$ is self-attention then feed-forward. A Retro block first runs the same self-attention $\\mathrm{Attn}(H)$ on the hidden states $H$, then a chunked cross-attention $C_{ca}$ between those states and the encoded neighbours $E$, then the feed-forward $F_{fw}$. Only the cross-attention is new.",
+      "intuition": "Every third block gets a 'look it up in the library' step spliced between attention and feed-forward.",
+      "symbols": [
+        {
+          "symbol": "H",
+          "meaning": "hidden states of the current layer, shape (tokens, d_model)"
+        },
+        {
+          "symbol": "E",
+          "meaning": "encoded neighbour summaries from the retrieval encoder"
+        },
+        {
+          "symbol": "\\mathrm{Attn}(H)",
+          "meaning": "causal multi-head self-attention over the hidden states"
+        },
+        {
+          "symbol": "C_{ca}(\\cdot, \\cdot)",
+          "meaning": "chunked cross-attention operator"
+        },
+        {
+          "symbol": "F_{fw}",
+          "meaning": "position-wise feed-forward network"
+        },
+        {
+          "symbol": "L_m(H)",
+          "meaning": "the plain baseline transformer block"
+        }
+      ]
+    },
+    {
+      "latex": "C_{ca}(H, E)_{um+i-1} = C_a\\big(h_{um+i-1},\\ E_u\\big)",
+      "explanation": "Equation 3 defines how chunked cross-attention stays causal. The neighbour summary $E_u$ of chunk $u$ is used as keys/values only by the last token of chunk $u$ (index $um+i-1$ in the flattened sequence); the remaining $m-1$ tokens of chunk $u$ pass through unchanged. Retrieved information therefore influences the next chunk, never the tokens that produced the query.",
+      "intuition": "A page of the library may colour the paragraph that follows it, but never the sentence being read.",
+      "symbols": [
+        {
+          "symbol": "C_{ca}(H,E)",
+          "meaning": "output of chunked cross-attention, same shape as H"
+        },
+        {
+          "symbol": "h_{um+i-1}",
+          "meaning": "hidden state of the last token of chunk u"
+        },
+        {
+          "symbol": "E_u",
+          "meaning": "encoded summary of the neighbours retrieved for chunk u"
+        },
+        {
+          "symbol": "u, m, i",
+          "meaning": "chunk index, chunk size, token index within chunk"
+        }
+      ]
+    },
+    {
+      "latex": "C_a(h, Y) = \\mathrm{softmax}\\big(Y K Q^\\top h\\big)\\, Y V",
+      "explanation": "Equation 4 is the cross-attention kernel itself: the chunk hidden state $h$ is a query; the neighbour matrix $Y$ (rows = neighbour tokens or summaries) supplies keys and values after linear projections $K, V$. Multi-head attention with relative positional encodings is used, so the operator is standard transformer attention with the roles of queries and keys swapped.",
+      "intuition": "Ordinary attention lets tokens look at other tokens; this lets a chunk look at the passages the library offers for it.",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "query vector: one hidden state of a chunk"
+        },
+        {
+          "symbol": "Y",
+          "meaning": "matrix of neighbour vectors (keys/values source)"
+        },
+        {
+          "symbol": "K, V",
+          "meaning": "key and value projection matrices"
+        },
+        {
+          "symbol": "Q",
+          "meaning": "query projection matrix"
+        },
+        {
+          "symbol": "\\mathrm{softmax}",
+          "meaning": "row-wise softmax producing attention weights"
+        }
+      ]
+    },
+    {
+      "latex": "bpb(\\alpha) = \\frac{\\sum_{C \\in \\mathcal{C}_\\alpha} \\ell(C)}{\\sum_{C \\in \\mathcal{C}_\\alpha} N(C)}, \\quad \\mathcal{C}_\\alpha = \\{C : r(C) \\le \\alpha\\}, \\quad r(C) = s/m",
+      "explanation": "Equation 5 is the leakage audit. $s$ is the length of the longest common substring between an evaluation chunk and its nearest neighbour; $r(C) = s/m$ is that overlap as a fraction of the chunk. Filtering keeps only chunks with $r(C) \\le \\alpha$ and reports bits-per-byte on them, so the reader can see how much of Retro's gain survives when memorised text is excluded.",
+      "intuition": "Re-score the model on examples the library provably did not hand it verbatim.",
+      "symbols": [
+        {
+          "symbol": "\\ell(C)",
+          "meaning": "total negative log-likelihood of chunk C"
+        },
+        {
+          "symbol": "N(C)",
+          "meaning": "number of tokens in chunk C"
+        },
+        {
+          "symbol": "\\mathcal{C}_\\alpha",
+          "meaning": "set of evaluation chunks with overlap at most α"
+        },
+        {
+          "symbol": "s",
+          "meaning": "longest common substring length with the nearest neighbour"
+        },
+        {
+          "symbol": "m",
+          "meaning": "chunk size in tokens"
+        },
+        {
+          "symbol": "r(C)",
+          "meaning": "overlap fraction s/m"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "leakage threshold (e.g. 12.5%)"
+        },
+        {
+          "symbol": "bpb",
+          "meaning": "bits-per-byte on the filtered set"
+        }
+      ]
+    },
+    {
+      "latex": "p_{k\\mathrm{NN}\\text{-}\\mathrm{LM}} = \\lambda\\, p_{k\\mathrm{NN}} + (1-\\lambda)\\, p_{\\mathrm{LM}}, \\quad p_{k\\mathrm{NN}}(n_k) \\propto \\exp(-\\alpha d_k)",
+      "explanation": "The kNN-LM baseline the paper re-implements for comparison (Appendix): at inference the model's own distribution $p_{\\mathrm{LM}}$ is mixed with a distribution over neighbour tokens $p_{k\\mathrm{NN}}$ whose weight decays with embedding distance $d_k$. With the paper's tuned $\\lambda = 0.118$ and $\\alpha = 0.00785$ on Wikitext103, kNN-LM reaches 18.52/19.54 perplexity versus Retro's 18.46/18.97 on the same 4B-token Wikipedia database.",
+      "intuition": "The old way: average two probability tables at sampling time. Retro instead trains the network to read the neighbours.",
+      "symbols": [
+        {
+          "symbol": "p_{\\mathrm{LM}}",
+          "meaning": "next-token distribution of the base transformer"
+        },
+        {
+          "symbol": "p_{k\\mathrm{NN}}",
+          "meaning": "distribution induced by retrieved neighbouring tokens"
+        },
+        {
+          "symbol": "\\lambda",
+          "meaning": "mixing weight on the retrieval term (0.118)"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "embedding distance to the k-th neighbour"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "decay rate of the neighbour weight (0.00785)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nText: MassiveText (multilingual, over 5T tokens; the retrieval database holds 1.75T tokens with books sub-sampled to 4%). Tokenizer: SentencePiece with a 128,000 vocabulary shared by the decoder and the frozen BERT embedder. Training database: 600B tokens with documents at MinHash 13-gram Jaccard $\\ge 0.8$ to training docs removed; evaluation removes the Wikitext103 validation/test articles from Wikipedia training data. Models: 172M / 425M / 1451M / 7532M non-embedding parameters (baselines 132M / 368M / 1.3B / 7.0B), retrieval encoder 2 layers of width 896 (~19M params), Retro block every 3 blocks from layer 6.\n\n## Wikitext103 (Table 4)\n\nA 24-layer, 1024-hidden, 16-head baseline trained on Wikitext103 reaches 21.53/22.96 perplexity (valid/test). Retro trained from scratch on the same corpus with Wikipedia-only retrieval gets 18.46/18.97 with just 0.06B database keys; a re-implemented kNN-LM with the same tokenizer and checkpoint reaches 18.52/19.54. Scaling the retrieval database is where Retro pulls away: C4 (174B tokens) gives 12.87/10.23, and full MassiveText (1792B tokens, 28B keys) gives 3.21/3.92 - a perplexity no parameter-count increase approached at this size. The paper flags that part of the MassiveText gain is partial overlap with Wikitext103 not caught by deduplication, which is exactly what the leakage study quantifies.\n\n## The Pile (Figure 4)\n\nOn 15 Pile test subsets, Retro 7.5B beats its 7B baseline on every subset and beats Jurassic-1 (178B) and Gopher (280B) on a majority; the exceptions are dm_mathematics and ubuntu_irc, where retrieved neighbours are not helpful. Figure 4 plots relative bits-per-byte improvement per subset for the three large models against the 7B baseline.\n\n## Natural Questions (Table 5)\n\nFine-tuning Retro 7.5B with DPR-retrieved passages reaches 45.5 exact match, versus 30.4 for the closed-book 7B baseline and 44.5 for RAG; other retrieval-QA systems listed for context (Realm 40.4, Dpr 41.5, Emdr$^2$ 52.5, FiD 51.4, FiD+Distill 54.7) use far larger retrievers or encoders. The point of the table is that a 7.5B decoder with a 20-passage retriever is competitive with systems built around 400M-parameter encoders.\n\n## Scaling and ablations (Figures 1, 3, 6)\n\nFigure 1: the retrieval gain is constant across model sizes (left), grows with database size from 4B to 1.7T tokens (middle), and grows with the number of neighbours up to ~40 for the 7B model (right); Retro[OFF] at evaluation loses little versus baseline. Figure 3: Retrofit converges to (or below) from-scratch retrieval curves on C4, curation corpus, Wikitext103 and Wikipedia-bpb within ~600k sequences. Figure 6: filtering evaluation chunks to at most 8 contiguous overlapping tokens still leaves Retro well below baseline on C4, curation corpus, Wikitext103 and September-2021 Wikipedia - the gain is not memorisation.\n\n## Storage\n\nkNN-LM stores 1024 floats per token (~15 TB for a 4B-token Wikipedia); Retro stores 215 Gb for Wikipedia and 93 Tb for MassiveText, because keys are per chunk and precomputed once.",
+  "limitations": "## Limitations\n\n- **Leakage is real and quantified**: the headline Wikitext103 3.21/3.92 with full MassiveText retrieval is partly partial overlap with Wikitext103 that MinHash deduplication missed (the paper says so in the Table 4 caption); the leakage-filtered curves in Figure 6 are the honest numbers, though they still favour Retro.\n- **Inference cost moves to the database**: every forward pass does $k$ approximate nearest-neighbour queries and encodes the neighbours; the paper reports training efficiency (Figure 8) but serving now needs a trillion-key index in memory or fast storage.\n- **Two failure subsets on The Pile**: dm_mathematics and ubuntu_irc get no help from retrieval - neighbours that are wrong or unhelpful can hurt, and the 7B model degrades below baseline there.\n- **Neighbour quality has a ceiling**: beyond ~40 neighbours (7B) performance degrades, 'perhaps due to the reduced quality' of distant neighbours (Figure 1 right).\n- **No official code release**: results depend on DeepMind-internal training stacks (though the method is fully specified).",
+  "impact": "## Impact\n\n- **Retrieval-augmented generation became a standard architecture family**: Retro's chunk-level keys, frozen embedder and cross-attention fusion fed directly into later designs (RETRO++/atlas-style models, Gemini-era retrieval-augmented systems, and the wide 'RAG' literature in industry).\n- **Decoupled knowledge from parameters**: showed that scaling the database scales quality at constant model size, changing how labs think about the compute-vs-memory trade-off.\n- **Made token-level retrieval impractical by comparison**: the 50x storage gap versus kNN-LM (215 Gb vs 15 TB for the same Wikipedia) pushed the field to chunk-level and compressed keys.\n- **Retrofitting lowered the adoption cost**: freezing a pre-trained transformer and training only the retrieval parts on 3% of pre-training tokens showed retrieval can be added to existing checkpoints, not just new ones.\n- **Benchmark precedent**: The Pile evaluation against Jurassic-1 and Gopher at 7.5B parameters became a reference point for 'small model, big database' claims.",
+  "reading_guide": "**First pass (10 min):** read the one-liner, diagram, idea in 5, toy example and the 'remember' box. **Second pass (50 min):** work through the walkthrough and the six key equations, then Table 4 and Figure 4; skim Appendix C for hyperparameters. **Third pass:** Figure 6 (leakage) and the kNN-LM reimplementation appendix if you care about whether the gains are memorisation.",
+  "discussion_questions": [
+    "Why does freezing the BERT embedder matter for a trillion-key database, and what would break if it were trainable?",
+    "Retro retrieves at chunk granularity with a one-token causal overlap; what information is lost versus per-token retrieval, and when would that matter?",
+    "Given Figure 6, how would you design an evaluation protocol that separates retrieval gain from memorisation for any retrieval-augmented model?"
+  ],
+  "glossary": [
+    {
+      "term": "retrieval database",
+      "explanation": "Key-value store of text chunks (values) with frozen BERT embeddings as keys (1.75T tokens at evaluation), queried with approximate nearest neighbours."
+    },
+    {
+      "term": "chunk",
+      "explanation": "A contiguous block of $m = 64$ tokens; the unit of retrieval, cross-attention and causality in Retro."
+    },
+    {
+      "term": "frozen BERT retriever",
+      "explanation": "A pre-trained BERT whose embeddings serve as database keys; frozen so the index never needs recomputing during training."
+    },
+    {
+      "term": "SCaNN",
+      "explanation": "The approximate nearest-neighbour library used for $O(\\log T)$ queries over the key database."
+    },
+    {
+      "term": "retrieval encoder",
+      "explanation": "A 2-layer transformer (width 896) that compresses each retrieved chunk into one summary vector before cross-attention."
+    },
+    {
+      "term": "chunked cross-attention (C_ca)",
+      "explanation": "Cross-attention between a chunk's hidden states (queries) and its encoded neighbours (keys/values), applied only at the last token of the chunk to preserve causality."
+    },
+    {
+      "term": "Retrofit",
+      "explanation": "Freezing a pre-trained transformer and training only the chunked cross-attention and retrieval encoder on 3% of pre-training tokens."
+    },
+    {
+      "term": "bits-per-byte (bpb)",
+      "explanation": "Cross-entropy per byte; the paper's main evaluation metric on The Pile and Wikipedia."
+    },
+    {
+      "term": "leakage rate α",
+      "explanation": "Maximum allowed longest-common-substring overlap (as a fraction of chunk size) between an evaluation chunk and its retrieved neighbour; Figure 6 filters at $\\alpha$ levels down to 12.5%."
+    },
+    {
+      "term": "kNN-LM",
+      "explanation": "Token-level retrieval baseline that interpolates the LM distribution with one from retrieved neighbouring tokens at inference."
+    },
+    {
+      "term": "MassiveText",
+      "explanation": "DeepMind's multilingual pre-training corpus (>5T tokens); the source of Retro's retrieval database."
+    },
+    {
+      "term": "The Pile",
+      "explanation": "Diverse 800GB-ish text benchmark; Retro's 7.5B model is compared against Jurassic-1 and Gopher on its test subsets."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2112.04426",
+    "https://arxiv.org/pdf/2112.04426"
+  ],
+  "verified": true,
+  "one_liner": "Retrieval is an orthogonal scaling axis: read trillions of tokens at inference time instead of memorising them in weights.",
+  "keywords": [
+    {
+      "term": "Retro",
+      "meaning": "Retrieval-enhanced transformer: chunk-level nearest-neighbour lookup fused by chunked cross-attention",
+      "foundation": "autoregressive-generation"
+    },
+    {
+      "term": "Chunked cross-attention (Cca)",
+      "meaning": "Cross-attention from chunk hidden states to encoded neighbour summaries, used at the chunk's last token",
+      "foundation": "attention"
+    },
+    {
+      "term": "Frozen BERT retriever",
+      "meaning": "Pre-trained BERT embeddings as database keys, computed once offline so the index stays valid",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "SCaNN",
+      "meaning": "Approximate nearest-neighbour library giving O(log T) top-k queries over trillion-key indexes",
+      "foundation": "cosine-similarity"
+    },
+    {
+      "term": "kNN-LM",
+      "meaning": "Token-level predecessor: interpolates the LM distribution with one from retrieved tokens at inference",
+      "foundation": "autoregressive-generation"
+    },
+    {
+      "term": "Retrofit",
+      "meaning": "Freeze a pre-trained transformer, train only Cca + retrieval encoder on 3% of pre-training tokens",
+      "foundation": "fine-tuning"
+    },
+    {
+      "term": "Leakage filtering (alpha)",
+      "meaning": "Re-score on evaluation chunks whose longest common substring with retrieved neighbours is at most alpha",
+      "foundation": "cross-entropy"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 50
+  },
+  "read_first": [],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"Input sequence, 64-token chunks\"] --> B[\"Causal self-attention Attn(H)\"]\n  Q[\"Chunk hidden states as queries\"] --> D[\"Chunked cross-attention Cca\"]\n  R[\"Retrieval database: 1.75T tokens, frozen BERT keys\"] --> S[\"SCaNN top-k neighbours\"]\n  S --> E[\"2-layer retrieval encoder -> summaries E\"]\n  E --> D\n  D --> F[\"Feed-forward -> next layer\"]\n  F --> O[\"Next-token distribution\"]"
+  },
+  "animation": {
+    "src": "assets/anim/retro-icml2022.js",
+    "caption": "Six animated steps: the weights-only bottleneck, chunk retrieval from a 1.75T-token SCaNN database, frozen BERT keys at 215 Gb, the Retro block with chunked cross-attention, retrofitting a frozen 7B, and the headline 22.96 -> 3.92 perplexity drop."
+  },
+  "idea_in_5": "Transformer quality keeps improving with parameters, but every extra fact costs more weights. Retro splits the sequence into 64-token chunks and retrieves the k nearest neighbour chunks from a frozen BERT-embedded database of 1.75T tokens. A small 2-layer encoder compresses the neighbours and chunked cross-attention folds them into the hidden states. Retrieval is orthogonal: a 7.5B Retro matches models 25x larger on The Pile. Any pre-trained transformer can be retrofitted by training only the retrieval parts.",
+  "analogy": "Closed-book exam vs open-book exam: instead of memorising the whole library in their head (weights), Retro students flip to the k most relevant pages before answering each paragraph. The library grows to trillions of tokens while the student stays small.",
+  "walkthrough": [
+    {
+      "title": "Build the key-value database",
+      "what": "Cut MassiveText into 64-token chunks, embed each with frozen BERT, store (key, chunk) pairs, index with SCaNN, drop documents similar to training data.",
+      "why": "Frozen keys mean the trillion-scale index is computed once offline; chunk keys cut storage ~50x versus kNN-LM's per-token keys."
+    },
+    {
+      "title": "Split the input into chunks",
+      "what": "At training or inference, cut the token sequence into chunks of m = 64 tokens; chunk u's hidden states are $H_u$.",
+      "why": "Chunk granularity is what makes retrieval and cross-attention affordable: one lookup and one summary per 64 tokens."
+    },
+    {
+      "title": "Retrieve neighbours per chunk",
+      "what": "Query the SCaNN index with each chunk's frozen BERT embedding, take the k nearest chunks (k = 2 in training), and filter out neighbours from the same document.",
+      "why": "Approximate search is O(log T); same-document filtering keeps causality - a chunk never retrieves its own continuation."
+    },
+    {
+      "title": "Encode the neighbours",
+      "what": "Run each retrieved chunk through the 2-layer retrieval encoder (width 896) to produce one summary vector $E_u$ per neighbour set.",
+      "why": "Cross-attention over k summaries instead of k x 64 tokens keeps the decoder block cheap."
+    },
+    {
+      "title": "Run Retro blocks",
+      "what": "In every third block from layer 6: self-attention Attn(H), then Cca cross-attends the last token of each chunk to its neighbour summaries (Equation 3-4), then feed-forward.",
+      "why": "Splicing retrieval into the architecture (rather than interpolating distributions at sampling) lets gradients teach the model how to use evidence."
+    },
+    {
+      "title": "Predict, or retrofit",
+      "what": "Decode next-token distributions per chunk; alternatively freeze a pre-trained transformer and train only steps 3-5's new weights on 6M sequences (3% of pre-training tokens).",
+      "why": "Retrofit shows retrieval can be added to an existing checkpoint for under 10% of its parameters."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: build the frozen-key database (offline, once)\nkeys, values = [], []\nfor chunk in chunks(corpus, m=64):\n    if minhash_sim(chunk, train_docs) >= 0.8: continue\n    keys.append(bert_frozen(chunk)); values.append(chunk)\nindex = scann_index(keys)                      # O(log T) approximate search\n\n# Step 2: split the input sequence into chunks\nfor u, C_u in enumerate(chunks(sequence, m=64)):\n    H = embed(C_u)                             # decoder embeddings\n\n    # Step 3: retrieve k neighbour chunks for this query\n    neighbours = [values[j] for j in index.topk(bert_frozen(C_u), k=2)\n                  if doc(j) != doc(C_u)]       # causality filter\n\n    # Step 4: compress neighbours with the retrieval encoder\n    E = retrieval_encoder(neighbours)          # 2 layers, width 896\n\n    # Step 5: every 3rd block from layer 6 is a Retro block\n    for layer in layers:\n        H = attn(H) if layer % 3 else retro(H, E)   # Eq 2: Ffw(Cca(Attn(H), E))\n\n    # Step 6: next-token loss over all chunks (Eq 1); Ret(C1) = empty\n    loss += loss_fn(H, next_tokens)\nloss.backward()   # Step 1-4 weights train too; retrofit = freeze all but Cca+encoder"
+  },
+  "toy_example": "## One chunk, two neighbours\n\nTake a 10,000-token article and cut it into chunks of $m = 64$: chunk 2 covers tokens 65-128. Its frozen BERT embedding is a query to the SCaNN index over 1.75T tokens; suppose it returns a Wikipedia passage about canids and a forum post about dog care. The 2-layer encoder compresses each into one summary vector. Only the LAST token of chunk 2 (token 128) cross-attends to those two summaries (Equation 3), so when chunk 3 starts predicting token 129, the model's distribution is informed by dog-related text it has never been trained on - and chunk 2's own predictions were untouched by the retrieval, keeping causality.",
+  "results_tables": [
+    {
+      "caption": "Perplexities on Wikitext103. When using the Wikipedia dataset for retrieval, Retro performs similarly to our implementation of kNN-LM. As we scale the retrieval dataset, Retro performs much better. The perplexities for retrieving from full MassiveText are quite low, which is partly due to partial overlap with Wikitext103 not caught by our deduplication.",
+      "source": "Table 4",
+      "columns": [
+        "Model",
+        "Retrieval set",
+        "#DB tokens",
+        "#DB keys",
+        "Valid",
+        "Test"
+      ],
+      "rows": [
+        [
+          "Adaptive Inputs",
+          "-",
+          "-",
+          "-",
+          "17.96",
+          "18.65"
+        ],
+        [
+          "Spalm",
+          "Wikipedia",
+          "3B",
+          "3B",
+          "17.20",
+          "17.60"
+        ],
+        [
+          "kNN-LM (Khandelwal et al., 2020)",
+          "Wikipedia",
+          "3B",
+          "3B",
+          "16.06",
+          "16.12"
+        ],
+        [
+          "Megatron",
+          "-",
+          "-",
+          "-",
+          "-",
+          "10.81"
+        ],
+        [
+          "Baseline transformer (ours)",
+          "-",
+          "-",
+          "-",
+          "21.53",
+          "22.96"
+        ],
+        [
+          "kNN-LM (ours)",
+          "Wikipedia",
+          "4B",
+          "4B",
+          "18.52",
+          "19.54"
+        ],
+        [
+          "Retro",
+          "Wikipedia",
+          "4B",
+          "0.06B",
+          "18.46",
+          "18.97"
+        ],
+        [
+          "Retro",
+          "C4",
+          "174B",
+          "2.9B",
+          "12.87",
+          "10.23"
+        ],
+        [
+          "Retro",
+          "MassiveText (1%)",
+          "18B",
+          "0.8B",
+          "18.92",
+          "20.33"
+        ],
+        [
+          "Retro",
+          "MassiveText (10%)",
+          "179B",
+          "4B",
+          "13.54",
+          "14.95"
+        ],
+        [
+          "Retro",
+          "MassiveText (100%)",
+          "1792B",
+          "28B",
+          "3.21",
+          "3.92"
+        ]
+      ]
+    },
+    {
+      "caption": "Natural Questions exact match. Closed-book baseline and Retro 7.5B with DPR-retrieved passages (top 20), compared against retrieval-QA systems with much larger encoders or retrievers.",
+      "source": "Table 5",
+      "columns": [
+        "Model",
+        "Exact match"
+      ],
+      "rows": [
+        [
+          "Realm",
+          "40.4"
+        ],
+        [
+          "Dpr",
+          "41.5"
+        ],
+        [
+          "RAG",
+          "44.5"
+        ],
+        [
+          "Emdr-squared",
+          "52.5"
+        ],
+        [
+          "FiD",
+          "51.4"
+        ],
+        [
+          "FiD + Distill",
+          "54.7"
+        ],
+        [
+          "Baseline 7B (closed book)",
+          "30.4"
+        ],
+        [
+          "Retro 7.5B (DPR retrieval)",
+          "45.5"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Wikitext103 test perplexity",
+      "meaning": "perplexity on the Wikitext103 test split with the stated retrieval database",
+      "better": "lower",
+      "context": "Retro with full MassiveText retrieval: 3.92 versus 22.96 for the 7B-class baseline and 19.54 for a re-implemented kNN-LM on Wikipedia (Table 4)."
+    },
+    {
+      "name": "Natural Questions exact match",
+      "meaning": "exact-match accuracy on NQ after fine-tuning with retrieved passages",
+      "better": "higher",
+      "context": "Retro 7.5B with top-20 DPR passages: 45.5 versus 30.4 closed-book baseline and 44.5 RAG (Table 5)."
+    },
+    {
+      "name": "Parameters to match frontier models on The Pile",
+      "meaning": "non-embedding parameters needed to beat 178B-280B models on Pile test subsets",
+      "better": "fewer",
+      "context": "7.5B Retro beats its 7B baseline on all Pile test sets and outperforms Jurassic-1 (178B) and Gopher (280B) on a majority; the abstract claims performance comparable to GPT-3 and Jurassic-1 with 25x fewer parameters (Figure 4, Abstract)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Retrieval scales like parameters do, but orthogonally: database size buys quality at constant model size.",
+      "evidence": "Wikitext103 test perplexity falls 22.96 -> 18.97 (Wikipedia 4B) -> 10.23 (C4 174B) -> 3.92 (MassiveText 1792B) while the model stays 7.5B (Table 4); Figure 1 middle shows the same monotone gain from 4B to 1.7T tokens.",
+      "source": "Table 4, Figure 1"
+    },
+    {
+      "claim": "A 7.5B retrieval model is competitive with models an order of magnitude larger.",
+      "evidence": "On The Pile, Retro 7.5B beats its 7B baseline on every subset except dm_mathematics and ubuntu_irc, and beats Jurassic-1 (178B) and Gopher (280B) on a majority of the test sets (Figure 4 and text).",
+      "source": "Figure 4, Abstract"
+    },
+    {
+      "claim": "Retrieval still helps after filtering out overlapping evaluation chunks.",
+      "evidence": "Figure 6 caption: retrieval still helps when considering chunks with no more than 8 contiguous tokens overlapping with training data. Table 4 caption: the full-MassiveText Wikitext103 perplexity is partly due to partial overlap not caught by deduplication.",
+      "source": "Figure 6, Table 4 caption"
+    }
+  ],
+  "remember": [
+    "Retro = chunk-level retrieval: frozen BERT keys, SCaNN top-k, 2-layer encoder, chunked cross-attention.",
+    "Database size is a second scaling axis: 1792B tokens cut Wikitext103 test perplexity to 3.92.",
+    "7.5B Retro beats 25x-larger models on a majority of The Pile test sets."
+  ],
+  "self_check": [
+    {
+      "q": "Why are frozen BERT embeddings used as database keys instead of trained ones?",
+      "a": "Because keys must stay valid while training moves: a trainable embedder would change every one of the trillion-scale keys each step, forcing constant re-embedding and index rebuilds. Freezing BERT lets the SCaNN index be computed once offline."
+    },
+    {
+      "q": "How does chunked cross-attention keep causality while letting neighbours influence prediction?",
+      "a": "Equation 3: a chunk's neighbour summary $E_u$ is attended only by the last token of chunk u; the other m-1 tokens pass through unchanged. Retrieved text therefore affects the following chunk, never the tokens that formed the query."
+    },
+    {
+      "q": "What does Figure 6 show and why is it necessary?",
+      "a": "Bits-per-byte versus the maximum allowed longest-common-substring overlap between evaluation chunks and retrieved neighbours. It is necessary because part of Retro's MassiveText gain on Wikitext103 is verbatim overlap; filtering to <=8 contiguous overlapping tokens still shows gains, proving retrieval helps beyond memorisation."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Causal transformer LM",
+      "one_line": "Predict token $t_i$ from $x_{<i}$; quality measured by perplexity $\\exp(\\frac{1}{N}\\sum -\\log p$)."
+    },
+    {
+      "concept": "Cross-attention",
+      "one_line": "Queries from one sequence attend to keys/values of another: $\\mathrm{softmax}(QK^\\top)V$ - Retro uses it between chunks and neighbours."
+    },
+    {
+      "concept": "Approximate nearest neighbours",
+      "one_line": "Search libraries (SCaNN) return the top-k closest vectors in $O(\\log T)$ instead of scanning all trillion keys."
+    },
+    {
+      "concept": "kNN-LM",
+      "one_line": "Inference-time interpolation of the LM distribution with one from retrieved tokens - Retro's token-level predecessor."
+    },
+    {
+      "concept": "Bits-per-byte",
+      "one_line": "Cross-entropy per byte; comparable across tokenizers, the paper's metric on The Pile and Wikipedia."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/retro-icml2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {"caption": "Left: RETRO combines a frozen retrieval pathway on top with RETRO blocks that process the input tokens below. Right: the chunked cross-attention (CCA) inside each block, in detail.", "focus": [], "arrows": [], "labels": []},
+      {"caption": "Top: the Frozen kNN Retriever uses two BERT encoders to search the Retrieval dataset and return Neighbours.", "focus": [[0.005, 0.14, 0.335, 0.45]], "arrows": [], "labels": []},
+      {"caption": "A Transformer Encoder compresses the retrieved neighbours into encoded neighbours E1 and E2.", "focus": [[0.345, 0.12, 0.525, 0.40]], "arrows": [], "labels": []},
+      {"caption": "Each RETRO block runs EMB, ATTN, CCA, FFW and READ on the input tokens, repeated L times; a Condition line sends K and V into the CCA.", "focus": [[0.045, 0.42, 0.555, 0.97]], "arrows": [], "labels": []},
+      {"caption": "Right panel: hidden states H are split into chunks H1, H2, H3; each attending chunk passes through a CA block.", "focus": [[0.59, 0.40, 0.845, 0.895]], "arrows": [], "labels": []},
+      {"caption": "Outputs stay chunk-local: CA(H1*, E1) and CA(H2*, E2) pair each hidden chunk only with its own neighbours, preserving causality.", "focus": [[0.855, 0.39, 0.975, 0.895]], "arrows": [], "labels": []}
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/retro-icml2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: frozen kNN Retriever (BERT, dataset) encodes neighbours for a RETRO block chaining EMB, ATTN, CCA, FFW, READ. Right: chunked cross-attention details; chunk H1* attends E1, H2+ attends E2.",
+      "caption": "Figure 2: Retro architecture. Left: simplified version where a sequence of length n=12 is split into l=3 chunks of size m=4. For each chunk, we retrieve k=2 neighbours of r=5 tokens each. The retrieval pathway is shown on top. Right: Details of the interactions in the Cca operator. Causality is maintained as neighbours of the first chunk only affect the last token of the first chunk and tokens from the second chunk."
+    },
+    {
+      "file": "assets/figs/retro-icml2022/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Three scaling curves: retrieval gain is flat across model sizes (left), grows monotonically with database size 4B->1.7T tokens (middle), and grows with neighbour count up to ~40 (right); RETRO[OFF] at evaluation stays close to baseline.",
+      "caption": "Figure 1: Scaling of Retro. The performance gain of our retrieval models remains constant with model scale (left), and is comparable to multiplying the parameteric model size by ∼10×. The gain increases with the size of the retrieval database (middle) and the number of retrieved neighbours (right) on the C4 validation set, when using up to 40 neighbours. Past this, performance begins to degrade, perhaps due to the reduced quality. At evaluation Retro can be used without retrieval data (Retro[OFF]), bringing limited performance degradation compared to baseline transformers."
+    },
+    {
+      "file": "assets/figs/retro-icml2022/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Per-Pile-subset bits-per-byte improvement over the 7B baseline for Jurassic-1 (178B), Gopher (280B) and Retro (7.5B): Retro's orange bars win on a majority including github and gutenberg_pg_19 by ~100%.",
+      "caption": "Figure 4: The Pile: Comparison of our 7B baseline against Jurassic-1, Gopher, and Retro. We observe that the retrieval model outperforms the baseline on all test sets and outperforms Jurassic-1 on a majority of them, despite being over an order of magnitude smaller."
+    },
+    {
+      "file": "assets/figs/retro-icml2022/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "The leakage audit: eval loss versus maximum allowed eval/train chunk overlap (12.5% -> 100%); RETRO[ON] stays far below baseline even at 12.5%, so gains are not verbatim memorisation.",
+      "caption": "Figure 6: Performance vs. longest common retrieval substring. Evaluation loss as a function of allowed longest common substring between evaluation data chunks and their nearest neighbours. Retrieval still helps when considering chunks with no more than 8 contiguous tokens overlapping with training dataset chunks."
+    },
+    {
+      "file": "assets/figs/retro-icml2022/fig5.png",
+      "label": "Figure 5",
+      "section": "story",
+      "what_to_see": "Retrofit curves: freezing a pre-trained baseline and training only Cca + retrieval encoder reaches or beats the from-scratch retrieval curves on C4, curation corpus, Wikitext103 and LAMBADA within ~600k sequences.",
+      "caption": "Figure 5: Retro-fitting a baseline transformer. Any transformer can be fine-tuned into a retrieval-enhanced transformer by randomly initializing and training only the chunked cross-attention and retrieval encoder weights. Fine-tuning in this way quickly recovers and surpasses the non-retrieval performance, and almost achieves the same performance as training a retrieval model from scratch (shown by the arrow on the right hand side of each plot). We find good performance Retro-fitting our models training on only 3% the number of tokens seen during pre-training."
+    },
+    {
+      "file": "assets/figs/retro-icml2022/fig3.png",
+      "label": "Figure 3",
+      "section": "story",
+      "what_to_see": "Four panels vs Non-Embedding Params (200M-7500M): (a) LAMBADA Accuracy climbs to ~0.72; (b) Curation Corpus bpd falls; (c) Wikitext103 Perplexity drops steeply; (d) Wikipedia Sept 21 bpd falls.",
+      "caption": "Figure 3: Scaling with respect to model size. (a) LAMBADA top-1 accuracy. (b) Evaluation loss on curation corpus. (c) Perplexity on Wikitext103 valid. (d) Bits-per-byte on selected Wikipedia articles from September 2021."
+    }
+  ]
+}

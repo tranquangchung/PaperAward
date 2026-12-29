@@ -1,0 +1,511 @@
+{
+  "id": "sglang-neurips2024",
+  "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+  "authors": [
+    "Lianmin Zheng",
+    "Liangsheng Yin",
+    "Zhiqiang Xie",
+    "Chuyue Sun",
+    "Jeff Huang",
+    "Cody Hao Yu",
+    "Shiyi Cao",
+    "Christos Kozyrakis",
+    "Ion Stoica",
+    "Joseph E. Gonzalez",
+    "Clark Barrett",
+    "Ying Sheng"
+  ],
+  "year": 2024,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2024",
+  "domain": "ml",
+  "tags": [
+    "llm-inference",
+    "kv-cache",
+    "structured-generation",
+    "systems",
+    "agent-workloads"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2312.07104",
+  "pdf_url": "https://arxiv.org/pdf/2312.07104",
+  "code_url": "https://github.com/sgl-project/sglang",
+  "tldr": "SGLang pairs a structured-programming frontend with a runtime that reuses KV caches via RadixAttention — a radix tree with LRU eviction — and speeds up constrained JSON with a compressed FSM. Up to 6.4x throughput, 3.7x lower latency.",
+  "one_liner": "SGLang speeds up structured LLM programs by sharing KV caches in a radix tree and decoding constrained JSON many tokens per forward pass.",
+  "keywords": [
+    {
+      "term": "RadixAttention",
+      "meaning": "automatic KV-cache reuse: a radix tree over cached prefixes with LRU eviction",
+      "learn": "kv-cache"
+    },
+    {
+      "term": "KV cache",
+      "meaning": "stored attention key/value tensors so past tokens are not recomputed",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "cache-aware scheduling",
+      "meaning": "serve requests longest-shared-prefix-first to maximize cache hits"
+    },
+    {
+      "term": "compressed FSM",
+      "meaning": "regex automaton with merged edges, decoding multiple tokens per step"
+    },
+    {
+      "term": "structured generation",
+      "meaning": "constraining output with grammars, JSON schemas, or regexes"
+    },
+    {
+      "term": "continuous batching",
+      "meaning": "interleave many requests in one batch as tokens are produced"
+    },
+    {
+      "term": "LLM program",
+      "meaning": "multi-call workflow: few-shot, agents, branching, JSON pipelines"
+    }
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 20
+  },
+  "read_first": [
+    "glue-emnlp2018"
+  ],
+  "read_next": [
+    "toolllm-iclr2024"
+  ],
+  "idea_in_5": "LLM applications are programs that repeat structure: the same few-shot examples, system prompts, and chat histories. Existing servers recompute that shared prefix every call, wasting most GPU work. SGLang's RadixAttention stores KV caches in a radix tree, reuses matching prefixes automatically, and serves the most-shared request first. Frontend and runtime are co-designed: fork hints seed the tree, and a compressed FSM decodes constrained JSON many tokens per forward pass. Result: up to 6.4x throughput and 3.7x lower latency.",
+  "analogy": "Think of a prep cook: rather than chopping onions for every order, she keeps a labeled bin of pre-chopped onions that any dish can grab. RadixAttention is that bin — every shared prefix is chopped once, labeled by its tokens, and instantly reused.",
+  "toy_example": "Imagine serving a 5-shot math benchmark. Every question is prefixed with the same five examples, about 500 tokens. Without a cache, each of 100 questions recomputes all 500 tokens: 50,000 prefill tokens. With RadixAttention, question 1 computes the 500-token prefix; questions 2-100 match the tree and reuse it, so prefill drops to roughly the 20-token question itself: about 500 + 99 x 20 = 2,480 tokens, a 20x reduction in prefill work. If the benchmark instead draws 30 questions from each of four topic templates, the tree grows four second-level branches under the shared prefix, and each topic's first question still only pays for its own template. Real hit rates on this kind of workload reach 96-99% of prompt tokens cached.",
+  "prerequisites": "## Background needed\n\n- **Attention and the KV cache** — why generated-token keys/values are stored and reused (see [attention](../../foundations/attention.json)).\n- **Autoregressive decoding** — one forward pass per token; see the [Transformer](transformer-transducer-icassp2020.json) page for how LLM generation loops work.\n- **LLM serving** — batching and request scheduling; vLLM-style PagedAttention is the baseline SGLang builds on.",
+  "prerequisites_v2": [
+    {
+      "concept": "KV cache",
+      "one_line": "Store past attention keys/values so the model never recomputes them.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Autoregressive decoding",
+      "one_line": "LLMs emit one token per forward pass; loops dominate serving cost.",
+      "learn": null
+    },
+    {
+      "concept": "Structured / constrained decoding",
+      "one_line": "Force output to follow a grammar, regex, or JSON schema.",
+      "learn": null
+    }
+  ],
+  "problem": "LLM applications are no longer single prompts. They are programs: few-shot evaluation, agents that call tools, branch-and-merge ensembling, JSON extraction pipelines. These programs repeat large amounts of structure — the same system prompt, the same examples, the same history — and existing serving systems recompute that structure from scratch on every call. Structured-output tools (Guidance, LMQL) are slower still, because constrained decoding either masks tokens one at a time or falls back to a slow backend. The result is that the majority of GPU cycles in real LLM workloads are spent recomputing tokens that were already computed, and constrained JSON decoding is bottlenecked by one-token-at-a-time automaton stepping.",
+  "method": "## The frontend: a language for LLM programs\n\nSGLang pairs its runtime with a small frontend language built on Python's grammar. The language exposes primitives for generation and parallelism control: `gen` for sampling text, `select` for picking among choices by index or string, `fork`/`join` for spawning parallel branches, and `select` with JSON regex constraints for structured output. Because the frontend is a real program, a multi-dimensional essay judge, a tree-of-thought search, or a ReAct agent loop can be written directly instead of being orchestrated through API round-trips. Crucially, the language is co-designed with the runtime: when a `fork` executes, the frontend sends the shared prefix to the runtime *first*, as a hint, so the runtime can insert it into the cache tree before the child requests arrive. This 'frontend hint' removes scheduling races and is one reason the system beats simply wrapping an existing server.\n\n## RadixAttention: the KV cache as a tree\n\nThe core idea is to treat the KV cache of all in-flight and finished requests as one global tree — a radix tree (compressed trie) whose edges are labeled with token sequences. Inserting a new request walks down the tree matching the longest cached prefix; the matched KV tensors are reused and only the unmatched suffix is prefilled. When two requests share a prefix and then diverge — few-shot examples followed by different questions, a chat history with two candidate replies, several self-consistency samplings of one question — the tree naturally forks: one shared trunk, separate branches for the divergent continuations. This supports arbitrary multi-level sharing patterns that flat prefix caches cannot express: in HellaSwag, for example, twenty-shot examples form the trunk and each question forks its own branch.\n\nMemory is bounded by an LRU eviction policy over leaf caches: when the KV pool is full, the least-recently-used leaves are freed first, and the tree is shrunk accordingly. Eviction is cheap because each node tracks its reference count and children, so freeing a leaf is a local operation.\n\n## Cache-aware scheduling\n\nWhich order you serve requests in determines how many cache hits you get. Naive FCFS order can evict a prefix just before the request that would have hit it. SGLang's scheduler instead runs a longest-prefix-match-first policy: the DFS order of the radix tree — serve the deepest shared branches first — is provably optimal for maximizing hit rate under a single-pass assumption, and in practice reaches about 96% of the optimal hit rate on the evaluated workloads. Cache-aware scheduling composes with continuous batching, PagedAttention, and tensor parallelism: on multi-GPU setups the KV shards live per-GPU with no extra synchronization, and a distributed router keeps a weakly-consistent meta-tree so a cluster of workers reaches linear scaling with near-optimal hit rates.\n\n## The compressed finite state machine\n\nConstrained decoding (JSON schemas, regexes) is usually implemented as a finite state machine that masks logits after every token. Because the FSM and the model runner live in separate systems, each token costs a full forward pass even when the automaton's next several transitions are deterministic. SGLang compresses the FSM: adjacent edges whose transitions are singular (no branching) are merged, and the merged edge's token sequence is known in advance, so the model can decode the whole run of tokens in a *single* forward pass. The compression is preprocessing-once, reuse-per-batch: the paper measures that re-running preprocessing per request makes throughput 2.4x lower. The construction is general to any regular expression, so JSON schemas, grammars, and plain regexes all benefit.\n\n## Putting it together\n\nThe runtime is a standard LLM serving stack — PagedAttention memory, continuous batching, tensor parallelism — with the radix-tree cache manager and the cache-aware scheduler spliced in, plus a multimodal path where image hashes serve as radix keys so repeated example images are cached like text prefixes. API speculative execution extends the same idea to closed models like GPT-3.5: parallel calls that share a prompt prefix extract several fields at once, cutting input-token cost roughly threefold. Everything ships as an open-source drop-in server (github.com/sgl-project/sglang) with an OpenAI-compatible API.",
+  "why_it_matters": "Agent frameworks, evaluation harnesses, and structured-extraction pipelines all repeat the same tokens over and over. Before SGLang, none of the popular serving systems reused KV state across calls by default, so the industry paid full prefill cost for shared structure thousands of times. RadixAttention made automatic prefix reuse the expected behavior of an inference server; SGLang itself became the backend of Chatbot Arena and is widely deployed for open-weight serving.",
+  "experiments": "Evaluated on eight representative workloads — 5-shot MMLU, 20-shot HellaSwag, ReAct and generative agents (traces replayed), tree-of-thought, skeleton-of-thought, JSON decoding, multi-turn chat (4 turns, 256-512-token inputs, short or long outputs), and the DSPy RAG example — using Llama-7B/70B, Mistral-8x7B, LLaVA-v1.5-7B (image) and LLaVA-NeXT-34B (video), on AWS G5 instances with A10G 24GB (single GPU for 7B models) and A100 80GB (4-GPU tensor parallelism for Llama-70B). Baselines: vLLM v0.2.5, Guidance v0.1.8, LMQL v0.7.3.",
+  "limitations": "Cache benefits vanish when there is nothing shared: on the ShareGPT benchmark with no reuse opportunity RadixAttention only adds 0.2s of overhead over 74.3s (<0.3%), and in multi-turn chat the speedup is large for short outputs but roughly none for long ones, since prefill stops dominating. Cache-aware scheduling assumes the workload's sharing structure is visible in advance; adversarial interleavings could still hurt hit rates. The compressed FSM covers regular constraints only — context-free grammars need different treatment. Numbers were measured against vLLM v0.2.5, which by publication time had gained its own experimental automatic prefix caching.",
+  "impact": "SGLang's RadixAttention pattern — the KV cache as a tree with LRU eviction and hit-rate-aware scheduling — became standard in modern LLM serving stacks, and prefix caching is now a default feature across inference engines. SGLang is the serving backend behind Chatbot Arena (observed 74.1% cache hit rates for Vicuna-33B in production) and is used by major open-weight deployments; the paper's structured-program view of LLM applications also shaped agent-serving research.",
+  "reading_guide": "Read Sections 2-3 for the language and RadixAttention, Section 4 for the compressed FSM, and Section 6 for the workload results; Figure 3 shows the tree evolving over nine time points and is worth studying before the appendix.",
+  "walkthrough": [
+    {
+      "title": "A program arrives",
+      "what": "A 5-shot MMLU request enters SGLang's frontend: shared examples, then one question, generated with `gen`.",
+      "why": "The shared prefix is what makes reuse possible."
+    },
+    {
+      "title": "Tree lookup",
+      "what": "The runtime walks the radix tree and matches the longest cached prefix of the prompt.",
+      "why": "Matching tokens cost zero prefill compute."
+    },
+    {
+      "title": "Prefill only the suffix",
+      "what": "Only the unmatched question tokens are prefilled; the KV for the examples is borrowed.",
+      "why": "Prefill work shrinks from hundreds of tokens to tens."
+    },
+    {
+      "title": "Fork on divergence",
+      "what": "Five parallel self-consistency samplings of one question create five branches off the shared trunk.",
+      "why": "Multi-level sharing needs a tree, not a flat cache."
+    },
+    {
+      "title": "Cache-aware scheduling",
+      "what": "The scheduler serves requests in longest-shared-prefix-first (DFS) order instead of arrival order.",
+      "why": "This order is near-optimal for hit rate, ~96% in tests."
+    },
+    {
+      "title": "LRU eviction",
+      "what": "When the KV pool fills, least-recently-used leaf branches are freed and the tree shrinks.",
+      "why": "Keeps memory bounded without losing hot prefixes."
+    },
+    {
+      "title": "Compressed FSM step",
+      "what": "For JSON output, the regex automaton's deterministic edges are merged, and a whole run of tokens is decoded in one forward pass.",
+      "why": "Constrained decoding stops costing one pass per character."
+    },
+    {
+      "title": "Production loop",
+      "what": "Chatbot Arena serves Vicuna-33B with one worker per model; system prompts, example images, and histories all hit the tree.",
+      "why": "Real traffic reached 74.1% hit rates and 1.7x lower first-token latency."
+    }
+  ],
+  "pseudocode": [
+    "# Step 2: lookup + prefill for an incoming request",
+    "def handle_request(prompt, sampler):",
+    "    node = radix_tree.longest_prefix_match(prompt)",
+    "    matched_tokens = node.token_sequence",
+    "    suffix = prompt[len(matched_tokens):]",
+    "    # Step 3: prefill only the unmatched suffix",
+    "    kv = paged_pool.allocate(len(suffix))",
+    "    model.prefill(suffix, cache_at=node, out=kv)",
+    "    radix_tree.insert(matched_tokens + suffix, kv)",
+    "    # Step 5: scheduler picks the deepest-shared request next",
+    "    batch = scheduler.order_by_prefix_depth(pending_queue)",
+    "    for req in batch:",
+    "        # Step 7: constrained decode with compressed FSM",
+    "        if req.constraint is not None:",
+    "            run = fsm.compressed_next_run(req.state)",
+    "            tokens = model.forward_pass(run)  # one pass",
+    "            req.state = fsm.advance(req.state, tokens)",
+    "        else:",
+    "            tokens = sampler.draw(model.forward_pass(req.kv))",
+    "        # Step 6: evict LRU leaves if the pool is full",
+    "        if paged_pool.is_full():",
+    "            radix_tree.evict_lru_leaves()",
+    "    return finish(req)"
+  ],
+  "key_equations": [
+    {
+      "latex": "\\text{cache hit rate} = \\frac{\\text{number of cached prompt tokens}}{\\text{number of prompt tokens}}",
+      "explanation": "The paper's headline metric for RadixAttention: the fraction of each prompt's tokens that were already in the KV tree and so cost no prefill.",
+      "intuition": "Hit rate is the share of work you skip: 99% means almost the whole prompt is reused.",
+      "symbols": [
+        {
+          "symbol": "\\text{cached prompt tokens}",
+          "meaning": "prompt tokens whose KV already existed in the radix tree"
+        },
+        {
+          "symbol": "\\text{prompt tokens}",
+          "meaning": "all input tokens of the request"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{DFS}(T) \\approx \\arg\\max_{\\sigma \\in \\mathrm{order}}\\; \\mathrm{hit}(\\sigma), \\qquad \\mathrm{hit}(\\sigma) \\approx 0.96\\,\\mathrm{hit}^{*}",
+      "explanation": "Cache-aware scheduling orders requests by the depth-first traversal of the radix tree; this ordering is optimal in the idealized single-pass setting and reaches about 96% of the optimal hit rate on the evaluated workloads.",
+      "intuition": "Serve the most-connected branches first so hot prefixes are not evicted before their next request.",
+      "symbols": [
+        {
+          "symbol": "T",
+          "meaning": "the radix tree of cached KV prefixes"
+        },
+        {
+          "symbol": "\\mathrm{DFS}(T)",
+          "meaning": "the request order given by traversing the tree depth-first"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "a candidate scheduling order over pending requests"
+        },
+        {
+          "symbol": "\\mathrm{hit}(\\sigma)",
+          "meaning": "cache hit rate achieved under order $\\sigma$"
+        },
+        {
+          "symbol": "\\mathrm{hit}^{*}",
+          "meaning": "the optimal (upper-bound) hit rate"
+        }
+      ]
+    },
+    {
+      "latex": "w_{\\mathrm{compressed}} = \\bigcup \\{ (u, v, w) : u \\to v,\\; v \\to w \\in E,\\; |\\mathrm{out}(u)| = 1,\\; |\\mathrm{out}(v)| = 1 \\}",
+      "explanation": "FSM compression: any two adjacent edges where the intermediate state has a single outgoing transition are merged, so the merged edge's tokens are known ahead of time and decoded in one forward pass. Here $E$ is the set of automaton edges and $\\mathrm{out}(u)$ the outgoing transitions of state $u$.",
+      "intuition": "Where the regex has no choices, don't stop to ask the model — emit the whole run at once.",
+      "symbols": [
+        {
+          "symbol": "E",
+          "meaning": "edges of the finite state machine for the constraint"
+        },
+        {
+          "symbol": "u, v, w",
+          "meaning": "automaton states along a chain of transitions"
+        },
+        {
+          "symbol": "\\mathrm{out}(u)",
+          "meaning": "set of outgoing transitions from state u"
+        },
+        {
+          "symbol": "w_{\\mathrm{compressed}}",
+          "meaning": "the compressed edge set with merged deterministic runs"
+        }
+      ]
+    }
+  ],
+  "results_tables": [
+    {
+      "title": "Throughput vs baselines (Llama-7B, normalized to vLLM)",
+      "source": "Figure 5",
+      "columns": [
+        "System",
+        "Relative throughput"
+      ],
+      "rows": [
+        [
+          "vLLM (baseline)",
+          "1.0x"
+        ],
+        [
+          "Guidance",
+          "< vLLM on most workloads"
+        ],
+        [
+          "LMQL",
+          "< vLLM on most workloads"
+        ],
+        [
+          "SGLang",
+          "up to 6.4x"
+        ]
+      ]
+    },
+    {
+      "title": "Multimodal LLaVA serving (throughput)",
+      "source": "Table 2",
+      "columns": [
+        "System",
+        "LLaVA-v1.5-7B (image)",
+        "LLaVA-NeXT-34B (video)"
+      ],
+      "rows": [
+        [
+          "Author's original implementation",
+          "0.18 image/s",
+          "0.02 frame/s"
+        ],
+        [
+          "SGLang",
+          "1.15 image/s",
+          "0.10 frame/s"
+        ]
+      ]
+    },
+    {
+      "title": "Ablations and production deployment",
+      "source": "Section 6.3, Figure 8(c), Table 2",
+      "columns": [
+        "Setting",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Compressed FSM (JSON benchmark)",
+          "1.6x throughput"
+        ],
+        [
+          "FSM preprocessing per request instead of per batch",
+          "2.4x lower throughput"
+        ],
+        [
+          "RadixAttention overhead, no reuse (ShareGPT)",
+          "0.2s of 74.3s (<0.3%)"
+        ],
+        [
+          "Chatbot Arena hit rate, Vicuna-33B",
+          "74.1% after one month"
+        ],
+        [
+          "Chatbot Arena hit rate, LLaVA-NeXT-34B",
+          "52.4%"
+        ],
+        [
+          "First-token latency, Vicuna-33B",
+          "1.7x lower on average"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Throughput",
+      "meaning": "requests (or tokens) served per second under a fixed load",
+      "better": "higher",
+      "context": "up to 6.4x over vLLM/Guidance/LMQL on Llama-7B workloads"
+    },
+    {
+      "name": "First-token latency",
+      "meaning": "time from request arrival to the first generated token",
+      "better": "lower",
+      "context": "3.7x lower at best; 1.7x lower in Chatbot Arena production"
+    },
+    {
+      "name": "Cache hit rate",
+      "meaning": "fraction of prompt tokens found in the KV radix tree",
+      "better": "higher",
+      "context": "50-99% across benchmarks; 96-99% typical with cache-aware scheduling"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Prefix reuse dominates: workloads with shared structure see up to 6.4x throughput and 3.7x latency gains",
+      "evidence": "On Llama-7B workloads, SGLang reaches up to 6.4x normalized throughput and down to 3.7x normalized latency versus vLLM, Guidance, and LMQL.",
+      "source": "Figures 5-6"
+    },
+    {
+      "claim": "Every RadixAttention component matters",
+      "evidence": "Ablations disable tree structure, FCFS/random scheduling, frontend parallelism, and frontend hints one at a time; each removal degrades performance, showing frontend-runtime co-design matters.",
+      "source": "Figure 8(c)"
+    },
+    {
+      "claim": "Compression and reuse pay for themselves",
+      "evidence": "The compressed FSM alone gives 1.6x on JSON decoding, while RadixAttention overhead on a no-reuse ShareGPT benchmark is 0.2s of 74.3s (<0.3%).",
+      "source": "Section 6.3"
+    }
+  ],
+  "remember": [
+    "RadixAttention = KV cache as a radix tree with LRU eviction.",
+    "Serve longest-shared-prefix-first: near-optimal cache hit rates.",
+    "Compressed FSM decodes deterministic runs in one forward pass."
+  ],
+  "self_check": [
+    {
+      "q": "Why does a flat prefix cache fail on 20-shot HellaSwag with per-question branching?",
+      "a": "Flat caches store one contiguous prefix; the tree forks a branch per question off the shared examples trunk, which a flat cache cannot represent or evict independently."
+    },
+    {
+      "q": "What makes cache-aware scheduling better than FCFS?",
+      "a": "FCFS can evict a hot prefix just before its next request arrives; longest-prefix-first order keeps the most-shared branches resident and hits ~96% of optimal."
+    },
+    {
+      "q": "Why can the compressed FSM decode multiple tokens in one pass?",
+      "a": "Merged edges have a single outgoing transition, so their token sequence is known before generation and needs no per-token model call."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "radix tree",
+      "explanation": "A compressed trie where each edge holds a token sequence; nodes mark shared prefixes."
+    },
+    {
+      "term": "prefill",
+      "explanation": "The forward pass that processes the prompt before generation begins."
+    },
+    {
+      "term": "LRU eviction",
+      "explanation": "Free the least-recently-used cache entries when memory is full."
+    },
+    {
+      "term": "continuous batching",
+      "explanation": "Serve many requests in one batch, adding and finishing them per token step."
+    },
+    {
+      "term": "tensor parallelism",
+      "explanation": "Split one model's weights across several GPUs."
+    },
+    {
+      "term": "finite state machine (FSM)",
+      "explanation": "An automaton whose accepting paths are exactly the allowed outputs of a grammar or regex."
+    }
+  ],
+  "discussion_questions": [
+    "Which of your own LLM workloads have the highest natural cache hit rate, and why?",
+    "Could cache-aware scheduling be exploited by an adversary to starve certain requests? How would you bound the damage?",
+    "What breaks when the constraint is a context-free grammar rather than a regular expression?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2312.07104",
+    "https://openreview.net/forum?id=qVAuDjujWX",
+    "https://github.com/sgl-project/sglang"
+  ],
+  "animation": {
+    "src": "assets/anim/sglang-neurips2024.js",
+    "caption": "How SGLang reuses shared KV prefixes in a radix tree and speeds up structured decoding."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/sglang-neurips2024/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "System architecture: the SGLang client (frontend) issues language primitives, an interpreter translates them, and the SGLang runtime (backend) applies RadixAttention, compressed finite state machines, and API speculative execution.",
+      "caption": "Figure 1: System architecture: An interpreter executes language primitives with optimized runtime."
+    },
+    {
+      "file": "assets/figs/sglang-neurips2024/fig3.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "Nine numbered panels grow a branching conversation tree: shared prefixes ('You are a helpful assistant.', 'User: Hello!') are reused; blue/green shaded nodes mark branches, and orange dashed 'evicted' arrows point to crossed-out boxes.",
+      "caption": "Figure 3: Examples of RadixAttention operations with an LRU eviction policy, illustrated across nine time points. The figure demonstrates the dynamic evolution of the radix tree in response to various requests. These requests include two chat sessions, a batch of few-shot learning inquiries, and a self-consistency sampling. Each tree edge carries a label denoting a substring or a sequence of tokens. The nodes are color-coded to reflect different states: green for newly added nodes, blue for cached nodes accessed during the time point, and red for nodes that have been evicted."
+    },
+    {
+      "file": "assets/figs/sglang-neurips2024/fig4.png",
+      "label": "Figure 4",
+      "section": "idea",
+      "what_to_see": "(a) Normal FSM alternates LLM hexagons and literal token boxes; (b) the compressed FSM merges those tokens, leaving a single LLM hexagon. Cyan highlight shows the shared regex prefix.",
+      "caption": "Figure 4: The decoding process of normal and compressed FSMs (the underscore _ means a space)."
+    },
+    {
+      "file": "assets/figs/sglang-neurips2024/fig9.png",
+      "label": "Figure 9",
+      "section": "idea",
+      "what_to_see": "Four KV cache sharing patterns over a radix tree: few-shot learning examples, self-consistency questions, multi-turn chat history, and tree-of-thought search history; blue boxes are the shareable prompt parts.",
+      "caption": "Figure 9: KV cache sharing examples. Blue boxes represent shareable prompt parts, green boxes indicate non-shareable parts and yellow boxes mark non-shareable model outputs. Shareable elements include few-shot learning examples, questions in self-consistency [53], chat history in multi-turn chat, and search history in tree-of-thought [56]."
+    },
+    {
+      "file": "assets/figs/sglang-neurips2024/fig13.png",
+      "label": "Figure 13",
+      "section": "results",
+      "what_to_see": "Achieved cache hit rate (orange) vs. the offline optimal (blue) on ten benchmarks: SGLang reaches near-optimal reuse, though multi-turn chat and multi-turn long remain below optimal due to LRU eviction of earlier turns.",
+      "caption": "Figure 13: Achieved cache hit rate and optimal cache hit rate on various benchmarks."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/sglang-neurips2024/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "Overview: nine snapshots show the radix tree evolving as requests arrive - two chat sessions, a batch of few-shot queries and a self-consistency sampling - all sharing prefixes.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 2: a chat session's tokens - system prompt, user message and reply - become a root path of the tree.",
+        "focus": [[0.055, 0.04, 0.215, 0.21]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 3: a second chat, 'Solve this problem...', forks off the shared system-prompt root - sharing means one trunk, many branches.",
+        "focus": [[0.24, 0.03, 0.43, 0.30]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 5: the old chat branch is evicted - marked by a dashed X - because it was least recently used; LRU keeps memory bounded without losing hot prefixes.",
+        "focus": [[0.725, 0.24, 0.81, 0.325]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 6: a batch of few-shot queries arrives; the new questions share the earlier prefix instead of recomputing its KV cache.",
+        "focus": [[0.0, 0.33, 0.37, 0.645]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 8: the pool fills again; LRU evicts unused branches (dashed X) while the active conversation keeps its path.",
+        "focus": [[0.0, 0.65, 0.51, 0.99]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Snapshot 9: self-consistency sampling for one question creates parallel branches off the shared trunk - multi-level sharing needs a tree, not a flat cache.",
+        "focus": [[0.55, 0.65, 0.99, 0.99]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Takeaway: shared system prompts, examples, chat histories and sampled answers all hit the same radix tree; matched tokens cost zero prefill compute.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "verified": true,
+  "award": null
+}

@@ -1,0 +1,291 @@
+{
+  "id": "speculative-decoding-icml2023",
+  "title": "Fast Inference from Transformers via Speculative Decoding",
+  "authors": ["Yaniv Leviathan", "Matan Kalman", "Yossi Matias"],
+  "year": 2023,
+  "venue": "ICML 2023",
+  "conference": "ICML",
+  "award": null,
+  "tags": ["speculative decoding", "inference acceleration", "sampling", "draft model", "exact sampling", "transformers"],
+  "domain": "nlp",
+  "difficulty": 2,
+  "arxiv_id": "2211.17192",
+  "pdf_url": "https://arxiv.org/pdf/2211.17192",
+  "code_url": null,
+  "tldr": "A small draft model proposes gamma tokens; the big model verifies them in one parallel pass, accepting or correcting with a rule that keeps the output distribution exactly identical. On T5-XXL that buys 2-3x speedup with no retraining.",
+  "why_it_matters": "Decoding from a large Transformer is serial and memory-bandwidth-bound: each token costs one full pass over the weights, and the arithmetic units sit mostly idle. Speculative decoding turns that idle compute into parallelism without touching the model, the training recipe, or even one bit of the output distribution. Any off-the-shelf small model can serve as a drafter, which made this one of the easiest production wins in LLM serving: vLLM, TensorRT-LLM and friends all ship it, and independent work on Chinchilla 70B reported the same 2x-2.5x gains.",
+  "prerequisites": "Comfort with autoregressive decoding of Transformers (one serial forward pass per token), basic sampling from a probability distribution (temperature, argmax), and the idea that a small model can imitate a big one, as in distillation. No proofs are needed for the main text: the correctness argument is one short paragraph, and the appendix contains it for the curious.",
+  "problem": "Autoregressive decoding of K tokens takes K serial runs of the model. For an 11B-parameter T5-XXL each run is dominated by reading weights and KV cache from memory, so the GPU's arithmetic throughput is largely wasted while the batch is small. Existing speedups (distillation, quantization, pruning, early exits, adaptive computation) either change the architecture, require retraining, or change the outputs. The question this paper answers: can we use spare parallel compute to emit several tokens per serial pass of the big model while sampling from exactly the same distribution as the big model alone?",
+  "method": "The setup has two models. The target model $M_p$ defines the distribution $p(x_t|x_{<t})$ we must sample from, and a more efficient approximation model $M_q$ defines $q(x_t|x_{<t})$. The key empirical observation is that hard language tasks contain easy subtasks that a smaller model approximates well, and that inference is bottlenecked on memory bandwidth rather than arithmetic, so extra parallel computation is often free. One iteration of the algorithm therefore has three moves. First, $M_q$ autoregressively samples $\\gamma$ draft tokens $x_1,\\ldots,x_\\gamma$. Second, $M_p$ is run $\\gamma+1$ times in parallel on the prefixes $\\mathrm{prefix}$, $\\mathrm{prefix}+[x_1]$, ..., $\\mathrm{prefix}+[x_1,\\ldots,x_\\gamma]$, producing distributions $p_1,\\ldots,p_{\\gamma+1}$ for all positions at once. Third, the drafts are accepted or corrected by speculative sampling, a rule that generalizes classical speculative execution (branch prediction) to the stochastic setting.\n\nSpeculative sampling is the heart of the paper. To sample $x\\sim p(x)$, we instead draw $x\\sim q(x)$ and keep it with probability $\\min(1, p(x)/q(x))$; equivalently we keep it whenever $q(x)\\le p(x)$ and otherwise reject with probability $1-p(x)/q(x)$. On rejection we redraw $x$ from the adjusted distribution $p'(x)=\\mathrm{norm}(\\max(0, p(x)-q(x)))$. A short computation (Appendix A.1) shows that for any $p$ and $q$ this procedure returns $x\\sim p(x)$ exactly, for every sampling scheme that can be cast as standard sampling from an adjusted distribution, which covers argmax, temperature, top-k and nucleus sampling alike. Applied token by token, it means: accept the draft prefix while drafts survive, and spend the single target-model pass that was going to happen anyway to fix the first rejection or to extend an all-accepted prefix by one token.\n\nAlgorithm 1 packages this into one step. It returns $\\mathrm{prefix}+[x_1,\\ldots,x_n,t]$: the $n$ accepted drafts plus one corrected token $t$. Because at least one token is always produced, the number of serial target runs can never exceed the baseline's, even in the worst case where every draft is rejected; it can reach $\\gamma+1$ tokens when the drafter is good. The number of accepted drafts is $n=\\min(\\{i-1 : r_i > p_i(x_i)/q_i(x_i)\\}\\cup\\{\\gamma\\})$ with $r_i\\sim U(0,1)$, and $p'(x)$ is $p_{n+1}$ if all drafts were accepted, or $\\mathrm{norm}(\\max(0,p_{n+1}-q_{n+1}))$ otherwise.\n\nThe analysis quantifies the win. The per-token acceptance rate $\\beta$ equals $1-D_{LK}(p,q)$ where $D_{LK}(p,q)=1-\\sum_x \\min(p(x),q(x))$ is a symmetric divergence in $[0,1]$ that vanishes iff $p=q$ and equals 1 iff the supports are disjoint. Averaging over prefixes, $\\alpha=E(\\beta)=E(\\min(p,q))$. Under an i.i.d. assumption the number of tokens per iteration is a capped geometric variable with expected value $E(\\#\\mathrm{tokens})=(1-\\alpha^{\\gamma+1})/(1-\\alpha)$, Equation 1. Walltime also pays for the drafts: with cost coefficient $c$ (one $M_q$ run over one $M_p$ run), the expected speedup is $(1-\\alpha^{\\gamma+1})/((1-\\alpha)(\\gamma c+1))$, Theorem 3.8, and any $\\alpha>c$ admits a $\\gamma$ with improvement at least $(1+\\alpha)/(1+c)$. The price is arithmetic: total operations grow by $(1-\\alpha)(\\gamma\\hat{c}+\\gamma+1)/(1-\\alpha^{\\gamma+1})$, Theorem 3.11, although memory accesses for weights and KV cache shrink by the same factor as Equation 1 because the target weights are read once per iteration instead of once per token.\n\nChoosing $\\gamma$: given $\\alpha$ and $c$ the optimum maximizes Theorem 3.8 and is found numerically; Figure 3 plots it. Higher $\\alpha$ or cheaper drafts justify longer drafts. An oracle that varied $\\gamma$ per token could add up to about 60 percent over a fixed $\\gamma$, left to future work. In practice $c$ was always below 0.05 because drafters were one to two orders of magnitude smaller than the target.\n\nWhich drafter? Any model works, correctness does not depend on quality; quality only changes $\\alpha$. Off-the-shelf Transformers about two orders of magnitude smaller than the target balanced $\\alpha$ and $c$ best. Negligible-cost drafters are also viable: a trivial bigram over English-German translation still reached $\\alpha\\approx0.2$, worth a 1.25x speedup at $\\gamma=3$; copying heuristics suit summarization or chat where outputs repeat context; non-autoregressive drafter models need just one call instead of the $\\gamma$-step loop. Drafters of the same architecture as the target with the same probability standardization were the tested regime. Every configuration they measured, from a 6M-parameter GPT-style drafter to an 8B drafter of a 137B target, lands on the profitable side of that trade-off curve, with walltime speedups between 1.4x and 3.4x on a single TPU-v4.",
+  "experiments": "Walltime was measured against the optimized T5X implementation of T5-XXL (11B) at batch size 1 on a single TPU-v4, for argmax (temp 0) and standard sampling (temp 1), on WMT En-De translation and CNN/DailyMail summarization (Section 4.1, Table 2). With a T5-small (77M) drafter the paper reports 3.4x (temp 0) and 2.6x (temp 1) on translation and 3.1x / 2.3x on summarization; larger drafters (T5-base 250M, T5-large 800M) raise $\\alpha$ but waste the $c$ term and speed up less. Acceptance rates were additionally measured over 10K target-model tokens for GPT-like 97M/6M pairs on lm1b, T5-XXL, and LaMDA 137B dialog with LaMDA 100M/2B/8B drafters (Table 3): drafters two orders of magnitude smaller land at $\\alpha$ between 0.5 and 0.9, argmax is sharper and thus easier to guess than temp 1, and even unigram/bigram drafters keep nonzero $\\alpha$. Appendix Table 4 compares Theorem 3.8 predictions with measured runtimes (e.g. expected 3.2 vs empirical 3.4 for EnDe temp 0 with T5-small) using profiler-estimated $c$ values of 0.02-0.11.",
+  "limitations": "Latency improves by spending concurrency, so the method needs idle compute: on a saturated device (large batch, compute-bound) it buys nothing and only adds arithmetic. It assumes enough parallel capacity to run $\\gamma+1$ target evaluations without walltime cost, and the i.i.d. $\\beta$ assumption behind Equation 1 is only an approximation. Beam search compatibility is left open (Appendix A.4), draft quality and $\\gamma$ are fixed during inference rather than adapted, and everything was tested on text Transformers only. A rejected draft wastes the target computation spent on it.",
+  "impact": "Speculative decoding became a standard serving technique: vLLM and other inference stacks ship draft-model verification, and the independent Chen et al. (2023) implementation on Chinchilla 70B reported similar 2x-2.5x gains, confirming the result outside Google. The speculative-sampling rule is the correctness backbone of essentially every later exact-acceleration scheme (Medusa, EAGLE, lookahead-style self-drafting), and the $\\alpha$/$c$/$\\gamma$ analysis remains the vocabulary for reasoning about draft-target pairs. It also reframed inference hardware economics: when decoding is bandwidth-bound, spare FLOPs can be converted into latency savings for free, exactly.",
+  "reading_guide": "Read Section 2.3 (the five-line sampling rule) and Algorithm 1 first; they contain the whole idea. Then Equation 1 and Theorem 3.8 in Section 3 to see what governs speedup, and Table 2 plus Table 4 in Section 4 and the appendix for evidence. Skip the proofs unless you enjoy a one-page verification that the accepted-then-corrected distribution is exactly $p$. Figure 1 and Figure 5 are the fastest way to build intuition: an annotated generation trace and a walltime trace of draft blocks interleaved with target blocks.",
+  "discussion_questions": [
+    "Why does rejecting a draft still guarantee an identical output distribution, while simply discarding bad drafts would not?",
+    "Table 2 shows T5-large drafters have higher alpha than T5-small yet lower speedup. Which term of Theorem 3.8 explains this, and what does it imply for pairing models on real hardware?",
+    "The i.i.d. assumption behind Equation 1 fails when drafts correlate (e.g. repeated phrases). How would you measure the error it introduces, and does Table 4 suggest it is small?",
+    "When is speculative decoding the wrong tool: consider a fully saturated serving cluster, a compute-bound batch-64 setting, and a task where outputs never repeat."
+  ],
+  "glossary": [
+    {"term": "speculative decoding", "explanation": "Decoding scheme where a cheap drafter proposes gamma tokens and the target model verifies them in one parallel pass, emitting 1 to gamma+1 tokens per serial target run."},
+    {"term": "speculative sampling", "explanation": "The accept/reject rule that keeps a draft with probability min(1, p/q) and redraws from norm(max(0, p-q)) on rejection, guaranteeing samples from exactly p."},
+    {"term": "acceptance rate (alpha)", "explanation": "Expected probability that a draft token survives verification; equals E(min(p,q)) = 1 - E[D_LK], and drives every speedup formula."},
+    {"term": "cost coefficient (c)", "explanation": "Walltime of one draft-model run divided by one target-model run; below 0.05 for drafters two orders of magnitude smaller."},
+    {"term": "gamma", "explanation": "Number of draft tokens sampled per iteration; the cap on tokens per target run is gamma+1, and its optimum grows with alpha and shrinks with c."},
+    {"term": "draft / approximation model (Mq)", "explanation": "The efficient small model that proposes tokens; correctness holds for any choice, quality only changes alpha."}
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2211.17192",
+    "https://proceedings.mlr.press/v202/leviathan23a.html",
+    "https://ar5iv.labs.arxiv.org/html/2211.17192"
+  ],
+  "one_liner": "A small model drafts gamma tokens; the big model verifies them in one parallel pass with an accept rule that preserves the output distribution.",
+  "keywords": [
+    {"term": "speculative decoding", "meaning": "Draft-then-verify decoding that emits several tokens per serial target pass.", "foundation": "speculative-decoding"},
+    {"term": "speculative sampling", "meaning": "Accept-with-probability-min(1,p/q) rule that keeps the distribution exact.", "foundation": "speculative-decoding"},
+    {"term": "acceptance rate alpha", "meaning": "Fraction of drafts the target accepts; the single number behind speedup.", "foundation": "speculative-decoding"},
+    {"term": "draft model", "meaning": "Small cheap model (Mq) proposing tokens; any model, no training needed.", "foundation": "speculative-decoding"},
+    {"term": "cost coefficient c", "meaning": "Draft-run time over target-run time; the tax on every draft.", "foundation": "speculative-decoding"},
+    {"term": "exact acceleration", "meaning": "Speedup guaranteed to leave the sampling distribution bit-for-bit unchanged.", "foundation": "speculative-decoding"}
+  ],
+  "time_to_read": {"quick": 10, "full": 35},
+  "read_first": ["attention-neurips2017", "t5-jmlr2020"],
+  "read_next": ["vllm-sosp2023", "flashattention-neurips2022"],
+  "diagram": {"mermaid": "flowchart LR\n  A[\"12K-token request\"] --> B[\"Mq drafts gamma tokens (cheap, serial)\"]\n  B --> C[\"Mp verifies gamma+1 prefixes in ONE parallel pass\"]\n  C --> D{\"draft i accepted? r <= p/q\"}\n  D -- yes --> E[\"keep draft, continue to i+1\"]\n  D -- no --> F[\"resample from norm(max(0, p-q))\"]\n  E --> G[\"emit accepted prefix + 1 corrected token\"]\n  F --> G\n  G --> H[\"identical distribution, up to gamma+1 tokens per serial run\"]"},
+  "animation": {"src": "assets/anim/speculative-decoding-icml2023.js", "caption": "Six beats: serial-decoding problem, the accept/reject rule on a real generation, one iteration's trace, the theory trade-off table, T5-XXL walltimes, and the identical-output headline."},
+  "idea_in_5": "Hard tasks hide easy tokens that a small model can already guess. Let that small model draft a block of gamma tokens. Run the big model once over all prefixes in parallel and check each draft with probability min(1, p/q). Accept the surviving prefix; fix the first rejection by resampling from the leftover mass norm(max(0, p-q)). Every serial run of the big model now emits up to gamma+1 tokens, sampled from exactly its own distribution.",
+  "analogy": "A senior editor rarely rewrites a competent junior's paragraph word by word. The junior drafts four sentences; the senior reads them in one pass, keeps the good ones, fixes the first bad one in place. The final text is exactly what the senior would write alone, but reading time collapses.",
+  "toy_example": "Vocabulary {A, B}; target p(A)=0.7, q(A)=0.5, so p(B)=0.3, q(B)=0.5. Draft A: accept with min(1, 0.7/0.5)=1, always kept. Draft B: accept with 0.3/0.5=0.6; on rejection resample from norm(max(0, p-q)) = norm(0.2, 0) = A. Resulting distribution: A gets 0.5*1 + 0.5*0.4 = 0.7 and B gets 0.5*0.6 = 0.3, exactly p, for any draft quality.",
+  "walkthrough": [
+    {"title": "Draft gamma tokens", "what": "Mq autoregressively samples x_1..x_gamma from q, e.g. gamma=7 on T5-XXL.", "why": "Drafts are cheap: c under 0.05 means a draft block costs almost nothing."},
+    {"title": "Verify in parallel", "what": "Mp runs gamma+1 times on all prefixes at once, yielding p_1..p_gamma+1.", "why": "One serial pass replaces gamma serial passes; bandwidth-bound hardware makes this nearly free."},
+    {"title": "Accept the surviving prefix", "what": "Draw $r_i \\sim U(0,1); n$ counts the accepted drafts: the first i with $r_i > p_i(x_i)/q_i(x_i)$ ends them, else gamma.", "why": "This is the only place randomness enters, and it is exactly the rule that preserves p."},
+    {"title": "Fix the first rejection", "what": "If n < gamma resample from norm(max(0, $p_n+1 - q_n+1))$; else use $p_n+1$ directly.", "why": "The leftover mass replaces exactly the probability the reject-rule removed."},
+    {"title": "Emit and repeat", "what": "Return prefix + [x_1..x_n, t]: n accepted drafts plus one corrected token t.", "why": "At least one token per target run, at most gamma+1: worst case equals baseline."}
+  ],
+  "pseudocode": {"lang": "text", "code": "# Step 1: draft\nfor i in 1..gamma: x_i ~ M_q(prefix + [x_1..x_i-1])\n# Step 2: verify in parallel\np_1..p_gamma+1 <- M_p(prefix), M_p(prefix+[x_1]), ..., M_p(prefix+[x_1..x_gamma])\n# Step 3: accept prefix\nr_i ~ U(0,1); n <- min({i-1 : r_i > p_i(x_i)/q_i(x_i)} cup {gamma})\n# Step 4: fix first rejection\np'(x) <- p_n+1(x); if n < gamma: p'(x) <- norm(max(0, p_n+1(x) - q_n+1(x)))\n# Step 5: emit\nt ~ p'(x); return prefix + [x_1..x_n, t]"},
+  "results_tables": [
+    {
+      "caption": "Empirical walltime speedup over T5X for T5-XXL 11B at batch 1 on one TPU-v4: task, draft model, temperature, gamma, measured acceptance rate, speedup.",
+      "columns": ["Task", "Mq", "Temp", "Gamma", "Alpha", "Speed"],
+      "rows": [
+        ["EnDe", "T5-small", "0", "7", "0.75", "3.4X"],
+        ["EnDe", "T5-base", "0", "7", "0.80", "2.8X"],
+        ["EnDe", "T5-large", "0", "7", "0.82", "1.7X"],
+        ["EnDe", "T5-small", "1", "7", "0.62", "2.6X"],
+        ["EnDe", "T5-base", "1", "5", "0.68", "2.4X"],
+        ["EnDe", "T5-large", "1", "3", "0.71", "1.4X"],
+        ["CNNDM", "T5-small", "0", "5", "0.65", "3.1X"],
+        ["CNNDM", "T5-base", "0", "5", "0.73", "3.0X"],
+        ["CNNDM", "T5-large", "0", "3", "0.74", "2.2X"],
+        ["CNNDM", "T5-small", "1", "5", "0.53", "2.3X"],
+        ["CNNDM", "T5-base", "1", "3", "0.55", "2.2X"],
+        ["CNNDM", "T5-large", "1", "3", "0.56", "1.7X"]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Theoretical side of the trade-off assuming $c = \\hat{c} = 0$: extra arithmetic operations and inference speed versus baseline for chosen alpha and gamma.",
+      "columns": ["Alpha", "Gamma", "Operations", "Speed"],
+      "rows": [
+        ["0.6", "2", "1.53X", "1.96X"],
+        ["0.7", "3", "1.58X", "2.53X"],
+        ["0.8", "2", "1.23X", "2.44X"],
+        ["0.8", "5", "1.63X", "3.69X"],
+        ["0.9", "2", "1.11X", "2.71X"],
+        ["0.9", "10", "1.60X", "6.86X"]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Measured acceptance rates over 10K target-model tokens (selected rows of Table 3): same-family drafters two orders of magnitude smaller land at 0.5-0.9, argmax beats temp 1, and a bigram keeps 0.20 on EnDe.",
+      "columns": ["Mp", "Mq", "Sampling", "Alpha"],
+      "rows": [
+        ["GPT-like (97M)", "GPT-like (6M)", "t=0", "0.88"],
+        ["GPT-like (97M)", "GPT-like (6M)", "t=1", "0.89"],
+        ["T5-XXL (EnDe)", "Unigram", "t=0", "0.08"],
+        ["T5-XXL (EnDe)", "Bigram", "t=0", "0.20"],
+        ["T5-XXL (EnDe)", "T5-small", "t=0", "0.75"],
+        ["T5-XXL (EnDe)", "T5-large", "t=0", "0.82"],
+        ["T5-XXL (EnDe)", "T5-small", "t=1", "0.62"],
+        ["LaMDA (137B)", "LaMDA (8B)", "t=0", "0.75"],
+        ["LaMDA (137B)", "LaMDA (8B)", "t=1", "0.74"]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {"name": "Walltime speedup (X)", "meaning": "Measured inference-time speedup versus the optimized T5X implementation at batch size 1.", "better": "higher", "context": "2X-3X headline; 3.4X best case (EnDe, temp 0, T5-small drafter, Table 2)."},
+    {"name": "Acceptance rate alpha", "meaning": "Expected fraction of draft tokens the target model accepts under speculative sampling.", "better": "higher", "context": "0.5-0.9 for drafters two orders of magnitude smaller; argmax sharper than temp 1; bigram 0.20 on EnDe (Table 3)."},
+    {"name": "Cost coefficient c", "meaning": "Walltime of one draft-model run divided by one target-model run on the same hardware.", "better": "lower", "context": "Always below 0.05 in the experiments; profiler traces give 0.02-0.11 (Table 4)."}
+  ],
+  "results_takeaways": [
+    {"claim": "A mid-size drafter wins, not the strongest drafter.", "evidence": "T5-small (77M) yields 3.4X at alpha 0.75 while T5-large (800M) reaches alpha 0.82 but only 1.7X, because its larger c taxes every draft.", "source": "Table 2"},
+    {"claim": "Argmax sampling is easier to guess than stochastic sampling.", "evidence": "On EnDe with T5-small, alpha 0.75 and 3.4X at temp 0 versus alpha 0.62 and 2.6X at temp 1; the same ordering holds across Table 3.", "source": "Table 2, Table 3"},
+    {"claim": "Even a parameter-free bigram drafter pays for itself.", "evidence": "On EnDe the bigram model reaches alpha = 0.20, and with c = 0 that converts to a 1.25X speedup at gamma = 3.", "source": "Section 3.6"}
+  ],
+  "remember": [
+    "Draft cheap, verify in one parallel pass: up to gamma+1 tokens per serial run.",
+    "Accept with min(1, p/q); on rejection resample norm(max(0, p-q)).",
+    "The output distribution never changes, whatever the draft quality."
+  ],
+  "self_check": [
+    {"q": "Why does rejecting a draft keep the output distribution identical, while simply discarding bad drafts would not?", "a": "The resampling step p'(x) = norm(max(0, p(x) - q(x))) exactly replaces the acceptance probability min(1, p/q) that the rule removed, so the total probability of every token stays equal to p(x). Discarding instead would silently reweight toward the drafts."},
+    {"q": "A drafter has alpha 0.6 and c 0.05. What gamma does Theorem 3.8 favor, and roughly what speedup?", "a": "Speedup grows with gamma up to the arithmetic budget, so large gamma pays: at alpha 0.6, gamma 2 gives about 1.96X and larger gamma keeps improving (Table 1's alpha 0.9, gamma 10 row reaches 6.86X). With c = 0.05 the tax gamma*c stays small, so a large gamma stays profitable."},
+    {"q": "Name two situations where speculative decoding stops helping, in terms of alpha, c or batch size.", "a": "When alpha is at or below c, Corollary 3.9 gives no gain (e.g. tiny drafter with high cost). Also at large batch sizes the target is compute-bound, so the extra verification arithmetic is no longer free and the speedup shrinks."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "Autoregressive generation", "one_line": "Why decoding is serial: K tokens cost K target passes.", "learn": "autoregressive-generation"},
+    {"concept": "Softmax and temperature sampling", "one_line": "All sampling schemes become standard sampling from an adjusted distribution.", "learn": "softmax"},
+    {"concept": "KV cache and memory bandwidth", "one_line": "Decoding is bandwidth-bound, which is why spare compute is free.", "learn": "kv-cache"},
+    {"concept": "Knowledge distillation", "one_line": "A small model trained to imitate a big one is a ready-made drafter.", "learn": "knowledge-distillation"},
+    {"concept": "Model compression", "one_line": "Quantization and pruning trade quality for speed; speculation trades compute instead.", "learn": "quantization"}
+  ],
+  "key_equations": [
+    {
+      "name": "Speculative sampling accept rule",
+      "latex": "x \\sim q(x)\\ \\mathrm{kept\\ with\\ probability}\\ \\min\\!\\left(1,\\ \\frac{p(x)}{q(x)}\\right);\\quad \\mathrm{on\\ rejection:\\ } p'(x)=\\mathrm{norm}(\\max(0,\\ p(x)-q(x)))",
+      "explanation": "To sample from the target p, draw from the draft q and keep the draw when q(x) <= p(x), else reject with probability 1 - p(x)/q(x) and redraw from the residual distribution p', which is p minus q clipped at zero and renormalized. A one-line expectation computation shows the result is distributed exactly as p for any p and q, which is why correctness never depends on draft quality.",
+      "intuition": "Keep what the big model also likes; resample the leftover mass the big model disowns.",
+      "symbols": [
+        {"symbol": "$p(x)$", "meaning": "Target model M_p's next-token distribution for the current prefix."},
+        {"symbol": "$q(x)$", "meaning": "Draft model M_q's next-token distribution for the same prefix."},
+        {"symbol": "$x$", "meaning": "Candidate next token being accepted or rejected."},
+        {"symbol": "$p'(x)$", "meaning": "Residual distribution norm(max(0, p - q)) used to redraw a rejected token."}
+      ]
+    },
+    {
+      "name": "Expected tokens per iteration (Eq. 1)",
+      "latex": "E(\\#\\,\\mathrm{generated\\ tokens}) = \\frac{1-\\alpha^{\\gamma+1}}{1-\\alpha}",
+      "explanation": "With i.i.d. acceptance beta of mean alpha, one iteration is a geometric trial capped at gamma+1: every draft that survives extends the block, the first rejection ends it (after spending one target pass to correct). The formula is the capped geometric mean, and it is also the factor by which serial target calls and weight/KV-cache memory reads shrink.",
+      "intuition": "One target pass is a geometric experiment: keep drafting while guesses survive, capped at gamma+1.",
+      "symbols": [
+        {"symbol": "$\\alpha$", "meaning": "Mean acceptance rate E(beta) = E(min(p,q)); how often a draft survives."},
+        {"symbol": "$\\gamma$", "meaning": "Number of draft tokens sampled per iteration; caps tokens at gamma+1."},
+        {"symbol": "$\\alpha^{\\gamma+1}$", "meaning": "Probability that all gamma+1 positions succeed; the cap's correction term."}
+      ]
+    },
+    {
+      "name": "Walltime speedup (Theorem 3.8)",
+      "latex": "\\mathrm{Speedup} = \\frac{1-\\alpha^{\\gamma+1}}{(1-\\alpha)\\,(\\gamma c+1)}",
+      "explanation": "Numerator-over-denominator of tokens per iteration (Eq. 1) divided by the walltime bill of one iteration: gamma draft runs costing c target-runs each plus one target run. Any alpha > c admits a gamma with improvement at least (1+alpha)/(1+c) (Corollary 3.9), and the optimum gamma maximizes this expression numerically (Figure 3).",
+      "intuition": "Tokens gained per pass divided by the time bill: drafts cost gamma*c on top of the target run.",
+      "symbols": [
+        {"symbol": "$c$", "meaning": "Cost coefficient: walltime of one M_q run over one M_p run (< 0.05 in experiments)."},
+        {"symbol": "$\\alpha$", "meaning": "Mean acceptance rate; higher alpha means longer accepted prefixes."},
+        {"symbol": "$\\gamma$", "meaning": "Draft length; raising it adds tokens until the gamma*c tax dominates."},
+        {"symbol": "$\\gamma c+1$", "meaning": "Walltime of one iteration in units of a single target-model run."}
+      ]
+    },
+    {
+      "name": "Acceptance rate as distribution overlap (Theorem 3.5, Cor. 3.6)",
+      "latex": "\\alpha = 1 - E\\left[D_{LK}(p,q)\\right] = E\\left[\\min(p,q)\\right],\\qquad D_{LK}(p,q) = 1-\\sum_x \\min(p(x),q(x))",
+      "explanation": "D_LK is a symmetric divergence in [0,1]: zero exactly when p = q, one when their supports are disjoint. The per-prefix acceptance beta equals 1 - D_LK, so the mean acceptance alpha equals the expected overlap mass between the two models' next-token distributions. This is the single intrinsic quality number a drafter pair has, independent of hardware.",
+      "intuition": "Acceptance is exactly the probability mass the draft and target distributions share.",
+      "symbols": [
+        {"symbol": "$\\alpha$", "meaning": "Mean acceptance rate over prefixes; drives Eq. 1 and Theorem 3.8."},
+        {"symbol": "$\\beta$", "meaning": "Per-prefix acceptance probability of a draft token."},
+        {"symbol": "$D_{LK}(p,q)$", "meaning": "Symmetric divergence 1 - sum_x min(p(x), q(x)) in [0,1]."},
+        {"symbol": "$\\min(p,q)$", "meaning": "Pointwise overlap mass; its expectation is alpha."}
+      ]
+    },
+    {
+      "name": "Arithmetic-operations increase (Theorem 3.11)",
+      "latex": "\\mathrm{Ops\\ factor} = \\frac{(1-\\alpha)\\,(\\gamma\\hat{c}+\\gamma+1)}{1-\\alpha^{\\gamma+1}}",
+      "explanation": "Each iteration spends gamma draft evaluations plus gamma+1 parallel target evaluations but emits at most gamma+1 tokens, so total arithmetic grows by this factor when alpha is low and shrinks toward parity when alpha is high. Memory accesses behave oppositely: weights and KV cache are read once per iteration instead of per token, shrinking by Eq. 1 - the reason the method fits bandwidth-bound hardware.",
+      "intuition": "Rejected drafts burn extra arithmetic; memory reads instead shrink by the Eq. 1 factor.",
+      "symbols": [
+        {"symbol": "$\\hat{c}$", "meaning": "Ratio of arithmetic operations per token of M_q to M_p."},
+        {"symbol": "$\\alpha$", "meaning": "Mean acceptance rate; low alpha wastes many target evaluations."},
+        {"symbol": "$\\gamma$", "meaning": "Draft length; each unused draft position is wasted target work."}
+      ]
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/speculative-decoding-icml2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "One line per speculative-decoding iteration. Green tokens were accepted, red ones were rejected, blue tokens are corrections from the big target model.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "First iteration: the target model runs once and accepts four drafted tokens (japan ' s benchmark), rejects the next one (red), and its own correction (blue) makes five tokens in a single pass.",
+        "focus": [[0.072, 0.008, 0.272, 0.092]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Next, the draft model proposes nikkei 22 plus one more token. The target model checks them all in parallel; the first two are accepted (green), the third is not.",
+        "focus": [[0.222, 0.118, 0.314, 0.200]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Accepted tokens survive and turn into plain context for the next line, so every iteration grows the sequence by the verified prefix, here index rose 22.",
+        "focus": [[0.296, 0.230, 0.396, 0.290]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "At the first rejection the target model substitutes its own token (blue 1 for the rejected red 0) and discards the rest of that draft suffix.",
+        "focus": [[0.522, 0.448, 0.556, 0.526]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Iterations repeat until [END]. The accept rule keeps the output distribution exactly that of the target model alone, while each pass emits several tokens at once.",
+        "focus": [[0.812, 0.886, 0.988, 0.948]],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/speculative-decoding-icml2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Each line is one iteration: green drafts accepted, red rejected, blue corrections. First line: one target run, five tokens emitted.",
+      "caption": "Figure 1. Our technique illustrated in the case of unconditional language modeling. Each line represents one iteration of the algorithm. The green tokens are the suggestions made by the approximation model (here, a GPT-like Transformer decoder with 6M parameters trained on lm1b with 8k tokens) that the target model (here, a GPT-like Transformer decoder with 97M parameters in the same setting) accepted, while the red and blue tokens are the rejected suggestions and their corrections, respectively. For example, in the first line the target model was run only once, and 5 tokens were generated."
+    },
+    {
+      "file": "assets/figs/speculative-decoding-icml2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Equation 1 plotted: gamma=1 stays at 1+alpha (at most 2 tokens), while gamma=7 climbs steeply past alpha 0.7.",
+      "caption": "Figure 2. The expected number of tokens generated by Algorithm 1 as a function of α for various values of γ."
+    },
+    {
+      "file": "assets/figs/speculative-decoding-icml2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Optimal draft length grows with alpha and shrinks with draft cost c: at alpha 0.9, c=0.01 wants gamma about 24 while c=0.1 wants about 10.",
+      "caption": "Figure 3. The optimal γ as a function of α for various values of c."
+    },
+    {
+      "file": "assets/figs/speculative-decoding-icml2023/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Speed (solid lines) climbs with alpha while wasted operations (dotted) fall; alpha 0.9 with gamma 10 buys 6.86X for 1.60X ops.",
+      "caption": "Figure 4. The speedup factor and the increase in number of arithmetic operations as a function of α for various values of γ."
+    },
+    {
+      "file": "assets/figs/speculative-decoding-icml2023/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Walltime trace: gamma=7 and gamma=3 rows finish the same generation in fewer target passes than standard decoding; draft blocks cost almost nothing.",
+      "caption": "Figure 5. A simplified trace diagram for a full encoder-decoder Transformer stack. The top row shows speculative decoding with γ = 7 so each of the calls to Mp (the purple blocks) is preceded by 7 calls to Mq (the blue blocks). The yellow block on the left is the call to the encoder for Mp and the orange block is the call to the encoder for Mq. Likewise the middle row shows speculative decoding with γ = 3, and the bottom row shows standard decoding."
+    }
+  ],
+  "must_read": {
+    "reason": "Named speculative decoding: 2802 citations. Every exact LLM-serving acceleration scheme (vLLM, Medusa, EAGLE) descends from its accept rule.",
+    "citations": 2802,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2211.17192?fields=title,citationCount",
+    "checked": "2026-12-24"
+  }
+}

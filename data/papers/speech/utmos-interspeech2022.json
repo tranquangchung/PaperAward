@@ -1,0 +1,938 @@
+{
+  "id": "utmos-interspeech2022",
+  "title": "UTMOS: UTokyo-SaruLab System for VoiceMOS Challenge 2022",
+  "authors": [
+    "Takaaki Saeki",
+    "Detai Xin",
+    "Wataru Nakata",
+    "Tomoki Koriyama",
+    "Shinnosuke Takamichi",
+    "Hiroshi Saruwatari"
+  ],
+  "year": 2022,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2022",
+  "domain": "speech",
+  "award": "ISCA 2026 Most Influential Interspeech Paper Award",
+  "tags": [
+    "MOS prediction",
+    "speech quality assessment",
+    "non-intrusive",
+    "VoiceMOS Challenge 2022",
+    "self-supervised learning",
+    "wav2vec2",
+    "contrastive learning",
+    "listener-dependent learning",
+    "phoneme encoder",
+    "data augmentation",
+    "stacking",
+    "SRCC",
+    "out-of-domain"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2204.02152",
+  "pdf_url": "https://arxiv.org/pdf/2204.02152",
+  "code_url": "https://github.com/sarulab-speech/UTMOS22",
+  "tldr": "Predict MOS without listening tests: fine-tune an SSL model to score every frame, train with clipped MSE plus a margin contrastive loss, stack with 48 weak learners; top scores in both VoiceMOS 2022 tracks.",
+  "why_it_matters": "Mean opinion score listening tests are the gold standard for synthetic-speech quality, but each one costs real money and weeks of coordination, so every new TTS or voice-conversion paper waits on a slow human loop. UTMOS showed that a self-supervised speech model fine-tuned end-to-end on MOS labels can replace a large part of that loop, and it did so with one architectural twist that everyone now copies: score every frame, never pool to a utterance vector before the loss. The system ranked first in both the in-domain and out-of-domain tracks of the VoiceMOS Challenge 2022 (utterance-level MSE $0.165$ and $0.162$, system-level SRCC $0.936$ and $0.988$), and because the recipe — SSL fine-tuning plus a ranking-friendly contrastive loss plus stacking — is simple and fully open-source, UTMOS became the default automatic MOS predictor in speech papers and the seed of the follow-up MOS challenger systems that followed it.",
+  "prerequisites": "- **Mean opinion score (MOS)** — how listening tests turn many listeners' 1–5 ratings into one quality number per utterance, and why the spread between listeners is signal, not noise.\n- **Self-supervised speech models** — wav2vec2/HuBERT-style pretrained encoders and what their frame-level hidden states contain; see the wav2vec 2.0 page.\n- **Contrastive learning** — margin losses that compare pairs of samples; UTMOS reuses the SVM-style hinge idea on score differences.\n- **Correlation metrics** — the difference between MSE (absolute error) and SRCC/KTAU (ranking accuracy), since MOS prediction is judged by both.\n- **LSTM basics** — the bidirectional recurrent layer that turns SSL frames into per-frame scores.",
+  "problem": "Every synthetic-speech generator — TTS, voice conversion, enhancement — is evaluated with MOS listening tests: pay listeners to rate utterances from 1 (bad) to 5 (excellent). Tests are expensive, slow, and impossible to run inside a training loop, so the field needs automatic non-intrusive MOS prediction: given only a waveform, predict its score. The VoiceMOS Challenge 2022 made this concrete with two tracks over BVCC-style data. The main track had 39,792 labeled training scores from 288 listeners over 4,974 utterances of 175 TTS/VC systems — plenty of data, but listeners disagree, and the organizers scored submissions by utterance-level and system-level MSE and SRCC. The out-of-domain (OOD) track was the harder test: Chinese speech, only 136 labeled training utterances (21 systems), 540 unlabeled utterances, and 7,680 test evaluations — a few-shot, cross-lingual regime where overfitting is almost guaranteed. The question the paper answers: can a single strong-learner architecture plus careful use of unlabeled data beat 21 competing teams in both regimes?",
+  "method": "## The strong learner: score every frame, not every utterance\nThe core of UTMOS is a \"strong learner\" built on a self-supervised speech model. The input waveform is downsampled to 16 kHz and volume-normalized; SSL features are extracted frame by frame (wav2vec2.0 base pretrained on Librispeech for most ablations). Crucially, the paper does NOT mean-pool these frame features into one utterance vector as prior MOS predictors do. Instead, the frame sequence is concatenated with two auxiliary embeddings — a listener ID and a data-domain ID, each a 128-dim learned vector — and passed through a BLSTM plus a single linear layer that outputs one quality score per frame. Averaging is deferred until inference: the utterance score is the mean of its frame scores. The authors' reasoning is that pooling before the loss throws away exactly the temporal detail (a garbled phoneme here, a glitch there) that distinguishes bad synthetic speech from good, and that frame-level scoring multiplies the effective training signal, because every frame contributes to the loss rather than one pooled number per utterance.\n\n## Extending the target to the frame level\nIf the model scores every frame, the target must too. UTMOS extends each utterance's MOS to all its frames (a 5,000-frame utterance carries its MOS 5,000 times) and applies the frame-level loss to each. At inference the frame predictions are averaged back into an utterance score. This turns one labeled utterance into thousands of supervised training examples without changing the label semantics.\n\n## A contrastive loss with an SVM-style margin\nRanking metrics like SRCC only care about order: is utterance A better than B? The paper adds a loss that directly polishes ordering. For a pair $x_1, x_2$ with true scores $s_1, s_2$ and predicted scores $\\hat{s}_1, \\hat{s}_2$, define the true difference $d_{x_1,x_2} = s_1 - s_2$ and the predicted difference $\\hat{d}_{x_1,x_2} = \\hat{s}_1 - \\hat{s}_2$. The contrastive loss is a hinge on their mismatch, $\\max(0, |d_{x_1,x_2} - \\hat{d}_{x_1,x_2}| - \\alpha)$, with margin $\\alpha = 0.5$: small errors are free, exactly like an SVM margin, but a pair whose predicted difference disagrees with the true difference — especially one that flips the sign, saying A is worse when listeners said A is better — is penalized. In practice all $i \\neq j$ pairs in the mini-batch contribute, so one batch of 12 utterances yields $12 \\times 11$ ordered pairs of gradient signal.\n\n## Clipped MSE and the final loss\nThe regression term is a clipped MSE: $L_{reg}(y, \\hat{y}) = \\mathbb{1}(|y - \\hat{y}| > \\tau)(y - \\hat{y})^2$ with $\\tau = 0.25$. Because MOS labels are discrete 1–5 integers quantized by rating bins, most residuals are already large; clipping small errors to zero stops the model from wasting capacity chasing label noise near the decision boundary. The final objective is $L = \\beta L_{reg} + \\gamma L^{con}$ with $\\beta = 1$, $\\gamma = 0.5$ — and the ablation shows the contrastive term alone already beats the SSL-MOS baseline.\n\n## Listener- and domain-dependent learning\nListeners disagree systematically — some rate harshly, some generously — so instead of predicting one average MOS the model is trained with listener IDs concatenated to the features: each (utterance, listener) pair is a training example with that listener's score. A \"mean listener\" embedding, trained on the within-domain average score, is used at inference when listener identity is unknown. On top of that, a data-domain ID (128-dim) distinguishes the main track, the OOD track, and the external data, letting one model absorb several listening tests with different biases at once — and letting the OOD model reuse the abundant main-track data despite the language mismatch.\n\n## Phoneme and reference encoders\nQuality is partly about content fidelity, so UTMOS feeds the model what the utterance was supposed to say. A fine-tuned ASR model (xls-r-53 phoneme-recognition variant) transcribes each utterance into a phoneme sequence; the reference text for each system's utterances is obtained by clustering all recognized transcriptions with DBSCAN on normalized Levenshtein distance and taking the median text as the \"reference sequence\". Both sequences go through a small 3-layer BLSTM (hidden 256) whose first and last hidden states are concatenated and replicated to every frame, then concatenated with the SSL features.\n\n## Data augmentation and external data\nWith only 136 labeled OOD utterances, overfitting is the default outcome, so training applies WavAugment transformations that preserve MOS: speaking-rate factors drawn from $f_t \\in [1 - F_t, 1 + F_t]$ with $F_t = 0.1$, and pitch shifts to $p + f_p$ with $f_p \\in [-F_p, F_p]$, $F_p = 300$ cents. For the OOD track the 540 unlabeled utterances are turned into external labeled data: the highest-scoring BC2019 system's utterances are treated as natural speech (verified by a native Chinese speaker), a fresh 5-point MOS test with 32 Chinese listeners covers 540 unlabeled plus 249 labeled utterances, and the collected scores correlate with the original labeled ones at utterance-level SRCC 0.757 — good enough to train on.\n\n## Stacking strong and weak learners\nThe submitted system is a four-stage stack. Stage 0 extracts features: 4 wav2vec2, 2 HuBERT, and 2 WavLM models provide both the fine-tuned strong learners and mean-pooled embeddings for weak learners. Stage 1 runs up to 17 (main) / 6 (OOD) strong learners — selected greedily by dev system-level SRCC with Optuna — plus 48 weak learners (8 SSL models × 6 regressors: ridge, linear SVR, random forests, LightGBM, kernel SVR, Gaussian process; 144 in OOD when trained per domain). Stage 2 lets meta-learners combine stage-1 cross-validated scores, and a final ridge regression produces the score. Stacking alone lifted main-track utterance MSE from 0.216 (one strong learner) to 0.165 (17 strong + 48 weak), and OOD system-level SRCC to 0.988 — first place in both tracks.",
+  "key_equations": [
+    {
+      "latex": "L^{con}_{x_1,x_2} = \\max\\!\\left(0,\\ |d_{x_1,x_2} - \\hat{d}_{x_1,x_2}| - \\alpha\\right)",
+      "explanation": "The pair-wise contrastive loss. It compares the true score difference $d_{x_1,x_2} = s_1 - s_2$ with the model's predicted difference $\\hat{d}_{x_1,x_2} = \\hat{s}_1 - \\hat{s}_2$. If the mismatch is smaller than the margin $\\alpha$ ($0.5$ in the paper) the loss is zero — small errors are free, exactly like the SVM hinge. When the two differences disagree — worst case when their signs flip (the model ranks A above B while listeners rank B above A) — the loss grows linearly. This directly targets ranking metrics like the SRCC used in the Challenge.",
+      "intuition": "Grade the model on pairs: only order violations bigger than a tolerance margin cost anything, so the loss polishes ranking instead of absolute scores.",
+      "symbols": [
+        {
+          "symbol": "L^{con}_{x_1,x_2}",
+          "meaning": "contrastive loss for the pair of utterances x₁, x₂"
+        },
+        {
+          "symbol": "s_1, s_2",
+          "meaning": "ground-truth MOS scores of the two utterances"
+        },
+        {
+          "symbol": "\\hat{s}_1, \\hat{s}_2",
+          "meaning": "model-predicted scores of the two utterances"
+        },
+        {
+          "symbol": "d_{x_1,x_2}",
+          "meaning": "true score difference s₁ − s₂"
+        },
+        {
+          "symbol": "\\hat{d}_{x_1,x_2}",
+          "meaning": "predicted score difference ŝ₁ − ŝ₂"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "margin hyperparameter (0.5 with listener ID; 0.1 without); errors below it are ignored"
+        },
+        {
+          "symbol": "\\max(0, \\cdot)",
+          "meaning": "hinge: clips the penalty to zero once the mismatch is within the margin"
+        }
+      ]
+    },
+    {
+      "latex": "L^{con} = \\sum_{i \\neq j} L^{con}_{x_i, x_j}",
+      "explanation": "The contrastive loss actually used in training: the sum over every ordered pair of distinct utterances in the mini-batch. With batch size 12 this is 132 ordered pairs per step, so each labeled utterance is compared against all its batch-mates — the label information that matters for ranking (which utterance is better) is extracted exhaustively from each batch rather than from manually constructed pairs.",
+      "intuition": "One batch of 12 utterances contains 132 ordering questions; train on all of them and the model learns to rank, not just to regress.",
+      "symbols": [
+        {
+          "symbol": "L^{con}",
+          "meaning": "total contrastive loss of the mini-batch"
+        },
+        {
+          "symbol": "i, j",
+          "meaning": "indices of utterances in the mini-batch, with i ≠ j (all ordered pairs)"
+        },
+        {
+          "symbol": "x_i, x_j",
+          "meaning": "the two utterances forming a pair"
+        }
+      ]
+    },
+    {
+      "latex": "L_{reg}(y, \\hat{y}) = \\mathbb{1}\\left(|y - \\hat{y}| > \\tau\\right)(y - \\hat{y})^2",
+      "explanation": "Clipped mean-squared-error regression loss with clip threshold $\\tau = 0.25$ ($0.1$ in the no-listener-ID ablation). The indicator zeroes the squared error whenever the residual is smaller than $\\tau$: since MOS labels are discrete integers averaged over listeners, residuals below $\\tau$ are indistinguishable from label noise, and pushing them to zero only makes the model memorize noise. Only residuals larger than $\\tau$ — genuine prediction mistakes — contribute gradient.",
+      "intuition": "Stop punishing tiny misses: when the residual is inside the label's natural noise band, treat it as a hit and only correct big mistakes.",
+      "symbols": [
+        {
+          "symbol": "L_{reg}",
+          "meaning": "regression (clipped MSE) loss for one score"
+        },
+        {
+          "symbol": "y",
+          "meaning": "ground-truth (extended, listener-specific) score"
+        },
+        {
+          "symbol": "\\hat{y}",
+          "meaning": "model-predicted score"
+        },
+        {
+          "symbol": "\\mathbb{1}(\\cdot)",
+          "meaning": "indicator function: 1 when the residual exceeds the threshold, else 0"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "clip threshold on the absolute residual (0.25 in the paper)"
+        }
+      ]
+    },
+    {
+      "latex": "L = \\beta L_{reg} + \\gamma L^{con}",
+      "explanation": "The final training objective: clipped-MSE regression plus the batch contrastive term, balanced by $\\beta = 1$ and $\\gamma = 0.5$ (the paper's Eq. 1). The ablations show both terms earn their weight — removing the contrastive term or removing $L_{reg}$ (setting $\\gamma = 1, \\beta = 0$) each degrades the model, while the plain baseline without either reaches much worse utterance-level MSE. The regression term anchors absolute scores; the contrastive term fixes the ordering those anchors get wrong.",
+      "intuition": "Two teachers: MSE pins down the absolute number, the contrastive hinge fixes which utterances are better than which.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "total loss minimized during fine-tuning"
+        },
+        {
+          "symbol": "L_{reg}",
+          "meaning": "clipped-MSE regression term"
+        },
+        {
+          "symbol": "L^{con}",
+          "meaning": "batch contrastive term"
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "weight of the regression term (1 in the paper)"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "weight of the contrastive term (0.5 in the paper; 0 in the no-contrastive ablation, 1 when L_reg is removed)"
+        }
+      ]
+    },
+    {
+      "latex": "f_t \\in [1 - F_t,\\, 1 + F_t], \\qquad p' = p + f_p,\\ \\ f_p \\in [-F_p,\\, F_p]",
+      "explanation": "The two MOS-preserving augmentations applied during training (implemented with WavAugment). The speaking rate is rescaled by a factor $f_t$ drawn near 1 — $f_t \\in [1 - F_t, 1 + F_t]$ with $F_t = 0.1$ — because very fast or very slow speech would itself change perceived quality. The pitch is shifted from its original value $p$ to $p + f_p$ with $f_p$ drawn from $[-F_p, F_p]$, $F_p = 300$ cents, tuned so the augmented waveform sounds perceptually almost identical to the original. Both alter the acoustic realization while leaving the MOS label valid, multiplying the scarce OOD labels (136 utterances) without touching them.",
+      "intuition": "Slightly faster/slower and slightly higher/lower voices are still the same quality — so each labeled utterance spawns extra safe training copies.",
+      "symbols": [
+        {
+          "symbol": "f_t",
+          "meaning": "speaking-rate resampling factor drawn near 1"
+        },
+        {
+          "symbol": "F_t",
+          "meaning": "rate-augmentation range (0.1 in the paper)"
+        },
+        {
+          "symbol": "p",
+          "meaning": "original pitch of the utterance"
+        },
+        {
+          "symbol": "f_p",
+          "meaning": "pitch shift in cents drawn from the symmetric range"
+        },
+        {
+          "symbol": "F_p",
+          "meaning": "pitch-augmentation range (300 cents in the paper)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Every ablation averages over 5 runs; the reference point is SSL-MOS, the prior SSL-based predictor that mean-pools utterance features and regresses utterance MOS. On the main track, UTMOS's strong learner reaches utterance-level MSE 0.276, LCC 0.883, SRCC 0.881, KTAU 0.708 (system-level 0.148/0.930/0.925/0.774), already far ahead of SSL-MOS (0.380/0.869/0.871/0.695 and 0.223/0.920/0.918/0.758). Each component helps somewhere: removing the contrastive loss gives the best main-track utterance MSE (0.241) but hurts OOD badly (0.407 vs 0.378 utterance MSE; system SRCC drops 0.970 to 0.945); removing the listener ID is the single most damaging ablation on OOD (0.636 utterance MSE, 0.931 system SRCC); removing the phoneme encoder costs 0.012 OOD utterance MSE (0.390 vs 0.378) but actually improves the main track (0.249 vs 0.276), and dropping the augmentation improves MSE in both tracks (0.226 main, 0.322 OOD) — the paper reports several main-track exclusions scored better; dropping $L_{reg}$ and training on contrast alone (0.219) still beats SSL-MOS by a wide margin. The OOD ablations are the paper's clearest story: the same architecture that wins in-domain wins out-of-domain only when listener IDs, external data, and augmentation are all in place. Stacking adds the rest: on the main track, greedy Optuna selection of 17 strong learners plus 48 weak learners over weak-learner-only (0.186) and strong-only (0.216) reaches utterance MSE 0.165 / system SRCC 0.936 (rank 1 and 3); on OOD, 6 strong learners trained per domain plus 144 weak learners reach 0.162 utterance MSE and 0.988 system SRCC — rank 1 in both metrics — versus rank 2 (0.893) on utterance SRCC. The submitted challenge systems therefore topped three of the four metrics in each track.",
+  "limitations": "The strong learner needs a fine-tuned SSL model per domain: 17 fine-tuned networks in the main-track stack, each selected by dev-set search, so the recipe is compute-hungry compared with the cheap weak learners it is stacked against. Listener-dependence is a double-edged sword — it works because the challenge data carries hundreds of listeners, but the mean-listener inference trick assumes listener bias averages out, which need not hold for a genuinely new listening test. The external-data pipeline for OOD (relabeling 540 unlabeled utterances via the BC2019-A natural-speech assumption and a 32-listener test) is a bespoke, corpus-specific procedure that will not transfer to a new challenge without redoing the human study. Reference-text estimation via DBSCAN clustering of ASR outputs adds an ASR dependency whose errors propagate when transcription quality is low, and all results here are on BVCC-style TTS/VC data — behavior on enhancement or codec-quality speech is not established by this paper.",
+  "impact": "UTMOS became the de-facto open-source automatic MOS predictor for synthetic speech: the repository ships pretrained checkpoints, and subsequent MOS-prediction papers and TTS systems routinely report UTMOS scores alongside traditional metrics. The frame-level scoring design (never pool before the loss) and the ranking-oriented contrastive loss entered the standard MOS-predictor toolkit, and the challenge-winning recipe pushed evaluation practice toward reporting both absolute error and ranking agreement. The ISCA 2026 Most Influential Interspeech Paper Award recognizes exactly this: a systems paper that changed how the field measures speech quality.",
+  "reading_guide": "Read Section 2 first for the challenge setup and the four metrics. Section 3.1 is the core: Fig. 1 shows the strong learner, then the contrastive loss (3.1.2), listener/domain-dependent learning (3.1.3), and phoneme encoding in that order. Section 3.2 covers the OOD external-data collection — skim unless you care about the few-shot story. Section 4.2's rankings and Table 2's ablations are the evidence; Table 3 shows what stacking buys. Skip the appendix-level training details unless reproducing.",
+  "discussion_questions": [
+    "The contrastive margin $\\alpha = 0.5$ is large relative to the MOS scale — what does a 0.5-margin on a 1-5 scale imply about which score differences the model is allowed to get wrong for free?",
+    "Frame-level scoring multiplies the training signal, but the target is constant within an utterance — is the BLSTM learning temporal quality structure, or is it mainly an expensive way to average features after all?",
+    "Why does removing the listener ID barely hurt the main track (0.307 vs 0.276 utterance MSE) but devastate the OOD track (0.636 vs 0.378)?",
+    "The OOD weak learners reach system SRCC 0.975 alone — what does that say about how much of MOS prediction is really a system-averaging problem rather than a per-utterance problem?",
+    "UTMOS replaces listening tests with a model trained on listening tests. What systematic biases does the replacement inherit, and how would you detect them?"
+  ],
+  "glossary": [
+    {
+      "term": "MOS (mean opinion score)",
+      "explanation": "The average rating listeners give an utterance on a 1-5 quality scale; the ground-truth target of MOS prediction."
+    },
+    {
+      "term": "non-intrusive MOS prediction",
+      "explanation": "Predicting speech quality from the degraded waveform alone, without comparing against a reference signal."
+    },
+    {
+      "term": "SRCC (Spearman rank correlation coefficient)",
+      "explanation": "Correlation between predicted and true rankings; 1 means the model orders every pair of utterances correctly regardless of absolute errors."
+    },
+    {
+      "term": "system-level vs utterance-level metrics",
+      "explanation": "Utterance-level scores compare individual predictions; system-level scores first average predictions per TTS/VC system, matching how papers report one quality number per system."
+    },
+    {
+      "term": "strong learner",
+      "explanation": "The fine-tuned SSL neural predictor in the stack — expensive but accurate; contrasted with cheap 'weak learners' on pooled features."
+    },
+    {
+      "term": "listener-dependent learning",
+      "explanation": "Training one example per (utterance, listener) pair with a learned listener embedding, then inferring with a mean-listener embedding."
+    },
+    {
+      "term": "OOD track",
+      "explanation": "VoiceMOS 2022's out-of-domain setting: Chinese speech, only 136 labeled training utterances, 540 unlabeled, and unseen listener populations."
+    },
+    {
+      "term": "stacking",
+      "explanation": "Learning to combine the outputs of many base models (strong and weak learners) with a meta-regressor, here ending in a final ridge regression."
+    },
+    {
+      "term": "phoneme encoder",
+      "explanation": "A small BLSTM over ASR-estimated phoneme and reference-text sequences whose output is concatenated with SSL features at every frame."
+    },
+    {
+      "term": "WavAugment",
+      "explanation": "An augmentation library applying speaking-rate and pitch transformations that preserve perceived quality, used here to multiply scarce labels."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2204.02152",
+    "https://github.com/sarulab-speech/UTMOS22",
+    "https://www.isca-speech.org/ISCA-Awards"
+  ],
+  "verified": true,
+  "one_liner": "Frame-level SSL fine-tuning with a margin contrastive loss and stacking — rank 1 in both VoiceMOS 2022 MOS-prediction tracks.",
+  "keywords": [
+    {
+      "term": "frame-level scoring",
+      "meaning": "score every SSL frame, average only at inference — departs from pooled MOS predictors"
+    },
+    {
+      "term": "contrastive margin loss",
+      "meaning": "SVM-style hinge on pairs of score differences; penalizes ranking flips, feeds SRCC-style metrics",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "clipped MSE",
+      "meaning": "squared error zeroed below τ = 0.25 so label-quantization noise is not memorized"
+    },
+    {
+      "term": "mean listener",
+      "meaning": "trained embedding used at inference to predict the population-average MOS when listener is unknown",
+      "foundation": "mos"
+    },
+    {
+      "term": "external data",
+      "meaning": "540 unlabeled OOD utterances relabeled with a fresh 32-listener MOS test (SRCC 0.757 vs original)"
+    },
+    {
+      "term": "greedy stacking",
+      "meaning": "Optuna-driven greedy pick of 17 strong learners plus 48-144 weak learners under a meta ridge"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 50
+  },
+  "read_first": [
+    "wav2vec2-neurips2020"
+  ],
+  "read_next": [
+    "hubert-taslp2021",
+    "wavlm-jstsp2022",
+    "xlsr-interspeech2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  W[waveform 16kHz] --> SSL[SSL model\nwav2vec2/HuBERT/WavLM]\n  LID[listener ID] --> CAT\n  DID[data-domain ID] --> CAT\n  SSL --> CAT[concat]\n  ASR[ASR phonemes] --> PE[BLSTM\nphoneme encoder]\n  REF[reference text] --> PE\n  PE --> CAT\n  CAT --> HEAD[BLSTM + linear]\n  HEAD --> FR[frame-level scores]\n  FR --> AVG[mean at inference]\n  AVG --> S[predicted MOS]\n  FR -. frame-level loss .-> L[L = reg + gamma L_con]",
+    "caption": "The UTMOS strong learner: listener/domain IDs, SSL frames, and phoneme-encoder outputs are concatenated, scored per frame by a BLSTM head, and averaged only at inference; training uses clipped MSE plus the contrastive pair loss."
+  },
+  "idea_in_5": "Listening tests are too expensive to run inside TTS development loops. UTMOS predicts MOS automatically from waveforms using fine-tuned SSL models. Its trick: score every audio frame and average at inference, instead of pooling first. A margin contrastive loss over score-difference pairs makes predictions rank correctly. Stacked with 48 cheap weak learners, it posted the highest score on several metrics in both VoiceMOS 2022 tracks.",
+  "analogy": "Like a wine expert who tastes every sip rather than swirling the whole glass once: each frame gets its own verdict, and the final score is their average. A colleague who only rates price brackets (weak learners) is also consulted, and a manager (the stack) blends both into one number.",
+  "toy_example": "Two utterances have true MOS 4.0 and 2.0, so the true difference is $d = 4.0 - 2.0 = 2.0$. The model predicts 3.6 and 2.1, so the predicted difference is $\\hat{d} = 3.6 - 2.1 = 1.5$. The mismatch is $|2.0 - 1.5| = 0.5$, exactly the margin $\\alpha = 0.5$, so $\\max(0, 0.5 - 0.5) = 0$: no penalty. If instead the model had predicted 1.9 and 3.7 — a sign flip — the mismatch would be $|2.0 - (-1.8)| = 3.8$ and the loss $\\max(0, 3.8 - 0.5) = 3.3$: a heavy fine for ranking A and B the wrong way around.",
+  "walkthrough": [
+    {
+      "title": "Prepare the waveform",
+      "what": "Downsample to 16 kHz and volume-normalize each utterance; linearly project its MOS to [-1, 1] for training stability.",
+      "why": "A fixed input regime lets one SSL model serve utterances from 175 different systems and both tracks."
+    },
+    {
+      "title": "Extract SSL frame features",
+      "what": "Run a pretrained wav2vec2.0 (Librispeech) over the waveform to get frame-level hidden states — no pooling yet.",
+      "why": "SSL features already encode pronunciation, prosody, and artifacts; pooling would discard the temporal detail quality lives in."
+    },
+    {
+      "title": "Concatenate listener and domain IDs",
+      "what": "Append a 128-dim learned listener embedding and a 128-dim data-domain embedding to every frame's feature vector.",
+      "why": "Listeners disagree systematically and listening tests have different biases, so the model must know whose score it is predicting."
+    },
+    {
+      "title": "Encode phoneme and reference sequences",
+      "what": "ASR (fine-tuned xls-r-53) gives phonemes; DBSCAN clustering over transcriptions yields the reference text; a 3-layer BLSTM encodes both, concatenated first+last hidden states replicated per frame.",
+      "why": "Quality is relative to what was intended to be said — mispronunciations only register against the reference."
+    },
+    {
+      "title": "Score every frame",
+      "what": "A BLSTM plus linear layer maps each concatenated frame vector to one quality score; nothing is averaged inside the model.",
+      "why": "Frame-level scores expose glitches and garbled segments that a single pooled vector hides."
+    },
+    {
+      "title": "Extend the target to frames",
+      "what": "Replicate each utterance's (listener-specific) MOS across all its frames so every frame has a supervision target.",
+      "why": "One labeled utterance becomes thousands of frame-level training examples."
+    },
+    {
+      "title": "Compute the contrastive pair loss",
+      "what": "For all $i \\neq j$ pairs in the batch, apply the hinge $\\max(0, |d - \\hat{d}| - \\alpha)$ on true vs predicted score differences, $\\alpha = 0.5$.",
+      "why": "Ranking metrics only judge order; this loss directly penalizes pairs the model orders wrongly."
+    },
+    {
+      "title": "Compute the clipped MSE",
+      "what": "Square each frame's residual with the target, but zero it out when $|y - \\hat{y}| \\le \\tau = 0.25$.",
+      "why": "Small residuals are label noise on a discrete 1-5 scale; only big mistakes should drive learning."
+    },
+    {
+      "title": "Combine and optimize",
+      "what": "Minimize $L = L_{reg} + 0.5\\, L^{con}$ with Adam ($\\beta_1 = 0.9$, $\\beta_2 = 0.99$), 15,000 steps, batch 12, 4,000-step linear warmup then decay; keep the checkpoint with the best dev system-level SRCC.",
+      "why": "The two loss terms fix absolute error and ordering respectively; dev-based checkpointing prevents label-noise overfitting."
+    },
+    {
+      "title": "Augment the scarce data",
+      "what": "During training, resample speaking rate by $f_t \\in [0.9, 1.1]$ and shift pitch by up to 300 cents via WavAugment.",
+      "why": "With 136 labeled OOD utterances, MOS-preserving transformations are the cheapest regularization available."
+    },
+    {
+      "title": "Run weak learners on pooled features",
+      "what": "In parallel, mean-pool SSL embeddings from 8 SSL models and fit 6 regressors (ridge, SVR variants, random forests, LightGBM, GP) — 48 weak learners, 144 per-domain in OOD.",
+      "why": "Cheap models capture orthogonal statistics (e.g., embedding norms) that expensive fine-tuned nets miss."
+    },
+    {
+      "title": "Stack everything",
+      "what": "Greedily select up to 17 strong learners by dev system SRCC (Optuna), feed all stage-1 cross-validated scores through meta-learners, and finish with a final ridge regression to output the score.",
+      "why": "Stacking turned 0.216 utterance MSE (single strong learner) into the challenge-winning 0.165 and 0.028 system MSE on OOD."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def train_utmos(utt, listener_id, domain_id, ref_phonemes, ref_text):\n    # Step 1: preprocess waveform, project MOS to [-1, 1]\n    wav = normalize16k(load(utt))\n    y = (utt.mos - 3.0) / 2.0\n\n    # Step 2: SSL frame features (no pooling)\n    h = ssl_model(wav)                      # T x D frame states\n\n    # Step 3-4: attach listener + domain embeddings, phoneme encoder\n    x = concat(h, embed_listener(listener_id), embed_domain(domain_id))\n    p = phoneme_blstm(ref_phonemes, ref_text)   # replicated per frame\n    x = concat(x, p)\n\n    # Step 5-6: frame-level scores vs frame-extended targets\n    y_hat = linear(blstm(x))                # T frame scores\n    y_frames = repeat(y, T)\n\n    # Step 7: contrastive loss over all in-batch pairs\n    L_con = 0\n    for i, j in pairs(batch):               # i != j\n        d, d_hat = y_frames[i] - y_frames[j], y_hat[i] - y_hat[j]\n        L_con += max(0, abs(d - d_hat) - 0.5)\n\n    # Step 8-9: clipped MSE, total loss, Adam step (augment in between)\n    resid = y_hat - y_frames\n    L_reg = sum(resid**2 * (abs(resid) > 0.25))\n    loss = L_reg + 0.5 * L_con\n    optimizer.step(loss)                    # 15k steps, warmup 4k\n\n    # Step 10: inference = mean of frame scores, mean-listener embedding\n    # Step 11: weak learners on mean-pooled SSL embeddings (8 models x 6)\n    # Step 12: stack stage-1 scores with meta-learners + final ridge",
+    "caption": "One training step of the UTMOS strong learner, followed by the inference and stacking stages of the submitted system."
+  },
+  "results_tables": [
+    {
+      "caption": "VoiceMOS Challenge 2022 dataset statistics: main track (in-domain, many labels) vs OOD track (Chinese, few labels).",
+      "columns": [
+        "Split",
+        "Evaluations",
+        "Labeled clips",
+        "Clips/system",
+        "Systems",
+        "Listeners"
+      ],
+      "rows": [
+        [
+          "Main train",
+          "39,792",
+          "4,974 (12-36, avg 29.4)",
+          "29.4 avg",
+          "175 + 6 open",
+          "288"
+        ],
+        [
+          "Main dev",
+          "8,258",
+          "1,066 (1-37, avg 5.9)",
+          "5.9 avg",
+          "175 closed + 6 open",
+          "288 + 8"
+        ],
+        [
+          "Main test",
+          "8,528",
+          "1,066 (1-38, avg 5.7)",
+          "5.7 avg",
+          "175 closed + 12 open",
+          "288 + 16"
+        ],
+        [
+          "OOD train",
+          "1,848",
+          "136 (4-10, avg 6.5)",
+          "6.5 avg",
+          "21",
+          "285"
+        ],
+        [
+          "OOD dev",
+          "1,819",
+          "136 (open)",
+          "4-46, avg 2.5",
+          "21 + 3",
+          "285 + 43"
+        ],
+        [
+          "OOD test",
+          "7,680",
+          "540 unlabeled (open)",
+          "6-52, avg 20.8",
+          "21 + 5",
+          "285 + 76"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Ablations on the main track: strong learner vs SSL-MOS baseline (utt = utterance-level, sys = system-level; MSE lower is better, others higher).",
+      "columns": [
+        "Variant",
+        "Utt MSE",
+        "Utt LCC",
+        "Utt SRCC",
+        "Utt KTAU",
+        "Sys MSE",
+        "Sys LCC",
+        "Sys SRCC",
+        "Sys KTAU"
+      ],
+      "rows": [
+        [
+          "UTMOS strong",
+          "0.276",
+          "0.883",
+          "0.881",
+          "0.708",
+          "0.148",
+          "0.930",
+          "0.925",
+          "0.774"
+        ],
+        [
+          "w/o contrastive",
+          "0.241",
+          "0.881",
+          "0.879",
+          "0.706",
+          "0.114",
+          "0.932",
+          "0.930",
+          "0.781"
+        ],
+        [
+          "w/o listener ID",
+          "0.307",
+          "0.880",
+          "0.878",
+          "0.704",
+          "0.160",
+          "0.935",
+          "0.933",
+          "0.784"
+        ],
+        [
+          "w/o phoneme encoder",
+          "0.249",
+          "0.881",
+          "0.882",
+          "0.709",
+          "0.119",
+          "0.935",
+          "0.936",
+          "0.790"
+        ],
+        [
+          "w/o data aug",
+          "0.226",
+          "0.885",
+          "0.882",
+          "0.710",
+          "0.103",
+          "0.936",
+          "0.933",
+          "0.784"
+        ],
+        [
+          "w/o MSE loss",
+          "0.219",
+          "0.882",
+          "0.880",
+          "0.707",
+          "0.114",
+          "0.932",
+          "0.929",
+          "0.778"
+        ],
+        [
+          "SSL-MOS baseline",
+          "0.380",
+          "0.869",
+          "0.871",
+          "0.695",
+          "0.223",
+          "0.920",
+          "0.918",
+          "0.758"
+        ]
+      ],
+      "source": "Table 2a"
+    },
+    {
+      "caption": "Ablations on the OOD track: the same components matter far more with only 136 labeled utterances.",
+      "columns": [
+        "Variant",
+        "Utt MSE",
+        "Utt LCC",
+        "Utt SRCC",
+        "Utt KTAU",
+        "Sys MSE",
+        "Sys LCC",
+        "Sys SRCC",
+        "Sys KTAU"
+      ],
+      "rows": [
+        [
+          "UTMOS strong",
+          "0.378",
+          "0.891",
+          "0.871",
+          "0.690",
+          "0.248",
+          "0.970",
+          "0.972",
+          "0.879"
+        ],
+        [
+          "w/o contrastive",
+          "0.407",
+          "0.870",
+          "0.862",
+          "0.676",
+          "0.272",
+          "0.945",
+          "0.957",
+          "0.841"
+        ],
+        [
+          "w/o listener ID",
+          "0.636",
+          "0.847",
+          "0.825",
+          "0.638",
+          "0.490",
+          "0.931",
+          "0.944",
+          "0.820"
+        ],
+        [
+          "w/o phoneme encoder",
+          "0.390",
+          "0.893",
+          "0.881",
+          "0.702",
+          "0.258",
+          "0.966",
+          "0.967",
+          "0.868"
+        ],
+        [
+          "w/o data aug",
+          "0.322",
+          "0.887",
+          "0.872",
+          "0.691",
+          "0.191",
+          "0.960",
+          "0.967",
+          "0.872"
+        ],
+        [
+          "w/o external data",
+          "0.412",
+          "0.883",
+          "0.868",
+          "0.684",
+          "0.253",
+          "0.960",
+          "0.961",
+          "0.861"
+        ],
+        [
+          "SSL-MOS baseline",
+          "0.676",
+          "0.872",
+          "0.842",
+          "0.654",
+          "0.500",
+          "0.957",
+          "0.964",
+          "0.862"
+        ]
+      ],
+      "source": "Table 2b"
+    },
+    {
+      "caption": "Stacking on the main track: strong-learner count (greedy Optuna selection) and weak-learner count.",
+      "columns": [
+        "#Strong / #Weak",
+        "Utt MSE",
+        "Utt LCC",
+        "Utt SRCC",
+        "Utt KTAU",
+        "Sys MSE",
+        "Sys LCC",
+        "Sys SRCC",
+        "Sys KTAU"
+      ],
+      "rows": [
+        [
+          "1 / 0",
+          "0.216",
+          "0.894",
+          "0.890",
+          "0.720",
+          "0.105",
+          "0.937",
+          "0.934",
+          "0.792"
+        ],
+        [
+          "17 / 0",
+          "0.169",
+          "0.896",
+          "0.893",
+          "0.725",
+          "0.088",
+          "0.939",
+          "0.936",
+          "0.792"
+        ],
+        [
+          "0 / 48",
+          "0.186",
+          "0.887",
+          "0.885",
+          "0.714",
+          "0.108",
+          "0.928",
+          "0.927",
+          "0.777"
+        ],
+        [
+          "1 / 48",
+          "0.172",
+          "0.896",
+          "0.894",
+          "0.726",
+          "0.098",
+          "0.935",
+          "0.933",
+          "0.789"
+        ],
+        [
+          "5 / 48",
+          "0.169",
+          "0.898",
+          "0.895",
+          "0.728",
+          "0.095",
+          "0.938",
+          "0.936",
+          "0.793"
+        ],
+        [
+          "12 / 48",
+          "0.169",
+          "0.898",
+          "0.895",
+          "0.728",
+          "0.094",
+          "0.938",
+          "0.935",
+          "0.792"
+        ],
+        [
+          "17 / 48",
+          "0.165",
+          "0.899",
+          "0.896",
+          "0.730",
+          "0.090",
+          "0.939",
+          "0.936",
+          "0.795"
+        ]
+      ],
+      "source": "Table 3a"
+    },
+    {
+      "caption": "Stacking on the OOD track: per-domain training multiplies weak learners (48/96/144 = 1/2/3 training domains).",
+      "columns": [
+        "#Strong / #Weak",
+        "Utt MSE",
+        "Utt LCC",
+        "Utt SRCC",
+        "Utt KTAU",
+        "Sys MSE",
+        "Sys LCC",
+        "Sys SRCC",
+        "Sys KTAU"
+      ],
+      "rows": [
+        [
+          "1 / -",
+          "0.280",
+          "0.905",
+          "0.885",
+          "0.704",
+          "0.160",
+          "0.972",
+          "0.965",
+          "0.858"
+        ],
+        [
+          "6 / 0",
+          "0.155",
+          "0.920",
+          "0.896",
+          "0.720",
+          "0.029",
+          "0.988",
+          "0.975",
+          "0.886"
+        ],
+        [
+          "0 / 48",
+          "0.204",
+          "0.893",
+          "0.858",
+          "0.674",
+          "0.033",
+          "0.985",
+          "0.963",
+          "0.860"
+        ],
+        [
+          "0 / 96",
+          "0.179",
+          "0.907",
+          "0.877",
+          "0.696",
+          "0.030",
+          "0.988",
+          "0.975",
+          "0.890"
+        ],
+        [
+          "0 / 144",
+          "0.176",
+          "0.909",
+          "0.882",
+          "0.702",
+          "0.033",
+          "0.987",
+          "0.974",
+          "0.888"
+        ],
+        [
+          "1 / 144",
+          "0.174",
+          "0.910",
+          "0.883",
+          "0.704",
+          "0.033",
+          "0.986",
+          "0.976",
+          "0.894"
+        ],
+        [
+          "6 / 144",
+          "0.162",
+          "0.917",
+          "0.892",
+          "0.715",
+          "0.028",
+          "0.989",
+          "0.977",
+          "0.900"
+        ]
+      ],
+      "source": "Table 3b"
+    },
+    {
+      "caption": "VoiceMOS Challenge 2022 submission rankings among 21 teams (+3 baselines) in the main track and 15 teams (+3 baselines) in the OOD track.",
+      "columns": [
+        "Track",
+        "Utt MSE",
+        "Utt SRCC",
+        "Sys MSE",
+        "Sys SRCC"
+      ],
+      "rows": [
+        [
+          "Main",
+          "0.165 (rank 1)",
+          "0.897 (rank 1)",
+          "0.090 (rank 1)",
+          "0.936 (rank 3)"
+        ],
+        [
+          "OOD",
+          "0.162 (rank 1)",
+          "0.893 (rank 2)",
+          "0.030 (rank 1)",
+          "0.988 (rank 1)"
+        ]
+      ],
+      "source": "Sec. 4.2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MSE (mean squared error)",
+      "meaning": "Average squared gap between predicted and true MOS; the challenge's primary absolute-error metric.",
+      "better": "lower",
+      "context": "0.165 main / 0.162 OOD utterance-level for the submitted system; SSL-MOS baseline was 0.380 / 0.676."
+    },
+    {
+      "name": "SRCC (Spearman correlation)",
+      "meaning": "Correlation of ranks; whether better utterances get higher scores regardless of scale.",
+      "better": "higher",
+      "context": "The metric the contrastive loss targets; OOD system-level SRCC of 0.988 ranked first. Companion metrics LCC and KTAU follow the same story."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Frame-level SSL scoring beats pooled SSL-MOS before stacking.",
+      "evidence": "The strong learner reaches 0.276 utterance MSE on main vs 0.380 for the SSL-MOS baseline (Table 2a).",
+      "source": "Table 2a"
+    },
+    {
+      "claim": "The loss design matters most where labels are scarce.",
+      "evidence": "On OOD, removing listener ID raises utterance MSE from 0.378 to 0.636 and removing contrastive loss to 0.407, while SSL-MOS sits at 0.676.",
+      "source": "Table 2b"
+    },
+    {
+      "claim": "Stacking lowers main-track error.",
+      "evidence": "17 strong + 48 weak learners cut main utterance MSE from 0.216 (1 strong, no weak) to 0.165.",
+      "source": "Table 3a, Table 3b, Sec. 4.2"
+    }
+  ],
+  "remember": [
+    "Score every frame; average only at inference — never pool before the loss.",
+    "A margin hinge on score-difference pairs teaches ranking, which MSE alone does not.",
+    "Listener IDs, augmentation, and external labels are what make few-shot OOD work."
+  ],
+  "self_check": [
+    {
+      "q": "Why does clipping MSE residuals below $\\tau = 0.25$ help when MOS labels are discrete integers?",
+      "a": "Integers are dense on the 1-5 scale, so many residuals below 0.25 are just label quantization noise. Ignoring them stops the model from chasing precision that the labels do not contain and keeps gradients focused on genuinely bad predictions."
+    },
+    {
+      "q": "The contrastive loss with $\\alpha = 0.5$ gives zero penalty to a pair whose predicted-difference error is 0.4. What does that tolerance allow?",
+      "a": "Any pair of utterances whose true MOS difference exceeds the error by the margin can be ordered either way in raw score, as long as the sign is preserved. The loss demands correct ranking beyond the margin, not exact score agreement, which is exactly what SRCC rewards."
+    },
+    {
+      "q": "Why is the phoneme encoder fed a DBSCAN-derived reference text instead of ground-truth transcripts?",
+      "a": "Many challenge utterances (especially synthesized ones) have no reliable transcript. Clustering recognized phoneme sequences from a fine-tuned ASR and taking the cluster median gives a content proxy that works without transcripts."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "self-supervised-learning",
+      "one_line": "wav2vec2/HuBERT-style pretrained encoders whose frame features UTMOS fine-tunes end to end.",
+      "learn": "self-supervised-learning"
+    },
+    {
+      "concept": "contrastive-learning",
+      "one_line": "Pairwise losses that shape representations and rankings — here applied to score differences, not embeddings.",
+      "learn": "contrastive-learning"
+    },
+    {
+      "concept": "rnn-lstm",
+      "one_line": "The bidirectional recurrent layers that map frame features to scores and encode phoneme sequences.",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "embeddings",
+      "one_line": "Learned 128-dim listener, domain, and mean-listener vectors concatenated into the frame features.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "pooling",
+      "one_line": "Mean-pooling of SSL features — what prior MOS predictors do and UTMOS deliberately avoids before the loss.",
+      "learn": "pooling"
+    },
+    {
+      "concept": "data-augmentation",
+      "one_line": "MOS-preserving rate and pitch perturbations (WavAugment) that multiply the 136 OOD labels.",
+      "learn": "data-augmentation"
+    },
+    {
+      "concept": "fine-tuning",
+      "one_line": "Adapting pretrained SSL weights to the MOS-prediction objective with frame-level supervision.",
+      "learn": "fine-tuning"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/utmos-interspeech2022.js",
+    "caption": "Six-step walkthrough: SSL frame scoring, the clipped-MSE + contrastive loss, the supporting encoders, the four-stage stack, and the challenge rankings."
+  },
+  "figure_anim": {
+   "figure": "assets/figs/utmos-interspeech2022/fig1.png",
+   "source": "Figure 1 of the paper",
+   "steps": [
+    {"caption": "UTMOS predicts a mean opinion score without listening tests: a self-supervised model scores every audio frame, metadata is added, and two losses supervise the fit. This is the strong learner inside the stack."},
+    {"caption": "Metadata side inputs: data-domain ID and listener ID pass through embedding layers, while phoneme and reference transcripts pass through BLSTM layers.", "focus": [[0.015,0.07,0.48,0.33],[0.055,0.70,0.48,0.955]]},
+    {"caption": "The input waveform goes into the SSL model (e.g., wav2vec2, WavLM), which produces frame-level embeddings for the whole utterance.", "focus": [[0.175,0.365,0.48,0.665]]},
+    {"caption": "The Concat unit merges the SSL frame embeddings with the metadata features into one per-frame representation.", "focus": [[0.475,0.43,0.60,0.59]]},
+    {"caption": "A BLSTM and linear layer turn each frame into a predicted score; these frame-level predictions are compared against the target scores for every listener.", "focus": [[0.615,0.20,1.0,0.705]]},
+    {"caption": "Training uses a clipped MSE loss plus a margin contrastive loss; stacking 48 such weak learners gave top scores in both VoiceMOS 2022 tracks."}
+   ]
+  },
+  "paper_figures": [
+    {
+      "caption": "Figure 1: Architecture of the proposed strong learner.",
+      "section": "method",
+      "file": "assets/figs/utmos-interspeech2022/fig1.png",
+      "label": "Figure 1",
+      "what_to_see": "The strong learner fuses five inputs — waveform embeddings, data-domain and listener IDs, phoneme and reference sequences — through a shared SSL model into one score, trained with clipped MSE and contrastive loss."
+    },
+    {
+      "caption": "Figure 2: Flow of stacking with strong and weak learners.",
+      "section": "method",
+      "file": "assets/figs/utmos-interspeech2022/fig2.png",
+      "label": "Figure 2",
+      "what_to_see": "Four stages: waveforms and features feed many strong SSL-based and weak learners; stage 2 stacks ridge, SVM, tree and GP models, and a final ridge combines them into the score."
+    }
+  ]
+}

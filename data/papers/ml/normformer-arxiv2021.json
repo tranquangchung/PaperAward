@@ -1,0 +1,515 @@
+{
+  "id": "normformer-arxiv2021",
+  "title": "NormFormer: Improved Transformer Pretraining with Extra Normalization",
+  "authors": [
+    "Sam Shleifer",
+    "Jason Weston",
+    "Myle Ott"
+  ],
+  "year": 2021,
+  "conference": "arXiv",
+  "venue": "arXiv 2021",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "transformer",
+    "normalization",
+    "pretraining",
+    "layer-norm",
+    "language-modeling"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2110.09456",
+  "pdf_url": "https://arxiv.org/pdf/2110.09456",
+  "code_url": "https://github.com/pytorch/fairseq",
+  "tldr": "NormFormer adds three cheap changes to Pre-LN transformers: post-attention LayerNorm, an FFN LayerNorm, and per-head output scaling. At matched compute it reaches target perplexity up to 24% faster and lifts GLUE average from 83.77 to 85.69.",
+  "why_it_matters": "Pretraining large transformers is dominated by how fast each GPU-hour buys progress, and Pre-LN, the stable default, leaves headroom because gradient magnitudes are mismatched across depth. NormFormer shows three nearly free changes, two extra LayerNorms and a per-head learnable scale, fix that mismatch: at 1.3B scale the model reaches equal perplexity 24% faster or 0.27 perplexity better in the same budget, and tolerates learning rates 3-5 times larger than GPT-3 defaults. The operations are drop-in one-liners, implemented in fairseq.",
+  "prerequisites": "## Background needed\n- Transformer blocks, residual connections, and multi-head self-attention\n- LayerNorm, and the difference between Pre-LN and Post-LN placement\n- Language-model pretraining basics: perplexity, learning rates, compute budgets\n\nNo prior exposure to GPT-3 or RoBERTa is required; the paper defines the settings it borrows from them.",
+  "problem": "Pre-LN transformers train stably, but their gradient norms are strongly mismatched across depth: early layers receive much larger gradients than later layers, the opposite of Post-LN's vanishing-early-gradient failure mode (Figure 3). This mismatch limits how large the learning rate can be before training destabilizes: in the paper's stability tests, pushing the baseline's learning rate higher causes layer-0 query-key products to overflow the FP16 range and the loss to explode. The paper asks whether a few cheap, well-placed normalization changes can equalize gradient flow so pretraining reaches a target perplexity faster at matched compute, without materially increasing parameters, memory, or step time.",
+  "method": "NormFormer starts from a standard Pre-LN transformer layer, where each sublayer (multi-head self-attention, then the feed-forward network) is preceded by a LayerNorm and wrapped in a residual connection. The authors' diagnosis comes from measuring gradient norms: in Post-LN models, gradients to later-layer fully connected weights are much larger than early-layer ones and early gradients vanish; Pre-LN is the opposite, with early layers receiving much larger gradients than late layers (Figure 3). This magnitude mismatch across depth is what limits aggressive training, and it is what NormFormer targets.\n\nFix 1 is a LayerNorm after self attention. The attention output is normalized before it joins the residual stream, giving $\\mathrm{NormScaledMHA}(x) = x + \\mathrm{LN}(\\mathrm{HeadScaleMHA}(\\mathrm{LN}(x), \\mathrm{LN}(x), \\mathrm{LN}(x)))$. Figure 7 shows the effect on gradients: relative to the baseline, the post-attention LN raises the norm of fully connected parameters in later layers while reducing gradient norms to attention parameters at all layers, moving the depth profile toward uniformity.\n\nFix 2 is HeadScale. Each attention head's output $h_i$ is multiplied by a learnable scalar $\\gamma_i$, initialized to 1, before the heads are concatenated and passed through the output projection: $\\mathrm{HeadScaleMHA}(Q,K,V) = \\mathrm{Concat}(\\gamma_1 h_1, \\ldots, \\gamma_n h_n)W^O$. This adds only $n$ parameters per layer, where $n$ is the number of heads. Among the three scalars tracked in the paper, HeadScale's $\\gamma$ values vary the most across heads and show no relationship to layer depth (Figure 4). The operation can be moved outside the self-attention module so the very efficient PyTorch F.multihead_attention can still be used; the authors report this reduces overhead without noticeable performance degradation.\n\nFix 3 is a LayerNorm after the first fully connected layer of the FFN: $\\mathrm{NormFFN}(x) = x + \\mathrm{LN}(\\sigma(\\mathrm{LN}(x)W_1 + b_1))W_2 + b_2$, where $\\sigma$ is the FFN activation. The norm wraps the activated hidden states only; the output projection $W_2 + b_2$ stays outside it, keeping the standard Pre-LN residual path. These FFN LayerNorms are the main runtime cost of the design: although NormFormer adds few parameters, it slows individual training updates and increases memory usage between 2% (2.7B model) to 6% (125M model). The paper also tried an alternative FFN normalization (FFNGeGlu), which degraded 125M causal-LM perplexity, the only setting where it was tried.\n\nAn optional fourth operation, ResScale (residual scaling), multiplies the residual branch by a learned scalar: $\\mathrm{ResScale}(x) = \\lambda_{\\mathrm{resid}} \\circ x + \\mathrm{Sublayer}(\\mathrm{LayerNorm}(x))$, where $\\circ$ is elementwise multiplication and $\\lambda_{\\mathrm{resid}}$ is learned, initialized to 1. It helps at small scale, most effectively on the FFN submodule of smaller models, but the paper states that for 1.3B parameter models and larger, scaling residuals hurts performance, so it is not used in the 1.3B and 2.7B causal-LM results. In the masked-LM experiments it improved pretraining validation perplexity marginally (3.29 vs 3.31) but lowered fine-tuned GLUE average (84.59 vs 85.69), and in stability tests it reduces the stability improvement at all sizes.\n\nCosts and protocol. The abstract reports the extra operations incur a +0.4% parameter increase; the implementation section reports fewer than 0.07% additional parameters (both figures appear in the paper). Baseline causal LMs are trained for 300 billion tokens; NormFormer models are trained for the equivalent number of GPU hours, which typically results in 2-6% fewer steps and tokens. All models train in fairseq on English CC100, BookCorpus, English Wikipedia, and filtered Common Crawl, about 450GB uncompressed, 110B BPE tokens, with a 40M BPE-token validation holdout, using byte-level BPE. Causal LMs span 125M to 2.7B parameters, replicating GPT-3 model sizes; the masked-LM experiments use the RoBERTa-base Pre-LN architecture and hyperparameters with roughly one quarter of the roberta-base pretraining budget (2M baseline batches of 1M tokens; 1.92M NormFormer batches in the same wall time).\n\nLearning rates and evaluation. The learning rates used, reported in Table 1, are 3-5 times larger than those used in the GPT-3 paper, for example 3e-3 for 125M versus 6e-4 in Brown et al. (2020), 1e-3 versus 3e-4 at 355M, and 6e-4 versus 2e-4 at 1.3B. Zero-shot evaluation uses a subset of GPT-3 tasks with the same prompts: HellaSwag, PIQA, WinoGrande, StoryCloze, and OpenBookQA. A stability test (Figure 5) starts the learning rate at 0 and increases it by 5e-5 per training step until training destabilizes; NormFormer reaches a higher learning rate before destabilizing at every model size, with each data point the median of 3 runs with different random seeds. The Table 4 ablation at 125M (470 V100 hours) shows that removing any of the three operations degrades validation perplexity, from 15.88 for the full model to 16.37 for the baseline.",
+  "key_equations": [
+    {
+      "latex": "x_{l+1} = \\mathrm{NormFFN}(\\mathrm{NormScaledMHA}(x_l))",
+      "explanation": "One complete NormFormer layer: the normalized, HeadScaled multi-head attention block, followed by the normalized FFN block, each with its own residual connection.",
+      "intuition": "The layer is the usual Pre-LN sandwich, but both sublayers gain one extra normalization inside the residual branch.",
+      "symbols": [
+        {
+          "symbol": "$x_l$",
+          "meaning": "input to layer $l$"
+        },
+        {
+          "symbol": "$x_{l+1}$",
+          "meaning": "output of layer $l$"
+        },
+        {
+          "symbol": "$\\mathrm{NormScaledMHA}$",
+          "meaning": "attention sublayer with post-attention LayerNorm and HeadScale"
+        },
+        {
+          "symbol": "$\\mathrm{NormFFN}$",
+          "meaning": "FFN sublayer with post-activation LayerNorm"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{NormScaledMHA}(x) = x + \\mathrm{LN}(\\mathrm{HeadScaleMHA}(\\mathrm{LN}(x), \\mathrm{LN}(x), \\mathrm{LN}(x)))",
+      "explanation": "Fixes 1 and 2 combined: LayerNorm on the queries, keys, and values (standard Pre-LN attention), HeadScale on each head's output, then a post-attention LayerNorm before the residual add.",
+      "intuition": "Normalizing the input keeps attention stable; normalizing the output pulls late-layer gradients up toward the early layers.",
+      "symbols": [
+        {
+          "symbol": "$\\mathrm{LN}$",
+          "meaning": "LayerNorm"
+        },
+        {
+          "symbol": "$\\mathrm{HeadScaleMHA}$",
+          "meaning": "per-head scaled multi-head attention, defined below"
+        },
+        {
+          "symbol": "$x$",
+          "meaning": "layer input / residual stream"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{NormFFN}(x) = x + \\mathrm{LN}(\\sigma(\\mathrm{LN}(x)W_1 + b_1))W_2 + b_2",
+      "explanation": "Fix 3: the extra LayerNorm wraps the activated hidden states of the first fully connected layer only; the output projection stays outside the norm, keeping the Pre-LN residual path intact.",
+      "intuition": "One extra norm on the activated hidden states; this operation costs the most runtime, 2-6% slower training steps.",
+      "symbols": [
+        {
+          "symbol": "$\\sigma$",
+          "meaning": "FFN activation function"
+        },
+        {
+          "symbol": "$W_1, b_1$",
+          "meaning": "first fully connected layer weights and bias"
+        },
+        {
+          "symbol": "$W_2, b_2$",
+          "meaning": "second fully connected layer weights and bias"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{HeadScaleMHA}(Q,K,V) = \\mathrm{Concat}(\\gamma_1 h_1, \\ldots, \\gamma_n h_n)W^O",
+      "explanation": "Each head's output $h_i$ is multiplied by a learnable scalar $\\gamma_i$, initialized to 1, before the heads are concatenated and passed through the output projection; this adds only $n$ parameters per layer.",
+      "intuition": "A per-head volume knob learned during training; its values vary the most across heads, with no pattern by depth.",
+      "symbols": [
+        {
+          "symbol": "$h_i$",
+          "meaning": "output of attention head $i$"
+        },
+        {
+          "symbol": "$\\gamma_i$",
+          "meaning": "learnable per-head scalar, initialized to 1"
+        },
+        {
+          "symbol": "$n$",
+          "meaning": "number of attention heads"
+        },
+        {
+          "symbol": "$W^O$",
+          "meaning": "output projection matrix"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{ResScale}(x) = \\lambda_{\\mathrm{resid}} \\circ x + \\mathrm{Sublayer}(\\mathrm{LayerNorm}(x))",
+      "explanation": "The optional fourth operation: the residual branch is elementwise-scaled by a learned $\\lambda_{\\mathrm{resid}}$, initialized to 1, before the sublayer output is added. The paper writes it without parentheses around the residual term.",
+      "intuition": "Helps small models, hurts at 1.3B and larger, and reduces stability gains, so most headline results omit it.",
+      "symbols": [
+        {
+          "symbol": "$\\circ$",
+          "meaning": "elementwise multiplication"
+        },
+        {
+          "symbol": "$\\lambda_{\\mathrm{resid}}$",
+          "meaning": "learned scalar, initialized to 1"
+        },
+        {
+          "symbol": "$\\mathrm{Sublayer}$",
+          "meaning": "the attention or FFN block"
+        }
+      ]
+    }
+  ],
+  "experiments": "Table 2 compares compute-matched causal LMs (equal GPU hours) against GPT-3-style baselines at every size. At 125M, NormFormer reaches 20.34 validation perplexity versus 21.09 for the high-LR baseline (540K vs 572K steps) and a zero-shot average of 51.7 vs 50.9. At 355M: 14.54 vs 14.85 perplexity, 59.0 vs 58.1 average. At 1.3B: 11.94 vs 12.21 perplexity, 64.7 vs 63.6 average. The abstract's headline: on the strongest 1.3B baseline, equal perplexity 24% faster, or 0.27 perplexity better in the same compute budget, and GPT3-Large (1.3B) zero-shot performance 60% faster. Figure 2 marks the first step where NormFormer matches the baseline's lowest perplexity: 60% of the compute for CLM and 57% for MLM. At 2.7B with Relu2 activations at LR 6e-4, the baseline diverged after 28K steps while NormFormer-2.7B completed 222K steps at 10.73 perplexity. For masked LM (RoBERTa-base architecture at roughly one quarter of the roberta-base budget), Table 3 shows the fine-tuned GLUE average rising from 83.77 to 85.69, with validation perplexity 3.42 to 3.31. The Table 4 ablation at 125M (470 V100 hours, a different validation set) shows every operation matters: baseline 16.37; removing post-attention LN gives 15.92, removing FFN LN 16.14, removing HeadScale 16.22; full NormFormer 15.88. On Wikitext-103 (Table 6), NormFormer reaches the baseline's 18.70 perplexity at 70% of 280K steps, with best perplexity 18.65.",
+  "limitations": "ResScale is not a free win: it hurts at 1.3B and larger, lowered fine-tuned GLUE (84.59 vs 85.69), and reduces the stability improvement at all sizes. The FFN LayerNorms cost 2-6% slower steps and 2-6% more memory. The abstract's +0.4% parameter figure and the body's fewer-than-0.07% figure differ; the paper reports both without reconciling them. Table 4 uses a different validation set than the other tables, so its perplexities are not directly comparable. On Wikitext-103, NormFormer shows no improvement over the baseline in the last 30% of steps (Table 6). The 2.7B learning rates were not exhaustively tuned, the paper's own caveat, so the 2.7B comparison may understate the baseline. FFNGeGlu was tried only at 125M causal LM. The paper was under review as an ICLR 2022 conference paper and was never formally published; these results are from the arXiv version.",
+  "impact": "NormFormer shows that gradient mismatch in Pre-LN transformers can be fixed with three nearly free operations, buying up to 24% less compute to reach the same perplexity at 1.3B scale and letting models train at learning rates 3-5 times the GPT-3 defaults. Because the operations are drop-in one-liners implemented in fairseq, they are cheap for any team pretraining transformers to adopt. The compute-matched evaluation, equal GPU hours rather than equal steps, is a comparison protocol the paper states explicitly and reuses across every table.",
+  "reading_guide": "Read the abstract for the three operations and the 24% / 0.27-perplexity headline, then Figure 1 for the architecture, Section 3 for the gradient analysis (Figures 3 and 7), and Table 2 for the compute-matched results. Skip the appendix unless you want the learning-rate sweeps (Table 5) and the Wikitext-103 run (Table 6).",
+  "discussion_questions": [
+    "Why does a LayerNorm after attention fix gradient mismatch across depth, when Post-LN's single normalization does not?",
+    "HeadScale's learned $\\gamma$ values show no relationship to layer depth. What does that suggest about what the scalars are actually doing?",
+    "NormFormer's steps are 2-6% slower, so at matched GPU time it sees fewer tokens than its baseline. Why does the paper call the comparison more impressive because of this?"
+  ],
+  "glossary": [
+    {
+      "term": "Pre-LN",
+      "explanation": "LayerNorm applied before each sublayer, with an unnormalized residual path; trains stably at large learning rates but gives early layers much larger gradient norms."
+    },
+    {
+      "term": "Post-LN",
+      "explanation": "The original Transformer placement, LayerNorm after the sublayer; gradients to later layers are much larger than early ones, which vanish (Figure 3)."
+    },
+    {
+      "term": "HeadScale",
+      "explanation": "Multiplying each attention head's output by a learnable scalar (initialized to 1) before concatenation; $n$ extra parameters per layer."
+    },
+    {
+      "term": "ResScale",
+      "explanation": "Elementwise-scaling the residual branch by a learned $\\lambda_{\\mathrm{resid}}$ (initialized to 1); helps small models, hurts at 1.3B and larger."
+    },
+    {
+      "term": "Gradient magnitude mismatch",
+      "explanation": "A systematic difference in gradient norms across layers; in Pre-LN, early layers receive much larger gradients than later layers."
+    },
+    {
+      "term": "Compute-matched",
+      "explanation": "Comparing models at equal GPU hours rather than equal steps or tokens; because NormFormer steps are slower, it sees 2-6% less data."
+    },
+    {
+      "term": "Zero-shot evaluation",
+      "explanation": "Testing a pretrained LM on tasks via prompts without task-specific fine-tuning; here a GPT-3 task subset: HellaSwag, PIQA, WinoGrande, StoryCloze, OpenBookQA."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2110.09456"
+  ],
+  "verified": true,
+  "one_liner": "Three extra normalization ops in a Pre-LN transformer that cut pretraining compute to reach the same perplexity by up to 24%.",
+  "keywords": [
+    {
+      "term": "LayerNorm",
+      "meaning": "Normalizes activations across features; the base operation NormFormer adds in two new places.",
+      "foundation": "layernorm-arxiv2016"
+    },
+    {
+      "term": "Pre-LN transformer",
+      "meaning": "Transformer with LayerNorm before each sublayer; the stable baseline NormFormer modifies.",
+      "foundation": "layernorm-transformer-icml2020"
+    },
+    {
+      "term": "HeadScale",
+      "meaning": "Learnable per-head scalar multiplier on attention head outputs; n parameters per layer."
+    },
+    {
+      "term": "Perplexity",
+      "foundation": "perplexity",
+      "meaning": "Exponentiated held-out cross-entropy; lower is better; the main pretraining metric here."
+    },
+    {
+      "term": "Zero-shot evaluation",
+      "meaning": "Task performance via prompts on a pretrained LM, without fine-tuning.",
+      "foundation": "gpt3-neurips2020"
+    },
+    {
+      "term": "Compute-matched comparison",
+      "meaning": "Models compared at equal GPU hours, not equal steps or tokens."
+    }
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 30
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "layernorm-transformer-icml2020",
+    "gpt3-neurips2020"
+  ],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart TD\n  x[\"Layer input x\"] --> LN1[\"LayerNorm\"]\n  LN1 --> MHA[\"Multi-head attention: queries, keys, values\"]\n  MHA --> HS[\"HeadScale: each head output times learnable gamma_i\"]\n  HS --> WO[\"Concat heads + output projection W^O\"]\n  WO --> LN2[\"Post-attention LayerNorm (new)\"]\n  LN2 --> R1[\"Add residual from x\"]\n  R1 --> LN3[\"LayerNorm\"]\n  LN3 --> FC1[\"First FC layer W1, b1, then activation\"]\n  FC1 --> LN4[\"FFN post-activation LayerNorm (new)\"]\n  LN4 --> FC2[\"Second FC layer W2, b2\"]\n  FC2 --> R2[\"Add residual\"]\n  R2 --> y[\"Layer output\"]",
+    "caption": "One NormFormer layer: Pre-LN attention with HeadScale and a post-attention LayerNorm, then a Pre-LN FFN with a post-activation LayerNorm. The two new norms and the per-head scalars sit inside each residual branch."
+  },
+  "idea_in_5": "Pre-LN transformers train stably but unevenly: early layers receive much larger gradients than late layers (Figure 3). This mismatch caps the usable learning rate. NormFormer adds three cheap operations, a post-attention LayerNorm, per-head output scaling, and an FFN post-activation LayerNorm, that pull gradient norms closer across depth. The result: same perplexity with up to 24% less compute at 1.3B scale. Training also stays stable at 3-5x larger learning rates.",
+  "analogy": "Imagine a relay team where the first runners shout and the last whisper: uneven handoffs. Pre-LN transformers have this problem; early layers get much stronger gradient signals than late layers. NormFormer gives every layer a volume knob, evening the signals so the whole team runs faster.",
+  "toy_example": "Toy example; all values invented for illustration. Suppose in a toy model the gradient norm to an early layer's fully connected weight is $8.0$ while a late layer's is $0.5$, a 16x mismatch like the Pre-LN pattern in Figure 3. With HeadScale, a layer's two heads might learn $\\gamma = (1.0, 0.8)$: the second head's contribution shrinks 20%, nudging the attention output's scale. The post-attention LayerNorm then rescales the attention output to unit variance before the residual add, so late-layer gradients stop starving. After the three operations, the toy norms might become $8.0$ and $3.2$, a 2.5x mismatch instead of 16x, and the toy model tolerates a higher learning rate before its loss diverges. These numbers are toy; the paper's real measurements are in Figures 3 and 7.",
+  "walkthrough": [
+    {
+      "title": "Normalize the layer input",
+      "what": "Apply LayerNorm to the input before each sublayer: to the queries, keys, and values of attention, and to the FFN's hidden layer.",
+      "why": "Standard Pre-LN placement: keeps every sublayer input at unit scale so training stays stable at large learning rates."
+    },
+    {
+      "title": "Scale each attention head",
+      "what": "Multiply each attention head's output by a learnable scalar $\\gamma_i$ (init 1); only $n$ extra parameters per layer.",
+      "why": "Gives every head a volume knob so head outputs can be rescaled before concatenation."
+    },
+    {
+      "title": "Post-attention LayerNorm, then residual",
+      "what": "Concatenate the scaled heads, apply the output projection, then apply a new LayerNorm before adding back to the residual stream.",
+      "why": "Changes gradient norms across layers to reduce the mismatch that caps the stable learning rate."
+    },
+    {
+      "title": "FFN with post-activation LayerNorm",
+      "what": "Run the Pre-LN FFN, but apply a new LayerNorm to the activated hidden states of the first FC layer; the output projection stays outside.",
+      "why": "Third fix for gradient mismatch; these FFN norms are also the main runtime cost (2-6% slower steps)."
+    },
+    {
+      "title": "Optionally scale the residual",
+      "what": "For smaller models only, multiply the residual branch by a learned $\\lambda_{\\mathrm{resid}}$ (init 1) before adding the sublayer output.",
+      "why": "Helps 125M-class models but hurts at 1.3B and larger, so large runs drop it."
+    },
+    {
+      "title": "Train at a higher learning rate",
+      "what": "Use the larger learning rates from Table 1, e.g. 3e-3 for the 125M model instead of the GPT-3 default 6e-4.",
+      "why": "Equalized gradient norms let NormFormer train 3-5x larger learning rates without destabilizing."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def normformer_layer(x, attn_w, gammas, ffn, act, layer_norm, lam_resid=None):\n    # Steps 1-3: attention sublayer\n    h = layer_norm(x)                                  # Step 1: Pre-LN on input (unchanged)\n    heads = [attn_head(h, attn_w) for _ in range(len(gammas))]\n    scaled = [g * head_out for g, head_out in zip(gammas, heads)]   # Step 2: HeadScale\n    attn = layer_norm(concat(scaled) @ attn_w.W_out)   # Step 3: NEW post-attn LayerNorm\n    x = x + attn                                       # residual add (path stays unnormalized)\n\n    # Steps 4-5: FFN sublayer\n    h = layer_norm(x)                                  # Step 1 again, for the FFN input\n    hidden = act(h @ ffn.W1 + ffn.b1)\n    hidden = layer_norm(hidden)                        # Step 4: NEW post-activation LayerNorm\n    ffn_out = hidden @ ffn.W2 + ffn.b2\n    if lam_resid is not None:                          # Step 5: optional ResScale (small models)\n        x = lam_resid * x + ffn_out\n    else:\n        x = x + ffn_out\n    return x                                           # train at the 3-5x larger LR from Table 1"
+  },
+  "results_table": {
+    "caption": "Table 2 (excerpt): compute-matched pairs of causal LMs trained for equal GPU hours. High LR means a larger learning rate than reported in Brown et al. (2020); Val PPL is validation perplexity during pretraining; Zero-shot Avg averages HellaSwag, PIQA, WinoGrande, StoryCloze, and OpenBookQA. Final two rows: at 2.7B with Relu2 activations at LR 6e-4 the baseline diverged after 28K steps while NormFormer trained 222K steps.",
+    "columns": [
+      "Model",
+      "LR",
+      "Steps",
+      "Val PPL",
+      "Zero-shot Avg"
+    ],
+    "rows": [
+      [
+        "GPT3-125M (High LR)",
+        "3e-3",
+        "572K",
+        "21.09",
+        "50.9"
+      ],
+      [
+        "NormFormer-125M",
+        "3e-3",
+        "540K",
+        "20.34",
+        "51.7"
+      ],
+      [
+        "GPT3-355M (High LR)",
+        "1e-3",
+        "572K",
+        "14.85",
+        "58.1"
+      ],
+      [
+        "NormFormer-355M",
+        "1e-3",
+        "552K",
+        "14.54",
+        "59.0"
+      ],
+      [
+        "GPT3-1.3B (High LR)",
+        "6e-4",
+        "286K",
+        "12.21",
+        "63.6"
+      ],
+      [
+        "NormFormer-1.3B",
+        "6e-4",
+        "275K",
+        "11.94",
+        "64.7"
+      ],
+      [
+        "GPT3-2.7B-Relu",
+        "6e-4",
+        "28K",
+        "diverged",
+        "-"
+      ],
+      [
+        "NormFormer-2.7B",
+        "6e-4",
+        "222K",
+        "10.73",
+        "68.1"
+      ]
+    ]
+  },
+  "metrics": [
+    {
+      "name": "Validation perplexity",
+      "meaning": "Exponential of cross-entropy on held-out text; lower is better.",
+      "better": "lower",
+      "context": "Reported during pretraining for all causal-LM runs (Table 2) and MLM runs (Table 3); the Table 4 ablation uses a different validation set and is not comparable."
+    },
+    {
+      "name": "Zero-shot Avg",
+      "meaning": "Average task accuracy with no fine-tuning; higher is better.",
+      "better": "higher",
+      "context": "Average over HellaSwag, PIQA, WinoGrande, StoryCloze, OpenBookQA using GPT-3 prompts (Table 2), model sizes 125M to 2.7B."
+    },
+    {
+      "name": "Fine-tuned GLUE Avg",
+      "meaning": "Average fine-tuned GLUE score; higher is better.",
+      "better": "higher",
+      "context": "Average over the 7 GLUE tasks in Table 3 (CoLA, MNLI, MRPC, QNLI, QQP, RTE, SST-2), at equal compute below the roberta-base budget."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "NormFormer matches its baseline's best validation perplexity at 60% (CLM) and 57% (MLM) of the compute.",
+      "evidence": "Figure 2's blue stars mark the first validation step where NormFormer matches the baseline's lowest perplexity. NormFormer steps are 2-6% slower, so it has seen less data at that point.",
+      "source": "Figure 2, Section 4.1"
+    },
+    {
+      "claim": "The 1.3B NormFormer reaches equal perplexity 24% faster and GPT3-Large zero-shot performance 60% faster.",
+      "evidence": "Abstract: NormFormer 'can reach equal perplexity 24% faster, or converge 0.27 perplexity better in the same compute budget'; Table 2 shows 11.94 vs 12.21 PPL at 1.3B.",
+      "source": "Abstract, Table 2"
+    },
+    {
+      "claim": "Masked-LM fine-tuned GLUE average improves from 83.77 to 85.69, the +1.9% headline.",
+      "evidence": "Table 3: GLUE average 83.77 to 85.69 over 7 tasks with pretraining PPL 3.42 to 3.31; the abstract rounds this gain to 1.9%.",
+      "source": "Table 3, Abstract"
+    }
+  ],
+  "remember": [
+    "Three fixes: post-attention LayerNorm, per-head scaling (HeadScale), FFN post-activation LayerNorm.",
+    "All three ops are needed; adding more LayerNorms alone does not help.",
+    "$\\lambda_{\\mathrm{resid}}$ helps small models but not at 1.3B+; it also reduces stability gains."
+  ],
+  "self_check": [
+    {
+      "q": "Why does a LayerNorm after attention help, if Post-LN's placement does not?",
+      "a": "It brings gradient norms across depth closer together (Figure 3), which lets training run at a higher stable learning rate (Figure 5)."
+    },
+    {
+      "q": "What do the three additions cost?",
+      "a": "The abstract reports a +0.4% parameter increase while the body says fewer than 0.07%; each step is 2-6% slower with 2% (2.7B) to 6% (125M) more memory."
+    },
+    {
+      "q": "When should you not use ResScale?",
+      "a": "At 1.3B and larger it does not improve CLM results, it lowered fine-tuned GLUE average to 84.59 vs 85.69, and it reduces stability gains at all sizes."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "multi-head attention",
+      "one_line": "Queries, keys, and values attend in parallel heads before a shared output projection.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Pre-LN vs Post-LN placement",
+      "one_line": "Whether LayerNorm sits inside or outside the residual branch; Pre-LN trains more stably.",
+      "learn": "layernorm-transformer-icml2020"
+    },
+    {
+      "concept": "perplexity and zero-shot evaluation",
+      "one_line": "Exponential perplexity on held-out text, and task accuracy without any fine-tuning.",
+      "learn": "gpt3-neurips2020"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/normformer-arxiv2021/fig1.png",
+      "label": "NormFormer layer",
+      "section": "method",
+      "what_to_see": "Three panels: a baseline Pre-LN layer, the NormFormer layer with the three additions shown in bold (post-attention LayerNorm, FFN LayerNorm, HeadScale), and a single attention head with HeadScale applied before the output projection.",
+      "caption": "Figure 1: Left: a baseline Pre-LayerNorm transformer layer. Center: NormFormer, with the three proposed additions in bold. Right: a single attention head with our proposed HeadScale operation applied prior to the output projection with trainable parameters γi. * When applied, residual scaling impacts the second residual connection in each layer."
+    },
+    {
+      "file": "assets/figs/normformer-arxiv2021/fig2.png",
+      "label": "Compute-matched pretraining",
+      "section": "results",
+      "what_to_see": "Two panels plotting validation perplexity against GPU days for the 1.3B causal LM and 125M masked LM; blue stars mark where NormFormer matches the baseline's lowest perplexity.",
+      "caption": "Figure 2: Pretraining perplexity on held-out validation data for Causal and Masked Language Models as a function of training compute (GPU days). The blue stars show the point where a model matches the baseline's lowest perplexity."
+    },
+    {
+      "file": "assets/figs/normformer-arxiv2021/fig3.png",
+      "label": "Gradient norms across depth",
+      "section": "results",
+      "what_to_see": "Gradient norms of the second FC weight in layers 0, 1, 6, 10, and 11 over early training under Post-LN, the Pre-LN baseline, and NormFormer; NormFormer's lines sit closer together.",
+      "caption": "Figure 3: Average L1 norm of gradients to the second fully connected weight for layers 0,1,6,10 and 11, early in training."
+    },
+    {
+      "file": "assets/figs/normformer-arxiv2021/fig5.png",
+      "label": "LR stability test",
+      "section": "results",
+      "what_to_see": "Destabilizing learning rate versus model size for Baseline, NormFormer (highest), and NormFormer with residual scaling (lowest); each point is the median of 3 seeds.",
+      "caption": "Figure 5: LR Stability Test: learning rate starts from 0 and linearly increases by 5e-5 at each training step until training destabilizes. NormFormer reaches a higher learning rate before destabilizing. Each data point is the median of 3 runs with a different random seed."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/normformer-arxiv2021/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Three panels: the baseline Pre-LN transformer layer (left), NormFormer with three proposed additions in bold (center), and one attention head with HeadScale (right).",
+        "focus": null
+      },
+      {
+        "caption": "The baseline layer normalizes before each sublayer: LayerNorm feeds the multi-head attention block, then LayerNorm feeds the FFN, with a residual connection around each sublayer.",
+        "focus": [
+          [
+            0.155,
+            0.09,
+            0.355,
+            0.86
+          ]
+        ]
+      },
+      {
+        "caption": "Addition 1: a Post-Attention LayerNorm. Its output passes through LayerNorm before joining the residual stream, raising later-layer gradient norms toward uniformity.",
+        "focus": [
+          [
+            0.432,
+            0.565,
+            0.585,
+            0.618
+          ]
+        ]
+      },
+      {
+        "caption": "Addition 2: an FFN LayerNorm. A LayerNorm after the first FC wraps the activated hidden states; the second linear layer stays outside it.",
+        "focus": [
+          [
+            0.432,
+            0.24,
+            0.585,
+            0.29
+          ]
+        ]
+      },
+      {
+        "caption": "Addition 3: HeadScale. Inside the attention block each head's output is multiplied by a trainable scalar $\\gamma_i$ before the output projection.",
+        "focus": [
+          [
+            0.432,
+            0.635,
+            0.585,
+            0.77
+          ],
+          [
+            0.665,
+            0.175,
+            0.8,
+            0.25
+          ]
+        ]
+      },
+      {
+        "caption": "Right: the scaled head in detail. Per-head Linear projections produce $Q$, $K$, $V$; after attention, HeadScale rescales the head before the final matmul.",
+        "focus": [
+          [
+            0.615,
+            0.16,
+            0.93,
+            0.78
+          ]
+        ]
+      },
+      {
+        "caption": "Together the three additions only add cheap layers and scalars, yet gradient magnitudes across depth become more uniform and target perplexity is reached up to 24% faster.",
+        "focus": [
+          [
+            0.38,
+            0.06,
+            0.6,
+            0.86
+          ]
+        ]
+      }
+    ]
+  }
+}

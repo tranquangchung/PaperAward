@@ -1,0 +1,659 @@
+{
+  "id": "neural-architecture-search-iclr2017",
+  "title": "Neural Architecture Search with Reinforcement Learning",
+  "authors": [
+    "Barret Zoph",
+    "Quoc V. Le"
+  ],
+  "year": 2017,
+  "venue": "ICLR 2017",
+  "conference": "ICLR",
+  "domain": "ml",
+  "difficulty": 3,
+  "arxiv_id": "1611.01578",
+  "code_url": "https://github.com/tensorflow/models",
+  "pdf_url": "https://arxiv.org/pdf/1611.01578v2",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "neural-architecture-search",
+    "reinforcement-learning",
+    "policy-gradient",
+    "controller-rnn",
+    "automl",
+    "architecture-search"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 30
+  },
+  "sources": [
+    "https://arxiv.org/abs/1611.01578",
+    "https://arxiv.org/pdf/1611.01578v2"
+  ],
+  "tldr": "Instead of hand-designing networks, an LSTM controller proposes architectures as token sequences; each child is briefly trained and its validation accuracy becomes a reward, and REINFORCE improves the proposals until searched nets beat hand-crafted state of the art.",
+  "one_liner": "A recurrent controller learns to design neural network architectures by reinforcement learning, replacing manual architecture engineering.",
+  "why_it_matters": "This is the founding paper of neural architecture search (NAS) and the first to show that a learned model can design neural networks better than humans. It introduced the controller-child reinforcement-learning recipe that ENAS, DARTS and the whole AutoML industry descend from, proved that architecture is a learnable object, and shipped its discovered RNN cell (NASCell) inside TensorFlow. Every subsequent wave of automatic machine learning cites this loop.",
+  "prerequisites": "Basics of convolutional networks (filters, strides, pooling, skip connections), RNN/LSTM sequence modeling, and the idea of policy-gradient reinforcement learning (REINFORCE). No prior NAS knowledge needed.",
+  "problem": "Neural network performance depends heavily on architecture choices - depth, filter sizes, strides, pooling, skip connections - but those choices are made by human experts guided by intuition and years of trial and error. Every new dataset invites another round of manual architecture engineering, which is slow, expensive, and biased toward designs experts already know. Earlier automation attempts (evolutionary methods, Bayesian optimization) treat an architecture as a fixed-length vector of choices and struggle with variable-size designs, skip connections, and generating whole recurrent cells.",
+  "idea_in_5": "Designing a good network - depth, filter sizes, strides, skip connections - is expert knowledge baked into every architecture paper. This paper makes design itself the learned object: an LSTM controller emits architectures as token sequences. Each proposed architecture is compiled and trained as a child on a data shard. Its held-out accuracy becomes a reward, and REINFORCE pushes the controller toward better designs. The searched nets match or beat hand-designed SOTA on CIFAR-10 and PTB.",
+  "analogy": "Like a coach who drafts a lineup, reads the match report, and redraws the lineup: the controller proposes a team (an architecture), the child plays the match (training), the score is the reward, and the coach's instincts sharpen with every game.",
+  "keywords": [
+    {
+      "term": "controller RNN",
+      "meaning": "LSTM that emits architecture hyperparameters as a sequence of tokens.",
+      "foundation": "rnn-lstm"
+    },
+    {
+      "term": "child network",
+      "meaning": "Candidate architecture sampled by the controller and trained for a reward.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "policy gradient",
+      "meaning": "REINFORCE update that raises the probability of high-reward token sequences.",
+      "foundation": "reinforcement-learning"
+    },
+    {
+      "term": "reward baseline",
+      "meaning": "Exponential moving average of past accuracies, subtracted to cut gradient variance.",
+      "foundation": "reinforcement-learning"
+    },
+    {
+      "term": "skip connections",
+      "meaning": "Set-selection attention over anchor points wiring earlier layers into later ones.",
+      "foundation": "attention"
+    },
+    {
+      "term": "RNN cell tree",
+      "meaning": "Tree-structured search space that generates whole recurrent cells, not just conv stacks.",
+      "foundation": "rnn-lstm"
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Sample an architecture",
+      "what": "The controller LSTM emits tokens - filter height, filter width, stride, and number of filters per layer - a full spec for one child network.",
+      "why": "Architecture becomes a sequence-generation problem, so any RNN can propose variable-length designs."
+    },
+    {
+      "title": "Compile the child network",
+      "what": "Tokens compile into a real CNN: unconnected layers get the image input, unused outputs are concatenated at the end, mismatched feature maps are zero-padded.",
+      "why": "Naive skip connections crash compilation; these three rules make every sampled spec trainable."
+    },
+    {
+      "title": "Train the child briefly",
+      "what": "The child trains on a 45,000-example CIFAR shard for 50 epochs on its own GPU, with validation on a held-out 5,000 examples.",
+      "why": "Short, cheap training turns architecture quality into a measurable reward signal."
+    },
+    {
+      "title": "Compute the reward",
+      "what": "Reward $R$ is the maximum validation accuracy of the last 5 epochs, cubed, to sharpen differences between good and mediocre designs.",
+      "why": "Cubing exaggerates small accuracy gaps so the policy gradient favors top designs."
+    },
+    {
+      "title": "Update the controller with REINFORCE",
+      "what": "REINFORCE pushes up each token's log-probability scaled by $(R - b)$, where $b$ is an exponential moving average of past rewards.",
+      "why": "Policy gradient turns non-differentiable accuracy into controller updates; the baseline cuts variance."
+    },
+    {
+      "title": "Scale with async replicas",
+      "what": "$S{=}20$ parameter servers, $K{=}100$ controller replicas, $m{=}8$ children each: 800 GPUs train children concurrently on CIFAR-10.",
+      "why": "Search needs thousands of child trainings; async parameter servers make the loop affordable."
+    },
+    {
+      "title": "Grow depth over training",
+      "what": "A schedule increases child depth by 2 layers every 1,600 controller samples, starting at 6 layers.",
+      "why": "Deep children are too expensive early; the schedule lets the controller learn depth gradually."
+    },
+    {
+      "title": "Pick the best and retrain",
+      "what": "After 12,800 sampled architectures, grid-search hyperparameters of the best-validation net, retrain to convergence, and evaluate test error once.",
+      "why": "Touching the test set only once keeps the Table 1 comparison fair."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "caption": "One outer loop of NAS: sample, compile, train the child, compute reward, REINFORCE update, scaled by async replicas.",
+    "code": "# Step 1: controller samples architecture tokens a_1:T\na = controller.sample()  # filter sizes, strides, #filters per layer\n# Step 2: compile tokens into a child CNN\nchild = compile(a)  # image input if unconnected; concat unused; zero-pad\n# Step 3: train the child on one data shard\ntrain(child, epochs=50, data=shard())\n# Step 4: reward = max validation accuracy of last 5 epochs, cubed\nR = max(val_acc(child, last=5)) ** 3\n# Step 5: REINFORCE update with baseline b (EMA of past rewards)\nfor t in range(len(a)):\n    loss -= log_prob(controller, a[t], a[:t]) * (R - b)\n# Step 6: async fleet: S=20 servers, K=100 replicas, m=8 children\npush_gradients_to_parameter_servers(controller)\n# Step 7: depth schedule: +2 layers every 1600 samples, from 6\ndepth = min(6 + 2 * (samples_seen // 1600), max_depth)\n# Step 8: after 12,800 architectures, pick best, grid-search, retrain\nbest = argmax(val_acc over all sampled architectures)\nfinal = grid_search_and_retrain(best)"
+  },
+  "key_equations": [
+    {
+      "latex": "J(\\theta_c) = \\mathbb{E}_{P(a_{1:T};\\theta_c)}[R]",
+      "explanation": "The controller's objective (Section 3.1): with controller parameters $\\theta_c$, sample an architecture as a token sequence $a_{1:T}$ from the controller's softmax policy, build and train that child network, and maximize the expected reward $R$ - the child's held-out validation accuracy.",
+      "intuition": "The designer is judged by the average score of the designs it proposes, so improving the designer means making better proposals more likely.",
+      "symbols": [
+        {
+          "symbol": "J(\\theta_c)",
+          "meaning": "expected reward of the controller's policy - the quantity to maximize"
+        },
+        {
+          "symbol": "\\theta_c",
+          "meaning": "parameters of the controller RNN (a 2-layer LSTM)"
+        },
+        {
+          "symbol": "a_{1:T}",
+          "meaning": "sampled sequence of architecture tokens (one architecture spec)"
+        },
+        {
+          "symbol": "P(a_{1:T};\\theta_c)",
+          "meaning": "probability of that token sequence under the controller's policy"
+        },
+        {
+          "symbol": "R",
+          "meaning": "reward: the child's validation accuracy after brief training"
+        }
+      ]
+    },
+    {
+      "latex": "\\nabla_{\\theta_c} J(\\theta_c) = \\sum_{t=1}^{T} \\mathbb{E}_{P(a_{1:T};\\theta_c)}\\big[\\nabla_{\\theta_c} \\log P(a_t|a_{(t-1):1};\\theta_c)\\, R\\big]",
+      "explanation": "The REINFORCE rule (Williams, 1992) estimates the gradient of the objective: for every predicted token $a_t$, push up its log-probability in proportion to the reward $R$ that the completed architecture eventually earned. The empirical version averages this over $m$ architectures sampled in one batch: $\\frac{1}{m}\\sum_{k=1}^{m}\\sum_{t=1}^{T} \\nabla_{\\theta_c}\\log P(a_t|a_{(t-1):1};\\theta_c)\\,R_k$.",
+      "intuition": "Credit every design decision with the final score: tokens that led to good networks become more likely, tokens that led to bad ones less likely.",
+      "symbols": [
+        {
+          "symbol": "T",
+          "meaning": "number of hyperparameter tokens needed to describe one architecture"
+        },
+        {
+          "symbol": "a_t",
+          "meaning": "the token predicted at controller time step t"
+        },
+        {
+          "symbol": "P(a_t|a_{(t-1):1};\\theta_c)",
+          "meaning": "policy probability of token t given all previous tokens"
+        },
+        {
+          "symbol": "R_k",
+          "meaning": "reward earned by the k-th sampled child architecture"
+        },
+        {
+          "symbol": "m",
+          "meaning": "number of architectures sampled per batch (m=8 for CIFAR)"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{1}{m}\\sum_{k=1}^{m}\\sum_{t=1}^{T}\\nabla_{\\theta_c}\\log P(a_t|a_{(t-1):1};\\theta_c)\\,(R_k - b)",
+      "explanation": "The update actually used in training subtracts a baseline $b$ from each child's reward. The baseline is an exponential moving average of the accuracies of previously sampled architectures; subtracting it keeps the estimator unbiased (b does not depend on the current sample's action) while greatly reducing gradient variance.",
+      "intuition": "Judge each design relative to the average design seen so far instead of against zero, so a merely-okay child does not reinforce everything it proposed.",
+      "symbols": [
+        {
+          "symbol": "b",
+          "meaning": "baseline: EMA of validation accuracies of past children"
+        },
+        {
+          "symbol": "R_k - b",
+          "meaning": "advantage of child k - positive means better than average"
+        }
+      ]
+    },
+    {
+      "latex": "R = \\big(\\mathrm{max\\text{-}val\\ accuracy\\ of\\ last\\ 5\\ epochs}\\big)^3",
+      "explanation": "On CIFAR-10 the reward for a child trained 50 epochs is the maximum validation accuracy over its last 5 epochs, cubed (validation = 5,000 held-out examples). Cubing exaggerates small accuracy differences between children, sharpening the ranking signal the policy gradient consumes.",
+      "intuition": "Score the designer on its best late-training accuracy, then cube it so near-ties at the top matter less than the gap to mediocre designs.",
+      "symbols": [
+        {
+          "symbol": "R",
+          "meaning": "reward fed to REINFORCE for one child"
+        },
+        {
+          "symbol": "val accuracy",
+          "meaning": "accuracy on the 5,000-example held-out validation split"
+        },
+        {
+          "symbol": "(\\cdot)^3",
+          "meaning": "cubing sharpens differences among top children"
+        }
+      ]
+    },
+    {
+      "latex": "R = \\frac{c}{(\\mathrm{validation\\ perplexity})^2}, \\quad c = 80",
+      "explanation": "For the Penn Treebank language-modeling children, lower perplexity is better, so the reward inverts and squares it: $R = c/(\\mathrm{val\\ perplexity})^2$ with the constant $c$ usually set to 80. The square plays the same sharpening role that cubing accuracy plays on CIFAR.",
+      "intuition": "Turn a lower-is-better perplexity into a higher-is-better reward with a sharp knee at good designs.",
+      "symbols": [
+        {
+          "symbol": "c = 80",
+          "meaning": "constant scaling the reward to a usable range"
+        },
+        {
+          "symbol": "validation perplexity",
+          "meaning": "the child's perplexity on the held-out validation set"
+        }
+      ]
+    },
+    {
+      "latex": "P(\\mathrm{layer}\\ j\\ \\mathrm{is\\ an\\ input\\ to}\\ \\mathrm{layer}\\ i) = \\mathrm{sigmoid}\\big(v^{\\top}\\tanh(W_{\\mathrm{prev}}\\, h_j + W_{\\mathrm{curr}}\\, h_i)\\big)",
+      "explanation": "To generate skip connections (Section 3.3), each layer $i$ of the sampled architecture gets an anchor point with $N-1$ content-based sigmoids - set-selection attention. Each sigmoid scores whether a previous layer $j$ should feed into layer $i$, computed from the controller hidden states $h_j$ and $h_i$ at the two anchor points; sampling from these sigmoids produces the connection pattern.",
+      "intuition": "A per-layer checklist asking 'which of my earlier layers should feed me?', answered by a small attention score between two controller states.",
+      "symbols": [
+        {
+          "symbol": "h_j",
+          "meaning": "controller hidden state at the anchor point of layer j (a previous layer)"
+        },
+        {
+          "symbol": "h_i",
+          "meaning": "controller hidden state at the anchor point of layer i (the current layer)"
+        },
+        {
+          "symbol": "W_{\\mathrm{prev}}, W_{\\mathrm{curr}}",
+          "meaning": "learned projections of the previous and current anchor states"
+        },
+        {
+          "symbol": "v",
+          "meaning": "learned scoring vector combining the two projections"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of previous layers whose sigmoids the anchor point carries"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "CIFAR-10 test error rate",
+      "meaning": "Percent of misclassified test images for the searched architecture; lower is better.",
+      "better": "lower",
+      "context": "Table 1: NAS vs hand-designed state of the art"
+    },
+    {
+      "name": "PTB test perplexity",
+      "meaning": "Single-model perplexity on the Penn Treebank word-level test set; lower is better.",
+      "better": "lower",
+      "context": "Table 2: searched RNN cells vs RNN language-modeling SOTA"
+    },
+    {
+      "name": "PTB test bits per character",
+      "meaning": "Character-level compression on PTB; lower is better.",
+      "better": "lower",
+      "context": "Table 3: transfer of the discovered cell to character modeling"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "CIFAR-10 test error rates: searched architectures match or beat hand-designed models. NAS v3 with max pooling plus 40 extra filters per layer reaches 3.65% at 37.4M parameters - 0.09 points better and 1.05x faster than DenseNet (L=100, k=24) at 3.74%.",
+      "columns": [
+        "Model",
+        "Depth",
+        "Parameters",
+        "Error rate (%)"
+      ],
+      "rows": [
+        [
+          "FractalNet with Dropout/Drop-path",
+          "21",
+          "38.6M",
+          "4.60"
+        ],
+        [
+          "Wide ResNet 28-10",
+          "28",
+          "36.5M",
+          "4.17"
+        ],
+        [
+          "ResNet-110 (Huang et al.)",
+          "110",
+          "1.7M",
+          "6.41"
+        ],
+        [
+          "DenseNet (L=100, k=24)",
+          "100",
+          "27.2M",
+          "3.74"
+        ],
+        [
+          "DenseNet-BC (L=100, k=40)",
+          "190",
+          "25.6M",
+          "3.46"
+        ],
+        [
+          "NAS v1 (no stride or pooling)",
+          "15",
+          "4.2M",
+          "5.50"
+        ],
+        [
+          "NAS v2 (predicting strides)",
+          "20",
+          "2.5M",
+          "6.01"
+        ],
+        [
+          "NAS v3 (max pooling)",
+          "39",
+          "7.1M",
+          "4.47"
+        ],
+        [
+          "NAS v3 + more filters",
+          "39",
+          "37.4M",
+          "3.65"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "PTB word-level single-model perplexity: the searched cell reaches 62.4 - a gain of almost 3.6 perplexity over the previous best (Variational RHN, 66.0) - and the 64.0 model is more than two times faster because RHN runs its cell 10 times per time step.",
+      "columns": [
+        "Model",
+        "Parameters",
+        "Test Perplexity"
+      ],
+      "rows": [
+        [
+          "LSTM (large), Zaremba et al.",
+          "66M",
+          "78.4"
+        ],
+        [
+          "Variational LSTM (large, untied, MC), Gal",
+          "66M",
+          "73.4"
+        ],
+        [
+          "Pointer Sentinel-LSTM, Merity et al.",
+          "21M",
+          "70.9"
+        ],
+        [
+          "VD-LSTM + REAL (large), Inan et al.",
+          "51M",
+          "68.5"
+        ],
+        [
+          "Variational RHN, Zilly et al.",
+          "24M",
+          "66.0"
+        ],
+        [
+          "NAS with base 8",
+          "32M",
+          "67.9"
+        ],
+        [
+          "NAS with base 8 and shared embeddings",
+          "25M",
+          "64.0"
+        ],
+        [
+          "NAS with base 8 and shared embeddings (large)",
+          "54M",
+          "62.4"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "PTB character-level transfer: the cell found on word-level modeling beats two-layer LSTMs and HyperLSTMs at comparable size; the 16.28M model reaches 1.214 bits per character, a new state of the art on this task.",
+      "columns": [
+        "Model",
+        "Parameters",
+        "Test Bits Per Character"
+      ],
+      "rows": [
+        [
+          "HyperLSTM (Ha et al.)",
+          "4.92M",
+          "1.250"
+        ],
+        [
+          "HyperLSTM, large embeddings (Ha et al.)",
+          "5.06M",
+          "1.233"
+        ],
+        [
+          "2-Layer Norm HyperLSTM (Ha et al.)",
+          "14.41M",
+          "1.219"
+        ],
+        [
+          "Two layer LSTM",
+          "6.57M",
+          "1.243"
+        ],
+        [
+          "Two Layer with New Cell",
+          "6.57M",
+          "1.228"
+        ],
+        [
+          "Two Layer with New Cell (large)",
+          "16.28M",
+          "1.214"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Searched CNNs match hand-designed state of the art on CIFAR-10 at lower cost.",
+      "evidence": "NAS v3 with 40 more filters per layer: 3.65% test error at 37.4M parameters - 0.09 points better and 1.05x faster than DenseNet (L=100, k=24) at 3.74%; the pooling-only v3 hits 4.47% with just 7.1M parameters.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "The searched RNN cell sets a new state of the art on PTB word-level modeling.",
+      "evidence": "62.4 perplexity at 54M parameters, almost 3.6 better than the previous best 66.0 (Zilly et al.'s Variational RHN); the 64.0-perplexity model is more than 2x faster because RHN runs its cell 10 times per time step.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The discovered cell transfers to other tasks without redesign.",
+      "evidence": "Character-level PTB: 1.214 bits/character at 16.28M parameters (new SOTA, beating 1.219 for the 2-Layer Norm HyperLSTM); dropped into the GNMT framework for WMT14 English-German translation it gains 0.5 test BLEU over the LSTM cell at the same computational complexity.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "An architecture is a sequence: let an RNN generate it and RL score it.",
+    "Reward = held-out accuracy of a briefly trained child; baseline b is an EMA.",
+    "Skip connections need anchor points and set-selection attention to stay trainable."
+  ],
+  "self_check": [
+    {
+      "q": "Why is the reward computed from a briefly trained child instead of a fully trained network?",
+      "a": "The controller must evaluate thousands of architectures, so each trial has to be cheap: 50-epoch children on data shards fit the budget, and the cubed max-validation-accuracy of the last 5 epochs still ranks designs reliably enough for the policy gradient."
+    },
+    {
+      "q": "What breaks if you remove the baseline b from the REINFORCE update?",
+      "a": "The estimator stays unbiased but its variance explodes: every sampled token sequence gets pushed up or down by the raw reward, so updates are dominated by noise from a few lucky or unlucky children instead of by real design quality."
+    },
+    {
+      "q": "How does the method produce skip connections despite variable-size feature maps?",
+      "a": "Anchor points at each layer carry N-1 set-selection-attention sigmoids that sample which previous layers feed into it; three compilation rules then fix failures - unconnected layers receive the image, unused outputs are concatenated at the final layer, and mismatched sizes are zero-padded."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Policy-gradient reinforcement learning",
+      "one_line": "REINFORCE: raise the probability of actions that earned high reward.",
+      "learn": "reinforcement-learning"
+    },
+    {
+      "concept": "RNNs and LSTMs",
+      "one_line": "Sequence models whose hidden state carries context - here, the controller.",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "Convolutional networks",
+      "one_line": "Filters, strides, pooling and skip connections - the design space being searched.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Softmax",
+      "one_line": "Turns the controller's hidden state into a distribution over next tokens.",
+      "learn": "softmax"
+    }
+  ],
+  "experiments": "CIFAR-10 (Section 4.1): the controller is a 2-layer LSTM with 35 hidden units per layer, trained with ADAM at learning rate 0.0006, weights initialized uniformly in [-0.08, 0.08]. The search space predicts filter height and width in [1,3,5,7], number of filters in [24,36,48,64] (later [6,12,24,36] for the 'more filters' variant), and either fixed strides or strides in [1,2,3] plus max pooling. Distributed setup: S=20 parameter-server shards, K=100 controller replicas, m=8 children per replica - 800 networks on 800 GPUs concurrently. Each child trains 50 epochs with Nesterov momentum (lr 0.1, weight decay 1e-4, momentum 0.9) on 45,000 examples with 5,000 held out for validation; reward is the max validation accuracy of the last 5 epochs, cubed. Depth grows by 2 layers every 1,600 controller samples starting at 6. After 12,800 sampled architectures the best-validation net gets a small grid search (learning rate, weight decay, batchnorm epsilon, decay epoch), is retrained to convergence, and is evaluated on the test set once: Table 1 reports 5.50% (v1, 15 layers, 4.2M), 6.01% (v2, 20 layers, 2.5M), 4.47% (v3 max pooling, 39 layers, 7.1M) and 3.65% (v3 + 40 more filters per layer, 39 layers, 37.4M) - the last 1.05x faster than DenseNet. Ablations: dense skip connections give 5.56%; removing all skips gives 7.97%. PTB word-level (Section 4.2): children are 2-layer RNNs trained 35 epochs; the controller predicts a combination method in [add, elem mult] and an activation in [identity, tanh, sigmoid, relu] per node of a tree with base 8 - a space of about $6\\times10^{16}$ architectures, of which 15,000 are evaluated. Distributed setup: S=20, K=400, m=1 on 400 CPUs, with parameter-server updates only after 10 gradients accumulate; controller learning rate 0.0005. Reward is $c/(\\mathrm{val\\ perplexity})^2$ with c=80. Embedding dropout, recurrent dropout and shared input/output embeddings are used; Table 2 reports 67.9 (base 8, 32M), 64.0 (shared embeddings, 25M) and 62.4 (large, 54M). Character-level PTB: the discovered cell reaches 1.214 bits/character (16.28M params, 600K steps, ADAM lr 0.001, 2 layers x 800 units, variational dropout 0.2/0.5) - new SOTA (Table 3). GNMT transfer: the cell dropped into the WMT14 English-German translation framework (8-layer encoder/decoder, 1024 units, 12 workers x 8 GPUs) gains 0.5 test BLEU at equal computational complexity. Control 1 adds max and sin to the space - performance stays comparable. Control 2 (Figure 6) compares against random search: policy gradient wins on top-1, top-5 and top-15 unique models, measured every 400 models run.",
+  "limitations": "Each CIFAR search consumes about 800 GPUs for days and 12,800 child trainings, so the method is expensive by construction. Children are judged from 50-epoch (CIFAR) or 35-epoch (PTB) runs, so architectures that need longer training or different hyperparameters can be misranked - and the final reported numbers come after a grid search over learning rate, weight decay, batchnorm epsilon and decay epoch. The search space itself is hand-designed (which functions, which stride values, which filter counts), so the method automates choices within a space, not the space; the skip-connection compilation rules are heuristics rather than a principled treatment. REINFORCE gradients are high-variance and there are no convergence guarantees. Test data is evaluated once per final model, but the controller still sees tens of thousands of validation rewards from one fixed validation split.",
+  "impact": "Founded the NAS/AutoML field. The controller-child reinforcement-learning loop is the direct ancestor of ENAS (weight sharing), DARTS (differentiable search over operations), and industrial AutoML pipelines; the paper is the standard citation for 'architecture is learnable'. NASCell shipped inside TensorFlow, and the discovered cells influenced efficient-cell design. Its critique of hand-crafted architectures helped shift the community toward searched and learned designs, and its random-search control experiment (Bergstra & Bengio) became a benchmark discipline that later NAS papers still report.",
+  "reading_guide": "Read Sections 1-2 for motivation, then Section 3.1 (search space and controller, Figures 1-2) and 3.2 (REINFORCE objective and the distributed training of Figure 3). Section 3.3 adds skip connections via set-selection attention (Figure 4); Section 3.4 generalizes to generating whole RNN cells from trees (Figure 5). Section 4 holds the evidence: Tables 1-3, the random-search control of Figure 6, and Appendix A with the discovered CIFAR net (Figure 7) and discovered cell (Figure 8).",
+  "discussion_questions": [
+    "Why does cubing the CIFAR reward (squaring for PTB perplexity) help the policy gradient, and what could it hurt?",
+    "The controller only sees validation rewards from short child trainings - how would you detect and correct architectures that are misranked because they need longer training?",
+    "What would change in this loop if children shared weights instead of training from scratch, as in ENAS and DARTS?"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  C[controller LSTM] -->|sample tokens a_1:T| A[architecture spec]\n  A --> B[compile child CNN]\n  B --> T[train child on data shard]\n  T --> R[reward: val accuracy]\n  R --> G[REINFORCE update with baseline b]\n  G --> C\n  P[parameter servers S=20] -.weights.-> C\n  C -.grads.-> P",
+    "caption": "The outer search loop: the controller samples an architecture, a child is compiled and trained, its validation reward updates the controller through REINFORCE with a baseline, while parameter servers keep the asynchronous fleet of controller replicas in sync."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/neural-architecture-search-iclr2017/fig1-overview.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Neural Architecture Search replaces manual design: a recurrent controller proposes architectures, each is trained briefly, and the accuracy it reaches updates the controller.",
+        "focus": []
+      },
+      {
+        "caption": "The controller samples a candidate architecture A with probability $p$, shown by the top arrow leaving the controller.",
+        "focus": [
+          [
+            0.02,
+            0.29,
+            0.31,
+            0.59
+          ],
+          [
+            0.16,
+            0.04,
+            0.8,
+            0.285
+          ]
+        ]
+      },
+      {
+        "caption": "A child network built with architecture A is trained briefly to get a validation accuracy $R$.",
+        "focus": [
+          [
+            0.6,
+            0.29,
+            0.975,
+            0.59
+          ]
+        ]
+      },
+      {
+        "caption": "The gradient of the sampling probabilities $p$ is computed and scaled by the reward $R$ to update the controller, a REINFORCE step along the bottom arrow.",
+        "focus": [
+          [
+            0.15,
+            0.6,
+            0.8,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Repeating this loop with many asynchronous replicas, the controller learns to design architectures, replacing manual architecture engineering.",
+        "focus": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig1-overview.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Pink controller (RNN) box samples architecture A with probability p; the blue box trains a child network with architecture A to get accuracy R; the gradient of p, scaled by R, updates the controller.",
+      "caption": "Figure 1: An overview of Neural Architecture Search."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig2-controller-sampling.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "A chain of LSTM units: each step predicts the next colored attribute box - Number of Filters, Filter Height, Filter Width, Stride Height, Stride Width - cycling through layers N-1 to N+1.",
+      "caption": "Figure 2: How our controller recurrent neural network samples a simple convolutional network. It predicts filter height, filter width, stride height, stride width, and number of filters for one layer and repeats. Every prediction is carried out by a softmax classifier and then fed into the next time step as input."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig3-distributed-training.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Parameter Servers 1..S exchange the controller parameters with green Controller Replicas; each replica feeds Accuracy R to its Child Replicas 1..m and sends gradients back - an asynchronous fleet.",
+      "caption": "Figure 3: Distributed training for Neural Architecture Search. We use a set of S parameter servers to store and send parameters to K controller replicas. Each controller replica then samples m architectures and run the multiple child models in parallel. The accuracy of each child model is recorded to compute the gradients with respect to θ_c, which are then sent back to the parameter servers."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig4-skip-connections.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Anchor points added at each layer carry content-based sigmoids (set-selection attention) that decide which previous layers to wire in as inputs; when a layer has many inputs they are concatenated along the depth dimension.",
+      "caption": "Figure 4: The controller uses anchor points, and set-selection attention to form skip connections."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig5-cell-tree-example.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Left: the tree (base 2, one internal node) that defines the computation steps. Center: the controller's per-step predictions (e.g. Add/Tanh, ElemMult/ReLU). Right: the resulting recurrent-cell computation graph assembled from those predictions.",
+      "caption": "Figure 5: An example of a recurrent cell constructed from a tree that has two leaf nodes (base 2) and one internal node. Left: the tree that defines the computation steps to be predicted by controller. Center: an example set of predictions made by the controller for each computation step in the tree. Right: the computation graph of the recurrent cell constructed from example predictions of the controller."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig6-vs-random-search.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Perplexity improvement vs iterations for the top-1, top-5 and top-15 unique models: red climbs to about 35 by iteration 20k, green to about 19, blue to about 10.",
+      "caption": "Figure 6: Improvement of Neural Architecture Search over random search over time. We plot the difference between the average of the top k models our controller finds vs. random search every 400 models run."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig7-discovered-convnet.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "The convolutional architecture discovered when the search space has no strides or pooling: each block's filter height (FH), filter width (FW) and filter count (N), with skip connections that concatenate rather than add residually.",
+      "caption": "Figure 7: Convolutional architecture discovered by our method, when the search space does not have strides or pooling layers. FH is filter height, FW is filter width and N is number of filters. Note that the skip connections are not residual connections. If one layer has many input layers then all input layers are concatenated in the depth dimension."
+    },
+    {
+      "file": "assets/figs/neural-architecture-search-iclr2017/fig8-cells-comparison.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Top-left: the original LSTM cell. Top-right: a discovered cell without max nodes. Bottom: a discovered cell with red max nodes. All wire add, elem_mult, tanh, sigmoid and identity nodes over x_t, h_t-1, c_t-1.",
+      "caption": "Figure 8: A comparison of the original LSTM cell vs. two good cells our model found. Top left: LSTM cell. Top right: Cell found by our model when the search space does not include max and sin. Bottom: Cell found by our model when the search space includes max and sin (the controller did not choose to use the sin function)."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "controller",
+      "explanation": "The RNN (a 2-layer LSTM with 35 hidden units per layer) that generates neural network architectures as sequences of hyperparameter tokens."
+    },
+    {
+      "term": "child network",
+      "explanation": "A candidate architecture compiled from controller tokens and trained briefly on a data shard to earn its reward."
+    },
+    {
+      "term": "policy gradient",
+      "explanation": "A reinforcement-learning estimator that increases the probability of the actions (tokens) that led to high reward, without needing gradients through the reward itself."
+    },
+    {
+      "term": "parameter server",
+      "explanation": "A distributed-training node storing model weights; here $S{=}20$ shards serve $K$ controller replicas asynchronously."
+    },
+    {
+      "term": "set-selection attention",
+      "explanation": "Content-based sigmoids at anchor points that select which previous layers provide inputs, enabling sampled skip connections."
+    },
+    {
+      "term": "compilation failure",
+      "explanation": "An invalid sampled architecture - an unconnected layer, unused outputs, or mismatched feature-map sizes - fixed by three heuristic compilation rules."
+    },
+    {
+      "term": "NASCell",
+      "explanation": "The recurrent cell discovered for language modeling by this method, released as part of TensorFlow."
+    }
+  ],
+  "read_first": [
+    "resnet-cvpr2016",
+    "sessionrnn-iclr2016",
+    "densenet-cvpr2017"
+  ],
+  "read_next": [
+    "gumbel-softmax-iclr2017",
+    "attention-neurips2017"
+  ],
+  "animation": {
+    "src": "assets/anim/neural-architecture-search-iclr2017.js",
+    "caption": "Six scenes: the search space as a token sequence, the controller LSTM sampling an architecture, compiling and training a child, the REINFORCE update with baseline, the async parameter-server fleet, and the headline results (3.65% CIFAR, 62.4 PTB, 1.214 bits/char, +0.5 BLEU)."
+  },
+  "toy_example": "Imagine a tiny search space: each layer picks filter size from {3,5}, stride from {1,2}, and filter count from {16,32}. The controller emits the tokens [3,1,16, 5,2,32, 3,1,32] - a three-layer child CNN. It trains for 50 epochs on 45,000 CIFAR images and reaches 92% maximum validation accuracy over its last 5 epochs, so the reward is $0.92^3 \\approx 0.78$. If the running baseline $b$ is 0.70, the advantage $0.78 - 0.70 = 0.08$ is positive, so REINFORCE nudges up the log-probabilities of exactly those nine tokens. After thousands of such rounds, the tokens that keep earning positive advantages describe the architecture the controller now proposes by default - the discovered net of Figure 7.",
+  "method": "Search space. The paper begins with a deliberately simple, hand-specified space for CIFAR-10 convolutional networks. For every layer the controller predicts the filter height and filter width (each in $\\{1,3,5,7\\}$), the number of filters (in $\\{24,36,48,64\\}$, later widened to $\\{6,12,24,36\\}$ for the high-capacity variant), and - in the second set of experiments - either fixed strides or strides predicted from $\\{1,2,3\\}$, with max pooling allowed as an extra layer type. Generation stops when the sampled network exceeds a depth limit that follows a schedule: the controller is asked to add 2 layers every 1,600 samples seen, starting at 6 layers, so early children are cheap and deep designs are only explored once the controller has learned.\n\nController. The architecture generator is a recurrent network: a 2-layer LSTM with 35 hidden units per layer. At each time step a softmax classifier predicts one hyperparameter token (a filter dimension, a stride, a filter count) and the prediction is fed back as the next input, so one complete architecture is a variable-length token sequence $a_{1:T}$ (Figure 2). Because architectures are sequences, the controller can propose networks of different depths and shapes, and sampling is just autoregressive generation. The controller is trained with ADAM at learning rate 0.0006, weights initialized uniformly in $[-0.08, 0.08]$.\n\nObjective and updates. Once the controller finishes a sequence, the implied network is compiled and trained; its accuracy $R$ on a held-out validation set is the reward. The controller's goal is to maximize the expected reward $J(\\theta_c) = \\mathbb{E}_{P(a_{1:T};\\theta_c)}[R]$. Since $R$ is non-differentiable - it comes from training a whole network - the paper uses the REINFORCE policy-gradient rule: for each token, the gradient of its log-probability under the controller policy is scaled by the reward of the completed architecture, averaged over $m$ sampled children per batch. A baseline $b$, an exponential moving average of past accuracies, is subtracted from each reward to cut variance without biasing the estimator. The empirical gradient is $\\frac{1}{m}\\sum_k \\sum_t \\nabla_{\\theta_c}\\log P(a_t|a_{(t-1):1};\\theta_c)(R_k - b)$.\n\nRewards. On CIFAR-10 a child trains for 50 epochs (Nesterov momentum, learning rate 0.1, weight decay 1e-4, momentum 0.9) on 45,000 examples with 5,000 held out; the reward is the maximum validation accuracy of the last 5 epochs, cubed. On Penn Treebank children train for 35 epochs and the reward is $c/(\\mathrm{validation\\ perplexity})^2$ with $c=80$ - inverted and squared because lower perplexity is better. Cubing and squaring sharpen the ranking signal among top designs.\n\nDistributed training. One child per GPU is far too slow for thousands of trials, so the whole loop runs asynchronously on a parameter-server architecture (Figure 3): $S=20$ parameter-server shards store the controller weights and serve $K=100$ controller replicas; each replica samples $m=8$ architectures and launches the children in parallel - 800 networks on 800 GPUs at any time on CIFAR. On PTB the fleet is $S=20$, $K=400$, $m=1$ on 400 CPUs, with server updates only after 10 replica gradients accumulate. Child accuracies are recorded, converted to gradients $\\nabla_{\\theta_c}$, and sent back to the servers, so the controller improves continuously while children train.\n\nSkip connections and compilation. Plain layer stacks are too simple, so the controller also generates skip connections using anchor points and set-selection attention (Figure 4): at layer $i$, an anchor point carries $N-1$ content-based sigmoids - each a function $\\mathrm{sigmoid}(v^{\\top}\\tanh(W_{\\mathrm{prev}}h_j + W_{\\mathrm{curr}}h_i))$ of the controller hidden states at anchor points $j$ and $i$ - and sampling from these sigmoids decides which previous layers feed layer $i$; multiple inputs are concatenated in the depth dimension. Because arbitrary connections often fail to compile, three heuristics are applied: a layer with no input receives the image; at the final layer all unused outputs are concatenated before the classifier; and feature maps of different sizes are zero-padded to match. Ablations show these matter: dense skip connections give 5.56% error while removing all skips degrades it to 7.97%.\n\nGenerating RNN cells. The same loop can design recurrent cells instead of conv stacks (Section 3.4, Figure 5). A cell's computation is described by a tree whose leaves are the inputs $x_t$ and $h_{t-1}$ and whose internal nodes are computation steps; for each node the controller predicts a combination method in $\\{\\mathrm{add}, \\mathrm{elem\\ mult}\\}$ and an activation in $\\{\\mathrm{identity}, \\mathrm{tanh}, \\mathrm{sigmoid}, \\mathrm{relu}\\}$. With base number 8 (eight input pairs per cell) the space holds roughly $6\\times10^{16}$ architectures, of which the controller evaluates 15,000. Cell hidden states $c_t, c_{t-1}$ are injected into the last two controller blocks so the generator sees the cell it is building.\n\nSelection. After 12,800 sampled CIFAR architectures, the best-validation architecture is chosen, a small grid search over learning rate, weight decay, batchnorm epsilon and decay epoch is run, the winner is retrained to convergence, and the test set is evaluated exactly once."
+}

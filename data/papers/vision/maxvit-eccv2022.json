@@ -1,0 +1,612 @@
+{
+  "id": "maxvit-eccv2022",
+  "title": "MaxViT: Multi-Axis Vision Transformer",
+  "authors": [
+    "Zhengzhong Tu",
+    "Hossein Talebi",
+    "Han Zhang",
+    "Feng Yang",
+    "Peyman Milanfar",
+    "Alan Bovik",
+    "Yinxiao Li"
+  ],
+  "year": 2022,
+  "conference": "ECCV",
+  "venue": "ECCV 2022",
+  "domain": "vision",
+  "arxiv_id": "2204.01697",
+  "pdf_url": "https://arxiv.org/pdf/2204.01697",
+  "code_url": "https://github.com/google-research/maxvit",
+  "award": null,
+  "difficulty": 2,
+  "time_to_read": {
+    "quick": 8,
+    "full": 28
+  },
+  "tags": [
+    "multi-axis attention",
+    "efficient transformer",
+    "MBConv",
+    "blocked local attention",
+    "grid attention",
+    "hierarchical backbone",
+    "ImageNet classification"
+  ],
+  "one_liner": "Combine blocked local attention (Swin-style windows) with grid attention (Swin-style grid transposed), each with linear complexity, into one multi-axis attention (Max-SA) block that mixes local and global information at the same parameter/FLOP budget — reaching 86.5% ImageNet-1K top-1 without extra data, 88.7% with IN-21K pre-training.",
+  "tldr": "MaxViT stacks block-attention (self-attention within $P \\times P$ windows) and grid-attention (sparse global grid) for linear-cost local+global context in a hierarchical backbone; 86.70% ImageNet-1K at 512² from scratch, beating CoAtNet-3 and Swin at equal scale, 88.70% with IN-21K pre-training.",
+  "idea_in_5": "Full self-attention is quadratic; Swin buys linearity by restricting attention to windows — but windows isolate their neighborhoods. MaxViT keeps local windows (block attention) and adds a second axis: partition tokens into a uniform grid with striding (grid attention), transpose so one token from every lattice point forms a group, run the same window attention on it, transpose back. Grid attention reaches the whole image with the same fixed group size $G^2$, so it stays linear. Two linear modules — one local, one global — give both receptive fields, and a following MBConv mixes them and supplies position information.",
+  "analogy": "A school communicates about a fire alarm two ways: each classroom talks only within itself (block attention — fast, local, cheap), and separately, every school elects one student on a fixed lattice (one per classroom block) to confer in a city-wide meeting (grid attention — global reach, still linear because only one representative per lattice point attends). A homeroom teacher (the MBConv) then merges what the class learned with what its representative learned — and knows which classroom each student came from, so no name tags (positional embeddings) are needed.",
+  "toy_example": "Take a $8 \\times 8$ token map with $P = G = 4$. Block attention splits it into 4 windows of $4 \\times 4 = 16$ tokens; each window attends to its own 16 — cost $4 \\times 16^2$. Grid attention with stride 4 picks the top-left token of each $4 \\times 4$ cell (4 tokens), transposes so all 4 tokens of each *column* form groups of 4 (one from each window), attends within each group — every group now spans the whole image, cost again $4 \\times 4^2$. Same budget as block attention, but every token has now mixed with one far-away token per group; iterate the lattice offsets and coverage grows.",
+  "keywords": [
+    {
+      "term": "Max-SA",
+      "meaning": "Multi-axis self-attention: blocked local attention plus grid attention in one block"
+    },
+    {
+      "term": "block attention",
+      "meaning": "Self-attention inside non-overlapping $P \\times P$ windows — local mixing at linear cost"
+    },
+    {
+      "term": "grid attention",
+      "meaning": "Same attention over a strided uniform grid, transposed — global mixing at the same cost"
+    },
+    {
+      "term": "relative position bias",
+      "meaning": "Learned static bias added inside the softmax; supplies position without embeddings",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "MBConv",
+      "meaning": "Inverted-residual conv block; here also the implicit positional encoding"
+    },
+    {
+      "term": "hierarchical backbone",
+      "meaning": "Stem + S1–S4 pyramid, half resolution / double channels per stage"
+    },
+    {
+      "term": "linear complexity",
+      "meaning": "Fixed-size attention groups keep Max-SA cost $O(N)$ in image tokens"
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "self-attention and its $O(N^2)$ cost",
+      "why_it_matters": "Both Max-SA modules are windowed self-attention; the whole point is making it linear",
+      "one_line": "Each token attends to all others; cost grows with the square of token count"
+    },
+    {
+      "concept": "Swin's window + shifted-window attention",
+      "why_it_matters": "Block attention is Swin-style attention without shifting; grid attention is its transpose",
+      "one_line": "Partition the image into windows, attend inside each, shift the partition between layers"
+    },
+    {
+      "concept": "MBConv / MobileNet inverted residual block",
+      "why_it_matters": "MaxViT's basic building block starts with an MBConv, which doubles as positional encoding",
+      "one_line": "Expand–depthwise–squeeze-excite–project convolution with a residual connection"
+    }
+  ],
+  "prerequisites": "Self-attention and its quadratic cost, Swin Transformer's window attention, MBConv/inverted-residual convolution blocks, hierarchical (pyramid) backbone design.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "One block = MBConv → block attention → grid attention → MLP",
+      "what": "Every MaxViT basic block applies, in order: an MBConv (expanded conv + depthwise 3×3 + SE + projection), a block-attention module (window self-attention + FFN), a grid-attention module (grid self-attention + FFN), and a final MLP. Each attention module and the MLP are wrapped in residual connections with pre-LayerNorm.",
+      "why": "The order matters: Table 8 shows C-BA-GA (83.62%) beats GA-first and MBConv-last variants by up to 0.6%. MBConv comes first because it produces features with implicit positional structure that the attention modules can exploit."
+    },
+    {
+      "step": 2,
+      "title": "Block attention: attend inside $P \\times P$ windows",
+      "what": "Reshape $(H, W, C)$ tokens into $(HW/P^2, P^2, C)$ — $P \\times P$ non-overlapping windows (P = 7, following Swin) — run pre-normalized relative-position-bias self-attention inside each window, reshape back.",
+      "why": "Fixed window size means each token's attention footprint is constant, so total cost is linear in the number of tokens: $O(HW \\cdot P^2)$, not $O((HW)^2)$. This gives dense local mixing."
+    },
+    {
+      "step": 3,
+      "title": "Grid attention: the same op on a strided, transposed lattice",
+      "what": "Apply the same partition with stride: $(H, W, C) \\to (HW/G^2, G^2, C)$ but sampling a uniform $G \\times G$ grid (G = 7, stride G) and transposing so that each new group contains one token from every lattice point. Attention runs on these transposed groups, then the transpose is inverted.",
+      "why": "Each group now spans the entire image while still having only $G^2$ tokens — global receptive field at the same linear cost. This is the 'multi-axis' trick: block covers one axis of locality, grid covers the global axis."
+    },
+    {
+      "step": 4,
+      "title": "Max-SA is a drop-in Swin replacement",
+      "what": "Both modules use the same pre-normalized relative-attention $\\mathrm{softmax}(QK^\\top/\\sqrt{d} + B)V$ with a learned static bias $B$; the paper swaps Max-SA into Swin-style backbones at identical parameter counts and FLOPs.",
+      "why": "No cyclic shift, no attention masking, no padding hacks are needed — the relative-position bias already encodes position inside each window/grid, and the MBConv handles position across the map. Against axial attention (which costs $O(N\\sqrt{N})$), Max-SA is $O(N)$."
+    },
+    {
+      "step": 5,
+      "title": "Hierarchical backbone: stem + S1–S4",
+      "what": "A conv stem (two 3×3 convs, stride 2) gives 112×112; stages S1–S4 each halve resolution and double channels (downsampling happens inside the first MBConv's depthwise conv); the head is pool + FC. Variants scale blocks and channels per stage — e.g., MaxViT-L uses 2/2/6/14/2 blocks at S0–S4 with channels 128/128/256/512/1024 (Table 1); attention head size is 32 throughout.",
+      "why": "Keeps the ConvNet pyramid that detection/segmentation detectors consume, while replacing Swin blocks with Max-SA blocks — same interface, better accuracy."
+    },
+    {
+      "step": 6,
+      "title": "Scale up and check every task",
+      "what": "T/S/B/L/XL variants trained on ImageNet-1K only reach 85.17% (L@224) and 86.70% (L@512); with IN-21K or JFT pre-training, 88.70% (XL@512). COCO two-stage detection/segmentation, AVA aesthetics, and unconditional generation all improve over comparable baselines at lower FLOPs.",
+      "why": "The claim is not a new dataset trick but a better block: every table compares at matched or lower compute, and ablations (Tables 7–8) pin the gains on the grid module and the MBConv-first ordering."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# MaxViT basic block: C-BA-GA order (Table 8 winner)\n\ndef maxvit_block(x, P=7, G=7):\n    # x: (H, W, C) tokens\n    x = mbconv(x)                        # expand + DWConv3x3 + SE + proj, residual\n    x = x + rel_attention(block_op(x, P))   # window attention, P x P groups\n    x = x + mlp(x)                       # point-wise FFN, residual\n    x = x + rel_attention(grid_op(x, G))    # strided G x G lattice, transposed\n    x = x + mlp(x)                       # point-wise FFN, residual\n    return x\n\ndef block_op(x, P):\n    H, W, C = x.shape\n    return x.reshape(H*W//P**2, P*P, C)   # non-overlapping windows\n\ndef grid_op(x, G):\n    H, W, C = x.shape\n    x = x.transpose(0, 1)                 # swap H and W axes\n    x = x.reshape(H*W//G**2, G*G, C)      # one token per G x G lattice cell\n    return x                              # attention here mixes far-apart tokens\n\ndef rel_attention(y):\n    # y: (num_groups, group_size, C) — pre-normalized rel-attention\n    B = learned_static_bias(group_size)   # (2H-1, 2W-1) table, bilinear if needed\n    return softmax(Q @ K.T / sqrt(d) + B) @ V"
+  },
+  "key_equations": [
+    {
+      "latex": "$x \\leftarrow x + \\mathrm{Proj}\\big(\\mathrm{SE}\\big(\\mathrm{DWConv}\\big(\\mathrm{Conv}(\\mathrm{Norm}(x))\\big)\\big)\\big)$",
+      "explanation": "The MBConv that opens every MaxViT block. Norm is BatchNorm; Conv is a 1×1 expansion conv (rate 4) with BN+GELU; DWConv is a depthwise 3×3 with BN+GELU; SE is squeeze-excitation (shrinkage 0.25) channel reweighting; Proj shrinks back with a 1×1 conv. Residual connection outside.",
+      "intuition": "Inverted-residual convolution: cheap local feature extraction whose depthwise kernel also acts as an implicit positional encoding for the attention that follows."
+    },
+    {
+      "latex": "$x \\leftarrow \\mathrm{Proj}\\big(\\mathrm{Pool}_{2\\times2}(x)\\big) + \\mathrm{Proj}\\big(\\mathrm{SE}\\big(\\mathrm{DWConv}_{\\downarrow}(\\mathrm{Conv}(\\mathrm{Norm}(x)))\\big)$",
+      "explanation": "Downsampling MBConv used at stage transitions: the residual branch is a 2×2 average-pool + projection; the main branch is a standard MBConv whose depthwise conv has stride 2, so downsampling is fused into the first block of each stage.",
+      "intuition": "No separate downsample layers — the pyramid shrink is baked into the block, keeping the backbone a clean repeat of identical units."
+    },
+    {
+      "latex": "$\\mathrm{RelAttention}(Q, K, V) = \\mathrm{softmax}\\Big(\\frac{QK^\\top}{\\sqrt{d}} + B\\Big)V$",
+      "explanation": "The attention used inside both block and grid modules (pre-normalized, following CoAtNet). $B$ is a learned static, location-aware relative-position bias parameterized by a small table $\\hat{B} \\in \\mathbb{R}^{(2H-1) \\times (2W-1)}$, bilinearly interpolated when needed; $d$ is the head dimension.",
+      "intuition": "Position is a learned per-offset bias table, not an embedding — it tells a window 'these tokens are 3 apart', so MBConv needs no positional encoding."
+    },
+    {
+      "latex": "$\\mathrm{Block}: (H, W, C) \\to \\big(\\tfrac{HW}{P^2},\\, P^2,\\, C\\big), \\qquad \\mathrm{Grid}: (H, W, C) \\to \\big(\\tfrac{HW}{G^2},\\, G^2,\\, C\\big)$",
+      "explanation": "The two partition operators. Block splits tokens into non-overlapping $P \\times P$ windows ($P = 7$). Grid partitions with stride: a uniform $G \\times G$ grid ($G = 7$) of lattices of adaptive size $H/G \\times W/G$, with a transpose so each group of $G^2$ tokens contains one token per lattice cell.",
+      "intuition": "Same reshape machinery, two axes: windows mix neighbors, the strided-transposed grid mixes distant tokens — both groups are fixed-size $P^2 = G^2$, so both cost linear in image size."
+    },
+    {
+      "latex": "$x \\leftarrow x + \\mathrm{Unblock}\\big(\\mathrm{RelAttention}(\\mathrm{Block}(\\mathrm{LN}(x)))\\big), \\qquad x \\leftarrow x + \\mathrm{Ungrid}\\big(\\mathrm{RelAttention}(\\mathrm{Grid}(\\mathrm{LN}(x)))\\big)$",
+      "explanation": "The two multi-axis attention updates inside one block (each followed by a residual MLP with LN). Block applies window attention then un-partitions; Grid applies lattice attention then inverts the transpose/partition.",
+      "intuition": "Local pass, then global pass, each a residual add — stacking two cheap passes substitutes for one expensive global one."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-1 accuracy (ImageNet)",
+      "meaning": "Classification accuracy on the validation set",
+      "better": "higher",
+      "context": "85.17% (L@224) and 86.70% (L@512) from scratch; 88.70% (XL@512) with IN-21K pre-training"
+    },
+    {
+      "name": "AP box / AP mask (COCO)",
+      "meaning": "Detection and instance segmentation average precision",
+      "better": "higher",
+      "context": "MaxViT-T at 896² gets 52.1 AP with 475G FLOPs, beating ConvNeXt-T/Swin-T by ~1.7"
+    },
+    {
+      "name": "FLOPs / parameters",
+      "meaning": "Compute and model size — the paper's efficiency claim",
+      "better": "lower",
+      "context": "MaxViT-B beats CoAtNet-4 by +0.28% with 43% of the parameters and 38% of the FLOPs"
+    },
+    {
+      "name": "PLCC / SRCC (AVA)",
+      "meaning": "Aesthetic-score correlation with human ratings",
+      "better": "higher",
+      "context": "MaxViT-T reaches 0.745/0.708 at 512², above NIMA (0.636/0.612) and MUSIQ (0.720/0.706)"
+    },
+    {
+      "name": "FID / IS (image generation)",
+      "meaning": "Unconditional generation quality/diversity",
+      "better": "FID lower, IS higher",
+      "context": "18.6M-param MaxViT generator: FID 30.77, IS 22.58, beating HiT (32.9M) and ConvNet-R1"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 2: ImageNet-1K classification from scratch (top-1 %).",
+      "columns": [
+        "Model",
+        "Params (M)",
+        "FLOPs (G)",
+        "@224",
+        "@384",
+        "@512"
+      ],
+      "rows": [
+        [
+          "MaxViT-T",
+          "31",
+          "5.6",
+          "83.62",
+          "85.24",
+          "85.72"
+        ],
+        [
+          "MaxViT-S",
+          "69",
+          "11.7",
+          "84.45",
+          "85.74",
+          "86.19"
+        ],
+        [
+          "MaxViT-B",
+          "120",
+          "23.4",
+          "84.95",
+          "86.34",
+          "86.66"
+        ],
+        [
+          "MaxViT-L",
+          "212",
+          "43.9",
+          "85.17",
+          "86.40",
+          "86.70"
+        ],
+        [
+          "CoAtNet-3",
+          "168",
+          "-",
+          "84.5",
+          "85.8",
+          "86.0"
+        ],
+        [
+          "Swin-B",
+          "-",
+          "-",
+          "-",
+          "84.5",
+          "-"
+        ],
+        [
+          "CSwin-B",
+          "-",
+          "-",
+          "84.2",
+          "85.4",
+          "-"
+        ]
+      ],
+      "takeaway": "MaxViT-L beats CoAtNet-3 by +0.67 at 224 with comparable size, and 86.70 @512 is state of the art among normally-trained (no extra data) models."
+    },
+    {
+      "caption": "Table 3: ImageNet-1K after large-scale pre-training (top-1 %).",
+      "columns": [
+        "Model",
+        "Pretrain",
+        "IN-1K top-1"
+      ],
+      "rows": [
+        [
+          "MaxViT-B @384",
+          "IN-21K",
+          "88.24"
+        ],
+        [
+          "MaxViT-L @384",
+          "IN-21K",
+          "88.32"
+        ],
+        [
+          "MaxViT-XL @384",
+          "IN-21K",
+          "88.51"
+        ],
+        [
+          "MaxViT-B @512",
+          "IN-21K",
+          "88.38"
+        ],
+        [
+          "MaxViT-L @512",
+          "IN-21K",
+          "88.46"
+        ],
+        [
+          "MaxViT-XL @512",
+          "IN-21K",
+          "88.70"
+        ],
+        [
+          "MaxViT-B @384",
+          "JFT",
+          "88.69"
+        ],
+        [
+          "MaxViT-L @384",
+          "JFT",
+          "89.12"
+        ],
+        [
+          "MaxViT-XL @512",
+          "JFT",
+          "89.53"
+        ],
+        [
+          "CoAtNet-4 @512",
+          "IN-21K/JFT",
+          "88.1 / 89.11"
+        ]
+      ],
+      "takeaway": "MaxViT-B beats CoAtNet-4 by +0.28 using 43% of the parameters and 38% of the FLOPs; MaxViT-XL @512 with JFT reaches 89.53."
+    },
+    {
+      "caption": "Table 4: COCO 2017 two-stage detection and instance segmentation (IN-1K-pretrained backbones, input 896²).",
+      "columns": [
+        "Backbone",
+        "Params (M)",
+        "FLOPs (G)",
+        "AP box"
+      ],
+      "rows": [
+        [
+          "MaxViT-T",
+          "69",
+          "475",
+          "52.1"
+        ],
+        [
+          "MaxViT-S",
+          "107",
+          "595",
+          "53.1"
+        ],
+        [
+          "MaxViT-B",
+          "157",
+          "856",
+          "53.4"
+        ],
+        [
+          "ConvNeXt-T",
+          "-",
+          "-",
+          "50.4"
+        ],
+        [
+          "Swin-B",
+          "-",
+          "-",
+          "51.9"
+        ],
+        [
+          "UViT-B",
+          "-",
+          "-",
+          "52.5"
+        ]
+      ],
+      "takeaway": "MaxViT-S outperforms base-level models (Swin-B, ConvNeXt-B) with roughly 40% less compute; MaxViT-B leads the table at 53.4 AP."
+    },
+    {
+      "caption": "Table 7: Grid-attention ablation on MaxViT-T (300 epochs, IN-1K top-1 %).",
+      "columns": [
+        "Variant",
+        "Top-1",
+        "Δ vs full"
+      ],
+      "rows": [
+        [
+          "Full MaxViT-T",
+          "83.62",
+          "-"
+        ],
+        [
+          "Ablate-S1 (remove grid attn)",
+          "83.36",
+          "-0.26"
+        ],
+        [
+          "Ablate-S2",
+          "83.38",
+          "-0.24"
+        ],
+        [
+          "Ablate-S3",
+          "83.00",
+          "-0.62"
+        ],
+        [
+          "Replace-S1 (grid attn → block attn)",
+          "83.49",
+          "-0.13"
+        ],
+        [
+          "Replace-S2",
+          "83.41",
+          "-0.22"
+        ],
+        [
+          "Replace-S3",
+          "83.40",
+          "-0.23"
+        ]
+      ],
+      "takeaway": "Removing or replacing grid attention hurts at every stage, most in S3 — the global axis contributes real accuracy, and attention beats conv replacement."
+    },
+    {
+      "caption": "Table 8: Intra-block ordering ablation on MaxViT-T (IN-1K top-1 %).",
+      "columns": [
+        "Order (C=MBConv, BA=block attn, GA=grid attn)",
+        "Top-1"
+      ],
+      "rows": [
+        [
+          "C-BA-GA (chosen)",
+          "83.62"
+        ],
+        [
+          "C-GA-BA",
+          "83.54"
+        ],
+        [
+          "BA-C-GA",
+          "83.07"
+        ],
+        [
+          "BA-GA-C",
+          "83.02"
+        ],
+        [
+          "GA-BA-C",
+          "83.03"
+        ],
+        [
+          "GA-C-BA",
+          "83.08"
+        ]
+      ],
+      "takeaway": "MBConv first, then local, then global is clearly best — consistent with MBConv supplying the positional structure attention relies on."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Local + global attention can both be linear",
+      "evidence": "Block (window) and grid (strided-transposed) modules each keep fixed-size attention groups $P^2 = G^2$, so the block costs $O(N)$ — yet Table 7 shows the global grid module adds up to +0.62% alone",
+      "source": "§3.2, Table 7"
+    },
+    {
+      "claim": "Better block, same budget, better model",
+      "evidence": "MaxViT-L@224 = 85.17 beats CoAtNet-3 (84.5, 168M) at similar size; MaxViT-B beats CoAtNet-4 (+0.28) with 43% params and 38% FLOPs",
+      "source": "Tables 2–3"
+    },
+    {
+      "claim": "Efficiency transfers to dense prediction",
+      "evidence": "MaxViT-S beats Swin-B/ConvNeXt-B on COCO two-stage AP with ~40% less compute; MaxViT-T generator beats HiT FID at 56% of the parameters",
+      "source": "Tables 4, 6"
+    },
+    {
+      "claim": "Block ordering matters",
+      "evidence": "C-BA-GA (83.62) beats any attention-first ordering by ≥0.54 — the MBConv's implicit positional encoding must precede attention",
+      "source": "Table 8"
+    }
+  ],
+  "remember": [
+    "Max-SA = blocked local attention + grid attention: two linear-complexity passes that together cover local and global context.",
+    "Grid attention is block attention's transpose — same reshape op with stride and a transpose, so one token per lattice cell attends globally.",
+    "MBConv-first ordering (C-BA-GA) is best because the depthwise convolution supplies implicit positional structure; no explicit positional encoding is used.",
+    "The block is a drop-in Swin-attention replacement at identical params/FLOPs — no cyclic shift, masking, or padding.",
+    "Headline: 86.7% IN-1K @512 from scratch, 88.7% with IN-21K — state of the art among normally-trained models at publication."
+  ],
+  "self_check": [
+    {
+      "q": "Why is grid attention linear in image size when it attends 'globally'?",
+      "a": "Each attention group still contains only $G^2$ tokens — one per lattice cell — so the softmax cost per group is constant, and the number of groups scales with image area divided by $G^2$. Global reach comes from the striding/transpose, not from bigger groups."
+    },
+    {
+      "q": "What happens to positional information in Max-SA?",
+      "a": "It lives in two places: the learned static relative-position bias $B$ inside each attention group, and the MBConv's depthwise convolution, which acts as an implicit positional encoding. That is why explicit positional embeddings are omitted."
+    },
+    {
+      "q": "Why is C-BA-GA better than putting MBConv last?",
+      "a": "Attention consumes features that already carry local positional structure from the depthwise conv; attention-first orderings (BA-C-GA, GA-C-BA) lose 0.5+ points (Table 8)."
+    },
+    {
+      "q": "How is MaxViT different from axial attention?",
+      "a": "Axial attention factorizes global attention into row and column passes, costing $O(N\\sqrt{N})$; Max-SA's grid partition groups one token per cell so cost stays $O(N)$ while still mixing the full image."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Max-SA (multi-axis self-attention)",
+      "explanation": "The combined block-attention + grid-attention module; 'multi-axis' = local windows on one axis, global lattices on another"
+    },
+    {
+      "term": "block attention",
+      "explanation": "Self-attention within non-overlapping $P \\times P$ windows (P=7) — Swin-style but without shifting or masking"
+    },
+    {
+      "term": "grid attention",
+      "explanation": "The same attention over tokens sampled on a uniform strided $G \\times G$ grid, transposed so groups span the whole image — global mixing at linear cost"
+    },
+    {
+      "term": "MBConv",
+      "explanation": "Inverted-residual convolution: 1×1 expansion → depthwise 3×3 → SE → 1×1 projection; also the source of implicit positional encoding"
+    },
+    {
+      "term": "relative-position bias (B)",
+      "explanation": "A learned static table indexed by token offsets, added inside the softmax; interpolated bilinearly for unseen offsets"
+    },
+    {
+      "term": "pre-normalized attention",
+      "explanation": "Q/K are LayerNorm-ed before the attention dot products (from CoAtNet) for training stability at scale"
+    },
+    {
+      "term": "hierarchical backbone",
+      "explanation": "ConvNet-style pyramid: stem + S1–S4, each stage half resolution / double channels, feeding standard detection/segmentation heads"
+    }
+  ],
+  "discussion_questions": [
+    "Grid attention samples one token per cell — what is lost between samples, and how many stacked blocks does it take to cover the image fully?",
+    "The paper never ablates removing block attention. Would a grid-only model (with more stages) recover the same accuracy, or is the local axis irreplaceable?",
+    "Max-SA is position-agnostic outside its bias tables — what breaks when the same block is moved to a non-hierarchical, single-resolution backbone?",
+    "CoAtNet-4 is bigger but weaker per FLOP. Is the gain from Max-SA or from pre-training protocol — what controlled comparison would settle it?"
+  ],
+  "sources": [
+    "arXiv:2204.01697 — Tu, Talebi, Zhang, Yang, Milanfar, Bovik, Li, 'MaxViT: Multi-Axis Vision Transformer', ECCV 2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"input tokens (H, W, C)\"] --> B[\"MBConv: expand + DWConv3x3 + SE + proj (implicit positional encoding)\"]\n  B --> C[\"Block attention: partition P×P windows (HWC → HW/P², P², C), rel-attention within windows → local mixing\"]\n  C --> D[\"FFN (residual)\"]\n  D --> E[\"Grid attention: stride G, uniform G×G grid + transpose, rel-attention over lattices → global mixing\"]\n  E --> F[\"FFN (residual)\"]\n  F --> G[\"next block / stage (½ resolution, 2× channels)\"]"
+  },
+  "animation": {
+    "src": "assets/anim/maxvit-eccv2022.js",
+    "caption": "Follow one MaxViT block: why full attention is quadratic, how window (block) attention gets local mixing for free, how the strided transposed grid (grid attention) reaches the whole image at the same cost, and how the pieces stack into the hierarchical backbone."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/maxvit-eccv2022/fig1-overview.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Two scaling curves on ImageNet-1K: top-1 accuracy vs FLOPs (left) and vs parameters (right). MaxViT (red) sits above CoAtNet, CSwin, ConvNeXt, Swin, Focal, CaiT at every budget.",
+      "caption": "Fig. 1: Performance comparison of MaxViT with state-of-the-art vision Transformers on ImageNet-1K. Our model shows superior performance in terms of both accuracy vs. computation and accuracy vs. parameters tradeoff."
+    },
+    {
+      "file": "assets/figs/maxvit-eccv2022/fig2-architecture.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Top: the pyramid — 224×224 input, conv stem (S0), four MaxViT-block stages S1–S4 at 56→7 resolution, pool+FC head. Bottom: one block expanded — MBConv (Conv1x1 → Depthwise 3x3 → SE → Conv1x1) feeding Block-Attention (Block-SA + FFN) feeding Grid-Attention (Grid-SA + FFN), all residual.",
+      "caption": "Fig. 2: MaxViT architecture. We follow a typical hierarchical design of ConvNet practices (e.g., ResNet) but instead build a new type of basic building block that unifies MBConv, block, and grid attention layers. Normalization and activation layers are omitted for simplicity."
+    },
+    {
+      "file": "assets/figs/maxvit-eccv2022/fig3-multi-axis.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The data flow with a 4×4 window/grid illustration: MBConv → Window Partition → four colored 4×4 blocks each attended locally (Block Attention) → Window Reverse → FFN → Grid Partition (sparse uniform lattice, stride) → colors interleave in each group (Grid Attention) → Grid Reverse → FFN.",
+      "caption": "Fig. 3: Multi-axis self-attention (Max-SA) (best viewed in color). An illustration of the multi-axis approach for computing self-attention (window/grid size is 4×4). The block-attention module performs self-attention within windows, while the grid-attention module attends globally to pixels in a sparse, uniform grid overlaid on the entire 2D space, with both having linear complexity against input size, as we use fixed attention footage. The same colors are spatially mixed by the self-attention operation."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/maxvit-eccv2022/fig3-multi-axis.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "One MaxViT block runs two kinds of attention in series: block attention on local 4x4 windows, then grid attention that reaches across the whole feature map. Follow the colors as they mix."
+      },
+      {
+        "caption": "The block starts with MBConv: a depthwise convolution builds local features, so every token already carries a small neighborhood of raw visual context before any attention runs.",
+        "focus": [[0.02, 0.25, 0.12, 0.55]]
+      },
+      {
+        "caption": "Window Partition cuts the feature map into non-overlapping 4x4 windows, drawn here as four colored quadrants. Attention will never cross a window boundary.",
+        "focus": [[0.12, 0.05, 0.19, 0.80]]
+      },
+      {
+        "caption": "Inside each window, Block Attention lets its 16 tokens interact with full self-attention: cheap, local, and computed independently in every window. Watch each color stay inside its own quadrant.",
+        "focus": [[0.20, 0.05, 0.41, 0.92]]
+      },
+      {
+        "caption": "Window Reverse puts the tokens back in their original positions, and an FFN mixes channels before the second axis begins.",
+        "focus": [[0.42, 0.05, 0.49, 0.80], [0.49, 0.28, 0.55, 0.52]]
+      },
+      {
+        "caption": "Grid Partition picks a sparse lattice with a stride: exactly one token from each window group lines up along the grid lines.",
+        "focus": [[0.56, 0.05, 0.63, 0.80]]
+      },
+      {
+        "caption": "Grid Attention attends only along those grid lines, so every group now contains all four colors: global reach at the same linear cost as the local pass.",
+        "focus": [[0.62, 0.05, 0.83, 0.92]]
+      },
+      {
+        "caption": "Grid Reverse and a final FFN finish the block. Its output carries both local detail and global context, which stacked blocks keep spreading further.",
+        "focus": [[0.84, 0.05, 0.91, 0.80], [0.91, 0.28, 1.00, 0.52]]
+      }
+    ]
+  },
+  "problem": "Vision transformers want global self-attention for accuracy, but its cost is quadratic in image tokens; windowed attention (Swin) is linear but walls off each neighborhood, and conv-only hybrids trade attention power for efficiency. MaxViT asks for a block that is simultaneously local and global at linear cost.",
+  "why_it_matters": "It made 'linear global attention' practical inside a standard hierarchical backbone: the multi-axis block dropped into ConvNet-style pyramids and won on classification, detection, segmentation, aesthetics, and generation simultaneously — a template later efficient backbones followed. The recipe — cheap local pass + cheap global pass + convolutional positional structure — is reusable well beyond this paper.",
+  "method": "The architecture keeps a standard hierarchical ConvNet pyramid and replaces each basic block with a MaxViT block, whose defining move is to order four sublayers so that both attention axes are cheap. The block runs MBConv first: a 1×1 convolution expands the channel dimension, a depthwise 3×3 convolution mixes neighbors (and, crucially, injects implicit positional structure), an SE gate rescales channels, and a 1×1 projection returns to the base width. This depthwise convolution is the paper's answer to 'attention is permutation-invariant': the tokens that enter the attention modules already carry local positional structure, so no explicit positional embedding is needed anywhere. Next comes block attention: the $(H, W, C)$ token map is reshaped into $(HW/P^2, P^2, C)$ so that each sequence holds exactly the $P \\times P$ tokens of one non-overlapping window ($P = 7$, inherited from Swin), pre-normalized relative self-attention runs inside each window, and the map is reshaped back. Because every sequence has the same fixed length $P^2$, cost is linear in the number of tokens, and unlike Swin there is no cyclic shift, no attention mask, and no padding — the windows simply stay put. Then the block applies an MLP with a residual connection. The third sublayer is grid attention, the same operation re-indexed: the map is reshaped with a stride and then transposed, so each new sequence gathers the tokens of a uniform $G \\times G$ lattice ($G = 7$) that spans the whole image, one token per cell. Attention over these transposed groups mixes spatially distant pixels globally, while the group size stays at $G^2$ — the global receptive field arrives at the same linear cost, which is why the paper calls the pair 'multi-axis': block attention covers one axis of locality, grid attention covers the global axis. Another residual MLP closes the block. The attention itself is pre-normalized relative attention from CoAtNet: Q and K are LayerNorm-ed before the dot products for stability at scale, and a learned static relative-position bias table $B$ is added inside the softmax; because window and grid layouts are identical at every resolution, $B$ is shared and bilinearly interpolated when offsets fall outside the table. Downsampling is folded into the first MBConv of each stage — a strided depthwise convolution plus a pooled 1×1 residual shortcut — so stages S1–S4 each halve resolution and double channels with no separate pooling layer. The backbone is a two-conv stride-2 stem (S0) followed by S1–S4 and a pool + FC head, with T/S/B/L/XL variants that scale block counts and widths per stage (Table 1); attention head dimension is 32, expansion ratio 4, SE shrinkage 0.25 throughout. Detection and segmentation attach ordinary two-stage FPN heads to the same pyramid — the backbone is a drop-in for Swin-style pipelines at identical interface. A cost accounting makes the design point concrete: for an $H \\times W$ map, full self-attention costs $O((HW)^2 C)$; block attention costs $O(HW \\cdot P^2 C)$ because there are $HW/P^2$ windows of $P^2$ tokens each; grid attention costs the same $O(HW \\cdot G^2 C)$ even though its groups span the image; the MBConv and MLPs are already linear. So the whole block is $O(N)$ in tokens with constants set by two hyperparameters, and stacking blocks is the only mechanism by which information crosses window boundaries — block attention moves it $P$ pixels per layer, grid attention the entire distance per layer, which is why the two modules are complementary rather than redundant. Training follows standard recipes: AdamW, weight decay 0.05 (no decay on norm/bias), cosine schedule, no augmentation tricks beyond the usual, and input resolution 224 for ImageNet with 384/512 variants for fine-tuning; the same weight files transfer to COCO (896² inputs), AVA (224²/384²/512²), and unconditional generation without architectural changes, which the experiments section treats as evidence that the block, not a task-specific head, is doing the work.",
+  "experiments": "ImageNet-1K from scratch: L reaches 85.17 @224 and 86.70 @512, beating CoAtNet-3/Swin-B/CSwin-B/ConvNeXt-L at comparable scale (Table 2). With IN-21K or JFT pre-training: 88.70–89.53, beating CoAtNet-4 with far fewer params/FLOPs (Table 3). COCO 2017 two-stage detection at 896²: T/S/B get 52.1/53.1/53.4 AP box, with S beating base-level baselines at ~40% less compute (Table 4). AVA aesthetics: 0.745 PLCC at 512², above NIMA/AFDC/MUSIQ (Table 5). Generation: an 18.6M MaxViT GAN beats HiT's FID with 56% of the parameters (Table 6). Ablations: grid attention contributes up to +0.62 (Table 7); MBConv-first ordering C-BA-GA wins by ≥0.54 (Table 8).",
+  "limitations": "No ADE20K semantic segmentation in the paper; COCO numbers are detection/instance-seg only. The grid samples one token per cell, so fine-grained global detail relies on stacked blocks to propagate. Comparisons against CoAtNet mix pre-training protocols (IN-21K/JFT vs IN-1K), so pure-architecture claims rest mainly on the from-scratch tables. Hyperparameters (P=G=7) are inherited from Swin rather than tuned.",
+  "impact": "MaxViT became a widely-cited efficient backbone: its code and weights seeded follow-ups in detection, segmentation, and mobile vision, and its multi-axis recipe is a standard reference point whenever linear-cost global mixing is needed. The 'local pass + transposed global pass' idea generalized into many 2023+ efficient architectures.",
+  "reading_guide": "Read §3.1–3.2 with Fig. 2–3 — the block diagram and the window/grid illustration are the whole contribution. §3.3 + Table 1 give the variants. Tables 2–3 are the headline classification results; Tables 7–8 tell you which parts matter (grid module, block ordering). §4 (Tables 4–6) shows transfer to detection, aesthetics, and generation.",
+  "verified": true
+}

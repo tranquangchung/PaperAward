@@ -1,0 +1,852 @@
+{
+  "id": "minilm-neurips2020",
+  "title": "MiniLM: Deep Self-Attention Distillation for Task-Agnostic Compression of Pre-Trained Transformers",
+  "authors": [
+    "Wenhui Wang",
+    "Furu Wei",
+    "Li Dong",
+    "Hangbo Bao",
+    "Nan Yang",
+    "Ming Zhou"
+  ],
+  "year": 2020,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2020",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "distillation",
+    "transformer",
+    "compression",
+    "self-attention",
+    "pre-trained-language-models"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2002.10957",
+  "pdf_url": "https://arxiv.org/pdf/2002.10957",
+  "code_url": "https://github.com/microsoft/unilm",
+  "tldr": "MiniLM compresses BERT by training a student to match the teacher's last-layer self-attention distributions and value-relation matrices, with an optional teacher assistant; a 6-layer student keeps over 99% of task performance at twice the inference speed.",
+  "why_it_matters": "Deploying BERT-sized models on phones or latency-bound services needs compression that does not retrain per task. MiniLM shows the teacher's last-layer attention carries most of the transferable knowledge, so any student depth and hidden size works, which made task-agnostic compressed BERTs a standard recipe.",
+  "prerequisites": "Familiarity with the Transformer self-attention mechanism and with knowledge distillation; BERT at the level of the original paper.",
+  "problem": "Task-agnostic distillation of pre-trained Transformers was rigid: DistillBERT only copied soft labels and embeddings, TinyBERT and MobileBERT transferred hidden states layer-to-layer, which forced the student to follow a fixed layer mapping and, for MobileBERT, a fixed hidden size, and needed extra projection parameters when hidden sizes differed.",
+  "method": "Pre-trained Transformers such as BERT-base are a 12-layer stack with 768 hidden units and about 109M parameters. Each layer applies multi-head self-attention: the previous layer's hidden matrix is projected into queries, keys and values, the attention distribution is the softmax of the scaled query-key dot product, and the layer output is the attention distribution times the values. Knowledge distillation for such models minimizes a loss between teacher and student features, historically soft masked-LM labels, embedding outputs, or per-layer hidden states and attention maps.\n\nMiniLM's key idea is three-fold. First, the student mimics the self-attention module of the teacher's LAST Transformer layer only, not every layer. Second, beyond copying attention distributions, the student copies the relation between value vectors, computed as the multi-head scaled dot-product between values, which exposes how tokens relate to each other in the teacher's internal space. Third, when the student is much smaller than the teacher, a teacher assistant, an intermediate-size model distilled from the teacher first, bridges the gap.\n\nAttention-distribution transfer minimizes the KL divergence between the teacher's last-layer attention maps and the student's, averaged over all attention heads and all tokens. Because only the last layer is used, the student can have any number of layers and no layer-mapping function is needed; this removes the uniform layer mapping that TinyBERT requires and the equal-layer constraint of MobileBERT.\n\nValue-relation transfer is the deeper mimicry. For each head, the teacher's value matrix and the student's value matrix are multiplied with their own transposes and passed through a softmax, producing an $|x| \\times |x|$ matrix whose entry for tokens $i,j$ is how similar those two tokens' value vectors are in that head. The scaled dot-product has the pleasant property that the relation matrix has the same size for teacher and student regardless of hidden dimension, so no extra projection parameters are needed when the student is narrower. The training objective is the KL divergence between the two relation matrices, averaged over heads and tokens.\n\nThe full training loss is simply the sum of the attention-distribution loss and the value-relation loss. No soft labels, no hidden-state regression, no projection matrices: the student learns to reproduce how the teacher's last layer distributes attention and how it organizes value similarities.\n\nFor students with at most half the teacher's layers and at most half its hidden size, MiniLM first distills the teacher into a 12-layer teacher assistant that already has the student's hidden size, then uses that assistant as the teacher. This two-stage route measurably helps the smallest students.\n\nWhy the last layer, and why these two losses? The paper's ablations isolate each piece: swapping value-relation transfer for a plain regression on the value matrices costs about one SQuAD2 F1 point but barely moves the GLUE scores (Table 6), while removing value-relation transfer entirely drops 1-2 points on SQuAD2, MNLI and SST-2 (Table 5), and copying attention layer-by-layer instead of only the last layer scores lower on average (Table 7: 81.3/79.0/77.0 versus 81.9/80.0/78.1). The authors read this as evidence that the teacher's final layer already summarizes what downstream tasks need, and that relational structure in the values carries information the attention maps alone miss. Leaving the student's head count and dimensionality free is what makes the recipe task-agnostic: the same distilled weights fine-tune on any GLUE or SQuAD task without re-distilling.\n\nThe distillation setup uses uncased BERT-base as teacher, English Wikipedia and BookCorpus pre-training data, a 30,522-word vocabulary and 512-token sequences. Students keep 12 attention heads. The 6-layer, 768-hidden student trains with batch 1024 and peak learning rate 5e-4 for 400,000 steps; other architectures use batch 256 and 3e-4, linear warmup over 4,000 steps, dropout 0.1 and weight decay 0.01, on 8 V100 GPUs with mixed precision. Distilled models are evaluated task-agnostically by fine-tuning on SQuAD 2.0 and the GLUE benchmark, with inference timing on QNLI.",
+  "key_equations": [
+    {
+      "latex": "\\mathcal{L}_{\\mathrm{KD}} = \\sum_{e \\in D} \\mathcal{L}(f_S(e), f_T(e))",
+      "explanation": "General knowledge-distillation objective: sum a loss over every transfer example, comparing student feature $f_S(e)$ with teacher feature $f_T(e)$.",
+      "intuition": "Distillation is just supervised learning where the 'labels' are the teacher's internal features instead of gold annotations.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "transfer dataset of examples used for distillation"
+        },
+        {
+          "symbol": "e",
+          "meaning": "one transfer example (a pre-training text sequence)"
+        },
+        {
+          "symbol": "f_S(\\cdot)",
+          "meaning": "feature produced by the student model"
+        },
+        {
+          "symbol": "f_T(\\cdot)",
+          "meaning": "feature produced by the teacher model"
+        },
+        {
+          "symbol": "\\mathcal{L}(\\cdot)",
+          "meaning": "loss comparing the two features, e.g. KL or MSE"
+        }
+      ]
+    },
+    {
+      "latex": "A_{l,a} = \\mathrm{softmax}\\left(\\frac{Q_{l,a} K_{l,a}^{\\top}}{\\sqrt{d_k}}\\right)",
+      "explanation": "Standard self-attention: head $a$ of layer $l$ turns queries and keys into an $|x| \\times |x|$ distribution of where each token looks.",
+      "intuition": "Each row is a probability distribution over the sequence: 'token $i$ reads token $j$ with this much weight'. MiniLM copies these rows.",
+      "symbols": [
+        {
+          "symbol": "Q_{l,a}",
+          "meaning": "queries of head $a$ in layer $l$"
+        },
+        {
+          "symbol": "K_{l,a}",
+          "meaning": "keys of head $a$ in layer $l$"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "per-head dimension of queries and keys"
+        },
+        {
+          "symbol": "A_{l,a}",
+          "meaning": "attention distribution of head $a$ in layer $l$"
+        },
+        {
+          "symbol": "|x|",
+          "meaning": "sequence length (tokens)"
+        },
+        {
+          "symbol": "A_h",
+          "meaning": "number of attention heads"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\mathrm{AT}} = \\frac{1}{A_h |x|} \\sum_{a=1}^{A_h} \\sum_{t=1}^{|x|} D_{\\mathrm{KL}}(A^{T}_{L,a,t} \\parallel A^{S}_{M,a,t})",
+      "explanation": "Attention-transfer loss: KL divergence between the teacher's last-layer ($L$ layers) and student's last-layer ($M$ layers) attention distributions, averaged over heads and tokens.",
+      "intuition": "Force the student's 'who reads whom' maps to match the teacher's final-layer maps, without caring how many layers each model has.",
+      "symbols": [
+        {
+          "symbol": "A^{T}_{L,a,t}",
+          "meaning": "attention row $t$ of head $a$ in teacher's last layer"
+        },
+        {
+          "symbol": "A^{S}_{M,a,t}",
+          "meaning": "attention row $t$ of head $a$ in student's last layer"
+        },
+        {
+          "symbol": "D_{\\mathrm{KL}}",
+          "meaning": "KL divergence between two distributions"
+        },
+        {
+          "symbol": "L, M",
+          "meaning": "number of Transformer layers in teacher / student"
+        },
+        {
+          "symbol": "a",
+          "meaning": "attention-head index"
+        },
+        {
+          "symbol": "t",
+          "meaning": "token position index"
+        }
+      ]
+    },
+    {
+      "latex": "VR^{T}_{L,a} = \\mathrm{softmax}\\left(\\frac{V^{T}_{L,a} {V^{T}_{L,a}}^{\\top}}{\\sqrt{d_k}}\\right)",
+      "explanation": "Teacher value-relation: softmax of the value-to-value scaled dot-product matrix for head $a$ of the teacher's last layer.",
+      "intuition": "Entry $(i,j)$ says how interchangeable tokens $i$ and $j$ are in the teacher's value space - a similarity map of the content the head actually reads.",
+      "symbols": [
+        {
+          "symbol": "V^{T}_{L,a}",
+          "meaning": "values of head $a$ in teacher's last layer, shape $|x| \\times d_k$"
+        },
+        {
+          "symbol": "VR^{T}_{L,a}",
+          "meaning": "teacher value-relation matrix, shape $|x| \\times |x|$"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "teacher per-head value dimension"
+        },
+        {
+          "symbol": "\\sqrt{d_k}",
+          "meaning": "scaling factor keeping softmax gradients stable"
+        }
+      ]
+    },
+    {
+      "latex": "VR^{S}_{M,a} = \\mathrm{softmax}\\left(\\frac{V^{S}_{M,a} {V^{S}_{M,a}}^{\\top}}{\\sqrt{d'_k}}\\right)",
+      "explanation": "Student value-relation: the same construction with the student's values and hidden dimension $d'_k$; the matrix is still $|x| \\times |x|$.",
+      "intuition": "Because the relation matrix depends only on the sequence length, a narrow student can match a wide teacher's relations with zero extra parameters.",
+      "symbols": [
+        {
+          "symbol": "V^{S}_{M,a}",
+          "meaning": "values of head $a$ in student's last layer, shape $|x| \\times d'_k$"
+        },
+        {
+          "symbol": "VR^{S}_{M,a}",
+          "meaning": "student value-relation matrix, shape $|x| \\times |x|$"
+        },
+        {
+          "symbol": "d'_k",
+          "meaning": "student per-head value dimension (may differ from teacher)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\mathrm{VR}} = \\frac{1}{A_h |x|} \\sum_{a=1}^{A_h} \\sum_{t=1}^{|x|} D_{\\mathrm{KL}}(VR^{T}_{L,a,t} \\parallel VR^{S}_{M,a,t})",
+      "explanation": "Value-relation transfer loss: KL divergence between teacher and student value-relation rows, averaged over heads and tokens.",
+      "intuition": "Matching attention says where the teacher looks; matching value relations says what the teacher sees - the deeper mimicry that adds ~1 F1 on SQuAD.",
+      "symbols": [
+        {
+          "symbol": "VR^{T}_{L,a,t}",
+          "meaning": "value-relation row $t$ of head $a$ in teacher's last layer"
+        },
+        {
+          "symbol": "VR^{S}_{M,a,t}",
+          "meaning": "value-relation row $t$ of head $a$ in student's last layer"
+        },
+        {
+          "symbol": "D_{\\mathrm{KL}}",
+          "meaning": "KL divergence between relation distributions"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\mathcal{L}_{\\mathrm{AT}} + \\mathcal{L}_{\\mathrm{VR}}",
+      "explanation": "Total MiniLM training loss: the attention-distribution loss plus the value-relation loss, nothing else.",
+      "intuition": "One plain sum of two KL terms; no soft labels, no hidden-state regression, no projection matrices.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "overall distillation loss for the student"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{AT}}",
+          "meaning": "attention-distribution transfer loss"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\mathrm{VR}}",
+          "meaning": "value-relation transfer loss"
+        }
+      ]
+    }
+  ],
+  "experiments": "Distillation from uncased BERT-base on Wikipedia+BookCorpus with 30,522 vocab and 512-token sequences; students keep 12 heads. Main comparison (Table 2) uses a 6-layer/768 student: MiniLM reaches 76.4 SQuAD 2.0 F1 and an 80.4 average over SQuAD 2.0 plus the seven GLUE tasks, versus 73.1/79.1 for TinyBERT and 70.7/75.2 for DistillBERT, with +3.0 F1 on SQuAD and +5.0 accuracy on CoLA over the two baselines. Smaller students (Tables 3 and 4): 6x384 (22M) scores 81.9 average, 4x384 (19M) 80.0, 3x384 (17M) 78.6 with teacher assistant, each above soft-label KD and TinyBERT; the 6x768 student runs 2.0x faster than BERT-base (46.9s vs 93.1s on QNLI) keeping over 99% of performance. Ablations: dropping value-relation costs 1.0-2.0 points (Table 5); value-relation beats value-MSE with a projection matrix (Table 6); last-layer distillation beats layer-to-layer with uniform mapping (Table 7, e.g. 81.9 vs 81.3 average at M=6) and trains faster. Discussion sections add a stronger in-house teacher (12x384 MiniLM: 2.7x speedup, competitive with BERT-base), NLG tasks (question generation, CNN/DailyMail and XSum summarization) and multilingual distilled models on XNLI/MLQA.",
+  "limitations": "Distillation targets the last layer only, so middle-layer knowledge is left on the table; the method transfers self-attention geometry, not the masked-LM soft labels or hidden states that TinyBERT also uses, and the two are complementary. Value-relation transfer was tried on hidden states but proved unstable across teachers. The strongest results rely on a same-corpus teacher and on task-specific fine-tuning for evaluation, so the task-agnostic student still needs per-task fine-tuning runs; and the teacher assistant is required whenever the student is less than half the teacher's size.",
+  "impact": "MiniLM became the default recipe for compressing BERT-style encoders: its last-layer attention transfer plus value-relation loss is simple, parameter-free and architecture-agnostic, and the MiniLM line (v1, v2, MiniLM-L6) shipped inside Microsoft's UNILM toolkits and downstream systems such as Bing. It reframed Transformer distillation around self-attention rather than layer-to-layer hidden-state matching.",
+  "reading_guide": "Read Section 2 for the attention and distillation notation, then Section 3 for the two transfer losses (equations 6-10) and the teacher-assistant trick, then Tables 2-3 for the headline numbers and Tables 5-7 for the ablations that justify each design choice.",
+  "discussion_questions": [
+    "Why does copying only the last layer's attention beat copying every layer with a uniform mapping?",
+    "What makes the value-relation matrix hidden-dimension-free, and why does that remove the projection matrix in TinyBERT?",
+    "When does the teacher assistant stop helping, i.e. how small can the student get before distillation breaks?",
+    "How would you combine MiniLM's attention transfer with soft-label KD instead of treating them as alternatives?"
+  ],
+  "glossary": [
+    {
+      "term": "self-attention distribution",
+      "explanation": "For each token, a probability distribution over all tokens saying how much attention that head pays to each."
+    },
+    {
+      "term": "value relation",
+      "explanation": "Softmax of the value-to-value dot-product matrix: a token-token similarity map derived from what heads read, not where they look."
+    },
+    {
+      "term": "teacher assistant",
+      "explanation": "An intermediate-size model distilled from the teacher first, used as teacher for a much smaller student."
+    },
+    {
+      "term": "task-agnostic distillation",
+      "explanation": "One distilled model trained without any task data, then fine-tuned per downstream task."
+    },
+    {
+      "term": "layer-to-layer distillation",
+      "explanation": "Matching hidden states of every teacher layer to a mapped student layer, as TinyBERT and MobileBERT do."
+    },
+    {
+      "term": "hidden size",
+      "explanation": "Dimensionality of the Transformer hidden states, e.g. 768 for BERT-base."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2002.10957",
+    "https://arxiv.org/pdf/2002.10957",
+    "https://papers.nips.cc/paper_files/paper/2020/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html"
+  ],
+  "verified": true,
+  "one_liner": "Distill BERT by copying last-layer attention distributions plus value-relation matrices, so students get any depth and hidden size.",
+  "keywords": [
+    {
+      "term": "knowledge distillation",
+      "meaning": "training a small student to imitate a large teacher's behavior",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "self-attention transfer",
+      "meaning": "matching attention distributions of the teacher's last layer"
+    },
+    {
+      "term": "value relation",
+      "meaning": "softmax of value dot-products: a hidden-size-free transfer signal",
+      "foundation": "transformer"
+    },
+    {
+      "term": "teacher assistant",
+      "meaning": "intermediate model bridging a large teacher and small student"
+    },
+    {
+      "term": "task-agnostic compression",
+      "meaning": "one distilled model fine-tuned on many downstream tasks"
+    },
+    {
+      "term": "GLUE",
+      "meaning": "nine sentence-level NLP classification benchmarks"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "distilling-knowledge-arxiv2015",
+    "bert-naacl2019"
+  ],
+  "read_next": [
+    "distilbert-arxiv2019",
+    "roberta-arxiv2019"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  T[Teacher BERT-base last layer] --> AT[attention distributions A^T]\n  T --> VR[softmax of V V^T value relations]\n  S[Student last layer] --> AS[attention distributions A^S]\n  S --> VRS[softmax of V V^T]\n  AT --> L1[KL loss L_AT]\n  AS --> L1\n  VR --> L2[KL loss L_VR]\n  VRS --> L2\n  L1 --> SUM[L = L_AT + L_VR]\n  L2 --> SUM\n  SUM --> UP[update student weights]\n  T -. small students .-> TA[teacher assistant] -.-> S",
+    "caption": "Both transfer losses compare teacher and student last-layer signals; the dashed path is the optional teacher assistant."
+  },
+  "idea_in_5": "BERT is strong but too heavy for latency-bound services. MiniLM trains a small student to copy the teacher's last-layer attention maps. It also copies the similarity structure between value vectors, not just where tokens look. Relation matrices are square regardless of hidden size, so students pick any width. A 6-layer MiniLM keeps over 99% of BERT's scores at 2x speed.",
+  "analogy": "Instead of tutoring a student on every textbook chapter (layer-to-layer matching), MiniLM hands over the expert editor's final marked-up page: which sentences the editor weighed (attention) and how the editor clustered similar sentences (value relations).",
+  "toy_example": "Sequence 'the cat sat'. Teacher's last-layer head 1 gives token 'cat' attention row (0.2, 0.6, 0.2) over (the, cat, sat); the student's row (0.3, 0.4, 0.3) is pulled toward it by the KL term. For value relations, the teacher's 3x3 matrix entry (cat, sat) = 0.55 says those two value vectors are similar; the student's 0.30 is pushed up. Both matrices are 3x3 even if the student's hidden size is 384 and the teacher's is 768, so no projection is needed.",
+  "walkthrough": [
+    {
+      "title": "Tokenize and pack both models",
+      "what": "Same WordPiece sequence with [CLS]/[SEP] tokens feeds the 12-layer teacher and the smaller student; both use 12 attention heads.",
+      "why": "Identical inputs make the teacher's and student's attention matrices directly comparable row by row."
+    },
+    {
+      "title": "Forward both networks",
+      "what": "Run teacher and student; keep the hidden matrix of each model's LAST Transformer layer only.",
+      "why": "Last-layer attention carries the transferable knowledge and removes all layer-mapping constraints."
+    },
+    {
+      "title": "Extract attention distributions",
+      "what": "For every head, take the $|x| \\times |x|$ softmax of scaled query-key dot products: teacher $A^T$ and student $A^S$.",
+      "why": "These rows are the 'where does each token look' maps that the first loss will match."
+    },
+    {
+      "title": "Compute the attention loss",
+      "what": "Average KL divergence between matching teacher and student attention rows over all heads and tokens, giving $\\mathcal{L}_{\\mathrm{AT}}$.",
+      "why": "This is equation 6: the deep mimicry of the teacher's final attention behavior."
+    },
+    {
+      "title": "Build value-relation matrices",
+      "what": "Per head, softmax the scaled dot-product between values: $VR^T$ from teacher values, $VR^S$ from student values.",
+      "why": "Relations are $|x| \\times |x|$ for any hidden size, so width mismatches cost nothing."
+    },
+    {
+      "title": "Compute the value-relation loss",
+      "what": "Average KL divergence between teacher and student value-relation rows, giving $\\mathcal{L}_{\\mathrm{VR}}$.",
+      "why": "Equation 9 transfers what the head reads, deepening the mimicry beyond attention weights."
+    },
+    {
+      "title": "Train the student on the sum",
+      "what": "Minimize $\\mathcal{L} = \\mathcal{L}_{\\mathrm{AT}} + \\mathcal{L}_{\\mathrm{VR}}$ with Adam on Wikipedia+BookCorpus for 400,000 steps.",
+      "why": "One plain sum of two KL terms; no soft labels or projection parameters anywhere."
+    },
+    {
+      "title": "Insert a teacher assistant if tiny",
+      "what": "For students with $M \\leq L/2$ and $d'_h \\leq d_h/2$, first distill the teacher into a 12-layer assistant at the student's hidden size, then distill the assistant.",
+      "why": "Bridges the capacity gap; adds up to 0.5 average points on the smallest students in Table 3."
+    }
+  ],
+  "pseudocode": "# Step 1: pack identical WordPiece sequences for teacher and student\n# Step 2: forward both; keep last-layer hidden matrices only\n# Step 3: per head, A = softmax(Q K^T / sqrt(d_k)) for teacher and student\n# Step 4: L_AT = mean over heads, tokens of KL(A^T row || A^S row)\n# Step 5: per head, VR = softmax(V V^T / sqrt(d_k)) for teacher and student\n# Step 6: L_VR = mean over heads, tokens of KL(VR^T row || VR^S row)\n# Step 7: loss = L_AT + L_VR; update student weights with Adam\n# Step 8: if student <= half teacher layers and width: distill teacher -> assistant -> student",
+  "results_tables": [
+    {
+      "caption": "6-layer, 768-hidden students distilled from BERT-base, fine-tuned dev results. Average spans SQuAD 2.0 plus seven GLUE tasks (MNLI-m, SST-2, QNLI, CoLA, RTE, MRPC, QQP); only the first three task columns are shown.",
+      "columns": [
+        "Model",
+        "#Param",
+        "SQuAD2",
+        "MNLI-m",
+        "SST-2",
+        "Average"
+      ],
+      "rows": [
+        [
+          "BERT-base",
+          "109M",
+          "76.8",
+          "84.5",
+          "93.2",
+          "81.5"
+        ],
+        [
+          "DistillBERT",
+          "66M",
+          "70.7",
+          "79.0",
+          "90.7",
+          "75.2"
+        ],
+        [
+          "TinyBERT",
+          "66M",
+          "73.1",
+          "83.5",
+          "91.6",
+          "79.1"
+        ],
+        [
+          "MiniLM",
+          "66M",
+          "76.4",
+          "84.0",
+          "92.0",
+          "80.4"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Smaller students distilled from BERT-base; TA = with teacher assistant.",
+      "columns": [
+        "Architecture",
+        "Model",
+        "SQuAD2",
+        "MNLI-m",
+        "SST-2",
+        "Average"
+      ],
+      "rows": [
+        [
+          "M=6, h=384 (22M)",
+          "MLM-KD soft-label",
+          "67.9",
+          "79.6",
+          "89.8",
+          "79.1"
+        ],
+        [
+          "M=6, h=384 (22M)",
+          "TinyBERT",
+          "71.6",
+          "81.4",
+          "90.2",
+          "81.1"
+        ],
+        [
+          "M=6, h=384 (22M)",
+          "MiniLM",
+          "72.4",
+          "82.2",
+          "91.0",
+          "81.9"
+        ],
+        [
+          "M=6, h=384 (22M)",
+          "MiniLM w/ TA",
+          "72.7",
+          "82.4",
+          "91.2",
+          "82.1"
+        ],
+        [
+          "M=4, h=384 (19M)",
+          "MiniLM",
+          "69.4",
+          "80.3",
+          "90.2",
+          "80.0"
+        ],
+        [
+          "M=4, h=384 (19M)",
+          "MiniLM w/ TA",
+          "69.7",
+          "80.6",
+          "90.6",
+          "80.3"
+        ],
+        [
+          "M=3, h=384 (17M)",
+          "MiniLM",
+          "66.2",
+          "78.8",
+          "89.3",
+          "78.1"
+        ],
+        [
+          "M=3, h=384 (17M)",
+          "MiniLM w/ TA",
+          "66.9",
+          "79.1",
+          "89.7",
+          "78.6"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Parameter counts and QNLI inference time; speedup relative to 12x768 BERT-base.",
+      "columns": [
+        "#Layers",
+        "Hidden",
+        "#Param (Trm)",
+        "Inference time"
+      ],
+      "rows": [
+        [
+          "12",
+          "768",
+          "85.1M",
+          "93.1s (1.0x)"
+        ],
+        [
+          "6",
+          "768",
+          "42.5M",
+          "46.9s (2.0x)"
+        ],
+        [
+          "12",
+          "384",
+          "21.3M",
+          "34.8s (2.7x)"
+        ],
+        [
+          "6",
+          "384",
+          "10.6M",
+          "17.7s (5.3x)"
+        ],
+        [
+          "4",
+          "384",
+          "7.1M",
+          "12.0s (7.8x)"
+        ],
+        [
+          "3",
+          "384",
+          "5.3M",
+          "9.2s (10.1x)"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Ablation: removing the value-relation transfer term.",
+      "columns": [
+        "Architecture",
+        "Model",
+        "SQuAD2",
+        "MNLI-m",
+        "SST-2"
+      ],
+      "rows": [
+        [
+          "M=6, h=384",
+          "MiniLM",
+          "72.4",
+          "82.2",
+          "91.0"
+        ],
+        [
+          "M=6, h=384",
+          "w/o Value-Rel",
+          "71.0",
+          "80.9",
+          "89.9"
+        ],
+        [
+          "M=4, h=384",
+          "MiniLM",
+          "69.4",
+          "80.3",
+          "90.2"
+        ],
+        [
+          "M=4, h=384",
+          "w/o Value-Rel",
+          "67.5",
+          "79.0",
+          "89.2"
+        ],
+        [
+          "M=3, h=384",
+          "MiniLM",
+          "66.2",
+          "78.8",
+          "89.3"
+        ],
+        [
+          "M=3, h=384",
+          "w/o Value-Rel",
+          "64.2",
+          "77.8",
+          "88.3"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Ablation: value-relation KL versus MSE over values with a projection matrix.",
+      "columns": [
+        "Architecture",
+        "Model",
+        "SQuAD2",
+        "MNLI-m",
+        "SST-2"
+      ],
+      "rows": [
+        [
+          "M=6, h=384",
+          "MiniLM (value-relation KL)",
+          "72.4",
+          "82.2",
+          "91.0"
+        ],
+        [
+          "M=6, h=384",
+          "Value-MSE",
+          "71.4",
+          "82.0",
+          "90.8"
+        ],
+        [
+          "M=4, h=384",
+          "MiniLM (value-relation KL)",
+          "69.4",
+          "80.3",
+          "90.2"
+        ],
+        [
+          "M=4, h=384",
+          "Value-MSE",
+          "68.3",
+          "80.1",
+          "89.9"
+        ],
+        [
+          "M=3, h=384",
+          "MiniLM (value-relation KL)",
+          "66.2",
+          "78.8",
+          "89.3"
+        ],
+        [
+          "M=3, h=384",
+          "Value-MSE",
+          "65.5",
+          "78.4",
+          "89.3"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Last-layer distillation versus layer-to-layer distillation with uniform layer mapping.",
+      "columns": [
+        "Architecture",
+        "Model",
+        "SQuAD2",
+        "MNLI-m",
+        "SST-2",
+        "Average"
+      ],
+      "rows": [
+        [
+          "M=6, h=384",
+          "MiniLM (last layer)",
+          "72.4",
+          "82.2",
+          "91.0",
+          "81.9"
+        ],
+        [
+          "M=6, h=384",
+          "+ layer-to-layer",
+          "71.6",
+          "81.8",
+          "90.6",
+          "81.3"
+        ],
+        [
+          "M=4, h=384",
+          "MiniLM (last layer)",
+          "69.4",
+          "80.3",
+          "90.2",
+          "80.0"
+        ],
+        [
+          "M=4, h=384",
+          "+ layer-to-layer",
+          "67.6",
+          "79.9",
+          "89.6",
+          "79.0"
+        ],
+        [
+          "M=3, h=384",
+          "MiniLM (last layer)",
+          "66.2",
+          "78.8",
+          "89.3",
+          "78.1"
+        ],
+        [
+          "M=3, h=384",
+          "+ layer-to-layer",
+          "64.8",
+          "77.7",
+          "88.6",
+          "77.0"
+        ]
+      ],
+      "source": "Table 7"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Average (dev)",
+      "meaning": "mean of the SQuAD 2.0 F1 and seven GLUE task scores (MNLI-m, SST-2, QNLI, CoLA, RTE, MRPC, QQP) after task-specific fine-tuning",
+      "better": "higher",
+      "context": "main task-agnostic quality measure, Table 2"
+    },
+    {
+      "name": "SQuAD 2.0 F1",
+      "meaning": "span-F1 on extractive question answering including unanswerable questions",
+      "better": "higher",
+      "context": "the hardest downstream task in the suite"
+    },
+    {
+      "name": "Inference time",
+      "meaning": "seconds for 100 QNLI batches on one P100 GPU",
+      "better": "lower",
+      "context": "the compression payoff, Table 4"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Last-layer attention transfer beats layer-to-layer hidden-state matching at equal student size",
+      "evidence": "81.9 vs 81.3 SQuAD/MNLI/SST average at M=6 and 80.0 vs 79.0 at M=4, with cheaper training",
+      "source": "Table 7"
+    },
+    {
+      "claim": "Value-relation transfer is a free, hidden-size-independent gain",
+      "evidence": "removing it costs 1.0-2.0 points (e.g. 66.2 to 64.2 SQuAD at M=3); value-MSE with projection is worse (65.5)",
+      "source": "Tables 5 and 6"
+    },
+    {
+      "claim": "Students keep nearly all BERT quality at large speedups",
+      "evidence": "6x768 student: 2.0x faster (46.9s vs 93.1s) retaining over 99% of performance; 3x384 runs 10.1x faster",
+      "source": "Tables 2 and 4"
+    }
+  ],
+  "remember": [
+    "Copy the teacher's last-layer attention, not every layer.",
+    "Value relations match any hidden size with zero extra parameters.",
+    "A teacher assistant rescues students under half the teacher's size."
+  ],
+  "self_check": [
+    {
+      "q": "Why does using only the last layer free the student's layer count?",
+      "a": "There is a single target attention source, so no mapping between teacher and student layers is defined or needed."
+    },
+    {
+      "q": "Why is no projection matrix needed for a narrow student?",
+      "a": "Value-relation matrices are $|x| \\times |x|$ softmax outputs regardless of hidden dimension, so teacher and student relations already live in the same space."
+    },
+    {
+      "q": "What happens if you drop the value-relation loss?",
+      "a": "Scores fall by 1-2 points across sizes (Table 5): attention-only mimicry is shallower than attention plus value-similarity mimicry."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer self-attention",
+      "one_line": "Queries, keys, values and the softmax attention distribution.",
+      "learn": "bert-naacl2019"
+    },
+    {
+      "concept": "Knowledge distillation",
+      "one_line": "Train a small student on a teacher's soft features.",
+      "learn": "distilling-knowledge-arxiv2015"
+    },
+    {
+      "concept": "KL divergence",
+      "one_line": "How much one probability distribution differs from another.",
+      "learn": null
+    },
+    {
+      "concept": "GLUE benchmark",
+      "one_line": "Nine sentence-level NLP tasks used to score distilled models.",
+      "learn": "roberta-arxiv2019"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/minilm-neurips2020/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Teacher's last-layer attention maps and value relations feed two KL losses that train the student.",
+      "caption": "Figure 1. Overview of Deep Self-Attention Distillation. The student is trained by deeply mimicking the self-attention behavior of the last Transformer layer of the teacher. In addition to the self-attention distributions, we introduce the self-attention value-relation transfer to help the student achieve a deeper mimicry. Our student models are named as MINILM."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/minilm-neurips2020.js",
+    "caption": "Six scenes: teacher to student, last-layer attention transfer, value-relation transfer, the summed loss, the teacher-assistant fan-out, and the headline numbers."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/minilm-neurips2020/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Deep self-attention distillation: a deep teacher (left) and a student (right) process the same tokens, and the student learns to copy the last-layer self-attention maps computed in the middle.",
+        "focus": [
+          [
+            0.005,
+            0.005,
+            0.5,
+            0.945
+          ],
+          [
+            0.5,
+            0.005,
+            0.995,
+            0.945
+          ]
+        ]
+      },
+      {
+        "caption": "The teacher is a deep Transformer: token embeddings $x_1 \\ldots x_5$ flow up through Block 1 all the way to the last block, Block L.",
+        "focus": [
+          [
+            0.005,
+            0.02,
+            0.19,
+            0.945
+          ]
+        ]
+      },
+      {
+        "caption": "Inside the teacher's last layer, queries, keys and values are extracted; their scaled dot-products give two maps: queries-keys and values-values.",
+        "focus": [
+          [
+            0.005,
+            0.02,
+            0.47,
+            0.945
+          ]
+        ]
+      },
+      {
+        "caption": "Attention transfer: a KL-divergence loss pulls the student's queries-keys map (orange) toward the teacher's map (blue).",
+        "focus": [
+          [
+            0.325,
+            0.09,
+            0.66,
+            0.43
+          ]
+        ]
+      },
+      {
+        "caption": "Value-relation transfer repeats the idea on values: a KL-divergence loss matches the student's values-values scaled dot-product matrix to the teacher's.",
+        "focus": [
+          [
+            0.325,
+            0.5,
+            0.66,
+            0.86
+          ]
+        ]
+      },
+      {
+        "caption": "On the student side, its own last layer produces queries, keys and values; a student of any depth or hidden size can be trained this way.",
+        "focus": [
+          [
+            0.66,
+            0.02,
+            0.99,
+            0.945
+          ]
+        ]
+      }
+    ]
+  }
+}

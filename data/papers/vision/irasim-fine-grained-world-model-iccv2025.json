@@ -1,0 +1,709 @@
+{
+  "id": "irasim-fine-grained-world-model-iccv2025",
+  "title": "IRASim: A Fine-Grained World Model for Robot Manipulation",
+  "authors": [
+    "Fangqi Zhu",
+    "Hongtao Wu",
+    "Song Guo",
+    "Yuxiao Liu",
+    "Chilam Cheang",
+    "Tao Kong"
+  ],
+  "year": 2025,
+  "conference": "ICCV",
+  "venue": "ICCV 2025",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "world-model",
+    "robot-manipulation",
+    "video-diffusion",
+    "diffusion-transformer",
+    "trajectory-conditioning",
+    "model-based-planning"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2406.14540",
+  "pdf_url": "https://arxiv.org/pdf/2406.14540",
+  "code_url": "https://github.com/bytedance/IRASim",
+  "verified": true,
+  "one_liner": "IRASim turns a robot action trajectory and past frames into a video of what happens next, accurate enough to train and plan policies against.",
+  "tldr": "A diffusion transformer predicts robot-manipulation videos from past frames and an action trajectory. Frame-level action conditioning beats video-level conditioning; at 679M parameters it improves simulation quality and enables model-based planning on real robots.",
+  "why_it_matters": "Evaluating robot policies on real hardware is slow and wears machines out. IRASim's simulated success rates correlate with real simulator success at 0.99 (Pearson), and its videos support planning on real robot tasks, suggesting fine-grained video simulation can absorb part of the real-world trial and error.",
+  "problem": "Training and evaluating robot manipulation policies normally means many real-world trials, which are slow and costly. Video-prediction baselines such as VDM (pixel-space U-Net) or LVDM (latent U-Net) blur the fine gripper-object contact events that actually decide task success, and general video generators were not built to follow robot action trajectories at fine granularity.",
+  "analogy": "Like an animatic in filmmaking: before shooting, you storyboard every shot from the script. IRASim is the animatic artist for robots - hand it the recent footage and the movement script, and it draws each upcoming frame, including whether the object slips from the gripper.",
+  "idea_in_5": "Robot policies are usually evaluated on the real hardware, which is slow. IRASim instead learns a world model: a video generator conditioned on past frames and a commanded action trajectory. Predicted videos are checked in latent space, then used for policy training and model-based planning. Frame-level conditioning, where each action steers only its own frames, beats a single video-level embedding. Scaled to 679M parameters, it simulates successes and failures alike.",
+  "toy_example": "Imagine a toy setup: a camera watches a 2-DoF arm push a block on a table. The model sees the last frame plus the next 15 commands - move right 2 cm, close gripper, push forward. It must draw the 15 frames that follow, block sliding exactly as commanded. If one command says 'rotate wrist' at frame 9, only frames near 9 should change because of it. Video-level conditioning smears that single action across the whole clip and the wrist turn appears too early; frame-level conditioning keeps it pinned to frame 9. This is exactly the failure IRASim measures between its Video-Ada and Frame-Ada variants.",
+  "prerequisites": "Familiarity with diffusion models, transformers, and basic robot-manipulation terminology (end-effector, actions, expert demonstrations).",
+  "prerequisites_v2": [
+    {
+      "concept": "Diffusion models",
+      "one_line": "Generators that learn to remove noise from data step by step.",
+      "learn": null
+    },
+    {
+      "concept": "Diffusion transformer",
+      "one_line": "A diffusion denoiser built from transformer blocks instead of U-Nets.",
+      "learn": null
+    },
+    {
+      "concept": "Latent space",
+      "one_line": "A compressed representation that an encoder-decoder pair maps images to and from.",
+      "learn": null
+    },
+    {
+      "concept": "Imitation learning",
+      "one_line": "Training a policy by cloning expert demonstrations.",
+      "learn": null
+    },
+    {
+      "concept": "Model-based planning",
+      "one_line": "Choosing actions by imagining their outcomes before executing them.",
+      "learn": null
+    }
+  ],
+  "keywords": [
+    {
+      "term": "world model",
+      "meaning": "A learned simulator that predicts future observations from past ones and actions."
+    },
+    {
+      "term": "trajectory-to-video",
+      "meaning": "Generating the frames a robot produces while executing an action trajectory."
+    },
+    {
+      "term": "frame-level conditioning",
+      "meaning": "Injecting each action separately so it controls only its own frames."
+    },
+    {
+      "term": "latent diffusion",
+      "meaning": "Diffusion run in a compressed latent space instead of pixels.",
+      "foundation": "latent-space"
+    },
+    {
+      "term": "diffusion transformer",
+      "meaning": "Transformer denoiser that replaced U-Nets in modern video generation."
+    },
+    {
+      "term": "model-based planning",
+      "meaning": "Scoring imagined future trajectories and executing the best one."
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "I_{t+1:t+n+1} = f(I_{t-h:t},\\, a_{t:t+n})",
+      "explanation": "The task definition. The world model $f$ takes $h$ historical camera frames $I_{t-h:t}$ and a trajectory of $n$ robot actions $a_{t:t+n}$, and must generate the $n$ future frames. Robot actions are typically 7 degrees of freedom: 3 translation, 3 rotation, 1 gripper.",
+      "intuition": "Given what the camera just saw and where the arm must move, the model imagines every frame of the resulting video.",
+      "symbols": [
+        {
+          "symbol": "$I_t$",
+          "meaning": "Camera frame at time $t$"
+        },
+        {
+          "symbol": "$f$",
+          "meaning": "The world model (video generator)"
+        },
+        {
+          "symbol": "$a_t$",
+          "meaning": "Robot action at time $t$, e.g. 7-D end-effector command"
+        },
+        {
+          "symbol": "$h$",
+          "meaning": "Number of historical frames used as condition"
+        },
+        {
+          "symbol": "$n$",
+          "meaning": "Number of future frames to predict"
+        }
+      ]
+    },
+    {
+      "latex": "L_{simple}(\\theta)=\\|\\epsilon_\\theta(x_t, t)-\\epsilon_t\\|^2",
+      "explanation": "Training objective of the denoiser. Future frames are encoded to latents, corrupted with noise $\\epsilon_t$, and the network $\\epsilon_\\theta$ learns to predict that noise; subtracting the prediction repeatedly reconstructs new video. Historical frames stay noise-free and carry no loss.",
+      "intuition": "Train the network to guess the noise added to a training frame; removing it step by step turns noise into a new video.",
+      "symbols": [
+        {
+          "symbol": "$\\epsilon_\\theta$",
+          "meaning": "Network's noise prediction, parameterized by $\\theta$"
+        },
+        {
+          "symbol": "$x_t$",
+          "meaning": "Noisy latent input at diffusion step $t$"
+        },
+        {
+          "symbol": "$t$",
+          "meaning": "Diffusion timestep"
+        },
+        {
+          "symbol": "$\\epsilon_t$",
+          "meaning": "The noise actually added to the latent"
+        }
+      ]
+    },
+    {
+      "latex": "x_i = x_i + (1+\\alpha_1^i)\\times\\mathrm{MHA}(\\gamma_1^i \\times \\mathrm{LayerNorm}(x_i) + \\beta_1^i)",
+      "explanation": "Frame-level adaptation inside a spatial attention block. Token features $x_i$ of frame $i$ are scaled and shifted by action-derived parameters $\\alpha_1^i, \\gamma_1^i, \\beta_1^i$ before and inside multi-head attention, so each frame's computation is modulated by the actions governing it.",
+      "intuition": "Each frame carries its own action-derived scale and shift, so an action modulates exactly the frames it should affect.",
+      "symbols": [
+        {
+          "symbol": "$x_i$",
+          "meaning": "Token features of frame $i$"
+        },
+        {
+          "symbol": "$\\alpha_1^i$",
+          "meaning": "Action-conditioned residual scale for frame $i$"
+        },
+        {
+          "symbol": "$\\gamma_1^i$",
+          "meaning": "Action-conditioned layer-norm scale for frame $i$"
+        },
+        {
+          "symbol": "$\\beta_1^i$",
+          "meaning": "Action-conditioned layer-norm shift for frame $i$"
+        },
+        {
+          "symbol": "$\\mathrm{MHA}$",
+          "meaning": "Multi-head attention"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Encode history and actions",
+      "what": "A frozen SDXL VAE compresses the historical frames; each future action is encoded into a conditioning embedding.",
+      "why": "Diffusion runs in latent space, so raw pixels never enter the denoiser."
+    },
+    {
+      "title": "Noise only the future frames",
+      "what": "Training adds diffusion noise only to frames to be predicted; historical frames stay clean and loss-free.",
+      "why": "The model keeps exact visual context while learning to denoise new content."
+    },
+    {
+      "title": "Predict noise with a transformer",
+      "what": "A diffusion transformer predicts noise for every future frame using memory-efficient spatial-temporal attention.",
+      "why": "Transformers scale better than U-Nets, the source of modern video gains."
+    },
+    {
+      "title": "Condition per frame (Frame-Ada)",
+      "what": "Each action gets its own scale and shift for the frames it governs; Video-Ada instead uses one shared embedding.",
+      "why": "Aligns every action with its frames, fixing smeared contact events."
+    },
+    {
+      "title": "Roll out long videos",
+      "what": "The last generated frame becomes the history for the next pass, extending trajectories past the trained length.",
+      "why": "IRASim rolls out videos of 150+ frames from one initial observation and trajectory."
+    },
+    {
+      "title": "Use predictions downstream",
+      "what": "Simulated rollouts train policies; a reward model scores sampled futures for real-robot planning.",
+      "why": "Shows simulation fidelity converts into policy success and planning."
+    }
+  ],
+  "pseudocode": "TRAIN: encode historical frames with frozen VAE -> encode each future action -> add noise to future-frame latents only -> run DiT blocks (spatial attention conditioned per frame by Frame-Ada scales/shifts; temporal attention over video) -> predict noise on future frames -> L_simple loss. SAMPLE: start from pure noise latents for n future frames -> PNDM, 50 steps, historical latents kept intact as condition -> decode with frozen VAE -> for long videos, feed last generated frame as next history.",
+  "method": "IRASim tackles trajectory-to-video prediction for robot manipulation. The goal, in the paper's own notation, is to generate the next $n$ camera frames $I_{t+1:t+n+1}$ given $h$ historical frames and a commanded action trajectory $a_{t:t+n}$. Robot actions are low-dimensional - typically 7 degrees of freedom (3 translation, 3 rotation, 1 gripper) - so the model must translate a precise control signal into pixel-level consequences, including which frames each action affects.\n\nArchitecture. IRASim is a latent diffusion model with a diffusion transformer (DiT) backbone, in the style of Sora. Images are compressed by a pre-trained, frozen SDXL VAE: a frame $I_t$ becomes a latent $z_t=\\mathrm{Enc}(I_t)$ and is recovered by $I_t=\\mathrm{Dec}(z_t)$. The denoiser operates on these latents and is trained with the standard diffusion objective $L_{simple}(\\theta)=\\|\\epsilon_\\theta(x_t,t)-\\epsilon_t\\|^2$, predicting the noise added at each training step. Sampling uses the PNDM solver with 50 steps. Because the historical frames are part of the condition, they are kept intact - no noise is added to them - and the loss is computed only on the frames being predicted. The backbone uses memory-efficient spatial-temporal attention: spatial attention mixes tokens within a frame, temporal attention mixes tokens across frames.\n\nTwo conditioning variants are the paper's central design comparison. Video-Ada (IRASim-Video-Ada) computes a single embedding from the whole action trajectory and the diffusion timestep, then applies it as a scale-and-shift modulation shared by every transformer block - a video-level signal. Frame-Ada (IRASim-Frame-Ada) instead encodes each action individually. Spatial blocks receive per-frame conditioning: the action governing frame $i$ produces scale and shift parameters that modulate that frame's layer-norm and residual path inside multi-head attention, so one action can only touch its own frames. Temporal blocks still see the video-level embedding, letting frames exchange information. The paper's motivation is that fine-grained manipulation events - a gripper closing on an object, an object slipping - are caused by single actions, and a shared video-level signal forces every frame to react to every action, blurring exactly those events.\n\nLong-horizon generation is handled autoregressively: to produce a trajectory longer than the trained window, the last generated frame is treated as a historical frame for the next pass. The paper reports horizons of 150+ frames and resolutions up to 288x512. Configurations span IRASim-S (33M parameters, 12 layers, hidden 384), B (132M), L (461M), and XL (679M, 28 layers, hidden 1152, 16 heads, patch size 2), all trained from scratch with AdamW, constant learning rate 1e-4, batch size 64, 300k steps, gradient clipping 0.1, and EMA 0.9999. On one A100 GPU, generating a 16-frame, roughly 4-second video takes about 30 seconds using 8GB of memory.\n\nEvaluation protocol. The four real-robot datasets are RT-1, Bridge, Language-Table, and RoboNet. RT-1 and Bridge use 7-DoF actions, Language-Table 2-DoF, RoboNet up to 5-DoF. RT-1, Bridge, and Language-Table follow one historical frame plus 15 actions predicting the next 15 frames; RoboNet follows iVideoGPT's protocol with 2 historical frames and 10 predicted frames. Because the task is reconstruction-like, the paper makes Latent L2 error and PSNR its primary metrics, noting that FID and FVD do not reflect human preference here and are not computed for long videos. Downstream evaluations then test whether fidelity converts into usefulness: policy evaluation against a LIBERO simulator, model-based planning on the Push-T benchmark, and goal-image-conditioned planning on three real-robot tasks, plus a human preference study and a keyboard/VR controllability demo. The datasets differ substantially in scale: RT-1 provides 82,069 training episodes (2,314,893 samples), Bridge 25,460 episodes (482,701 samples), Language-Table 170,256 episodes (1,483,133 samples), and RoboNet 162,161 episodes (2,540,500 samples), where a sample is a 4-second, 16-frame clip. Training the XL configuration on RT-1 used 32 A800 GPUs for 2381 GPU-hours, with comparable budgets of 2371 and 2369 GPU-hours for Bridge and Language-Table. Averaged long-trajectory lengths are 42.5 frames for RT-1, 33.4 for Bridge, and 23.7 for Language-Table, which is why autoregressive extension is evaluated at all.",
+  "experiments": "Experiments: (1) short-trajectory prediction vs VDM, LVDM on RT-1, Bridge, Language-Table (PSNR, SSIM, Latent L2, FID, FVD); (2) long-trajectory autoregressive prediction (Latent L2, PSNR); (3) RoboNet comparison vs MaskViT and iVideoGPT; (4) scaling curves 33M-679M over 150K-300K steps; (5) human preference study (5 participants, 10 clips per dataset, 90 pairs each); (6) LIBERO policy evaluation with 4 diffusion policies and Pearson correlation vs ground-truth simulator success; (7) Push-T model-based planning over P post-trained rollouts and K candidates; (8) real-robot model-based planning on Close Drawer and Place Mandarin (green/red plate) with ResNet50-feature and MSE reward models; (9) keyboard and VR controllability demos.",
+  "results_tables": [
+    {
+      "name": "Short-trajectory prediction (Table 1)",
+      "headers": [
+        "Dataset",
+        "Model",
+        "PSNR up",
+        "SSIM up",
+        "Latent L2 down",
+        "FID down",
+        "FVD down"
+      ],
+      "rows": [
+        [
+          "RT-1",
+          "VDM",
+          "13.762",
+          "0.554",
+          "0.4983",
+          "41.23",
+          "371.13"
+        ],
+        [
+          "RT-1",
+          "LVDM",
+          "25.041",
+          "0.815",
+          "0.2244",
+          "4.26",
+          "30.72"
+        ],
+        [
+          "RT-1",
+          "IRASim-Video-Ada",
+          "25.446",
+          "0.823",
+          "0.2191",
+          "4.34",
+          "29.27"
+        ],
+        [
+          "RT-1",
+          "IRASim-Frame-Ada",
+          "26.048",
+          "0.833",
+          "0.2099",
+          "5.60",
+          "25.58"
+        ],
+        [
+          "Bridge",
+          "VDM",
+          "18.520",
+          "0.741",
+          "0.3709",
+          "39.82",
+          "127.25"
+        ],
+        [
+          "Bridge",
+          "LVDM",
+          "23.546",
+          "0.810",
+          "0.2155",
+          "10.59",
+          "35.06"
+        ],
+        [
+          "Bridge",
+          "IRASim-Video-Ada",
+          "24.733",
+          "0.827",
+          "0.2021",
+          "10.30",
+          "23.03"
+        ],
+        [
+          "Bridge",
+          "IRASim-Frame-Ada",
+          "25.275",
+          "0.833",
+          "0.1947",
+          "10.51",
+          "20.91"
+        ],
+        [
+          "Language-Table",
+          "VDM",
+          "23.067",
+          "0.857",
+          "0.3204",
+          "64.63",
+          "136.56"
+        ],
+        [
+          "Language-Table",
+          "LVDM",
+          "28.254",
+          "0.889",
+          "0.1704",
+          "6.85",
+          "24.34"
+        ],
+        [
+          "Language-Table",
+          "IRASim-Video-Ada",
+          "23.893",
+          "0.859",
+          "0.2028",
+          "7.05",
+          "73.84"
+        ],
+        [
+          "Language-Table",
+          "IRASim-Frame-Ada",
+          "28.818",
+          "0.888",
+          "0.1660",
+          "6.38",
+          "48.49"
+        ]
+      ],
+      "source": "https://arxiv.org/pdf/2406.14540 (Table 1)"
+    },
+    {
+      "name": "Long-trajectory prediction, Latent L2 / PSNR (Table 3)",
+      "headers": [
+        "Model",
+        "RT-1",
+        "Bridge",
+        "Language-Table"
+      ],
+      "rows": [
+        [
+          "LVDM",
+          "0.2567 / 23.573",
+          "0.2534 / 21.792",
+          "0.1776 / 26.215"
+        ],
+        [
+          "IRASim-Video-Ada",
+          "0.2519 / 23.984",
+          "0.2385 / 22.868",
+          "0.2112 / 22.551"
+        ],
+        [
+          "IRASim-Frame-Ada",
+          "0.2408 / 24.615",
+          "0.2306 / 23.260",
+          "0.1730 / 26.773"
+        ]
+      ],
+      "source": "https://arxiv.org/pdf/2406.14540 (Table 3)"
+    },
+    {
+      "name": "Push-T model-based planning: average IoU over 100 trials (Table 5)",
+      "headers": [
+        "P (post-trained rollouts)",
+        "K=1",
+        "K=5",
+        "K=10",
+        "K=50"
+      ],
+      "rows": [
+        [
+          "0",
+          "0.637",
+          "0.679",
+          "0.572",
+          "0.418"
+        ],
+        [
+          "100",
+          "0.637",
+          "0.847",
+          "0.878",
+          "0.888"
+        ],
+        [
+          "200",
+          "0.637",
+          "0.866",
+          "0.916",
+          "0.912"
+        ],
+        [
+          "500",
+          "0.637",
+          "0.907",
+          "0.906",
+          "0.938"
+        ],
+        [
+          "1000",
+          "0.637",
+          "0.886",
+          "0.945",
+          "0.961"
+        ]
+      ],
+      "source": "https://arxiv.org/pdf/2406.14540 (Table 5)"
+    },
+    {
+      "name": "Real-robot model-based planning: success rate (Table 6)",
+      "headers": [
+        "Reward model",
+        "Close Drawer",
+        "Place Mandarin on Green Plate",
+        "Place Mandarin on Red Plate"
+      ],
+      "rows": [
+        [
+          "Random",
+          "0.20",
+          "0.07",
+          "0.13"
+        ],
+        [
+          "IRASim (ResNet50)",
+          "0.60",
+          "0.73",
+          "0.60"
+        ],
+        [
+          "IRASim (MSE)",
+          "0.87",
+          "0.80",
+          "0.87"
+        ]
+      ],
+      "source": "https://arxiv.org/pdf/2406.14540 (Table 6)"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "PSNR",
+      "meaning": "Pixel fidelity vs the ground-truth video; SSIM reported alongside.",
+      "better": "up",
+      "context": "Primary metric for the reconstruction-like prediction task."
+    },
+    {
+      "name": "Latent L2",
+      "meaning": "L2 distance in VAE latent space between prediction and truth.",
+      "better": "down",
+      "context": "Primary metric; also the metric in the scaling curves."
+    },
+    {
+      "name": "Success rate",
+      "meaning": "Fraction of rollouts or trials that complete the task.",
+      "better": "up",
+      "context": "LIBERO, Push-T IoU over 100 trials, and real-robot tasks."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Frame-level conditioning beats video-level conditioning and both baselines on short trajectories.",
+      "evidence": "PSNR 26.048 vs 25.446 (Video-Ada) and 25.041 (LVDM) on RT-1; 25.275 vs 24.733 and 23.546 on Bridge; in a human user study, raters preferred IRASim-Frame-Ada over all comparing methods across all three datasets.",
+      "source": "Table 1 and Figure 4 of the paper"
+    },
+    {
+      "claim": "Quality scales with model size and training steps.",
+      "evidence": "From IRASim-S (33M) to XL (679M) over 150K-300K steps, Latent L2 keeps improving on all three datasets.",
+      "source": "Figure 5"
+    },
+    {
+      "claim": "Simulation fidelity transfers to policy training and planning.",
+      "evidence": "Pearson 0.99 vs ground-truth LIBERO success rates; Push-T average IoU rises from 0.637 at K=1 to 0.961 at K=50 with P=1000; real-robot success up to 0.87 with an MSE reward model vs 0.20 for random.",
+      "source": "Tables 4, 5, and 6"
+    }
+  ],
+  "limitations": "The paper states its own limits. Video generation is not real-time: a 16-frame, ~4-second clip takes about 30 seconds on one A100. FID and FVD are not computed for long videos because they do not reflect human preference. On Push-T, gains plateau at small candidate counts K, and the authors note that data size and test-time computation should scale simultaneously. Listed future work: distilling the diffusion planner and reinforcement learning inside the world model.",
+  "impact": "IRASim showed that per-frame action conditioning matters more than backbone scale for manipulation video prediction, and it demonstrated the full loop - simulate, train, plan - on real robots. It is a reference point for robot world models and for using video generation as test-time computation in manipulation.",
+  "reading_guide": "Read Section 3 for the task definition and the Video-Ada vs Frame-Ada conditioning designs, Table 1 for the headline quality gap, and Figure 5 for the scaling argument. Section 4 and Tables 4-6 carry the downstream evidence: policy evaluation, Push-T planning, and real-robot planning. Skim Figure 4 (human preference) and Figure 9 (keyboard/VR control) for qualitative confidence.",
+  "discussion_questions": [
+    "In the Figure 4 human study, Frame-Ada beats Video-Ada on all three datasets, yet the edge is slim on RT-1 and Bridge (38% vs 30% and 36% vs 34% win-vs-loss) but wide on Language-Table (66% vs 14%). What does that suggest about when per-frame conditioning matters most?",
+    "Push-T quality improves with both more post-trained rollouts and more candidates; what does this say about the joint scaling of simulator data and test-time compute?",
+    "The reward model built on MSE features beat ResNet50 features for real-robot planning - what properties should a good value model for imagined videos have?"
+  ],
+  "glossary": [
+    {
+      "term": "World model",
+      "explanation": "A learned simulator that predicts future observations given past observations and actions."
+    },
+    {
+      "term": "Trajectory-to-video",
+      "explanation": "The task of generating future camera frames from historical frames and an action trajectory."
+    },
+    {
+      "term": "Frame-Ada",
+      "explanation": "IRASim's frame-level conditioning: each action modulates only the frames it governs."
+    },
+    {
+      "term": "Video-Ada",
+      "explanation": "Conditioning variant using one trajectory-wide embedding shared by all frames."
+    },
+    {
+      "term": "DiT",
+      "explanation": "Diffusion transformer - a denoising network built from transformer blocks."
+    },
+    {
+      "term": "Autoregressive rollout",
+      "explanation": "Extending a video by feeding the last generated frame back as history."
+    },
+    {
+      "term": "Push-T",
+      "explanation": "A standard 2D benchmark: push a square to match a target contour; scored by IoU."
+    },
+    {
+      "term": "Post-trained rollouts",
+      "explanation": "Extra simulated rollouts from the current policy, used to train the reward model."
+    }
+  ],
+  "remember": [
+    "Frame-Ada: each action conditions only its own frames.",
+    "Frozen SDXL VAE plus a 679M diffusion transformer, trained from scratch.",
+    "Simulated success rates match real simulator success at 0.99 Pearson."
+  ],
+  "self_check": [
+    {
+      "q": "What exactly conditions the generator, and what stays noise-free?",
+      "a": "Historical frames and the action trajectory condition it; the historical frames are kept intact with no noise added, and loss is computed only on predicted frames."
+    },
+    {
+      "q": "Which two conditioning variants are compared, and what is the difference?",
+      "a": "Video-Ada shares one trajectory-level scale/shift embedding across all blocks; Frame-Ada encodes each action individually so spatial blocks condition each frame by its own governing action."
+    },
+    {
+      "q": "How does IRASim generate videos longer than its trained window?",
+      "a": "Autoregressively: the last generated frame becomes the historical frame for the next pass, reaching 150+ frame horizons."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig1-overview.png",
+      "label": "IRASim overview",
+      "caption": "Figure 1 Overview of IRASim. IRASim is a fine-grained world model for robot manipulation. It generates high-fidelity videos that simulate accurate robot-object interactions of a robot executes an action trajectory, given historical observation.",
+      "section": "idea",
+      "what_to_see": "Historical frames plus an action trajectory on the left; the generated future video of robot-object interaction on the right."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig2-architecture.png",
+      "label": "Network architecture",
+      "caption": "Figure 2 Network Architecture of IRASim. (a) shows the general diffusion transformer architecture of IRASim. The input to IRASim includes the historical frames and the given trajectory. (b) Video-level adaptation (Video-Ada). (c) Frame-level adaptation (Frame-Ada).",
+      "section": "method",
+      "what_to_see": "Panel (b) vs (c): one shared conditioning embedding in Video-Ada versus per-frame action embeddings in Frame-Ada."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig4-human-pref.png",
+      "label": "Human preference study",
+      "caption": "Figure 4 Human Preference Evaluation. We perform a user study to evaluate the human preference between IRASim-Frame-Ada and other baseline methods.",
+      "section": "results",
+      "what_to_see": "Win/tie/loss percentages of 5 participants; Frame-Ada beats VDM on 100% of pairs across all three datasets."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig5-scaling.png",
+      "label": "Scaling behavior",
+      "caption": "Figure 5 Scaling. IRASim scales effectively with the increase of model sizes and training steps.",
+      "section": "results",
+      "what_to_see": "Latent L2 keeps dropping from S (33M) to XL (679M) as steps grow from 150K to 300K; curves never cross."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig6-policy-eval.png",
+      "label": "Policy evaluation rollouts",
+      "caption": "Figure 6 Policy Evaluation with IRASim. IRASim can simulate both successful and failed rollouts. Notably, it is able to simulate a bowl slipping from the gripper.",
+      "section": "results",
+      "what_to_see": "Rows of simulated policy rollouts, including a failure case where the bowl slips from the gripper."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig7-planning.png",
+      "label": "Test-time-compute planning",
+      "caption": "Figure 7 IRASim simulates the visual outcomes of different trajectories sampled from the policy and predicts the value of the final frame with a reward model. By selecting and executing the trajectory with the highest predicted value, we enhance the existing policy by spending more time thinking (test-time compute).",
+      "section": "results",
+      "what_to_see": "Sampled Push-T futures with predicted values (0.242, 0.274, 0.386); the highest-value trajectory is executed."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig8-real-planning.png",
+      "label": "Real-robot planning rollouts",
+      "caption": "Figure 8 Qualitative Results on Real-Robot Model-based Planning. Historical frames are highlighted in red boxes, goal images in green boxes, real-robot rollouts in blue boxes, and videos generated by IRASim are shown in orange boxes. IRASim can generate videos, that faithfully matches with the ground truth in tasks involving object transportation and articulated object manipulation, enabling effective model-based planning.",
+      "section": "results",
+      "what_to_see": "Close Drawer and Place Mandarin tasks: generated videos (orange) track real rollouts (blue) across three tasks."
+    },
+    {
+      "file": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig9-controllability.png",
+      "label": "Keyboard and VR control",
+      "caption": "Figure 9 Flexible Action Controllability. We showcase controlling (a) the virtual robot in Language-Table with arrow keys on a keyboard and (b) the robot in RT-1 with a VR controller. Predictions are in orange boxes; initial frames are in green boxes.",
+      "section": "results",
+      "what_to_see": "Live control: arrow-key inputs and VR controller moves steer the generated robot video frame by frame."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n  A[Historical frames] --> B[Frozen SDXL VAE encoder]\n  C[Action trajectory] --> D[Action encoders]\n  B --> E[DiT denoiser, PNDM 50 steps]\n  D --> E\n  E -->|Frame-Ada: per-frame scale and shift| E\n  E --> F[VAE decoder: future frames]\n  F --> G{Longer video needed?}\n  G -->|yes: last frame becomes history| B\n  G -->|no| H[Policy training / reward-model planning]"
+  },
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "Denoising Diffusion Probabilistic Models (NeurIPS 2020)",
+    "Scalable Diffusion Models with Transformers (ICCV 2023)"
+  ],
+  "read_next": [
+    "iVideoGPT: Scalable Video Generation as Autoregressive Transforms (NeurIPS 2023)",
+    "RT-1: Robotics Transformer for Real-World Control at Scale (CoRL 2023)"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2406.14540",
+    "https://arxiv.org/pdf/2406.14540"
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/irasim-fine-grained-world-model-iccv2025/fig2-architecture.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Noisy input: stacked noisy frames beside the clean historical frame form the video condition entering the denoiser.",
+        "focus": [
+          [
+            0.083,
+            0.7537,
+            0.2673,
+            0.9507
+          ]
+        ]
+      },
+      {
+        "caption": "Conditioning signals: the robot action trajectory (red curve) and the diffusion timestep guide every denoising step.",
+        "focus": [
+          [
+            0.2614,
+            0.7537,
+            0.3179,
+            0.9507
+          ],
+          [
+            0.3209,
+            0.7537,
+            0.3921,
+            0.9507
+          ]
+        ]
+      },
+      {
+        "caption": "Tokens and embeddings: frames are encoded and patchified, actions pass through an MLP, and the timestep is embedded.",
+        "focus": [
+          [
+            0.083,
+            0.6298,
+            0.3921,
+            0.7244
+          ]
+        ]
+      },
+      {
+        "caption": "The repeated denoising block alternates a temporal attention block (blue) with a spatial attention block (orange), applied L times.",
+        "focus": [
+          [
+            0.0859,
+            0.3316,
+            0.3891,
+            0.5965
+          ]
+        ]
+      },
+      {
+        "caption": "Output head: a linear layer unpatchifies the features into the predicted noise for the next frame.",
+        "focus": [
+          [
+            0.0808,
+            0.1997,
+            0.3921,
+            0.2943
+          ],
+          [
+            0.0808,
+            0.0706,
+            0.3921,
+            0.1651
+          ]
+        ]
+      },
+      {
+        "caption": "Video-level adaptation inserts trainable blocks: a blue temporal group and an orange spatial group share single per-layer scales across the whole video.",
+        "focus": [
+          [
+            0.42,
+            0.0652,
+            0.6821,
+            0.9534
+          ]
+        ]
+      },
+      {
+        "caption": "Frame-level adaptation mirrors the design but gives each frame its own scales, drawn as per-frame yellow tokens plus a cyan timestep token.",
+        "focus": [
+          [
+            0.6843,
+            0.0652,
+            0.9618,
+            0.9534
+          ]
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,615 @@
+{
+  "id": "picard-emnlp2021",
+  "title": "PICARD: Parsing Incrementally for Constrained Auto-Regressive Decoding from Language Models",
+  "authors": [
+    "Torsten Scholak",
+    "Nathan Schucher",
+    "Dzmitry Bahdanau"
+  ],
+  "year": 2021,
+  "conference": "EMNLP",
+  "venue": "EMNLP 2021",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "constrained decoding",
+    "text-to-SQL",
+    "language models",
+    "beam search",
+    "parsing",
+    "T5",
+    "structured output"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2109.05093",
+  "pdf_url": "https://arxiv.org/pdf/2109.05093",
+  "code_url": "https://github.com/ElementAI/picard",
+  "tldr": "Fine-tuned language models often emit invalid SQL. PICARD incrementally parses each partial hypothesis and rejects any token that cannot lead to a valid query, lifting T5-3B to state of the art on Spider and CoSQL - no retraining needed.",
+  "why_it_matters": "Text-to-SQL sits inside enterprise pipelines, where a syntactically broken query is not a cosmetic issue - it crashes downstream execution. Before PICARD, about 12% of raw T5-3B predictions on Spider's development set failed to execute. PICARD removes most of those errors without touching the model, so every existing fine-tuned text-to-SQL system can be improved for free at inference time. More broadly, it established the pattern now everywhere in LLM deployments: enforce grammar- or schema-level constraints during decoding, not after.",
+  "prerequisites": "Comfort with sequence-to-sequence language models and autoregressive decoding; basic beam search; SQL basics - SELECT, FROM, and column references like table.column. No prior parser knowledge is needed; incremental parsing is only used at an intuitive level.",
+  "problem": "Fine-tuned language models generate text-to-SQL queries that are not always valid SQL. Misspelled keywords, references to non-existent columns, missing FROM clauses, and columns that are never brought into scope all occur in practice - on Spider's development set, 12% of raw T5-3B predictions fail execution. Filtering after generation is wasteful: invalid hypotheses consume beam slots and crowd out valid ones, which is why prior filtering work needed very large beams (16 to 100) to compensate.",
+  "method": "PICARD is a constrained-decoding method for text-to-SQL that operates entirely at inference time. The model is a standard fine-tuned autoregressive sequence-to-sequence transformer (T5 in the paper). At every decoding step, PICARD takes three inputs: the token ids of the hypothesis generated so far, the log-softmax scores the model assigns to every vocabulary token, and the SQL schema of the target database - table names, column names, and which column belongs to which table. It then warps those scores: any token that cannot lead to a syntactically valid SQL query gets its score set to $-\\infty$, making it unreachable for the rest of the search. Because this happens inside the decoder, no retraining, fine-tuning, or loss modification is required, and the approach is compatible with any autoregressive decoder and vocabulary.\n\nFormally, let $s_t(w)$ be the model's log-softmax score for token $w$ at step $t$, given the current hypothesis $y_{<t}$. PICARD restricts candidates to the top-$k$ tokens by $s_t$ (top-2 by default) and asks, for each candidate, one question: can the hypothesis extended by this token still be completed into a valid SQL query? The answer comes from an incremental parser - a parser that consumes tokens one at a time and maintains a parse state that can be extended as new tokens arrive. The implementation builds on the attoparsec parsing library and uses monadic parser combinators in the style of Parsec: small check functions compose into a single pipeline covering the SQL grammar. Whenever the parse state cannot be extended, the token is rejected immediately, rather than waiting for the full sequence to be generated and checked at the end.\n\nThe checks come in four nested modes of increasing strength. Off: no checking at all, the unconstrained baseline. Lexing: the detokenized output is split into whitespace-delimited SQL keywords, punctuation, operators, literals, and identifiers, and each token is checked against the SQL vocabulary and the database schema; the order of tokens does not matter in this mode. Lexing catches misspelled keywords and references to non-existent tables or columns; in the paper's example, a model targeting a database whose column is called cell_number proposes cell_phone, which fails the schema lookup and dies. Parsing without guards: the partial hypothesis must build a valid SQL abstract syntax tree. This enforces clause and keyword ordering, rejects queries with a missing FROM clause, and enforces column-existence rules - a reference of the form table.column is valid only if that table contains the column, and the same check applies through aliases and sub-queries; duplicate table-alias bindings inside one select scope are prohibited, while shadowing in a surrounding scope is allowed. Parsing with guards adds scoping checks: every referenced table or alias must eventually be brought into scope by a FROM clause, an alias must resolve to a table or sub-query that contains the referenced columns, and a bare column name must appear in exactly one table that eventually comes into scope. Guards are evaluated eagerly - the parser fails as soon as a reference can no longer be repaired, typically right after the FROM clause is parsed.\n\nWith warped scores, ordinary search proceeds unchanged: greedy decoding picks the highest-scored token, and beam search keeps the top hypotheses by cumulative warped score. The paper evaluates beams of size 1, 2, 4, and 8, with top-k token restrictions of 2, 4, and 8. A key property is that rejected hypotheses never enter the beam at all: a token vetoed at step $t$ cannot consume a beam slot or crowd out a valid candidate, which is what separates PICARD from post-hoc filtering methods that discard invalid sequences only at the end of decoding.\n\nExperiments use T5-Base, T5-Large, and T5-3B fine-tuned on Spider (7,000 training examples) and, for dialog state tracking, on CoSQL data. Evaluation is fully zero-shot: neither questions nor databases overlap between training and test data. Questions and schemas are serialized into the encoder input following the scheme of Shaw et al., with database values attached in the BRIDGE style; for CoSQL, previous questions are appended in reverse-chronological order. Inputs are truncated at 512 tokens and target queries are lowercased. Training uses Adafactor, batch size 2048, learning rate $10^{-4}$, for up to 3072 epochs.\n\nFinally, the authors compare incremental checking against a finalize-only variant that applies the same checks only when a sequence ends. Finalize-only filtering still helps over no constraint, but much less; its gap to incremental decoding shrinks only at very large beam sizes - 16 to 64 in prior filtering work, and around 100 in later work - where the huge beam compensates for the many invalid hypotheses occupying beam slots. The comparison is not exactly equivalent to filtering finalized beams, because PICARD's rejected hypotheses never enter the beam in the first place.",
+  "key_equations": [
+    {
+      "latex": "s_t(w) = \\log p_\\theta(w \\mid y_{<t})",
+      "explanation": "At decoding step $t$, the model produces a log-softmax score $s_t(w)$ for every token $w$ in the vocabulary; these are the only numbers PICARD is allowed to modify.",
+      "intuition": "The model's raw opinion: how likely each vocabulary token is to come next, given what has been generated so far.",
+      "symbols": [
+        {
+          "symbol": "s_t(w)",
+          "meaning": "the model's score for candidate token w at step t, in log space"
+        },
+        {
+          "symbol": "p_\\theta",
+          "meaning": "the model's probability distribution over the vocabulary, parameterized by theta"
+        },
+        {
+          "symbol": "w",
+          "meaning": "one candidate token from the vocabulary"
+        },
+        {
+          "symbol": "y_{<t}",
+          "meaning": "the hypothesis generated so far at step t"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "the fine-tuned model parameters"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{A}_t = \\{ w \\in V : y_{<t} \\cdot w \\text{ extends to a valid SQL query} \\}",
+      "explanation": "The set of tokens that can still be completed into a valid SQL query, given the current prefix. PICARD computes this set incrementally, token by token.",
+      "intuition": "All tokens that could still end inside a well-formed query. The set shrinks as the hypothesis grows.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{A}_t",
+          "meaning": "the admissible set at step t: tokens that can extend to a valid query"
+        },
+        {
+          "symbol": "V",
+          "meaning": "the model vocabulary, all tokens it can emit"
+        },
+        {
+          "symbol": "w",
+          "meaning": "a candidate token"
+        },
+        {
+          "symbol": "y_{<t}",
+          "meaning": "the current hypothesis prefix"
+        }
+      ]
+    },
+    {
+      "latex": "w \\in \\mathcal{A}_t \\Rightarrow \\tilde{s}_t(w) = s_t(w), \\qquad w \\notin \\mathcal{A}_t \\Rightarrow \\tilde{s}_t(w) = -\\infty",
+      "explanation": "The score-warping rule: tokens in the admissible set keep the model score; tokens outside it are set to $-\\infty$ and can never be selected again.",
+      "intuition": "The veto. Admissible tokens keep the model score; everything else becomes unreachable, no matter how confident the model is.",
+      "symbols": [
+        {
+          "symbol": "\\tilde{s}_t(w)",
+          "meaning": "the warped score that search actually uses at step t"
+        },
+        {
+          "symbol": "s_t(w)",
+          "meaning": "the original model score for token w"
+        },
+        {
+          "symbol": "-\\infty",
+          "meaning": "negative infinity: a score no search will ever select"
+        },
+        {
+          "symbol": "\\mathcal{A}_t",
+          "meaning": "the admissible set at step t"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{C}_t = \\mathrm{TopK}_k \\left( s_t(\\cdot) \\right)",
+      "explanation": "To save parser time, the checks only run on the top-$k$ tokens by model score (top-2 by default), not the whole vocabulary.",
+      "intuition": "PICARD only spends parser work on tokens the model actually considers; the rest are never checked.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{C}_t",
+          "meaning": "the set of candidate tokens actually checked at step t"
+        },
+        {
+          "symbol": "k",
+          "meaning": "how many top tokens are checked; top-2 by default"
+        },
+        {
+          "symbol": "s_t(\\cdot)",
+          "meaning": "the vector of model scores over the whole vocabulary"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y} = \\arg\\max_{y \\in \\mathcal{B}} \\sum_{t=1}^{|y|} \\tilde{s}_t(y_t \\mid y_{<t})",
+      "explanation": "The decoding objective on warped scores: the output maximizes the sum of warped scores among all hypotheses the beam holds.",
+      "intuition": "Beam search on warped scores: the final query is the highest-scoring fully valid sequence the search produced.",
+      "symbols": [
+        {
+          "symbol": "\\hat{y}",
+          "meaning": "the final output query returned by decoding"
+        },
+        {
+          "symbol": "\\mathcal{B}",
+          "meaning": "the beam of hypotheses kept at each step"
+        },
+        {
+          "symbol": "\\tilde{s}_t",
+          "meaning": "the warped score of a token at step t"
+        },
+        {
+          "symbol": "|y|",
+          "meaning": "the length of the hypothesis, in tokens"
+        }
+      ]
+    }
+  ],
+  "experiments": "Two benchmarks: Spider (text-to-SQL; exact-set-match and execution accuracy on dev and test) and CoSQL (dialog state tracking; question match and interaction match). Ablations: the four PICARD modes crossed with beam sizes 1-8 and top-k of 2/4/8 (Figures 1 and 3); incremental versus finalize-only checking; invalid-prediction rate before and after (12% down to 2%); and latency on an NVIDIA A100-SXM4-40GB (2.5 to 3.1 seconds per sample at beam 4).",
+  "limitations": "PICARD enforces lexical, grammatical, and schema-level validity only. It does not check type compatibility - for example whether a join compares comparable types - which the authors leave to future work, together with column-type matching for union, except, and intersect. A syntactically valid query can still be semantically wrong: it may query the wrong table or miss the intent of the question. There is a latency cost: about 3.1 versus 2.5 seconds per sample at beam 4 on an A100. Top-k of 1, equivalent to constrained greedy decoding, was not tested. Evaluation is text-to-SQL only; applying the approach to another formal language requires writing a new incremental parser.",
+  "impact": "PICARD seeded the family of grammar- and schema-constrained decoding methods now standard in LLM applications - from structured JSON output to code generation to database agents. It showed that inference-time constraints can lift a small fine-tuned model past much larger specialized systems: T5-3B plus PICARD matches or exceeds LGESQL+ELECTRA and SMBOP on Spider. The method is model-agnostic and needs no retraining, making it cheap to adopt, and its incremental-parser design - check the prefix at every step - is reused by later constrained-decoding systems.",
+  "reading_guide": "Start with the introduction and Figure 2 (the constrained beam-search illustration), then read the four modes in Section 3 in order - lexing first, guards last. Table 1 (Spider) and Table 2 (CoSQL) give the headline numbers; Figure 3 (mode ablation) shows why incremental checking beats finalize-only filtering. The appendix details serialization and training hyperparameters. If you want only the core idea: the paragraph defining the four modes and the top-k score-warping rule.",
+  "discussion_questions": [
+    "Why is setting a rejected token's score to $-\\infty$ cheaper than generating all hypotheses and filtering invalid ones at the end?",
+    "Which kinds of model errors require the guards mode rather than lexing or plain parsing? Give an example of each.",
+    "PICARD guarantees the query is valid SQL but not that it answers the question. Design one additional check that would catch semantic errors.",
+    "Why does beam size matter more for stronger parsing modes than for the unconstrained baseline?",
+    "What would you need to build to apply PICARD to a language other than SQL? Which checks would carry over unchanged?"
+  ],
+  "glossary": [
+    {
+      "term": "autoregressive decoding",
+      "explanation": "generating a sequence one token at a time, each token conditioned on all previous ones"
+    },
+    {
+      "term": "beam search",
+      "explanation": "a decoder search that keeps the highest-scoring partial hypotheses at each step instead of a single greedy path"
+    },
+    {
+      "term": "log-softmax",
+      "explanation": "the model's per-token scores in log space; scores of a full sequence add up to its log-probability"
+    },
+    {
+      "term": "constrained decoding",
+      "explanation": "restricting the token choices during generation so the output must follow formal rules"
+    },
+    {
+      "term": "incremental parsing",
+      "explanation": "checking a token prefix as it grows, extending the parse state token by token instead of parsing at the end"
+    },
+    {
+      "term": "parser combinator",
+      "explanation": "a technique for building parsers by composing small check functions; PICARD's implementation follows this style"
+    },
+    {
+      "term": "abstract syntax tree",
+      "explanation": "the tree structure a parser builds to represent the grammatical structure of a query"
+    },
+    {
+      "term": "lexing",
+      "explanation": "splitting text into words and symbols and checking each against a known vocabulary or schema; PICARD's weakest checking mode"
+    },
+    {
+      "term": "guard",
+      "explanation": "PICARD's strictest mode: scoping checks ensuring every table and column reference resolves to something real"
+    },
+    {
+      "term": "exact-set-match (EM)",
+      "explanation": "the Spider metric comparing parsed predicted and gold queries in normalized form; insensitive to literal values"
+    },
+    {
+      "term": "execution accuracy (EX)",
+      "explanation": "running predicted and gold queries on the database and comparing the result sets"
+    },
+    {
+      "term": "test-suite accuracy",
+      "explanation": "a stricter Spider execution metric that tests queries on multiple database instances to catch false positives"
+    },
+    {
+      "term": "text-to-SQL",
+      "explanation": "generating SQL queries from natural-language questions over a database schema"
+    },
+    {
+      "term": "schema",
+      "explanation": "the database's table names, column names, and their organization; PICARD checks output against it"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2109.05093",
+    "https://github.com/ElementAI/picard"
+  ],
+  "verified": true,
+  "one_liner": "An incremental SQL parser vetoes invalid tokens at every decoding step, so beam search never wastes a slot on unparseable code.",
+  "keywords": [
+    {
+      "term": "constrained decoding",
+      "meaning": "restricting token choices during generation so output follows formal rules"
+    },
+    {
+      "term": "text-to-SQL",
+      "meaning": "generating SQL queries from natural-language questions over a database schema"
+    },
+    {
+      "term": "beam search",
+      "meaning": "decoder search that keeps the highest-scoring partial hypotheses at each step",
+      "foundation": "decoding"
+    },
+    {
+      "term": "incremental parsing",
+      "meaning": "checking a prefix as it grows, extending the parse state token by token"
+    },
+    {
+      "term": "schema validity",
+      "meaning": "every referenced table and column must exist in the target database"
+    },
+    {
+      "term": "guards",
+      "meaning": "PICARD's strictest mode: scoping checks so every reference resolves"
+    },
+    {
+      "term": "inference-time filtering",
+      "meaning": "constraints applied at decoding; no retraining of the model needed"
+    }
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 20
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "t5-jmlr2020"
+  ],
+  "read_next": [
+    "speculative-decoding-icml2023",
+    "nucleus-sampling-iclr2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  Q[Question + SQL schema] --> T5[T5 decoder]\n  T5 --> K[Top-k token candidates]\n  K --> P{PICARD incremental parse}\n  P -->|token invalid| X[Score -inf, rejected]\n  P -->|token valid| B[Beam keeps hypothesis]\n  B --> T5\n  B --> EOS{End of sequence?}\n  EOS -->|no| T5\n  EOS -->|yes| OUT[Best valid SQL]"
+  },
+  "animation": {
+    "src": "assets/anim/picard-emnlp2021.js",
+    "caption": "Watch the decoder propose candidate tokens at each step while PICARD's incremental parser checks them - lexing, grammar, then guards. Any token that cannot lead to a valid SQL query is rejected with score -inf before it can enter the beam. The last scene shows the headline Spider result: T5-3B+PICARD reaches 75.5 exact-set-match and 79.3 execution accuracy on dev."
+  },
+  "idea_in_5": "Language models can emit any of thousands of tokens, so their SQL is often invalid. PICARD runs a fast incremental SQL parser on every partial hypothesis at every decoding step. Any token that cannot lead to a valid query gets its score set to $-\\infty$ and dies instantly. Because rejected tokens never enter the beam, beam search spends its width only on valid candidates. This inference-time filter lifts a fine-tuned T5-3B to state of the art on text-to-SQL.",
+  "analogy": "Picture a live-captioning spell-checker. As each word is spoken, the checker stamps it: words that cannot continue into a grammatical sentence are swallowed before they reach the transcript. Only words that can complete a valid sentence ever make it onto the page.",
+  "toy_example": "Schema: professionals(id, name, email_address, cell_number, home_phone). Question: \"What are the email, cell phone and home phone of each professional?\" Gold query: select email_address, cell_number, home_phone from professionals. The model proposes cell_phone instead of cell_number: lexing looks cell_phone up in the schema, does not find it, sets its score to $-\\infty$, and the hypothesis dies right there. Only cell_number survives. Guards mode is stronger still: for \"What are the makers and models?\", select maker, model from car_makers is rejected - car_makers has no model column, and only model_list in the schema contains both columns, so no FROM clause can bring model into scope.",
+  "walkthrough": [
+    {
+      "title": "Serialize question + schema",
+      "what": "The encoder input packs the question and the database schema - table names, columns, and their ownership - into one token sequence, following the Shaw et al. serialization scheme.",
+      "why": "The model must see both what is asked and what exists in the database in order to score tokens meaningfully."
+    },
+    {
+      "title": "Model scores all tokens",
+      "what": "At each decoding step the decoder produces a log-softmax score for every vocabulary token, conditioned on the current hypothesis prefix.",
+      "why": "These scores are the raw material; PICARD only rewrites them, it never recomputes them."
+    },
+    {
+      "title": "Restrict to top-k candidates",
+      "what": "Only the top $k$ tokens by model score (top-2 by default) are checked; the rest of the vocabulary is never parsed.",
+      "why": "Parsing is the expensive part; checking only top-k tokens keeps latency low - 2.5 to 3.1 seconds per sample at beam 4."
+    },
+    {
+      "title": "Lexing check",
+      "what": "Each proposed token must be a valid SQL keyword, punctuation, operator, or literal - or an identifier that exists in the schema.",
+      "why": "This catches misspelled keywords and references to non-existent tables or columns, like cell_phone when the schema says cell_number."
+    },
+    {
+      "title": "Parsing check",
+      "what": "The extended hypothesis must parse as a SQL AST: clause and keyword order must be right, a FROM clause must exist, and table.column references must resolve, including through aliases.",
+      "why": "Token-level validity is not enough - a query can be built entirely of valid tokens yet have broken grammar."
+    },
+    {
+      "title": "Guards check",
+      "what": "The strongest mode: every referenced column must exist in its table or alias, and bare columns must live in one in-scope table. Unfixable references fail immediately, often right after FROM.",
+      "why": "Guards catch scoping errors that grammar alone cannot see, as in the car_makers versus model_list example."
+    },
+    {
+      "title": "Reject or keep",
+      "what": "Tokens failing any enabled check get their score set to $-\\infty$; accepted tokens keep their original score. Rejected hypotheses never enter the beam.",
+      "why": "Beam slots are spent only on valid candidates, so a beam of 4 suffices where post-hoc filtering needed beams of 16 to 100."
+    },
+    {
+      "title": "Loop to end-of-sequence",
+      "what": "Steps 2-7 repeat until the beam produces an end-of-sequence; the best fully valid hypothesis is returned as the SQL query.",
+      "why": "The returned query is guaranteed valid under every enabled mode - no post-hoc repair step is ever needed."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def picard_decode(model, question, schema, beam=4, k=2):\n    # Step 1: serialize question and schema into the encoder input\n    x = serialize(question, schema)\n    beams = [Hypothesis(prefix=\"\", score=0.0)]\n    while beams:\n        # Step 2: model predicts log-softmax scores for every vocabulary token\n        scores = model.log_softmax(x, [b.prefix for b in beams])\n        # Step 3: keep only the top-k highest-scoring tokens per hypothesis\n        cands = [(b, w) for b, s in scores for w in top_k(s, k)]\n        # Step 4: lexing - token must be a keyword, literal, or schema name\n        # Step 5: parsing - partial hypothesis must extend to valid SQL syntax\n        # Step 6: guards - table and alias references must resolve to a column\n        for b, w in cands:\n            if not picard_check(b.prefix + w, schema):\n                score[b][w] = -inf   # Step 7: reject; accepted keep score\n        beams = keep_top(beams, beam)  # Step 8: prune; loop until EOS\n    return best(beams)",
+    "caption": "Constrained beam decoding: the incremental parser checks each candidate token before it can enter the beam."
+  },
+  "results_tables": [
+    {
+      "caption": "Our results (bottom) and relevant prior art (top) on the Spider text-to-SQL task. Shown are the exact-set-match accuracy (EM) and execution accuracy (EX) percentages on Spider’s development and test sets. Our results are for a beam of size 4, and PICARD is parsing with guards for the top-2 token predictions. A dagger (†) indicates use of database content, otherwise schema only.",
+      "columns": [
+        "System",
+        "Dev EM",
+        "Dev EX",
+        "Test EM",
+        "Test EX"
+      ],
+      "rows": [
+        [
+          "BRIDGE v2+BERT ensemble†",
+          "71.1",
+          "70.3",
+          "67.5",
+          "68.3"
+        ],
+        [
+          "SMBOP+GRAPPA†",
+          "74.7",
+          "75.0",
+          "69.5",
+          "71.1"
+        ],
+        [
+          "RATSQL+GAP†",
+          "71.8",
+          "-",
+          "69.7",
+          "-"
+        ],
+        [
+          "DT-Fixup SQL-SP+ROBERTA†",
+          "75.0",
+          "-",
+          "70.9",
+          "-"
+        ],
+        [
+          "LGESQL+ELECTRA†",
+          "75.1",
+          "-",
+          "72.0",
+          "-"
+        ],
+        [
+          "T5-Base (Shaw et al.)",
+          "57.1",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "T5-3B (Shaw et al.)",
+          "70.0",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "T5-Base (ours)",
+          "57.2",
+          "57.9",
+          "-",
+          "-"
+        ],
+        [
+          "T5-Base+PICARD",
+          "65.8",
+          "68.4",
+          "-",
+          "-"
+        ],
+        [
+          "T5-Large",
+          "65.3",
+          "67.2",
+          "-",
+          "-"
+        ],
+        [
+          "T5-Large+PICARD",
+          "69.1",
+          "72.9",
+          "-",
+          "-"
+        ],
+        [
+          "T5-3B (ours)",
+          "69.9",
+          "71.4",
+          "-",
+          "-"
+        ],
+        [
+          "T5-3B+PICARD",
+          "74.1",
+          "76.3",
+          "-",
+          "-"
+        ],
+        [
+          "T5-3B†",
+          "71.5",
+          "74.4",
+          "68.0",
+          "70.1"
+        ],
+        [
+          "T5-3B+PICARD†",
+          "75.5",
+          "79.3",
+          "71.9",
+          "75.1"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Our results (bottom) and relevant prior art (top) on the CoSQL dialog state tracking task. Shown are the question match accuracy (QM) and interaction match accuracy (IM) percentages on CoSQL’s development and test sets. Our results are for a beam of size 4, and PICARD is parsing with guards for the top-2 token predictions.",
+      "columns": [
+        "System",
+        "Dev QM",
+        "Dev IM",
+        "Test QM",
+        "Test IM"
+      ],
+      "rows": [
+        [
+          "RATSQL+SCORE (Yu et al. 2021)",
+          "52.1",
+          "22.0",
+          "51.6",
+          "21.2"
+        ],
+        [
+          "T5-3B",
+          "53.8",
+          "21.8",
+          "51.4",
+          "21.7"
+        ],
+        [
+          "T5-3B+PICARD",
+          "56.9",
+          "24.2",
+          "54.6",
+          "23.7"
+        ]
+      ],
+      "source": "Table 2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Exact-set-match (EM)",
+      "meaning": "parse predicted and gold SQL into a normalized form and compare; insensitive to literal values inside the queries",
+      "better": "higher",
+      "context": "primary Spider metric; can penalize semantic-preserving rewrites of the gold query"
+    },
+    {
+      "name": "Execution accuracy (EX)",
+      "meaning": "run predicted and gold queries on the database and compare the result sets; sensitive to literals",
+      "better": "higher",
+      "context": "prone to false positives; 12% of raw T5-3B dev predictions error out at execution; test-suite accuracy is the stricter variant"
+    },
+    {
+      "name": "Interaction match (CoSQL)",
+      "meaning": "joint question-match accuracy over all questions in a dialog interaction",
+      "better": "higher",
+      "context": "the hardest CoSQL metric; the paper also reports per-question match (QM), e.g. 54.6 on test"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "PICARD lifts T5-3B to state of the art on Spider.",
+      "evidence": "With beam 4 and guards, T5-3B+PICARD reaches 75.5 EM / 79.3 EX on dev and 71.9 EM / 75.1 EX on test - on par with or above LGESQL+ELECTRA and SMBOP.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Invalid SQL becomes rare.",
+      "evidence": "12% of raw T5-3B dev predictions fail execution; with PICARD only 2% are unusable, where the beam exited without a valid SQL.",
+      "source": "Results section"
+    },
+    {
+      "claim": "Incremental checking beats finalize-only filtering.",
+      "evidence": "Checking only at end-of-sequence still helps but much less; its gap closes only at very large beams (16-64 in prior work, ~100 later) that post-hoc filtering methods needed.",
+      "source": "Figure 3, Section 3"
+    }
+  ],
+  "remember": [
+    "Invalid tokens get $-\\infty$ before entering the beam, not after.",
+    "Parsing with guards beats lexing; lexing barely beats nothing.",
+    "No retraining: PICARD is pure inference-time score filtering."
+  ],
+  "self_check": [
+    {
+      "q": "Why can PICARD set a token's score to $-\\infty$ without ever revisiting a hypothesis?",
+      "a": "Because rejection is permanent at the token level: if a prefix cannot be parsed, no completion of it can ever be valid, so the parser can kill the candidate immediately instead of waiting for more tokens."
+    },
+    {
+      "q": "A model generates select maker, model from car_makers, but only one table in the schema has both columns. Which mode catches this, and why?",
+      "a": "Parsing with guards. The reference is syntactically fine, but a bare column must appear in exactly one table that eventually comes into scope, and car_makers does not contain model - the eager check fails the token as soon as the reference can no longer be repaired."
+    },
+    {
+      "q": "Does PICARD's 75.5 EM on Spider mean 75.5% of predictions answer the question correctly?",
+      "a": "No. Exact-set-match compares the predicted query with the gold query after normalization; it can penalize semantically equivalent rewrites, and a query can be well-formed yet subtly wrong. It is a proxy for correctness, not a guarantee."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "autoregressive decoding",
+      "one_line": "the model emits one token at a time, each conditioned on all previous tokens"
+    },
+    {
+      "concept": "beam search",
+      "one_line": "keeps the best few partial sequences in parallel instead of a single greedy path"
+    },
+    {
+      "concept": "SQL basics",
+      "one_line": "SELECT lists columns, FROM names tables, and table.column references a column"
+    },
+    {
+      "concept": "log-softmax scores",
+      "one_line": "the model's per-token scores, in log space, that search maximizes"
+    },
+    {
+      "concept": "parsing (optional)",
+      "one_line": "checking whether a token sequence follows a formal grammar's rules"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/picard-emnlp2021/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Beam-size sweep: with PICARD on (dashed lines), every model reaches higher exact-match than without it, and T5-3B with PICARD tops 0.74 at beam 4.",
+      "caption": "Figure 1: Exact-set-match accuracy of the highest-scoring prediction as a function of beam size on the Spider text-to-SQL development set. With PICARD turned on, token predictions had to pass PICARD checking at every decoding step. Only the top-2, -4, and -8 token predictions of each hypothesis were considered in the beam search. With PICARD turned off (none), all token predictions were considered and none were checked. The models, T5-Base, -Large, and -3B, did not have access to any database content, only to the database schemas."
+    },
+    {
+      "file": "assets/figs/picard-emnlp2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Constrained beam search tree: each column is one hypothesis's candidate tokens; red x tokens are rejected by PICARD and get -inf, green check tokens keep their score, and unchecked tail tokens are dismissed automatically.",
+      "caption": "Figure 2: Illustration of constrained beam search with beam size 2 and PICARD. Each vertical column represents three token predictions for a hypothesis from top to bottom in descending order by probability. In this example, PICARD is configured to only check the top-2 highest ones. The rest is automatically dismissed by setting their score to −∞. Tokens rejected by PICARD (red, ×) are also assigned a score of −∞. Accepted tokens (green, ✓) keep their original score."
+    },
+    {
+      "file": "assets/figs/picard-emnlp2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Mode comparison: parsing with guards (red) beats every weaker mode at every beam size, and incremental checking (solid) beats finalizing (dashed) everywhere.",
+      "caption": "Figure 3: Exact-set-match accuracy on the Spider development set as a function of beam size for top-4 PICARD on T5-Large (schema only) and for different operation modes: turned off, lexing, parsing without guards, and parsing with guards. In each mode, PICARD is either used incrementally at each step or only when finalizing a hypothesis."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/picard-emnlp2021/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Constrained beam search with beam size 2 and PICARD: tokens that cannot lead to valid SQL are cut, keeping every hypothesis on a valid path."
+      },
+      {
+        "caption": "The search begins from one empty hypothesis — the root — and grows the SQL query one token at a time.",
+        "focus": [[0.02, 0.58, 0.11, 0.7]]
+      },
+      {
+        "caption": "First step: candidate tokens are ranked by probability, top to bottom. PICARD checks the top 2 (both valid, green check); the third is dismissed automatically.",
+        "focus": [[0.23, 0.46, 0.34, 0.8]]
+      },
+      {
+        "caption": "A surviving hypothesis expands: PICARD checks its top-2 candidates — the highest-probability one is rejected (red x, score $-\\infty$), the next is accepted (green check).",
+        "focus": [[0.45, 0.2, 0.54, 0.55]]
+      },
+      {
+        "caption": "The accepted branch grows: PICARD accepts its top token (green check) and rejects the second (red x); the third-ranked is dismissed unseen.",
+        "focus": [[0.66, 0.14, 0.76, 0.51]]
+      },
+      {
+        "caption": "The sibling hypothesis is worse off: both checked candidates are rejected (two red x), so this branch dies and never expands.",
+        "focus": [[0.66, 0.54, 0.76, 0.92]]
+      },
+      {
+        "caption": "Only the surviving branch expands again; its top-2 candidates are both accepted (green check), keeping the beam on valid paths.",
+        "focus": [[0.88, 0.03, 0.98, 0.39]]
+      },
+      {
+        "caption": "Takeaway: PICARD rejects any token that cannot lead to a valid query, lifting T5-3B to state of the art on Spider and CoSQL — no retraining."
+      }
+    ]
+  }
+}

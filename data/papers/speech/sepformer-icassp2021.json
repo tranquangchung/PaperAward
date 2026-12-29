@@ -1,0 +1,784 @@
+{
+  "id": "sepformer-icassp2021",
+  "title": "Attention Is All You Need in Speech Separation",
+  "authors": [
+    "Cem Subakan",
+    "Mirco Ravanelli",
+    "Samuele Cornell",
+    "Mirko Bronzi",
+    "Jianyuan Zhong"
+  ],
+  "year": 2021,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2021",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "speech separation",
+    "transformer",
+    "dual-path",
+    "source separation",
+    "attention"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2010.13154",
+  "pdf_url": "https://arxiv.org/pdf/2010.13154",
+  "code_url": "https://github.com/speechbrain/speechbrain",
+  "tldr": "An RNN-free speech separator: two stacked Transformers, one local and one global, replace DPRNN's recurrent dual-path. With dynamic mixing it hits 22.3 dB SI-SNRi on WSJ0-2mix and 19.5 dB on WSJ0-3mix.",
+  "why_it_matters": "Before SepFormer, most state-of-the-art separators relied on RNNs (or hybrids like DPTNet) that process sequences one step at a time - slow to train and heavy on memory. This paper showed a pure-attention model, with chunking to tame quadratic attention cost, can match or beat them: 22.3 dB SI-SNRi on WSJ0-2mix, 19.5 dB on WSJ0-3mix, at stride 8. The authors state the model will be released in the SpeechBrain toolkit.",
+  "prerequisites": "Comfort with speech separation as binary masking in a learned encoder domain (Conv-TasNet style), the transformer block (multi-head attention, residual connections, layer norm), and why sequential RNNs block parallelization. DPRNN (Luo et al., ICASSP 2020) is the direct predecessor this paper rebuilds.",
+  "problem": "Monaural speech separation: recover individual speakers from one 8 kHz mixture containing two or three talkers. The winning recipe - learned-domain masking - needs long input context to work well. DPRNN gets that context by splitting the sequence into chunks and running local and global RNNs, but recurrent connections are sequential, slow to train, and memory-hungry. DPTNet added attention yet still embedded an RNN. The open question SepFormer answers: can a fully parallel, RNN-free model reach state-of-the-art separation?",
+  "method": "SepFormer follows the learned-domain masking recipe popularized by Conv-TasNet: an encoder maps the raw mixture to a learned representation, a masking network predicts one mask per source in that domain, and a decoder inverts the masks back into waveforms. The novelty is entirely in the masking network, which contains no recurrent layers at all.\n\nEncoder. The input is a time-domain mixture $x \\in \\mathbb{R}^T$ sampled at 8 kHz. A single fully convolutional layer produces an STFT-like representation $h = \\mathrm{ReLU}(\\mathrm{conv1d}(x)) \\in \\mathbb{R}^{F \\times T'}$ (Eq. 1). In the best models the encoder uses 256 convolutional filters with kernel size 16 samples and stride factor 8 samples, so time is downsampled by a factor of 8. Stride is a first-class knob: the paper shows it strongly impacts performance, speed, and memory (Section 4.4). Notably, prior work showed DPRNN degrades when the stride factor increases, yet SepFormer reaches competitive results even with a relatively large stride - which is exactly why stride 8 is usable here and was not for the recurrent models, and why this is, to the authors' knowledge, the first work showing state-of-the-art separation with an RNN-free transformer architecture.\n\nNormalization and chunking. As in Conv-TasNet and DPRNN, $h$ is normalized with layer normalization and processed by a linear layer of dimensionality $F$. The result is chopped along the time axis into overlapping chunks of size $C = 250$ with 50% overlap, denoted $h' \\in \\mathbb{R}^{F \\times C \\times N_c}$, where $N_c$ is the number of chunks. Chunking is what makes attention affordable: each transformer sees at most $C$ frames instead of the full $T'$, so the quadratic cost of self-attention is paid on small windows rather than the whole mixture.\n\nSepFormer block. Each block implements the DPRNN dual-path idea with two transformers (Eq. 2): $h'' = f_{\\mathrm{inter}}(P(f_{\\mathrm{intra}}(h')))$. The IntraTransformer (IntraT) acts on the time dimension of each chunk independently, capturing short-term dependencies - the local shape of speech within a chunk. The permutation $P$ swaps the last two dimensions, so the InterTransformer (InterT) now sees each chunk position across all chunks as a sequence, capturing long-term transitions between chunks. The block is repeated $N = 2$ times.\n\nTransformer internals. IntraT and InterT share one architecture closely resembling the original transformer (Figure 2, bottom). The input $z$ first receives sinusoidal positional encoding, $z' = z + e$ (Eq. 3); the paper notes positional encoding injects order information and improves separation. Each of the $K$ layers (Eq. 6: $f(z) = g_K(z + e) + z$) is layer-normed before attention: $z'' = \\mathrm{MultiHeadAttention}(\\mathrm{LayerNorm}(z'))$ (Eq. 4), where each of the 8 heads computes scaled dot-product attention between all elements of the chunk, followed by a position-wise feed-forward network with residual connections, $z''' = \\mathrm{FeedForward}(\\mathrm{LayerNorm}(z'' + z')) + z'' + z'$ (Eq. 5). The best configuration uses $K = 8$ layers in both IntraT and InterT, 8 parallel attention heads, and 1024-dimensional positional feed-forward networks, for 26 million parameters in total.\n\nFrom chunks back to masks. The block output $h''$ passes through PReLU activations and a linear layer, giving $h''' \\in \\mathbb{R}^{(F \\times N_s) \\times C \\times N_c}$; an overlap-add scheme reassembles the chunks into $h'''' \\in \\mathbb{R}^{F \\times N_s \\times T'}$. Two feed-forward layers and a final ReLU produce the mask $m_k$ for each speaker $k$.\n\nDecoder. The decoder is a single transposed convolution with the same kernel size and stride as the encoder: $\\hat{s}_k = \\mathrm{conv1d\\text{-}transpose}(m_k * h)$ (Eq. 7), where $*$ is element-wise multiplication and $\\hat{s}_k \\in \\mathbb{R}^T$ is the separated waveform of source $k$. For WSJ0-3mix the only change is a decoder with three outputs.\n\nTraining. The model trains for at most 200 epochs with Adam at learning rate $15e^{-5}$, halved whenever validation performance does not improve for 3 successive epochs (5 with dynamic mixing), starting after epoch 65 (100 with dynamic mixing). Gradient L2 norm is clipped to 5. Batch size is 1 with automatic mixed precision; each epoch takes approximately 1.5 hours on a single NVIDIA V100-32GB GPU. The loss is utterance-level permutation-invariant SI-SNR clipped at 30 dB. Dynamic mixing (DM) augmentation creates mixtures on the fly from single-speaker sources, expanded here with random speed perturbation between 95% slow-down and 105% speed-up applied before mixing.",
+  "key_equations": [
+    {
+      "latex": "h = \\mathrm{ReLU}(\\mathrm{conv1d}(x))",
+      "explanation": "Encoder (Eq. 1): one convolution turns the raw 8 kHz mixture into a learned, downsampled representation.",
+      "intuition": "A single strided conv replaces the STFT; stride 8 cuts time by 8x, trading resolution for speed and memory.",
+      "symbols": [
+        {
+          "symbol": "x \\in \\mathbb{R}^T",
+          "meaning": "time-domain mixture signal, 8 kHz"
+        },
+        {
+          "symbol": "\\mathrm{conv1d}",
+          "meaning": "single conv layer: 256 filters, kernel 16 samples, stride 8"
+        },
+        {
+          "symbol": "h \\in \\mathbb{R}^{F \\times T'}",
+          "meaning": "encoder output: F = 256 channels, T' time frames"
+        },
+        {
+          "symbol": "\\mathrm{ReLU}",
+          "meaning": "rectified linear activation"
+        }
+      ]
+    },
+    {
+      "latex": "h'' = f_{\\mathrm{inter}}(P(f_{\\mathrm{intra}}(h')))",
+      "explanation": "SepFormer block (Eq. 2): a local transformer, a dimension permutation, then a global transformer - the RNN-free dual path.",
+      "intuition": "IntraT models speech within a chunk; after permute, InterT models how chunks follow each other over the whole mixture.",
+      "symbols": [
+        {
+          "symbol": "h' \\in \\mathbb{R}^{F \\times C \\times N_c}",
+          "meaning": "overlapping chunks, C = 250, N_c chunks"
+        },
+        {
+          "symbol": "f_{\\mathrm{intra}}",
+          "meaning": "IntraTransformer acting on the time axis within each chunk"
+        },
+        {
+          "symbol": "P",
+          "meaning": "permutation swapping the last two dimensions"
+        },
+        {
+          "symbol": "f_{\\mathrm{inter}}",
+          "meaning": "InterTransformer acting across chunks"
+        },
+        {
+          "symbol": "h''",
+          "meaning": "block output, same shape as h'"
+        }
+      ]
+    },
+    {
+      "latex": "z' = z + e",
+      "explanation": "Positional encoding (Eq. 3): sinusoidal position tags are added to the chunk representations before attention.",
+      "intuition": "Attention alone is order-blind; the encoding tells each head where in the chunk a frame sits, which aids separation.",
+      "symbols": [
+        {
+          "symbol": "z",
+          "meaning": "transformer input representation"
+        },
+        {
+          "symbol": "e",
+          "meaning": "sinusoidal positional encoding (Vaswani et al. 2017)"
+        },
+        {
+          "symbol": "z'",
+          "meaning": "positionally encoded input"
+        }
+      ]
+    },
+    {
+      "latex": "z'' = \\mathrm{MultiHeadAttention}(\\mathrm{LayerNorm}(z'))",
+      "explanation": "One transformer layer's attention step (Eq. 4): layer norm, then 8 parallel attention heads over the chunk.",
+      "intuition": "Every frame can look at every other frame in the chunk at once - the parallelism RNNs cannot offer.",
+      "symbols": [
+        {
+          "symbol": "z'",
+          "meaning": "positionally encoded input $z + e$; LayerNorm is applied to it inside Eq. 4"
+        },
+        {
+          "symbol": "\\mathrm{MultiHeadAttention}",
+          "meaning": "8 parallel scaled dot-product attention heads"
+        },
+        {
+          "symbol": "z''",
+          "meaning": "attention output"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\left(\\frac{QK^{\\top}}{\\sqrt{d_k}}\\right)V",
+      "explanation": "Scaled dot-product attention computed inside each head, as in Vaswani et al. (2017) and referenced by Eq. 4.",
+      "intuition": "Score every frame pair by query-key similarity and mix values by those scores; the √(dₖ) divisor keeps softmax from saturating.",
+      "symbols": [
+        {
+          "symbol": "Q, K, V",
+          "meaning": "query, key, value matrices projected from the chunk"
+        },
+        {
+          "symbol": "d_k",
+          "meaning": "dimensionality per attention head"
+        },
+        {
+          "symbol": "\\sqrt{d_k}",
+          "meaning": "scaling factor preventing large dot products"
+        }
+      ]
+    },
+    {
+      "latex": "z''' = \\mathrm{FeedForward}(\\mathrm{LayerNorm}(z'' + z')) + z'' + z'",
+      "explanation": "Feed-forward step with residual connections (Eq. 5): a position-wise 1024-dim MLP refines the attended features.",
+      "intuition": "Two residual paths - around attention and around the whole layer - keep gradients flowing through the deep stack.",
+      "symbols": [
+        {
+          "symbol": "z''",
+          "meaning": "attention output added back to z'"
+        },
+        {
+          "symbol": "\\mathrm{FeedForward}",
+          "meaning": "position-wise feed-forward network, 1024 dims"
+        },
+        {
+          "symbol": "z'''",
+          "meaning": "layer output"
+        }
+      ]
+    },
+    {
+      "latex": "f(z) = g_K(z + e) + z",
+      "explanation": "Full transformer block (Eq. 6): $K$ stacked layers $g(\\cdot)$ with an outer residual connection; $K = N_{\\mathrm{intra}}$ for IntraT and $K = N_{\\mathrm{inter}}$ for InterT.",
+      "intuition": "Stacking 8 such layers twice-over (Intra and Inter) gives depth without recurrence.",
+      "symbols": [
+        {
+          "symbol": "z",
+          "meaning": "block input"
+        },
+        {
+          "symbol": "e",
+          "meaning": "positional encoding"
+        },
+        {
+          "symbol": "g_K",
+          "meaning": "composition of K transformer layers"
+        },
+        {
+          "symbol": "K",
+          "meaning": "8 layers in both IntraT and InterT (best config)"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{s}_k = \\mathrm{conv1d\\text{-}transpose}(m_k * h)",
+      "explanation": "Decoder (Eq. 7): each predicted mask is multiplied with the encoder output and transposed back to a waveform.",
+      "intuition": "Masking in the learned domain plus one transposed conv reconstructs each speaker; no phase estimation needed.",
+      "symbols": [
+        {
+          "symbol": "\\hat{s}_k \\in \\mathbb{R}^T",
+          "meaning": "separated time-domain source k"
+        },
+        {
+          "symbol": "m_k",
+          "meaning": "mask for speaker k from the masking net"
+        },
+        {
+          "symbol": "h",
+          "meaning": "encoder representation being masked"
+        },
+        {
+          "symbol": "*",
+          "meaning": "element-wise multiplication"
+        },
+        {
+          "symbol": "\\mathrm{conv1d\\text{-}transpose}",
+          "meaning": "kernel 16, stride 8, mirroring the encoder"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluated on WSJ0-2mix and WSJ0-3mix: 8 kHz utterances randomly mixed with relative levels uniform between 0 and 5 dB, 30/10/5 hours for train/validate/test with disjoint speakers. Table 1 (WSJ0-2mix test): SepFormer reaches 20.4 dB SI-SNRi / 20.5 dB SDRi without dynamic mixing - beating every prior system except Wavesplit, which uses speaker identities - and 22.3 / 22.4 dB with dynamic mixing, state of the art, above Wavesplit + DM (22.2 / 22.3). Table 3 (WSJ0-3mix): 19.5 / 19.7 dB SI-SNRi / SDRi with DM, again SOTA over Wavesplit + DM (17.8 / 18.1). Table 2 ablations on the validation set: 8+8 transformer layers repeated $N = 2$ times is best (22.3 dB); a single InterT layer still reaches 19.2 dB, showing local processing matters most; positional encoding helps (20.2 vs 19.4 dB, identical config otherwise); 8 vs 16 heads is a slight difference; dynamic mixing helps significantly (22.3 vs 20.5). Figure 3: SepFormer passes 17 dB after a full day of training while DPRNN needs two days; forward-pass time and GPU memory are lower than DPRNN, DPTNet, and Wavesplit despite SepFormer's 26M parameters vs 2.6M for DPRNN and DPTNet (Wavesplit has 29M), thanks to stride-8 downsampling and full parallelization.",
+  "limitations": "Evaluated only on WSJ0-2/3mix - read speech, 8 kHz, simulated mixtures with 0-5 dB relative levels - so real recordings, far-field conditions, and different sampling rates remain untested. At 26M parameters SepFormer is an order of magnitude larger than DPRNN's 2.6M, though it runs faster. Training uses SI-SNR clipped at 30 dB, which caps achievable metric values. Utterance-level permutation-invariant training assumes the number of sources is known. The speed and memory comparison profiles single-precision inference on one GPU model each and does not measure real-time factor on edge devices.",
+  "impact": "The first demonstration that a purely attention-based, RNN-free network reaches state-of-the-art monaural separation, settling the 'do transformers need recurrence?' debate for audio. The dual-path intra/inter transformer pattern became a standard separator backbone, reused in enhancement, diarization, and downstream speech systems, and the model shipped in the open SpeechBrain toolkit. Its stride-8 result showed separators can downsample aggressively without losing quality, enabling faster, lighter production systems.",
+  "reading_guide": "Read Section 2 with Figure 2 to understand the masking network, then Table 1 for headline quality, Table 2 for which hyperparameters matter, and Figure 3 for the efficiency argument. From the references, only these matter deeply: [4] Vaswani (transformer), [15] Conv-TasNet (masking recipe), [17] DPRNN (dual-path predecessor), [22] DPTNet (hybrid with RNN), [23] Wavesplit (main competitor).",
+  "discussion_questions": [
+    "Chunking to $C = 250$ frames bounds each attention window - what exactly is traded away versus DPRNN's global RNN state, and why does the ablation suggest little is lost?",
+    "Table 2 shows a single InterT layer still yields 19.2 dB while deepening IntraT/InterT to 8+8 gives 22.3 dB. Where does separation performance actually live?",
+    "SepFormer has 26M parameters versus DPRNN's 2.6M yet infers faster with less memory. Which properties of the architecture enable this, and how much comes from stride 8?",
+    "Dynamic mixing with speed perturbation adds 1.8 dB (22.3 vs 20.5 in Table 2). When does on-the-fly mixture augmentation help most, and when might it mask an architectural weakness?"
+  ],
+  "glossary": [
+    {
+      "term": "speech separation",
+      "explanation": "recovering individual speakers from a single-channel mixture of overlapping speech"
+    },
+    {
+      "term": "learned-domain masking",
+      "explanation": "predicting per-source masks in an encoder-learned representation, à la Conv-TasNet, instead of time-frequency bins"
+    },
+    {
+      "term": "dual-path",
+      "explanation": "split-process-permute scheme from DPRNN: model within chunks, then across chunks"
+    },
+    {
+      "term": "IntraTransformer / InterT",
+      "explanation": "the short-term (within-chunk) and long-term (across-chunk) transformers of the SepFormer block"
+    },
+    {
+      "term": "SI-SNRi",
+      "explanation": "scale-invariant signal-to-noise ratio improvement over the mixture, in dB"
+    },
+    {
+      "term": "permutation invariant training",
+      "explanation": "loss that matches predicted sources to references in the best assignment, so output order does not matter"
+    },
+    {
+      "term": "dynamic mixing",
+      "explanation": "on-the-fly creation of new mixtures from single-speaker sources during training (Wavesplit)"
+    },
+    {
+      "term": "stride factor",
+      "explanation": "how many samples the encoder conv skips per output frame; 8 downsamples time 8x"
+    },
+    {
+      "term": "overlap-add",
+      "explanation": "recombining overlapping chunk outputs into a single sequence without seams"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2010.13154",
+    "https://doi.org/10.1109/ICASSP39728.2021.9413901",
+    "https://github.com/speechbrain/speechbrain"
+  ],
+  "verified": true,
+  "one_liner": "RNN-free dual-path separator: intra- and inter-chunk transformers hit SOTA on WSJ0-2/3mix at stride 8.",
+  "keywords": [
+    {
+      "term": "SepFormer",
+      "meaning": "RNN-free separator: transformers replace DPRNN's recurrent dual path"
+    },
+    {
+      "term": "dual-path",
+      "meaning": "process within chunks, permute, then process across chunks"
+    },
+    {
+      "term": "IntraTransformer",
+      "meaning": "transformer over time inside each chunk; local dependencies"
+    },
+    {
+      "term": "InterTransformer",
+      "meaning": "transformer across chunks after permutation; long-range transitions"
+    },
+    {
+      "term": "SI-SNRi",
+      "meaning": "scale-invariant SNR improvement over the mixture, in dB"
+    },
+    {
+      "term": "dynamic mixing",
+      "meaning": "on-the-fly mixtures from single-speaker sources during training"
+    },
+    {
+      "term": "stride 8",
+      "meaning": "encoder downsampling factor; 8x fewer frames, big speed and memory win",
+      "foundation": "pooling"
+    },
+    {
+      "term": "overlap-add",
+      "meaning": "stitching overlapping chunk outputs back into one sequence"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 15
+  },
+  "read_first": [
+    "conformer-interspeech2020 — the other answer to 'attention vs recurrence' in speech; a useful contrast to SepFormer's pure-attention masking net"
+  ],
+  "read_next": [
+    "branchformer-icml2022 — parallel MLP-attention separator extending the local-plus-global recipe to separation and enhancement"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  X[\"mixture x, 8 kHz\"] -->|\"conv1d, 256 filters, stride 8\"| H[\"h: F x T'\"]\n  H --> LN[\"LayerNorm + Linear\"]\n  LN --> CK[\"chunks C=250, 50% overlap\"]\n  CK --> IT[\"IntraTransformer x8 layers\"]\n  IT --> PM[\"Permute dims\"]\n  PM --> ET[\"InterTransformer x8 layers\"]\n  ET --> RP[\"repeat N=2\"]\n  RP --> PL[\"PReLU + Linear\"]\n  PL --> OA[\"overlap-add\"]\n  OA --> MK[\"FFW x2 + ReLU: masks m1 m2\"]\n  MK --> DC[\"mask x h, conv1d-transpose\"]\n  DC --> OUT[\"separated waveforms\"]"
+  },
+  "idea_in_5": "Speech separation needs long mixtures, but attention is quadratic. DPRNN splits sequences into chunks and runs local and global RNNs over them. SepFormer keeps the dual-path skeleton but replaces both RNNs with transformers: IntraT works within chunks, InterT across chunks. Chunking keeps attention cheap and everything runs in parallel. Result: 22.3 dB on WSJ0-2mix with dynamic mixing, the top Table 1 score.",
+  "analogy": "A party where several conversations overlap. Local attention is you focusing on the sentence in front of you; global attention is glancing across the whole room to see who speaks when. SepFormer does both in one pass, with no step-by-step memory like an RNN.",
+  "toy_example": "Illustrative (not from the paper): take a 4-second 8 kHz mixture of two speakers. The encoder with stride 8 turns it into 4000 frames of 256 channels. Layer norm plus a linear layer, then chop into chunks of 250 frames with 50% overlap: about 31 chunks. Inside each chunk, IntraT (8 layers) lets every frame attend to the other 249 frames - enough to capture phonemes and word rhythm. Then permute: now each of the 250 positions is a sequence of 31 chunk-slots, and InterT attends across all of them to track speaker identity over time. Repeat the block once, overlap-add, and two masks emerge - one near 1 on speaker-1's energy, one near 0 elsewhere. Multiply each mask with the encoder output and transposed-convolve: two clean waveforms. Train end-to-end with SI-SNR permutation-invariant loss.",
+  "walkthrough": [
+    {
+      "title": "Encode the mixture",
+      "what": "One conv1d layer (256 filters, kernel 16, stride 8) maps the raw 8 kHz mixture $x$ to $h = \\mathrm{ReLU}(\\mathrm{conv1d}(x)) \\in \\mathbb{R}^{F \\times T'}$.",
+      "why": "A learned STFT-like domain makes masking easier, and stride 8 downsamples time 8x for speed."
+    },
+    {
+      "title": "Normalize and project",
+      "what": "Apply layer normalization to $h$, then a linear layer of dimensionality $F$, as in Conv-TasNet and DPRNN.",
+      "why": "Normalization stabilizes training; the linear layer adapts channels before chunking."
+    },
+    {
+      "title": "Chunk with overlap",
+      "what": "Chop the time axis into overlapping chunks of $C = 250$ frames with 50% overlap, giving $h' \\in \\mathbb{R}^{F \\times C \\times N_c}$.",
+      "why": "Bounding each attention window to $C$ frames tames quadratic cost while overlap-add hides chunk seams."
+    },
+    {
+      "title": "IntraT: local transformer",
+      "what": "Run an 8-layer transformer over the time dimension of each chunk independently: position encoding, MHA, feed-forward, residuals (Eqs. 3-6).",
+      "why": "Short-term dependencies - the local shape of speech - are where most separation signal lives."
+    },
+    {
+      "title": "Permute and InterT: global transformer",
+      "what": "Swap the last two dimensions with $P$, then run an 8-layer transformer so each chunk position attends across all chunks.",
+      "why": "This is the long-range path: speaker continuity across the whole mixture without any recurrence."
+    },
+    {
+      "title": "Repeat and expand channels",
+      "what": "Repeat the SepFormer block $N = 2$ times, then a PReLU plus linear layer expands the output to per-speaker channels, $h''' \\in \\mathbb{R}^{(F \\times N_s) \\times C \\times N_c}$.",
+      "why": "Two dual-path passes balance depth and cost; the linear map turns block features into per-speaker channels."
+    },
+    {
+      "title": "Overlap-add and predict the masks",
+      "what": "Reassemble chunks with overlap-add into $h'''' \\in \\mathbb{R}^{F \\times N_s \\times T'}$, then two feed-forward layers and a final ReLU produce masks $m_1, m_2$.",
+      "why": "Masks in the learned domain are the separation decision; overlap-add hides chunk seams; ReLU keeps them non-negative."
+    },
+    {
+      "title": "Decode and train",
+      "what": "Multiply each mask with $h$, transposed-convolve back to waveform ($\\hat{s}_k = \\mathrm{conv1d\\text{-}transpose}(m_k * h)$); optimize clipped SI-SNR with permutation-invariant loss.",
+      "why": "End-to-end training on the separation metric itself; PIT removes the output-order ambiguity."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# sepformer-icassp2021: RNN-free dual-path speech separation\n# Step 1: encode mixture (256 filters, kernel 16, stride 8)\nh = relu(conv1d(x))                      # x: 8 kHz mixture -> h: F x T'\n# Step 2: normalize + project\nh = linear(layer_norm(h))                # dimension F\n# Step 3: chunk with 50% overlap, C = 250 frames\nh_chunks = chunk(h, size=250, overlap=0.5)   # h': F x C x Nc\n# Step 4: IntraT - 8 transformer layers within each chunk (time axis)\nfor _ in range(2):                       # SepFormer block repeated N = 2 times\n    h_chunks = intra_transformer(h_chunks)   # z' = z + e; MHA; FFW; residuals\n    # Step 5: permute dims, then InterT across chunks\n    h_chunks = permute(h_chunks, (-1, -2))\n    h_chunks = inter_transformer(h_chunks)   # 8 layers, attention across chunks\n# Step 6: PReLU + linear expands to per-speaker channels, then overlap-add\nh3 = linear(prelu(h_chunks))             # h''': (F x Ns) x C x Nc\nh4 = overlap_add(h3)                     # h'''': F x Ns x T'\n# Step 7: two feed-forward layers + ReLU predict per-speaker masks\nmasks = relu(ffw2(ffw1(h4)))             # m_1 ... m_Ns\n# Step 8: decode: mask * h, transposed conv; loss = clipped SI-SNR + PIT\nfor k in range(Ns):\n    s_hat_k = conv1d_transpose(masks[k] * h)   # separated waveform, kernel 16 stride 8\nloss = si_snr_pit(clipped_at_30db, s_hat_k, targets)\noptim.step(loss)                         # Adam lr 15e-5, grad clip 5, batch 1"
+  },
+  "results_tables": [
+    {
+      "caption": "Best results on the WSJ0-2mix dataset (test-set, SI-SNRi / SDRi in dB). DPTNet reports SI-SNR and SDR without improvement; Wavesplit uses speaker-ids as additional info; DM = dynamic mixing.",
+      "columns": [
+        "Model",
+        "SI-SNRi",
+        "SDRi",
+        "# Param",
+        "Stride"
+      ],
+      "rows": [
+        [
+          "TasNet",
+          10.8,
+          11.1,
+          "n.a.",
+          20
+        ],
+        [
+          "SignPredictionNet",
+          15.3,
+          15.6,
+          "55.2M",
+          8
+        ],
+        [
+          "ConvTasNet",
+          15.3,
+          15.6,
+          "5.1M",
+          10
+        ],
+        [
+          "Two-Step CTN",
+          16.1,
+          "n.a.",
+          "8.6M",
+          10
+        ],
+        [
+          "DeepCASA",
+          17.7,
+          18.0,
+          "12.8M",
+          1
+        ],
+        [
+          "FurcaNeXt",
+          "n.a.",
+          18.4,
+          "51.4M",
+          "n.a."
+        ],
+        [
+          "DualPathRNN",
+          18.8,
+          19.0,
+          "2.6M",
+          1
+        ],
+        [
+          "SuDoRM-RF",
+          18.9,
+          "n.a.",
+          "2.6M",
+          10
+        ],
+        [
+          "VSUNOS",
+          20.1,
+          20.4,
+          "7.5M",
+          2
+        ],
+        [
+          "DPTNet*",
+          20.2,
+          20.6,
+          "2.6M",
+          1
+        ],
+        [
+          "Wavesplit**",
+          21.0,
+          21.2,
+          "29M",
+          1
+        ],
+        [
+          "Wavesplit** + DM",
+          22.2,
+          22.3,
+          "29M",
+          1
+        ],
+        [
+          "SepFormer",
+          20.4,
+          20.5,
+          "26M",
+          8
+        ],
+        [
+          "SepFormer + DM",
+          22.3,
+          22.4,
+          "26M",
+          8
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Ablation of the SepFormer on WSJ0-2Mix (validation set, SI-SNRi in dB). Columns: dual-path repetitions N, IntraT layers, InterT layers, attention heads, feed-forward dim, positional encoding, dynamic mixing.",
+      "columns": [
+        "SI-SNRi",
+        "N",
+        "N_intra",
+        "N_inter",
+        "# Heads",
+        "DFF",
+        "PosEnc",
+        "DM"
+      ],
+      "rows": [
+        [
+          22.3,
+          2,
+          8,
+          8,
+          8,
+          1024,
+          "Yes",
+          "Yes"
+        ],
+        [
+          20.5,
+          2,
+          8,
+          8,
+          8,
+          1024,
+          "Yes",
+          "No"
+        ],
+        [
+          20.4,
+          2,
+          4,
+          4,
+          16,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          20.2,
+          2,
+          4,
+          4,
+          8,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          19.9,
+          2,
+          4,
+          4,
+          8,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          19.8,
+          3,
+          4,
+          4,
+          8,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          19.4,
+          2,
+          4,
+          4,
+          8,
+          2048,
+          "No",
+          "No"
+        ],
+        [
+          19.2,
+          2,
+          4,
+          1,
+          8,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          19.1,
+          2,
+          3,
+          3,
+          8,
+          2048,
+          "Yes",
+          "No"
+        ],
+        [
+          19.0,
+          2,
+          3,
+          3,
+          8,
+          2048,
+          "No",
+          "No"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Best results on the WSJ0-3mix dataset (test-set, SI-SNRi / SDRi in dB).",
+      "columns": [
+        "Model",
+        "SI-SNRi",
+        "SDRi",
+        "# Param"
+      ],
+      "rows": [
+        [
+          "ConvTasNet",
+          12.7,
+          13.1,
+          "5.1M"
+        ],
+        [
+          "DualPathRNN",
+          14.7,
+          "n.a.",
+          "2.6M"
+        ],
+        [
+          "VSUNOS",
+          16.9,
+          "n.a.",
+          "7.5M"
+        ],
+        [
+          "Wavesplit",
+          17.3,
+          17.6,
+          "29M"
+        ],
+        [
+          "Wavesplit + DM",
+          17.8,
+          18.1,
+          "29M"
+        ],
+        [
+          "SepFormer",
+          17.6,
+          17.9,
+          "26M"
+        ],
+        [
+          "SepFormer + DM",
+          19.5,
+          19.7,
+          "26M"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "SI-SNRi",
+      "meaning": "scale-invariant signal-to-noise ratio improvement over the input mixture, in dB",
+      "better": "higher",
+      "context": "22.3 dB on WSJ0-2mix test with dynamic mixing (Table 1); 19.5 dB on WSJ0-3mix (Table 3)."
+    },
+    {
+      "name": "SDRi",
+      "meaning": "signal-to-distortion ratio improvement over the mixture, in dB",
+      "better": "higher",
+      "context": "22.4 dB on 2mix and 19.7 dB on 3mix with dynamic mixing (Tables 1 and 3)."
+    },
+    {
+      "name": "# Parameters",
+      "meaning": "total learnable parameters of the separation model",
+      "better": "lower",
+      "context": "26M vs DPRNN's 2.6M and DPTNet's 2.6M (Table 1), yet faster inference and lower memory at stride 8 (Figure 3)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "With dynamic mixing, an RNN-free transformer reaches the top WSJ0-2mix score.",
+      "evidence": "22.3 dB SI-SNRi / 22.4 dB SDRi on WSJ0-2mix with dynamic mixing, above Wavesplit + DM at 22.2 / 22.3 (Table 1).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Dynamic mixing adds about 1.8 dB on the same architecture.",
+      "evidence": "The 8+8 layers, repeated twice, reach 22.3 dB with DM and 20.5 dB without it (Table 2, validation set).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Stride 8 plus parallelism makes SepFormer fast and light.",
+      "evidence": "Reaches above 17 dB after a full day of training vs two days for DPRNN; faster and less memory-demanding than DPTNet, DPRNN and Wavesplit (Figure 3, Sec 5).",
+      "source": "Figure 3"
+    }
+  ],
+  "remember": [
+    "Dual-path with transformers: IntraT local, InterT global, permute between.",
+    "Chunking keeps attention cheap; stride 8 keeps memory low.",
+    "With dynamic mixing, 22.3 dB SI-SNRi on WSJ0-2mix: the top Table 1 score."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't a vanilla transformer be applied directly to a long mixture?",
+      "a": "Self-attention is quadratic in sequence length. SepFormer's chunking (C = 250 frames, 50% overlap) bounds each attention window, and the dual-path scheme recovers long-range context by letting InterT attend across chunks instead."
+    },
+    {
+      "q": "What does the permutation P do in Eq. 2?",
+      "a": "It swaps the last two dimensions of $h'$ so that InterT sees each position across all chunks as its sequence; IntraT then handles the local time structure within chunks."
+    },
+    {
+      "q": "Why is SepFormer faster than DPRNN despite having more parameters (26M vs 2.6M)?",
+      "a": "All time steps are computed in parallel instead of recurrently, and the stride-8 encoder downsamples the sequence 8x, cutting both FLOPs and activation memory."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/sepformer-icassp2021.js",
+    "caption": "Five scenes: the separation problem, the dual-path transformer block, the masking pipeline, the WSJ0-2mix leaderboard, and the ablation + speed/memory story."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/sepformer-icassp2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The mixture x enters the Encoder; the Masking Net estimates masks m_1, m_2; the Decoder combines them (with h via the ⊗ nodes) into estimated sources hat{s}_1, hat{s}_2.",
+      "caption": "Figure 1: The high-level description of our system: The encoder block estimates a learned-representation for the input signal, while the masking network estimates optimal masks to separate the sources present in the mixtures. The decoder finally reconstructs the estimated sources in the time domain using the masks provided by the masking network."
+    },
+    {
+      "file": "assets/figs/sepformer-icassp2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Top: the masking-network pipeline from Norm+Linear to FFW+ReLU, emitting masks m_1, m_2. Middle: one SepFormer Block — IntraTransformer, Permute, InterTransformer — repeated N times. Bottom: transformer f(z), repeated K times.",
+      "caption": "Figure 2: (Top) The overall architecture proposed for the masking network. (Middle) The SepFormer Block. (Bottom) The transformer architecture f(.) that is used both in the IntraTransformer block and in the InterTransformer block."
+    },
+    {
+      "file": "assets/figs/sepformer-icassp2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Left: SepFormer reaches the highest SI-SNR on WSJ0-2Mix, above DP-RNN and DPTNet. Middle and right: forward-pass time and memory grow with input length; SepFormer stays lowest, Wavesplit highest.",
+      "caption": "Figure 3: (Left) The traning curves of SepFormer, DPRNN, and DPTNeT on the WSJ0-2mix dataset. (Middle & Right) The comparison of forward-pass speed and memory usage in the GPU on inputs ranging 1-5 seconds long sampled at 8kHz."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/sepformer-icassp2021/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Figure 2 at a glance: the top row is the full separation pipeline, the middle row is one SepFormer block, and the bottom row is the shared Transformer building block used in both paths.",
+        "focus": []
+      },
+      {
+        "caption": "The raw mixture $x$ is normalized and projected by a single fully convolutional layer, then cut into short chunks $h'$ — the standard Conv-TasNet front end.",
+        "focus": [
+          [0.05, 0.02, 0.17, 0.20],
+          [0.21, 0.02, 0.33, 0.20]
+        ]
+      },
+      {
+        "caption": "The chunks pass through $N$ stacked SepFormer blocks, each refining $h'$ into $h''$. This masking network is the paper's only architectural novelty.",
+        "focus": [
+          [0.36, 0.02, 0.46, 0.21]
+        ]
+      },
+      {
+        "caption": "A PReLU+Linear layer follows, OverlapAdd stitches the chunks back into one sequence, and FFW+ReLU outputs the two time-domain filters $m_1$ and $m_2$.",
+        "focus": [
+          [0.48, 0.02, 0.63, 0.20],
+          [0.64, 0.02, 0.79, 0.20],
+          [0.80, 0.02, 0.93, 0.20],
+          [0.935, 0.01, 1.00, 0.24]
+        ]
+      },
+      {
+        "caption": "Inside one block, the IntraTransformer attends only within each chunk; Permute swaps the chunk and time axes; the InterTransformer then mixes information across chunks.",
+        "focus": [
+          [0.29, 0.31, 0.44, 0.50],
+          [0.44, 0.31, 0.58, 0.50],
+          [0.58, 0.31, 0.72, 0.50]
+        ]
+      },
+      {
+        "caption": "Both transformers are the same block $f(\\cdot)$: LayerNorm, multi-head attention, LayerNorm, feed-forward, each followed by a residual addition — repeated $K$ times.",
+        "focus": [
+          [0.26, 0.71, 0.35, 0.86],
+          [0.36, 0.71, 0.44, 0.86],
+          [0.46, 0.71, 0.54, 0.86],
+          [0.54, 0.71, 0.63, 0.86]
+        ]
+      },
+      {
+        "caption": "No recurrent layers anywhere: intra- and inter-chunk attention run in parallel by design, which is why SepFormer reached state of the art on WSJ0-2mix and 3mix.",
+        "focus": [
+          [0.25, 0.25, 0.76, 0.57],
+          [0.23, 0.65, 0.70, 0.92]
+        ]
+      }
+    ]
+  }
+}

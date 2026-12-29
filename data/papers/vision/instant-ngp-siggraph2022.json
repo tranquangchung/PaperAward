@@ -1,0 +1,621 @@
+{
+  "id": "instant-ngp-siggraph2022",
+  "title": "Instant Neural Graphics Primitives with a Multiresolution Hash Encoding",
+  "authors": [
+    "Thomas Müller",
+    "Alex Evans",
+    "Christoph Schied",
+    "Alexander Keller"
+  ],
+  "year": 2022,
+  "conference": "SIGGRAPH",
+  "venue": "SIGGRAPH 2022",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "3d-reconstruction",
+    "neural-rendering",
+    "nerf",
+    "position-encoding",
+    "hash-grid",
+    "cuda",
+    "real-time-graphics"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2201.05989",
+  "pdf_url": "https://arxiv.org/pdf/2201.05989",
+  "code_url": "https://github.com/NVlabs/instant-ngp",
+  "tldr": "A multiresolution hash encoding turns each coordinate into rich features so a tiny MLP replaces huge networks: NeRF-quality scenes train in seconds to minutes, 20x to 100x faster than previous coordinate networks.",
+  "why_it_matters": "Neural graphics primitives — radiance fields, signed distance fields, learned images — became interactive after this paper. Moving capacity from a huge MLP into a compact hashed grid cut training from hours to seconds and enabled the real-time rendering ecosystem (including Instant-NGP's use inside 3D Gaussian Splatting renderers).",
+  "prerequisites": "**Required.** MLPs and backpropagation; the NeRF setup (coordinate → density + color, volume rendering) — see `nerf-eccv2020`. Positional encoding at a conceptual level helps but the paper explains it.\n\n**Helpful.** Grid/voxel data structures, trilinear interpolation, GPU memory hierarchies (L2 cache), and Adam optimizer basics.",
+  "problem": "A neural graphics primitive is a coordinate-based network: map a 3D point (and maybe a view direction) to a signal — density and color for a radiance field, signed distance for a shape, a pixel color for an image. To fit high-frequency detail, earlier methods like NeRF pushed coordinates through a positional encoding of many sinusoids into a large MLP — NeRF itself uses eight 256-wide networks. That works but trains for hours to days and renders slowly, because the big network must be evaluated at every ray sample. Dense uniform grids are the alternative: fast lookups, but a fine grid needs prohibitive memory (an 8192³ grid is astronomically large). The paper asks whether a compact structure can give MLP-like quality at grid-like speed.",
+  "method": "**Inverting the work allocation.** The key idea is to make the expensive part of a coordinate network its memory, not its computation. A *multiresolution hash encoding* stores learned features in a compact, shared hash table, and a *tiny* MLP (tens of thousands of parameters) does the actual function evaluation on top. Both parts are jointly optimized by gradient descent, so the table is not a hand-designed feature set but learned structure.\n\n**The encoding.** Each coordinate is encoded on $L = 16$ grid levels. Level $l$ has $N_l$ voxels per side, growing geometrically from a coarse $N_{\\min} = 16$ up to a tunable $N_{\\max}$ via $N_l = \\lfloor N_{\\min} \\cdot b^{\\,l} \\rfloor$ with growth factor $b = \\exp((\\ln N_{\\max} - \\ln N_{\\min})/(L-1))$. Coarse levels capture global structure; fine levels capture local detail. Storing dense grids at the finest resolution would exhaust memory, so instead only *occupied* voxel corners are stored, in one hash table shared across all levels.\n\n**Hashing.** Each level's table holds $T$ entries, tunable from $2^{14}$ to $2^{24}$. The eight integer corners of the voxel containing a query point are hashed as $h(x) = (\\oplus_i x_i \\pi_i) \\bmod T$, mixing the three coordinates with large primes $\\pi_1 = 1$, $\\pi_2 = 2654435761$, $\\pi_3 = 805459861$ via XOR. Each entry stores $F = 2$ learned feature vectors. The features at the eight corners are combined by trilinear interpolation, giving a smooth feature vector per level; all $L \\cdot F$ features are concatenated with auxiliary inputs $\\xi$ (view direction, object-space coordinates) to form $y \\in \\mathbb{R}^{LF+E}$, which feeds the network.\n\n**Collisions are fine.** Hashing means distinct voxels can land in the same entry. The paper shows this is harmless: coarse levels are injective and carry most of the signal, while fine levels add detail whose collision noise the MLP learns to resolve — *implicit collision resolution*. This is why one small table can serve the scene at every resolution. Only two hyperparameters need tuning: table size $T$ and finest resolution $N_{\\max}$; $L$, $F$, $N_{\\min}$ stay at defaults.\n\n**Why it is fast.** The performance profile has a clear ceiling: sweeping $T$ on an RTX 3090, quality rises until $T \\approx 2^{19}$, after which the table outgrows the GPU's cache hierarchy and per-step time jumps (Figure 4). $F = 2$, $L = 16$ sits on the Pareto front across all four applications (Figure 5). On the eight Blender scenes, the hash encoding trains a NeRF at about 6 ms/step — 50,000 steps in five minutes — versus about 30 ms/step for a frequency-encoding baseline: a 20x to 60x convergence speedup, with fused CUDA kernels in the tiny-cuda-nn framework contributing another ~10x.\n\n**Architecture and training details.** For NeRF the primitive is two concatenated MLPs: a density network (one hidden layer, width 64) producing 16 values whose first is the log density, and a color network (two hidden layers, width 64) taking those 16 values plus degree-4 spherical-harmonic coefficients of the view direction, ending in a sigmoid for sRGB or exponential activation for HDR. Training uses Adam ($\\beta_1 = 0.9$, $\\beta_2 = 0.99$, $\\varepsilon = 10^{-15}$), learning rate $10^{-2}$ ($10^{-4}$ for SDFs), batch $2^{18}$ ($2^{14}$ for the neural radiance cache), skipping Adam steps for hash entries with zero gradient. A cascade of $K$ coarse occupancy bitfield grids ($K = 1$ for synthetic scenes, up to 5 for large real ones), updated during training, accelerates ray marching. The same encoding trains signed distance fields (11,000 steps), gigapixel image approximations, and radiance caches in seconds to minutes.\n\n**What the design buys you.** Three properties make this practical rather than merely fast. First, memory is bounded by the table, not the scene: a $2^{20}$-entry table costs only a few megabytes regardless of whether the scene is a chair or a city block, because empty voxels are never stored. Second, the encoding is resolution-aware by construction — each level's grid spacing halves roughly geometrically, so fine detail refines while coarse structure stays anchored, exactly the ladder positional encoding tries (and fails at) to mimic with sines. Third, everything runs in fused CUDA kernels from tiny-cuda-nn, so the encoding, interpolation, and MLP forward and backward passes overlap with minimal kernel-launch overhead — a large part of the further $\\sim$10x on top of the encoding change alone.",
+  "key_equations": [
+    {
+      "latex": "N_l := \\lfloor N_{\\min} \\cdot b^{\\,l} \\rfloor",
+      "explanation": "Number of voxels per side at level l of the encoding grid; the levels form a geometric ladder from coarse to fine, so the same table serves both global structure and fine detail.",
+      "intuition": "Sixteen nested grids, each b times finer than the last — like zooming through a stack of increasingly detailed maps.",
+      "symbols": [
+        {
+          "symbol": "N_l",
+          "meaning": "grid resolution (voxels per side) at level l"
+        },
+        {
+          "symbol": "N_{\\min}",
+          "meaning": "coarsest resolution, fixed at 16"
+        },
+        {
+          "symbol": "b",
+          "meaning": "geometric growth factor between levels"
+        },
+        {
+          "symbol": "l",
+          "meaning": "level index, 0 to L-1 (L = 16 levels)"
+        }
+      ]
+    },
+    {
+      "latex": "b := \\exp\\!\\left(\\frac{\\ln N_{\\max} - \\ln N_{\\min}}{L - 1}\\right)",
+      "explanation": "Growth factor that makes the ladder land exactly on $N_{\\max}$ at the last level: the only two tuning knobs of the encoding besides T are $N_{\\max}$ (finest resolution) and T (table size).",
+      "intuition": "One exponential step-size chosen so the coarsest grid grows smoothly into the finest.",
+      "symbols": [
+        {
+          "symbol": "N_{\\max}",
+          "meaning": "finest resolution per side, tuned per scene (e.g. up to 524288)"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of levels, fixed at 16"
+        }
+      ]
+    },
+    {
+      "latex": "h(x) = (\\oplus_i\\, x_i \\pi_i) \\bmod T",
+      "explanation": "Hash of an integer voxel corner x into one of T table entries: each coordinate is multiplied by a large prime and the three products are XORed together, spreading neighboring voxels across the table.",
+      "intuition": "Scatter occupied voxels randomly but deterministically into a small shared table — collisions happen and the MLP cleans them up.",
+      "symbols": [
+        {
+          "symbol": "h(x)",
+          "meaning": "table index of voxel corner x"
+        },
+        {
+          "symbol": "x_i",
+          "meaning": "i-th integer coordinate of the voxel corner"
+        },
+        {
+          "symbol": "\\pi_i",
+          "meaning": "mixing primes 1, 2654435761, 805459861"
+        },
+        {
+          "symbol": "\\oplus",
+          "meaning": "bitwise XOR combining the three products"
+        },
+        {
+          "symbol": "T",
+          "meaning": "hash table size, tuned in $2^{1}$4 ... $2^{2}$4; one table shared by all levels"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nFour applications of coordinate networks: (1) **NeRF** on the eight synthetic Blender scenes (Mic, Ficus, Chair, Hotdog, Materials, Drums, Ship, Lego); (2) a **gigapixel image** — approximating a 469-megapixel Tokyo panorama with $T = 2^{24}$; (3) **signed distance fields** of scanned objects, trained 11,000 steps; (4) a **neural radiance cache (NRC)** replacing triangle meshes for a virtual synthesizer scene. Everything is measured on an NVIDIA RTX 3090; the encoding and fused kernels come from the tiny-cuda-nn framework.\n\n## Hash vs frequency encoding (Table 2)\n\nAverage PSNR over the eight scenes with hash encoding: 21.202 after 1 s, 29.261 after 5 s, 31.407 after 15 s, 32.635 after 1 min, 33.176 after 5 min. The frequency-encoding baseline reaches only 30.056 even after 5 min (about 10,000 steps at ~30 ms/step, versus 50,000 steps at ~6 ms/step for the hash). Baselines trained for hours: NeRF 31.005, NSVF 31.739, mip-NeRF 33.090 — all below or comparable to the 5-minute hash run.\n\n## Table size and resolution sweeps (Figures 4-5)\n\nSweeping the table size $T$ shows a quality plateau until $T \\approx 2^{19}$, then a performance cliff as the table overflows the RTX 3090's cache and per-step time rises sharply. Sweeping levels and features per entry, $L = 16$, $F = 2$ is the Pareto-optimal choice for every application.\n\n## Gigapixel image vs ACORN (Section 5.1)\n\nApproximating the 469-megapixel Tokyo panorama: ACORN reaches 38.59 dB after 36.9 hours of training. Instant-NGP with $T = 2^{24}$ reaches the same 38.59 dB after 2.5 minutes and peaks at 41.9 dB after 4 minutes — roughly a 100x wall-clock improvement (~10x from fused CUDA kernels, the rest from the much smaller MLP).\n\n## Neural radiance cache (Figures 9, 12)\n\nFor the synthesizer scene, the NRC renders at 133 FPS at 1920x1080 versus 147 FPS for the triangle mesh — 0.7 ms overhead including online training. A 128-sample 1080p render with brute-force defocus takes 5 s on the RTX 3090; a large natural 360-degree scene stays interactive at 10 FPS, and HD scenes render at 60 FPS.\n\n## MLP vs linear layer (Figure 11)\n\nReplacing the tiny MLP with a single linear layer costs only ~15% per step but loses specular detail and hash-collision structure, confirming the MLP is worth its cost.",
+  "limitations": "## What the paper itself shows\n\n- **A hard table-size ceiling.** Beyond $T \\approx 2^{19}$ on the RTX 3090, the hash table outgrows the GPU cache and per-step time jumps (Figure 4); bigger scenes need multi-GPU or cache-aware designs rather than a bigger table.\n- **Collisions are resolved, not eliminated.** Fine levels collide by design; quality depends on the MLP absorbing that noise, which is why a linear layer visibly degrades results (Figure 11).\n- **Per-scene tuning remains.** $T$ and $N_{\\max}$ are tuned per application; the defaults ($L = 16$, $F = 2$, $N_{\\min} = 16$) transfer, but the two knobs do not.\n\n## Broader caveats\n\n- The encoding is an *input transform* — it does nothing about sampling strategy, pose optimization, or the intrinsic cost of volume rendering itself.\n- Hash grids are less interpretable than explicit primitives; later work (3D Gaussian Splatting) traded this encoding style for editable, explicit scenes.",
+  "impact": "## The encoding that made neural graphics instant\n\nThe multiresolution hash encoding became the default way to make coordinate networks fast: it is the backbone of NVIDIA's instant-ngp viewer, is reused or adapted by 3D Gaussian Splatting renderers (the 3dgs paper benchmarks against InstantNGP directly), and inspired a wave of hashing-based accelerators for NeRF training and inference. Practically, it moved radiance-field training from overnight runs to coffee-length ones and made interactive neural rendering feasible on a single consumer GPU. Conceptually, its lesson — spend capacity in memory, keep computation tiny, and let the network clean up hash collisions — generalized far beyond graphics into encoding design for other coordinate-based networks.",
+  "reading_guide": "**First pass (10 minutes).** Read the abstract, Figure 1 (the 1 s / 15 s / 60 s teaser), and Table 2's average column. Identify the two moving parts: the hashed multiresolution grid and the tiny MLP on top.\n\n**Second pass (30 minutes).** Section 3 for the encoding algorithm (levels, hashing, trilinear interpolation) and Section 4 for collision resolution. Skim Figures 4 and 5 for the two tuning knobs.\n\n**Third pass (as needed).** Section 5 for the four applications — NeRF (Table 2), gigapixel image (the ACORN comparison), SDFs, and the neural radiance cache — plus Appendix details on training settings and the occupancy grid.",
+  "discussion_questions": [
+    "Why does the paper treat hash collisions as a feature rather than a bug, and what exactly would break if the encoding used only the finest level?",
+    "What happens to the 6 ms/step training cost if the table grows past the GPU's L2 cache, and why does that produce a cliff rather than a gradual slowdown?",
+    "If you swapped the tiny MLP for a single linear layer, what classes of scene detail would you lose, and how does Figure 11 quantify that?",
+    "Could a learned non-hashed sparse structure — an octree, for instance — beat the hash grid on memory efficiency, and what would it cost in lookup latency?"
+  ],
+  "glossary": [
+    {
+      "term": "Neural graphics primitive",
+      "explanation": "Any coordinate-based network mapping positions (and directions) to signals: radiance fields, signed distance fields, learned images."
+    },
+    {
+      "term": "Multiresolution hash encoding",
+      "explanation": "Sixteen hashed grid levels whose learned features, concatenated, replace positional encoding as the network input."
+    },
+    {
+      "term": "Positional encoding",
+      "explanation": "Mapping raw coordinates to many sinusoids so an MLP can fit high-frequency detail; the baseline this paper replaces."
+    },
+    {
+      "term": "Hash collision",
+      "explanation": "Two distinct voxels mapped to the same table entry; coarse levels avoid them, the MLP resolves fine-level ones."
+    },
+    {
+      "term": "Trilinear interpolation",
+      "explanation": "Smoothly blending the eight corner features of a voxel to get the feature at an arbitrary point inside it."
+    },
+    {
+      "term": "Neural radiance cache (NRC)",
+      "explanation": "Replacing a triangle mesh with a neural network that evaluates radiance, trained online while rendering."
+    },
+    {
+      "term": "Occupancy grid",
+      "explanation": "Cascade of coarse bitfield grids marking empty space, used to skip ray-marching steps."
+    },
+    {
+      "term": "tiny-cuda-nn",
+      "explanation": "NVIDIA's fused-CUDA-kernel framework implementing these networks and encodings; ~10x of the total speedup."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2201.05989",
+    "https://doi.org/10.1145/3528223.3530127",
+    "https://nvlabs.github.io/instant-ngp"
+  ],
+  "verified": true,
+  "one_liner": "Store learned features in a hashed multiresolution grid and evaluate with a tiny MLP: neural graphics primitives train in seconds instead of hours.",
+  "keywords": [
+    {
+      "term": "Multiresolution hash encoding",
+      "meaning": "Learned features stored in 16 hashed grid levels, concatenated as the network input.",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "Coordinate MLP",
+      "meaning": "Tiny 64-wide network mapping encoded coordinates to density, color, or distance."
+    },
+    {
+      "term": "Hash collision",
+      "meaning": "Distinct voxels share a table entry; coarse levels avoid it, the MLP resolves fine ones."
+    },
+    {
+      "term": "Trilinear interpolation",
+      "meaning": "Blend eight voxel-corner features into a smooth value at the query point."
+    },
+    {
+      "term": "Positional encoding",
+      "meaning": "Sinusoidal coordinate mapping big MLPs need; replaced here by hashed grids.",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "Neural radiance cache",
+      "meaning": "Online-trained network replacing triangle meshes for rendering."
+    },
+    {
+      "term": "Occupancy grid",
+      "meaning": "Cascade of coarse bitfields marking empty space to skip ray-march steps."
+    }
+  ],
+  "time_to_read": {
+    "quick": 4,
+    "full": 25
+  },
+  "read_first": [
+    "nerf-eccv2020"
+  ],
+  "read_next": [
+    "3dgs-siggraph2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    X[\"Coordinate x (+ view dir)\"] --> S[\"Scale to each of L=16 grid levels: N_l = floor(16 * b^l)\"]\n    S --> H[\"Hash voxel corners: (x1*1 ^ x2*2654435761 ^ x3*805459861) mod T\"]\n    H --> TBL[\"Shared hash table: T entries x F=2 learned features\"]\n    TBL --> I[\"Trilinear interpolation over the 8 corners\"]\n    I --> C[\"Concatenate L*F features + aux inputs -> y\"]\n    C --> M[\"Tiny MLP, 64 wide\"]\n    M --> O[\"density / color / SDF\"]\n    O --> L[\"Loss vs target\"]\n    L --> A[\"Adam updates MLP and hash table jointly\"]"
+  },
+  "idea_in_5": "NeRF trains a huge MLP for hours. This paper flips the allocation: learned features live in a small hash table spread across 16 grid resolutions, and a tiny MLP evaluates them. Coarse levels never collide and carry the structure; the MLP resolves collisions at fine levels. Training drops to about 6 ms per step, so five minutes of NeRF beats hours of the old baselines. The same encoding trains gigapixel images, SDFs, and render caches in seconds.",
+  "analogy": "A hash grid is a library where books (features) are filed by a shelving code instead of exact addresses — two books may share a shelf (collision). The tiny MLP is the librarian who knows which book you meant, so a small collection of shelves serves a huge library.",
+  "toy_example": "**Toy hash.** Point $p = (0.3, 0.6, 0.2)$ at a level with $N = 4$: $x_l = p \\cdot 4 = (1.2, 2.4, 0.8)$, voxel lower corner $lo = (1, 2, 0)$. Hashing the 8 corners with $h(c) = (c_0 \\cdot 1 \\oplus c_1 \\cdot 2654435761 \\oplus c_2 \\cdot 805459861) \\bmod 8$ gives slots [3, 6, 2, 7, 0, 5, 1, 4]: all distinct — an injective coarse level. But those are all 8 slots, so every other voxel collides with this one; that is why real $T$ reaches $2^{14}$–$2^{24}$ and the MLP resolves the rest. **Interpolation.** The fractional offset $(0.2, 0.4, 0.8)$ gives corner weights like $w_{000} = (1{-}0.2)(1{-}0.4)(1{-}0.8) = 0.096$ and $w_{111} = 0.2 \\cdot 0.4 \\cdot 0.8 = 0.064$ — summing to 1, blending each level's 2 features smoothly before the MLP sees all 32.",
+  "walkthrough": [
+    {
+      "title": "Pick the two knobs",
+      "what": "Choose table size $T (2^{14}$ to $2^{24})$ and finest resolution $N_{\\max}$ for the scene; $L=16, F=2, N_{\\min}=16$ stay fixed.",
+      "why": "Only two hyperparameters need tuning; the rest are Pareto-optimal defaults."
+    },
+    {
+      "title": "Scale to each level",
+      "what": "For level l, compute resolution $N_l =$ floor(N_min $* b^l)$ and scale the query point to grid space.",
+      "why": "One geometric ladder covers both global structure and fine detail."
+    },
+    {
+      "title": "Hash the voxel corners",
+      "what": "Take the 8 integer corners of the containing voxel and hash each into the shared table of T entries.",
+      "why": "Stores only occupied voxels — no dense grid memory."
+    },
+    {
+      "title": "Look up and interpolate",
+      "what": "Fetch F=2 features per corner and trilinearly blend them by the fractional offset.",
+      "why": "Gives a smooth, differentiable feature at any point inside the voxel."
+    },
+    {
+      "title": "Concatenate all levels",
+      "what": "Join the L*F = 32 features with auxiliary inputs xi (view direction, object coordinates).",
+      "why": "The tiny MLP sees one rich vector instead of a positional encoding."
+    },
+    {
+      "title": "Evaluate the tiny MLP",
+      "what": "Run the 64-wide density and color networks (NeRF) on the concatenated features.",
+      "why": "Computation stays cheap: ~6 ms per step for 50k steps in 5 minutes."
+    },
+    {
+      "title": "Train jointly",
+      "what": "Adam updates the MLP and hash entries together, skipping zero-gradient entries.",
+      "why": "The table is learned structure, not a fixed feature set."
+    },
+    {
+      "title": "March rays over an occupancy grid",
+      "what": "Use a cascade of K coarse bitfield grids to skip empty space during rendering.",
+      "why": "Keeps interactive rendering fast as the scene grows."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "caption": "One encoding pass for a batch of sampled points (NeRF setting).",
+    "code": "# Step 1: defaults L = 16, F = 2, N_min = 16; tune only T and N_max\nb = exp((log(N_max) - log(N_min)) / (L - 1))\nfor x in sampled_points:                       # e.g. positions along one camera ray\n    y = []\n    for l in range(L):                         # Step 2: scale into this level's grid\n        p = x * floor(N_min * b ** l)\n        lo = floor(p)\n        corners = [(lo[0]+i, lo[1]+j, lo[2]+k) for i,j,k in [(0,0,0),(1,0,0),(0,1,0),(0,0,1),(1,1,0),(1,0,1),(0,1,1),(1,1,1)]]\n        # Step 3: hash corners into the shared table of T entries\n        idx = [(c[0]*1 ^ c[1]*2654435761 ^ c[2]*805459861) % T for c in corners]\n        feats = [table[idx[j]] for j in range(8)]   # F = 2 features per entry\n        # Step 4: trilinear interpolation with fractional offset p - lo\n        y.append(trilinear(feats, p - lo))\n    # Step 5: concatenate L*F features + aux inputs, evaluate tiny MLP\n    out = MLP(concat(y, xi))                   # density 1x64, color 2x64 for NeRF\n    loss = photometric_loss(out, target)       # Step 6: Adam updates MLP and table jointly\n    loss.backward()"
+  },
+  "metrics": [
+    {
+      "name": "PSNR",
+      "meaning": "Peak signal-to-noise ratio (dB) of reconstructed images or radiance fields versus ground truth.",
+      "better": "higher",
+      "context": "Quality yardstick for NeRF and gigapixel results: 33.18 avg on Blender after 5 min beats hour-trained baselines; 41.9 dB peak on Tokyo."
+    },
+    {
+      "name": "MAPE",
+      "meaning": "Mean absolute percentage error, |pred − target| / (|target| + 0.01), used as the SDF training loss.",
+      "better": "lower",
+      "context": "Scales the error by distance magnitude so near- and far-field surface detail both matter; used for the 11,000-step SDF results."
+    },
+    {
+      "name": "FPS",
+      "meaning": "Rendered frames per second at 1920x1080 for the neural radiance cache viewer.",
+      "better": "higher",
+      "context": "Interactive barometer: NRC with online training hits 133 FPS versus 147 for the triangle mesh, only 0.7 ms overhead."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Five minutes of hash-encoding training beats baselines trained for hours.",
+      "evidence": "Average PSNR over the eight Blender scenes: 33.176 after 5 min vs NeRF 31.005, NSVF 31.739, mip-NeRF 33.090 (hours).",
+      "source": "Table 2 of the paper"
+    },
+    {
+      "claim": "The speedup comes from the encoding, not the network.",
+      "evidence": "The frequency-encoding baseline reaches only 30.056 average after 5 min; the hash encoding reaches 31.407 in 15 s (~6 vs ~30 ms/step, a 20-60x gain).",
+      "source": "Table 2 and Section 5.4"
+    },
+    {
+      "claim": "Gigapixel reconstruction is roughly 100x faster in wall-clock.",
+      "evidence": "ACORN needs 36.9 h to reach 38.59 dB on the Tokyo panorama; instant-NGP matches it in 2.5 min and peaks at 41.9 dB after 4 min.",
+      "source": "Section 5.1"
+    }
+  ],
+  "remember": [
+    "Hash 16 grid levels into one small table; tune only T and $N_{\\max}$.",
+    "Collisions are harmless: coarse levels stay injective, the MLP resolves fine ones.",
+    "Tiny MLP on hashed features: ~6 ms/step NeRF training, 5 min to beat hours."
+  ],
+  "self_check": [
+    {
+      "q": "Why does per-step time spike when the table exceeds about $2^{19}$ entries on the RTX 3090?",
+      "a": "The table outgrows the GPU's cache hierarchy, so lookups stop hitting cache and per-step time jumps — the cliff in Figure 4."
+    },
+    {
+      "q": "What would happen if the encoding used only the finest grid level?",
+      "a": "A dense fine grid would need prohibitive memory, global structure would be lost, and fine-level hash collisions would dominate — quality would collapse."
+    },
+    {
+      "q": "Why keep the MLP instead of a single linear layer on the concatenated features?",
+      "a": "It costs only ~15% more per step but recovers specular detail and hash-collision noise (Figure 11); a linear layer visibly degrades reconstruction."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Neural radiance fields",
+      "one_line": "Volume rendering a coordinate network from photos; the workload this paper accelerates.",
+      "learn": null
+    },
+    {
+      "concept": "Positional encoding",
+      "one_line": "Sinusoidal feature map letting MLPs fit high frequencies; replaced by hashed grids here.",
+      "learn": null
+    },
+    {
+      "concept": "Trilinear interpolation",
+      "one_line": "Weighted blend of eight voxel-corner values; makes the hash encoding smooth and differentiable.",
+      "learn": null
+    },
+    {
+      "concept": "GPU memory hierarchy",
+      "one_line": "Caches vs main memory; explains the $T \\sim 2^{19}$ performance cliff.",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "Made coordinate networks instant: the hashed multiresolution encoding behind fast NeRFs, interactive rendering, and 3DGS renderers.",
+    "citations": 7409,
+    "citations_source": "https://api.openalex.org/works?filter=cites:W4221151978",
+    "checked": "2026-12-24"
+  },
+  "results_tables": [
+    {
+      "caption": "Blender NeRF scenes: hash encoding beats hour-long baselines in 5 minutes",
+      "columns": [
+        "Method",
+        "Train",
+        "Mic",
+        "Ficus",
+        "Chair",
+        "Hotdog",
+        "Materials",
+        "Drums",
+        "Ship",
+        "Lego",
+        "avg"
+      ],
+      "rows": [
+        [
+          "Hash (ours)",
+          "5 min",
+          "36.22",
+          "33.51",
+          "35.00",
+          "37.40",
+          "29.78",
+          "26.02",
+          "31.10",
+          "36.39",
+          "33.18"
+        ],
+        [
+          "mip-NeRF",
+          "hours",
+          "36.51",
+          "33.29",
+          "35.14",
+          "37.48",
+          "30.71",
+          "25.48",
+          "30.41",
+          "35.70",
+          "33.09"
+        ],
+        [
+          "NSVF",
+          "hours",
+          "34.27",
+          "31.23",
+          "33.19",
+          "37.14",
+          "32.68",
+          "25.18",
+          "27.93",
+          "32.29",
+          "31.74"
+        ],
+        [
+          "NeRF",
+          "hours",
+          "32.91",
+          "30.13",
+          "33.00",
+          "36.18",
+          "29.62",
+          "25.01",
+          "28.65",
+          "32.54",
+          "31.01"
+        ],
+        [
+          "Frequency (ours)",
+          "5 min",
+          "31.89",
+          "28.74",
+          "31.02",
+          "34.86",
+          "28.93",
+          "24.18",
+          "28.06",
+          "32.77",
+          "30.06"
+        ]
+      ],
+      "source": "Table 2 of the paper (PSNR, dB)"
+    },
+    {
+      "caption": "Gigapixel Tokyo panorama: ~100x faster than ACORN",
+      "columns": [
+        "Method",
+        "Training",
+        "PSNR"
+      ],
+      "rows": [
+        [
+          "ACORN",
+          "36.9 h",
+          "38.59 dB"
+        ],
+        [
+          "Instant-NGP (same quality)",
+          "2.5 min",
+          "38.59 dB"
+        ],
+        [
+          "Instant-NGP peak",
+          "4 min",
+          "41.9 dB"
+        ]
+      ],
+      "source": "Section 5.1 of the paper"
+    },
+    {
+      "caption": "Neural radiance cache rendering at 1920x1080",
+      "columns": [
+        "Renderer",
+        "FPS",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "Triangle mesh",
+          "147",
+          "Baseline"
+        ],
+        [
+          "NRC + online training",
+          "133",
+          "Only 0.7 ms overhead"
+        ]
+      ],
+      "source": "Figure 9 of the paper"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/instant-ngp-siggraph2022.js",
+    "caption": "From coordinate to hashed multiresolution grid to a tiny MLP — then five minutes beat hours."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/instant-ngp-siggraph2022/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "Stages 1–5 of the multiresolution hash encoding: hash voxel corners, look up features, interpolate, concatenate all levels, then evaluate a tiny MLP on top."
+      },
+      {
+        "caption": "Stage 1: for input point $x$, find the surrounding voxels at every resolution level and hash the integer coordinates of their corners to get table indices.",
+        "focus": [
+          [
+            0.05,
+            0.08,
+            0.365,
+            0.91
+          ]
+        ],
+        "arrows": [
+          [
+            0.29,
+            0.56,
+            0.385,
+            0.31
+          ],
+          [
+            0.29,
+            0.6,
+            0.385,
+            0.69
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 2: each hashed corner index addresses the shared hash table $\\theta_l$ and returns its $F$-dimensional feature vector.",
+        "focus": [
+          [
+            0.365,
+            0.08,
+            0.45,
+            0.91
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 3: linearly interpolate the four corner features using the relative position of $x$ inside each voxel — one feature vector per level.",
+        "focus": [
+          [
+            0.45,
+            0.1,
+            0.63,
+            0.9
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 4: concatenate the per-level features with the auxiliary input $\\xi$, forming the MLP input $m \\in \\mathbb{R}^{LF+D}$.",
+        "focus": [
+          [
+            0.64,
+            0.36,
+            0.74,
+            0.9
+          ]
+        ]
+      },
+      {
+        "caption": "Stage 5: the tiny MLP with only tens of thousands of parameters evaluates the concatenated encoding and produces the output.",
+        "focus": [
+          [
+            0.775,
+            0.16,
+            0.99,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "Training is joint: loss gradients flow back through the MLP, concatenation and interpolation into the hash table, so encoding and network optimize together in seconds.",
+        "focus": [
+          [
+            0.365,
+            0.08,
+            0.45,
+            0.91
+          ],
+          [
+            0.775,
+            0.16,
+            0.99,
+            0.8
+          ]
+        ],
+        "arrows": [
+          [
+            0.78,
+            0.5,
+            0.46,
+            0.5
+          ]
+        ]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Four tasks, one encoding: gigapixel image, SDF, NRC and NeRF each converge from blurry to reference within 1–60 seconds on a single GPU.",
+      "caption": "Fig. 1. We demonstrate instant training of neural graphics primitives on a single GPU for multiple tasks. In Gigapixel image we represent a gigapixel image by a neural network. SDF learns a signed distance function in 3D space whose zero level-set represents a 2D surface. Neural radiance caching (NRC) [Müller et al. 2021] employs a neural network that is trained in real-time to cache costly lighting calculations. Lastly, NeRF [Mildenhall et al. 2020] uses 2D images and their camera poses to reconstruct a volumetric radiance-and-density field that is visualized using ray marching. In all tasks, our encoding and its efficient implementation provide clear benefits: rapid training, high quality, and simplicity. Our encoding is task-agnostic: we use the same implementation and hyperparameters across all tasks and only vary the hash table size which trades off quality and performance. Photograph ©Trevor Dobson (CC BY-NC-ND 2.0)"
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Coordinate x hashes at L levels into table indices, corner features are trilinearly interpolated, then all levels concatenate with xi into the tiny MLP m.",
+      "caption": "Fig. 3. Illustration of the multiresolution hash encoding in 2D. (1) for a given input coordinate x, we find the surrounding voxels at L resolution levels and assign indices to their corners by hashing their integer coordinates. (2) for all resulting corner indices, we look up the corresponding F-dimensional feature vectors from the hash tables θₗ and (3) linearly interpolate them according to the relative position of x within the respective l-th voxel. (4) we concatenate the result of each level, as well as auxiliary inputs ξ ∈ ℝᴰ, producing the encoded MLP input m ∈ $ℝ^{L}$F+D, which (5) is evaluated last. To train the encoding, loss gradients are backpropagated through the MLP (5), the concatenation (4), the linear interpolation (3), and then accumulated in the looked-up feature vectors."
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Error vs training time for many table sizes T: quality rises with T, then a sharp cliff past T = $2^{1}$9 once the GPU cache overflows.",
+      "caption": "Fig. 4. The main curves plot test error over training time for varying hash table size T which determines the number of trainable encoding parameters. Increasing T improves reconstruction, at the cost of higher memory usage and slower training and inference. A performance cliff is visible at T > 2¹⁹ where the cache of our RTX 3090 GPU becomes oversubscribed (particularly visible for SDF and NeRF). The plot also shows model convergence over time leading up to the final state. This highlights how high quality results are already obtained after only a few seconds. Jumps in the convergence (most visible towards the end of SDF training) are caused by learning rate decay. For NeRF and Gigapixel image, training finishes after 31 000 steps and for SDF after 11 000 steps."
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Fixed F, varying levels L: the F=2 curves near L=16 converge fastest across all three tasks (top-left), while F=1 is noticeably slower.",
+      "caption": "Fig. 5. Test error over training time for fixed values of feature dimensionality F as the number of hash table levels L is varied. To maintain a roughly equal trainable parameter count, the hash table size T is set according to F · T · L = 2²⁴ for SDF and NeRF, whereas gigapixel image uses 2²⁸. Since (F=2, L=16) is near the best-case performance and quality (top-left) for all applications, we use this configuration in all results. F=1 is slow on our RTX 3090 GPU since atomic half-precision accumulation is only efficient for 2D vectors but not for scalars. For NeRF and Gigapixel image, training finishes after 31 000 steps whereas SDF completes at 11 000 steps."
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig9.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Zoom-in camera motion over the NRC street scene: far view (left) to close-up shadow (right); the hash cache adapts online, losing little detail.",
+      "caption": "Fig. 9. Neural radiance caching [Müller et al. 2021] gains much improved quality from the multiresolution hash encoding with only a mild performance penalty: 133 versus 147 frames per second at a resolution of 1920×1080px. To demonstrate the online adaptivity of the multiple hash resolutions vs. the prior triangle wave encoding, we show screenshots from a smooth camera motion that starts with a far-away view of the scene (left) and zooms onto a close-by view of an intricate shadow (right). Throughout the camera motion, which takes just a few seconds, the neural radiance cache continually learns from sparse camera paths, enabling the cache to learn (“overfit”) intricate detail at the scale of the content that the camera is momentarily observing."
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig11.png",
+      "label": "Figure 11",
+      "section": "results",
+      "what_to_see": "Same 1-minute budget, encoding fed to a linear layer vs the MLP: the MLP resolves the mesh grille and tames collision noise.",
+      "caption": "Fig. 11. Feeding the result of our encoding through a linear transformation (no neural network) versus an MLP when learning a NeRF. The models were trained for 1 min. The MLP allows for resolving specular details and reduces the amount of background noise caused by hash collisions. Due to the small size and efficient implementation of the MLP, it is only 15% more expensive—well worth the significantly improved quality."
+    },
+    {
+      "file": "assets/figs/instant-ngp-siggraph2022/fig12.png",
+      "label": "Figure 12",
+      "section": "results",
+      "what_to_see": "Left: synthesizer NeRF rendered in 5 s with 128 samples at 1080p. Right: 360 scene interactively trained at 10 FPS on one RTX 3090.",
+      "caption": "Fig. 12. NeRF reconstruction of a modular synthesizer and large natural 360 scene. The left image took 5 seconds to accumulate 128 samples at 1080p on a single RTX 3090 GPU, allowing for brute force defocus effects. The right image was taken from an interactive session running at 10 frames per second on the same GPU."
+    }
+  ]
+}

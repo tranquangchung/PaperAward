@@ -1,0 +1,542 @@
+{
+  "id": "medusa-icml2024",
+  "title": "Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads",
+  "authors": [
+    "Tianle Cai",
+    "Yuhong Li",
+    "Zhengyang Geng",
+    "Hongwu Peng",
+    "Jason D. Lee",
+    "Deming Chen",
+    "Tri Dao"
+  ],
+  "year": 2024,
+  "conference": "ICML",
+  "venue": "ICML 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "inference-acceleration",
+    "speculative-decoding",
+    "tree-attention",
+    "llm-serving",
+    "efficient-inference"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2401.10774",
+  "pdf_url": "https://arxiv.org/pdf/2401.10774",
+  "code_url": "https://github.com/FasterDecoding/Medusa",
+  "sources": [
+    "https://proceedings.mlr.press/v235/cai24b.html",
+    "https://arxiv.org/abs/2401.10774"
+  ],
+  "tldr": "Medusa bolts five single-layer decoding heads onto a frozen LLM's last hidden states; each head guesses a later token, tree attention verifies many guesses in one forward pass, and inference speeds up 2.2-2.8x without hurting quality.",
+  "why_it_matters": "Decoding is memory-bandwidth bound; Medusa turns idle bandwidth into parallel token guesses, a 2.3-2.8x win trainable on one GPU.",
+  "one_liner": "Instead of a draft model, train extra heads that guess future tokens and verify them all at once with tree attention.",
+  "idea_in_5": "Auto-regressive decoding emits one token per forward pass, so weights stream from memory while the GPU idles. Medusa adds tiny decoding heads on the last hidden state: head $k$ guesses the token $k$ steps ahead. Their top predictions form a candidate tree. One masked tree-attention pass scores every candidate. Typical acceptance emits the longest good prefix: 2.2-2.8x faster, trainable on one GPU.",
+  "prerequisites": "Comfortable with how auto-regressive transformers generate text token by token, and with what a draft model does in speculative decoding; basic linear algebra (softmax, matrix products) is enough.",
+  "prerequisites_v2": [
+    {
+      "concept": "Auto-regressive decoding",
+      "one_line": "The model emits one token per forward pass and feeds it back as input.",
+      "learn": null
+    },
+    {
+      "concept": "Speculative decoding",
+      "one_line": "A cheap draft model proposes tokens that the big model verifies in parallel.",
+      "learn": null
+    },
+    {
+      "concept": "Attention masks",
+      "one_line": "A mask decides which positions may attend to which, enabling arbitrary token graphs.",
+      "learn": null
+    }
+  ],
+  "problem": "LLM inference at batch size 1 is memory-bandwidth bound: every generated token requires streaming all model weights from HBM, so GPUs sit mostly idle and wall-time speedups from parallelism are near zero. Speculative decoding escapes the one-token-per-pass limit with a separate draft model (e.g. Llama-68M or Tiny-Vicuna), but that adds a second model to train, store, and serve, and the draft's own cost and quality cap the gain. Medusa asks: can the model itself propose its own future tokens, cheaply and without distribution shift?",
+  "method": "Medusa attaches $K$ extra decoding heads on top of the original language model's last hidden states, so that one forward pass proposes several future tokens which are then verified in parallel by a tree-attention mechanism.\n\n**MEDUSA heads.** Let $h_t$ be the last hidden state at position $t$. The $k$-th head predicts the token at position $t+k+1$, while the original LM head handles $t+1$. Each head is a single layer of feed-forward network with a residual connection, using the SiLU activation following the Llama design: $p^{(k)}_t = \\mathrm{softmax}(W^{(k)}_2 \\cdot (\\mathrm{SiLU}(W^{(k)}_1 \\cdot h_t) + h_t))$, where $W^{(k)}_2 \\in \\mathbb{R}^{d \\times V}$ maps to the vocabulary and $W^{(k)}_1 \\in \\mathbb{R}^{d \\times d}$ acts on the hidden state. $W^{(k)}_2$ is initialized identically to the original LM head and $W^{(k)}_1$ to zero, so at the start of training every head's distribution matches the backbone's. Each head is about the size of a single linear layer, so Medusa adds negligible parameters and does not change the serving system's architecture. Unlike a draft model, the heads are trained in conjunction with the backbone, which keeps their distribution aligned with the model's own and avoids the distribution-shift problem.\n\n**Tree attention.** The $K$ heads give distributions over the next $K+1$ tokens. Speculative decoding normally samples a single continuation; Medusa instead takes the top-$s_k$ predictions of each head and assembles a tree of candidates: head 1's candidates attach to the current context, head 2's to head 1's, and so on (a Cartesian product), and the tree-attention mask lets each candidate attend only to its own ancestor path. One backbone pass therefore scores all candidates at once. The full Cartesian product is wasteful, so the authors prune it into a sparse tree: in the Vicuna-7B configuration the tree has 64 nodes and depth 4, pruned using the statistical expectations of each head's top-$k$ predictions measured on Alpaca-eval. The speedup ladder (Table 3) tells the story: heads alone give about 1.5x, adding tree attention about 1.9x, the optimized tree about 2.2x, and joint MEDUSA-2 training about 2.8x.\n\n**Training.** MEDUSA-1 freezes the backbone (which can even be 4-bit quantized) and trains only the heads with the weighted cross-entropy $L_{\\text{MEDUSA-1}} = \\sum_{k=1}^{K} -\\lambda_k \\log p^{(k)}_t(y_{t+k+1})$, where $\\lambda_k$ is the $k$-th power of a constant like 0.8, down-weighting the harder, later tokens. On Vicuna-7B this takes about 5 hours on a single NVIDIA A100 PCIe GPU over 60k ShareGPT samples. MEDUSA-2 additionally fine-tunes the backbone with the combined loss $L_{\\text{MEDUSA-2}} = L_{\\text{LLM}} + \\lambda_0 L_{\\text{MEDUSA-1}}$, differential learning rates (heads 4 times the backbone's), and a two-stage heads warmup that first trains the heads alone and then backbone and heads together, so the backbone's next-token capability is preserved; $\\lambda_0$ is set to 0.2 for Vicuna-7B/13B. The backbone is fine-tuned with LoRA of rank 32, $\\alpha$ 16 and dropout 0.05 on all linear layers including the LM head. Empirically five heads are sufficient; with optimized tree attention three or four heads often suffice at inference and the redundant heads are ignored at no cost. For models lacking an SFT dataset aligned with their own output distribution (Zephyr-7B, Vicuna-33B), a self-distillation variant generates about 100k samples with the model itself seeded from ShareGPT and UltraChat (Zephyr-7B self-talks multiple rounds of conversation from a single prompt; Vicuna-33B iteratively regenerates its multi-turn seed conversations at temperature 0.3; both models are trained at sequence length 2048 with batch size 128), and trains the backbone with LoRA using a sine schedule on the backbone-loss weight.\n\n**Acceptance.** At decoding time the backbone scores the whole tree in one pass. The first token is decoded greedily and unconditionally accepted. Later candidate tokens pass under typical acceptance: $p_{\\text{original}}(x_{n+k} \\mid x_1 \\ldots x_{n+k-1}) > \\min(\\epsilon,\\, \\delta \\exp(-H(p_{\\text{original}}(\\cdot \\mid x_1 \\ldots x_{n+k-1}))))$, i.e. a token is accepted if its probability exceeds a fixed floor $\\epsilon$ or an entropy-scaled threshold $\\delta e^{-H}$, so confident tokens are always accepted and only uncertain ones are dropped; the longest accepted prefix is emitted for the next step. Sweeping $\\epsilon$ from 0.01 to 0.25 in steps of 0.01 on MT-Bench writing and roleplay traces a clean quality-versus-speed trade-off.\n\n**Results.** MEDUSA-1 is lossless: over 2.2x speedup with MT-Bench quality within the baseline's noise (Table 1 quality deltas range from $-0.14$ to $+0.05$ on the 0-10 GPT-4-judged scale). MEDUSA-2 reaches 2.3-2.8x: 2.83x on Vicuna-7B and Vicuna-13B, 2.66x on Zephyr-7B, 2.35x on Vicuna-33B, at overheads of 1.18-1.27x the vanilla per-step latency. By the paper's definitions, speedup equals acceleration rate (average tokens decoded per step, 1.0 for vanilla decoding) divided by overhead.",
+  "experiments": "Setup: Vicuna-7B/13B/33B (Llama-2-based, Vicuna v1.5, sequence length 4096) and Zephyr-7B. Heads trained on ShareGPT for 2 epochs for 7B/13B with the Axolotl framework, cosine schedule with warmup, 8-bit AdamW, global batch 64, peak learning rates 5e-4 (backbone) and 2e-3 (heads), 40 warmup steps, 4-bit quantized backbone and QLoRA for MEDUSA-2. Quality is MT-Bench scored by GPT-4 on a 0-10 scale; efficiency is reported as acceleration rate, overhead, and speedup = acceleration rate / overhead. Speculative-decoding baselines use Llama-68M (best at $\\gamma = 4$ for Vicuna-7B, $\\gamma = 3$ for Vicuna-13B) and Tiny-Vicuna (Vicuna-1B, $\\gamma = 3$ for Vicuna-33B). A roofline analysis benchmarks Llama-7B/13B/33B operators on A100-80GB-PCIe, A40 and A6000 to show decoding is memory-bandwidth bound. All headline results are at batch size 1.",
+  "limitations": "All headline numbers are at batch size 1; at larger serving batches decoding becomes compute-bound and the gain shrinks (the paper notes TensorRT-LLM and TGI support but focuses on batch 1). Typical acceptance deviates from exact rejection sampling, so outputs are not distribution-exact; on creative tasks quality approaches random sampling only as the threshold grows. Self-distilled models trade speed for quality preservation: Zephyr-7B reaches 2.66x and Vicuna-33B 2.35x, below the 2.83x of the jointly trained 7B/13B. Head accuracy caps depth: five heads suffice and the optimized tree uses depth 4.",
+  "impact": "Medusa became the de facto self-speculative recipe: vLLM, TensorRT-LLM and Hugging Face TGI shipped Medusa support following the paper, and the multiple-heads-plus-tree-attention idea seeded later self-drafting work in feature space. Its single-GPU training recipe (about 5 hours on an A100) democratized speculative decoding for open models, removing the need to train, store or serve a separate draft model.",
+  "reading_guide": "Read Section 2.1 first (heads plus tree attention): the head formula and the attention-mask view are the whole mechanism. Section 2.2 gives the two training recipes and Section 2.2.3 the head-count rule; Section 2.3.1 the typical-acceptance rule; Section 3 the speedups (Fig. 3, Tables 1-3). Appendix C (Fig. 6) shows the pruned 64-node tree; Appendix D the speculative-decoding baselines; Appendix B the exact training hyperparameters.",
+  "analogy": "A proofreader checking one word per trip to the desk wastes the journey. Medusa hands her five sticky notes — guesses for the next five words — and a form (tree attention) that checks the whole block in one trip; crossed-out guesses are dropped and the longest correct prefix ships.",
+  "toy_example": "Context so far: 'The capital of France is'. The backbone head predicts 'Paris'. Head 1 proposes top predictions for the next slot ('Paris', ' city', ' capital'), head 2 for the one after ('is', '.', ' and'), and so on for five heads. The Cartesian product of these top predictions is a big tree; pruning keeps 64 nodes at depth 4. One masked pass scores every node; the longest prefix that passes the $\\min(\\epsilon, \\delta e^{-H})$ test is accepted — say 'Paris is' — so several tokens ship per forward pass instead of one, at about 1.22x per-step overhead.",
+  "keywords": [
+    {
+      "term": "Medusa heads",
+      "meaning": "Extra single-layer decoding heads on the last hidden state that predict tokens k positions ahead.",
+      "foundation": null
+    },
+    {
+      "term": "Tree attention",
+      "meaning": "Masked attention that scores many candidate continuations in one forward pass.",
+      "foundation": null
+    },
+    {
+      "term": "Typical acceptance",
+      "meaning": "Rule accepting candidate tokens whose probability beats a floor or an entropy-scaled threshold.",
+      "foundation": null
+    },
+    {
+      "term": "Acceleration rate",
+      "meaning": "Average tokens decoded per step; 1.0 for vanilla decoding.",
+      "foundation": null
+    },
+    {
+      "term": "Overhead",
+      "meaning": "Per-step latency of the accelerated model divided by vanilla's.",
+      "foundation": null
+    },
+    {
+      "term": "MEDUSA-1 / MEDUSA-2",
+      "meaning": "Frozen-backbone vs jointly fine-tuned training recipes for the heads.",
+      "foundation": null
+    },
+    {
+      "term": "Self-distillation",
+      "meaning": "Training data generated by the model itself for models without an aligned SFT set.",
+      "foundation": null
+    },
+    {
+      "term": "Speedup",
+      "meaning": "Wall-time acceleration, equal to acceleration rate divided by overhead.",
+      "foundation": null
+    }
+  ],
+  "key_equations": [
+    {
+      "latex": "p^{(k)}_t = \\mathrm{softmax}\\left(W^{(k)}_2 \\cdot \\left(\\mathrm{SiLU}(W^{(k)}_1 \\cdot h_t) + h_t\\right)\\right)",
+      "explanation": "The $k$-th Medusa head reads the backbone's last hidden state $h_t$ and outputs a distribution $p^{(k)}_t$ over the vocabulary for position $t+k+1$. A $d \\times d$ projection $W^{(k)}_1$ (initialized to zero) feeds a SiLU MLP whose output is added back to $h_t$ (residual), then a $d \\times V$ matrix $W^{(k)}_2$ (initialized to the original LM head) maps to vocab logits.",
+      "intuition": "A one-layer guess at the future: $W^{(k)}_1$ starts at zero, so each head copies the backbone's distribution first and only then learns to look ahead.",
+      "symbols": [
+        {
+          "symbol": "p^{(k)}_t",
+          "meaning": "distribution over the vocabulary predicted by head $k$ for position $t+k+1$"
+        },
+        {
+          "symbol": "h_t",
+          "meaning": "backbone's last hidden state at position $t$"
+        },
+        {
+          "symbol": "W^{(k)}_1",
+          "meaning": "$d \\times d$ head projection, initialized to zero"
+        },
+        {
+          "symbol": "W^{(k)}_2",
+          "meaning": "$d \\times V$ head output matrix, initialized to the LM head"
+        },
+        {
+          "symbol": "\\mathrm{SiLU}",
+          "meaning": "smooth activation function used by the Llama family"
+        },
+        {
+          "symbol": "d",
+          "meaning": "output dimension of the last hidden layer"
+        },
+        {
+          "symbol": "V",
+          "meaning": "vocabulary size"
+        }
+      ]
+    },
+    {
+      "latex": "L_{\\text{MEDUSA-1}} = \\sum_{k=1}^{K} -\\lambda_k \\log p^{(k)}_t(y_{t+k+1})",
+      "explanation": "MEDUSA-1 trains only the heads against the ground-truth continuation $y_{t+k+1}$ with cross-entropy weighted by $\\lambda_k = 0.8^k$, the $k$-th power of 0.8, because farther-ahead tokens are harder and would otherwise dominate the loss.",
+      "intuition": "One weighted cross-entropy per head: the backbone is frozen and merely supplies hidden states, so this is an hours-long, single-GPU job.",
+      "symbols": [
+        {
+          "symbol": "K",
+          "meaning": "number of Medusa heads (five suffice in practice)"
+        },
+        {
+          "symbol": "\\lambda_k",
+          "meaning": "weight on head $k$, the $k$-th power of 0.8"
+        },
+        {
+          "symbol": "p^{(k)}_t",
+          "meaning": "head $k$'s predicted distribution at position $t$"
+        },
+        {
+          "symbol": "y_{t+k+1}",
+          "meaning": "ground-truth token at position $t+k+1$"
+        },
+        {
+          "symbol": "L_{\\text{MEDUSA-1}}",
+          "meaning": "total training loss for the frozen-backbone recipe"
+        }
+      ]
+    },
+    {
+      "latex": "L_{\\text{MEDUSA-2}} = L_{\\text{LLM}} + \\lambda_0 L_{\\text{MEDUSA-1}}",
+      "explanation": "MEDUSA-2 co-trains backbone and heads: the backbone's own next-token loss $L_{\\text{LLM}} = -\\log p^{(0)}_t(y_{t+1})$ is added to the head loss with weight $\\lambda_0$ (0.2 for Vicuna-7B/13B), alongside differential learning rates and a heads warmup so the backbone's capability is preserved.",
+      "intuition": "Keeping the original next-token loss in the mix anchors the backbone; the heads then get better hidden states to read, raising head accuracy and the speedup.",
+      "symbols": [
+        {
+          "symbol": "L_{\\text{LLM}}",
+          "meaning": "backbone cross-entropy for the next token"
+        },
+        {
+          "symbol": "\\lambda_0",
+          "meaning": "weight balancing backbone and head losses (0.2 for 7B/13B)"
+        },
+        {
+          "symbol": "L_{\\text{MEDUSA-1}}",
+          "meaning": "weighted head loss from the first recipe"
+        },
+        {
+          "symbol": "p^{(0)}_t",
+          "meaning": "original LM head's distribution at position $t$"
+        }
+      ]
+    },
+    {
+      "latex": "p_{\\text{original}}(x_{n+k} \\mid x_1 \\ldots x_{n+k-1}) > \\min\\left(\\epsilon,\\, \\delta \\exp\\left(-H(p_{\\text{original}}(\\cdot \\mid x_1 \\ldots x_{n+k-1}))\\right)\\right)",
+      "explanation": "Typical acceptance: a candidate token $x_{n+k}$ is accepted if its probability under the backbone's distribution exceeds the smaller of a fixed floor $\\epsilon$ and an entropy-scaled threshold $\\delta e^{-H}$; the first token is greedy and always accepted, and the longest accepted prefix is emitted.",
+      "intuition": "Confident contexts (low $H$) pass easily; uncertain ones get an adaptive entropy-scaled bar, keeping quality near random sampling for a fraction of the cost.",
+      "symbols": [
+        {
+          "symbol": "x_{n+k}",
+          "meaning": "candidate token at offset $k$ in the current step"
+        },
+        {
+          "symbol": "p_{\\text{original}}",
+          "meaning": "backbone's (original model's) token distribution"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "fixed acceptance floor, swept 0.01 to 0.25"
+        },
+        {
+          "symbol": "\\delta",
+          "meaning": "scale of the entropy-dependent threshold"
+        },
+        {
+          "symbol": "H",
+          "meaning": "entropy of the backbone distribution over the next token"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Speedup",
+      "meaning": "Wall-time acceleration; equals acceleration rate divided by overhead.",
+      "better": "higher",
+      "context": "MEDUSA-1: 2.18x (Vicuna-7B), 2.33x (13B); MEDUSA-2: 2.83x on 7B and 13B, 2.66x Zephyr-7B, 2.35x Vicuna-33B."
+    },
+    {
+      "name": "Acceleration rate",
+      "meaning": "Average tokens decoded per step; vanilla decoding is 1.0.",
+      "better": "higher",
+      "context": "Table 1: Vicuna-7B reaches 3.47 with MEDUSA-2; all four models land between 3.01 and 3.51."
+    },
+    {
+      "name": "Quality (MT-Bench, GPT-4 judge)",
+      "meaning": "Average score on 0-10 scale over MT-Bench categories.",
+      "better": "higher",
+      "context": "Vicuna-7B: baseline 6.17, MEDUSA-1 6.23, MEDUSA-2 6.18; deltas across models range from -0.14 to +0.05."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Speculative decoding",
+      "explanation": "A small draft model proposes tokens that the big model verifies in parallel; Medusa removes the draft model."
+    },
+    {
+      "term": "Medusa head",
+      "explanation": "A single-layer decoding head on the last hidden state that predicts the token $k$ positions ahead."
+    },
+    {
+      "term": "Tree attention",
+      "explanation": "An attention mask encoding a candidate tree so one forward pass scores many continuations at once."
+    },
+    {
+      "term": "Typical acceptance",
+      "explanation": "Acceptance rule based on probability thresholds (floor plus entropy-scaled term) instead of exact rejection sampling."
+    },
+    {
+      "term": "Acceleration rate",
+      "explanation": "Average number of tokens produced per decoding step; 1.0 for vanilla auto-regressive decoding."
+    },
+    {
+      "term": "Overhead",
+      "explanation": "Per-step latency of the Medusa model divided by the vanilla model's; 1.18-1.27 in Table 1."
+    },
+    {
+      "term": "Self-distillation",
+      "explanation": "Generating training data from the model itself when no SFT data matches the target's distribution."
+    },
+    {
+      "term": "QLoRA / LoRA",
+      "explanation": "Low-rank adapters (rank 32, alpha 16 here) let the backbone be fine-tuned, even quantized, on one GPU."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Medusa heads turn one-token-per-pass decoding into multi-token steps without any draft model.",
+      "evidence": "Heads alone give ~1.5x; adding tree attention ~1.9x; the optimized tree configuration ~2.2x.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "MEDUSA-1 is lossless: over 2.2x speedup at unchanged MT-Bench quality.",
+      "evidence": "Quality deltas across four models range from -0.14 to +0.05 on the 0-10 GPT-4-judged scale.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "MEDUSA-2 joint fine-tuning lifts the ceiling to 2.3-2.8x while preserving quality.",
+      "evidence": "2.83x on Vicuna-7B/13B, 2.66x Zephyr-7B, 2.35x Vicuna-33B; per-category speedups reach 3.62x on Extraction.",
+      "source": "Figs. 3 and 8"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Acceleration rate, overhead and quality of Medusa models on MT-Bench (GPT-4 judge, 0-10); S = speedup.",
+      "columns": [
+        "Model",
+        "Acc. rate",
+        "Overhead",
+        "Quality (delta vs baseline)",
+        "S_SpecDec",
+        "S_Medusa"
+      ],
+      "rows": [
+        [
+          "Vicuna-7B",
+          "3.47",
+          "1.22",
+          "6.18 (+0.01)",
+          "1.47",
+          "2.83"
+        ],
+        [
+          "Zephyr-7B",
+          "3.14",
+          "1.18",
+          "7.25 (-0.07)",
+          "-",
+          "2.66"
+        ],
+        [
+          "Vicuna-13B",
+          "3.51",
+          "1.23",
+          "6.43 (-0.14)",
+          "1.56",
+          "2.83"
+        ],
+        [
+          "Vicuna-33B",
+          "3.01",
+          "1.27",
+          "7.18 (+0.05)",
+          "1.60",
+          "2.35"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Two-stage fine-tuning ablation on Vicuna-7B; quality is MT-Bench with GPT-4 as judge.",
+      "columns": [
+        "Setting",
+        "Quality",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "Baseline",
+          "6.17",
+          "N/A"
+        ],
+        [
+          "Direct fine-tuning",
+          "5.925",
+          "N/A"
+        ],
+        [
+          "MEDUSA-1",
+          "6.23",
+          "2.18"
+        ],
+        [
+          "MEDUSA-2",
+          "6.18",
+          "2.83"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Impact of each technique on the speedup.",
+      "columns": [
+        "Technique",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "Medusa-1 heads without tree attention",
+          "~1.5x"
+        ],
+        [
+          "Adding tree attention",
+          "~1.9x"
+        ],
+        [
+          "Using optimized tree configuration",
+          "~2.2x"
+        ],
+        [
+          "Training heads with Medusa-2",
+          "~2.8x"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Medusa = backbone + five tiny heads; head $k$ guesses the token $k$ steps ahead.",
+    "Tree attention scores every candidate in one masked pass; typical acceptance keeps the longest prefix.",
+    "MEDUSA-1: lossless 2.2x. MEDUSA-2 with LoRA: 2.8x. Heads train in hours on one A100."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Medusa avoid the distribution-shift problem that plagues draft-model speculative decoding?",
+      "a": "The heads are trained in conjunction with the backbone and read its hidden states, so their predictions stay aligned with the backbone's own distribution instead of a separate model's."
+    },
+    {
+      "q": "What does the tree-attention mask actually restrict?",
+      "a": "Each candidate token may attend only to its ancestors in the candidate tree, so one forward pass scores many continuations without siblings seeing each other."
+    },
+    {
+      "q": "When would you prefer typical acceptance over rejection sampling?",
+      "a": "When throughput matters more than distributional exactness: rejection sampling preserves the target distribution but accepts less at temperature, while typical acceptance trades exactness for speed via a tunable threshold."
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 18
+  },
+  "read_first": [
+    "speculative-decoding-icml2023",
+    "gpt3-neurips2020"
+  ],
+  "read_next": [
+    "flashattention-neurips2022",
+    "llama2-arxiv2023"
+  ],
+  "discussion_questions": [
+    "How would Medusa's speedup change at the batch sizes used in production serving, where compute rather than bandwidth is the bottleneck?",
+    "Why do the self-distilled models (Zephyr-7B, Vicuna-33B) give up speedup (2.66x, 2.35x) and what teacher recipe could recover it?",
+    "Could the extra heads be replaced by reusing the LM head with a learned positional bias, and what accuracy would that cost?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Encode the prompt",
+      "what": "Run the backbone over the prompt and keep the last hidden state $h_t$; the LM head still predicts position $t+1$.",
+      "why": "Every head is a linear readout of $h_t$, so one encoding feeds all heads at no extra cost."
+    },
+    {
+      "title": "Heads propose the next $K$ tokens",
+      "what": "Each of the five heads outputs a distribution for position $t+k+1$; keep each head's top-$s_k$ predictions.",
+      "why": "Guessing several positions ahead is what turns one token per step into several; top-$s_k$ keeps candidates diverse."
+    },
+    {
+      "title": "Build and prune the candidate tree",
+      "what": "Cartesian-product the top predictions into a tree, then prune by expected top-$k$ statistics to 64 nodes at depth 4.",
+      "why": "The full product wastes compute on impossible branches; pruning concentrates the pass on plausible continuations."
+    },
+    {
+      "title": "Score everything in one tree-attention pass",
+      "what": "Run the backbone once with a mask letting each candidate attend only to its ancestors.",
+      "why": "This is the bandwidth trick: weights stream once while many candidates get verified together."
+    },
+    {
+      "title": "Accept the longest typical prefix",
+      "what": "Accept the greedy first token, then each later token with $p > \\min(\\epsilon, \\delta e^{-H})$; emit the longest accepted prefix.",
+      "why": "Typical acceptance keeps confident tokens and drops uncertain ones, trading exactness for speed."
+    },
+    {
+      "title": "Repeat from the new position",
+      "what": "Feed the accepted prefix back as the new context and repeat until generation ends.",
+      "why": "Each accepted prefix advances the sequence several positions per weight-load."
+    }
+  ],
+  "figure_anim": {
+    "hero": "assets/figs/medusa-icml2024/medusa-heads-overview.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "focus": [],
+        "caption": "MEDUSA's overview: the backbone hidden state feeds both the original LM head and three extra Medusa heads. Every head proposes next-token candidates; tree-based verification picks how many tokens one forward pass can safely emit."
+      },
+      {
+        "focus": [[0.03, 0.13, 0.34, 0.72]],
+        "caption": "The original model (left): embedding, transformer layers, LM head. Its last hidden state is also tapped by the new heads, so no backbone retraining is needed - only the lightweight extra heads and the verification machinery."
+      },
+      {
+        "focus": [[0.36, 0.26, 0.99, 0.70]],
+        "caption": "The Medusa heads (middle) each predict a different future position; together with the LM head they produce the top-k prediction lists on the right - four rows of candidate next tokens for the tree verifier."
+      },
+      {
+        "focus": [[0.05, 0.74, 0.99, 0.97]],
+        "caption": "Bottom: candidates are combined into a tree and checked in one masked pass; the accepted path 'It is difficult' survives tree attention and typical acceptance, becoming the single-step output instead of one token per pass."
+      }
+    ]
+  },
+  "pseudocode": {
+    "lang": "python",
+    "code": "def medusa_step(h, heads, tree, eps, delta):\n    dists = [head(h) for head in heads]            # 2: each head guesses t+k+1\n    keep_top = [top_k(d, s) for d, s in zip(dists, S_K)]\n    cands = prune(cartesian(keep_top), tree)       # 3: 64-node tree, depth 4\n    scores = backbone(cands, mask=ancestor_mask)   # 4: one masked pass\n    prefix = longest_typical(scores, eps, delta)   # 5: p > min(eps, delta*e^-H)\n    return prefix                                  # 6: caller appends to context"
+  },
+  "diagram": {
+    "mermaid": "flowchart TD\n    H[\"Backbone hidden h_t\"] --> LM[\"LM head: token t+1\"]\n    H --> HD[\"Medusa heads 1..k: top-s_k predictions\"]\n    HD --> T[\"Pruned candidate tree: 64 nodes, depth 4\"]\n    T --> TA[\"Tree attention: one masked pass\"]\n    TA --> A[\"Typical acceptance: min(epsilon, delta e^-H)\"]\n    A --> O[\"Emit longest accepted prefix\"]",
+    "caption": "One backbone pass: hidden state feeds the LM head and the Medusa heads; candidate tree + masked attention + typical acceptance turn several guesses into several accepted tokens."
+  },
+  "animation": {
+    "src": "assets/anim/medusa-icml2024.js",
+    "caption": "From one-token-per-pass decoding to Medusa: five heads guess ahead, a 64-node tree is verified in one masked pass, typical acceptance keeps the longest prefix, and the speedup climbs 1.5x to 2.8x."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/medusa-icml2024/medusa-heads-overview.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Last Hidden feeds the LM Head and three Medusa Heads; each head's top-k predictions become candidates, and tree-checked candidates yield the single-step output 'It is difficult'.",
+      "caption": "Figure 1. MEDUSA introduces multiple heads on top of the last hidden states of the LLM, enabling the prediction of several subsequent tokens in parallel (Section 2.1.1). During inference, each head generates multiple top predictions for its designated position. These predictions are assembled into candidates, which are processed in parallel using a tree-based attention mechanism (Section 2.1.2). The final step is to verify the candidates and accept a continuation. Besides the standard rejection sampling scheme, a typical acceptance scheme (Section 2.3.1) can also be used here to select reasonable continuations, and the longest accepted candidate prefix will be used for the next decoding phase."
+    },
+    {
+      "file": "assets/figs/medusa-icml2024/medusa-speed-comparison.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Left: tokens per second for baseline vs MEDUSA-1 (2.18x, 2.33x) and MEDUSA-2 (2.83x) on Vicuna-7B/13B. Right: per-MT-Bench-category speedups for Vicuna-7B, from 2.58x on Humanities to 3.62x on Extraction.",
+      "caption": "Figure 3. Left: Speed comparison of baseline, MEDUSA-1 and MEDUSA-2 on Vicuna-7B/13B. MEDUSA-1 achieves more than 2× wall-time speedup compared to the baseline implementation while MEDUSA-2 further improves the speedup by a significant margin. Right: Detailed speedup performance of Vicuna-7B with MEDUSA-2 on 8 categories from MT-Bench."
+    },
+    {
+      "file": "assets/figs/medusa-icml2024/medusa-sparse-tree.png",
+      "label": "Figure 6",
+      "section": "method",
+      "what_to_see": "The pruned sparse tree for MEDUSA-2 Vicuna-7B: 64 candidate-token nodes, depth 4 (four heads involved); the red line traces the path that correctly predicted the future tokens.",
+      "caption": "Figure 6. Visualization of a sparse tree setting for MEDUSA-2 Vicuna-7B. The tree has 64 nodes representing candidate tokens and a depth of 4 which indicates 4 MEDUSA heads involved in calculation. Each node indicates a token from a top-k prediction of a MEDUSA head, and the edges show the connections between them. The red lines highlight the path that correctly predicts the future tokens."
+    },
+    {
+      "file": "assets/figs/medusa-icml2024/medusa-typical-sampling.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Quality-vs-speed trade-off of typical acceptance: as the posterior threshold grows from 0.01 toward 0.25, the acceleration rate falls while MT-Bench scores rise toward the random-sampling curve; greedy sits at a fixed star.",
+      "caption": "Figure 5. Performance comparison of MEDUSA using proposed typical sampling. The model is fully fine-tuned from Vicuna-7B. The plot illustrates the acceleration rate and average scores on the writing and roleplay (MT-Bench) with a fixed temperature of 0.7 for 3 different settings: greedy sampling and random sampling (RS) plotted as the star and the dot, and typical sampling curves under different thresholds."
+    },
+    {
+      "file": "assets/figs/medusa-icml2024/medusa-vs-speculative.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Why no draft model: speculative decoding with Llama-68M/160M and Vicuna-1B drafts beats the baseline (dashed lines) only up to a gamma (draft length), then falls below it; Medusa needs no such tuning.",
+      "caption": "Figure 7. Inference speed of various models using speculative decoding on MT-Bench. Baseline model speeds are presented by grey dotted lines for comparison. γ denotes the draft token number."
+    },
+    {
+      "file": "assets/figs/medusa-icml2024/medusa2-speedup.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "MEDUSA-2 speedup across models: 2.83x on Vicuna-7B, 2.66x on Zephyr-7B, 2.83x on Vicuna-13B, 2.35x on Vicuna-33B; self-distilled models trade some speed for quality.",
+      "caption": "Figure 8. Speedup of various models with MEDUSA-2. MEDUSA-2 shows significant speed improvement over all the models, while models trained with self-distillation (Zephyr-7B, Vicuna-13/33B) have weaker speedup due to the trade-off between preserving quality and boosting speed."
+    }
+  ],
+  "verified": true
+}

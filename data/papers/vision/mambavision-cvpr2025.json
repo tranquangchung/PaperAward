@@ -1,0 +1,790 @@
+{
+  "id": "mambavision-cvpr2025",
+  "title": "MambaVision: A Hybrid Mamba-Transformer Vision Backbone",
+  "authors": [
+    "Ali Hatamizadeh",
+    "Jan Kautz"
+  ],
+  "year": 2025,
+  "conference": "CVPR",
+  "venue": "CVPR 2025",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "backbone",
+    "mamba",
+    "state-space-models",
+    "transformer",
+    "image-classification",
+    "object-detection",
+    "segmentation"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2407.08083",
+  "pdf_url": "https://arxiv.org/pdf/2407.08083",
+  "code_url": "https://github.com/nvlabs/mambavision",
+  "tldr": "MambaVision replaces Mamba's causal convolution with a regular one, adds a symmetric non-SSM branch inside the mixer, and puts half of each late stage's layers on self-attention - a hybrid backbone that sets a new accuracy-throughput Pareto front on ImageNet-1K.",
+  "why_it_matters": "Mamba promised linear-time vision backbones but pure Mamba models lost to ViTs and CNNs because causal scanning cannot see the whole image in one pass. MambaVision shows the gap closes once the block is redesigned for vision and a few late self-attention layers restore global context - while running much faster than ViTs. It is the first Mamba-Transformer hybrid backbone and the first Mamba vision model scaled to ImageNet-21K.",
+  "prerequisites": "Comfortable with Vision Transformers, convolution basics, and the idea of recurrent state-space models; the Mamba2 paper page or the state-space-models foundation helps.",
+  "problem": "Vision Mamba models such as Vim and VMamba inherit Mamba's autoregressive, causal formulation. That brings two failures on images: pixels have no sequential order, so scanning is an artificial and expensive way to mix tokens, and a causal scan cannot use global context in a single forward pass. Bidirectional scans patch this but double latency and complicate training. The result: despite the linear-complexity promise, CNN and ViT backbones still beat pure Mamba models on classification, detection, and segmentation. The question is how to redesign the Mamba block itself - not the macro pipeline - so a Mamba hybrid wins on both accuracy and throughput.",
+  "method": "MambaVision attacks the problem at two levels: the macro architecture (how stages are laid out) and the micro architecture (what the token mixer inside each late-stage block actually computes).\n\nMacro architecture. The model is a hierarchical four-stage backbone in the ConvNeXt/Swin tradition. Given an image of size H x W x 3, a stem of two consecutive 3x3 convolutions with stride 2 produces patches of size H/4 x W/4 x C. Stage 1 and Stage 2 are pure CNN stages built from generic residual convolutional blocks: z-hat = GELU(BN(Conv(z))) followed by z = BN(Conv(z-hat)) + z. The choice is deliberate - CNNs are the fastest way to grind through the high-resolution early features, the opposite of EfficientVMamba, which spends its SSMs on large resolutions. Downsampling between stages is a 3x3 stride-2 convolution that halves resolution. Only Stages 3 and 4, where the feature maps are small (H/16 and H/32), use expensive token mixers, and each of those stages is internally half Mamba, half attention: given N layers per stage, the first N/2 layers use the redesigned MambaVision mixer and the remaining N/2 layers use windowed multi-head self-attention. This placement is not arbitrary - it is the winner of a systematic six-pattern ablation (Table 5): random placement gives 81.3% Top-1, attention-first 81.5%, interleaved patterns 81.4-81.6%, attention in the last N/4 layers 81.9%, and attention in the last N/2 layers the best at 82.3%. The logic is that the SSM already carries long-range information cheaply, so attention is only needed where global context and long-range spatial dependencies must be recovered explicitly, at the deepest, lowest-resolution stages.\n\nMicro architecture - the MambaVision mixer. The original Mamba block computes a selective state-space scan over a causal 1D convolution of the input. Two changes are made. First, the causal convolution is replaced by a regular (non-causal) convolution, because restricting information flow to one direction is unnecessary for images. Second, a symmetric branch without any SSM is added: the same input is projected down to C/2 dimensions, passed through a 1D convolution and a SiLU activation, and concatenated with the SSM branch output, then projected back up to C dimensions by a final linear layer. Formally, X1 = Scan(sigma(Conv(Linear(C, C/2)(X_in)))), X2 = sigma(Conv(Linear(C, C/2)(X_in))), and X_out = Linear(C/2, C)(Concat(X1, X2)). The SSM branch carries sequential, content-filtered state; the plain convolution branch recovers the local and global context that the scan's sequential constraint loses. Projecting both branches to half width keeps the parameter count close to the original block. The ablation (Table 4) isolates each piece: from the original causal-conv Mamba formulation (80.5% Top-1 on ImageNet-T configuration, 44.8 box AP, 40.4 mask AP, 44.2 mIoU), switching to a regular conv helps, adding the second conv without concatenation helps more (81.3%), and the final concatenation gives the largest jump (+1.0% Top-1, +1.1 box AP, +0.8 mask AP, +0.9 mIoU) to 82.3%, 46.4, 41.8, 46.0.\n\nLayer formulation. Stages 3 and 4 follow the standard pre-norm residual pattern: $\\hat{X}^n = \\mathrm{Mixer}(\\mathrm{Norm}(X^{n-1})) + X^{n-1}$ and $X^n = \\mathrm{MLP}(\\mathrm{Norm}(\\hat{X}^n)) + \\hat{X}^n$, with layer normalization and an MLP whose width is a multiple of the embedding dimension. The self-attention used in the late layers is standard multi-head attention, computed within windows of 14 tokens in Stage 3 and 7 in Stage 4; the appendix ablation shows window 14 beats window 7 at essentially identical throughput (6298 vs 6318 img/s) with Top-1 rising to 82.3% and COCO mask AP to 41.8%.\n\nUnder the hood the mixer still runs Mamba's selective scan: the continuous SSM h'(t) = A h(t) + B x(t), y(t) = C h(t) is discretized with a zero-order hold using an input-dependent timescale Delta, giving h(t) = A-bar h(t-1) + B-bar x(t), y(t) = C-bar h(t). What changes is what feeds and follows the scan: bidirectional-ish context from the regular conv, and a parallel, parameter-cheap conv branch that makes the whole block vision-friendly. The full system - CNN front, half-Mamba half-attention tail - is trained for 300 epochs on 32 A100 GPUs with the standard ImageNet recipe, and the same checkpoints transfer unchanged to Cascade Mask R-CNN detection on COCO and UPerNet segmentation on ADE20K.",
+  "key_equations": [
+    {
+      "latex": "X_1 = \\mathrm{Scan}(\\sigma(\\mathrm{Conv}(\\mathrm{Linear}(C, \\tfrac{C}{2})(X_{in}))))",
+      "explanation": "The SSM branch of the MambaVision mixer: project the input to half width, run a regular (non-causal) 1D convolution, apply SiLU, then run Mamba's selective scan.",
+      "intuition": "The scan is where content-dependent memory lives; wrapping it in a plain conv first lets every token influence the state, instead of only past ones.",
+      "symbols": [
+        {
+          "symbol": "X_{in}",
+          "meaning": "input token sequence of the mixer, dimension $C$"
+        },
+        {
+          "symbol": "C",
+          "meaning": "embedding dimension of the block input"
+        },
+        {
+          "symbol": "\\mathrm{Linear}(C, \\tfrac{C}{2})",
+          "meaning": "projection to half width, keeping parameter count near the original block"
+        },
+        {
+          "symbol": "\\mathrm{Conv}",
+          "meaning": "regular (non-causal) 1D convolution - the causal one is replaced"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "SiLU activation function"
+        },
+        {
+          "symbol": "\\mathrm{Scan}",
+          "meaning": "Mamba's selective state-space scan operation"
+        },
+        {
+          "symbol": "X_1",
+          "meaning": "output of the SSM branch"
+        }
+      ],
+      "source": "Eq. 7"
+    },
+    {
+      "latex": "X_2 = \\sigma(\\mathrm{Conv}(\\mathrm{Linear}(C, \\tfrac{C}{2})(X_{in})))",
+      "explanation": "The symmetric branch: the same half-width projection and 1D convolution as the SSM branch, but with no scan at all - just a convolved, gated signal.",
+      "intuition": "A parallel 'dumb' path that carries exactly the local and global context the sequential scan loses; the ablation shows concatenating it is the single biggest design win.",
+      "symbols": [
+        {
+          "symbol": "X_{in}",
+          "meaning": "same input sequence fed to the SSM branch"
+        },
+        {
+          "symbol": "C",
+          "meaning": "embedding dimension of the block input"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "SiLU activation (gating)"
+        },
+        {
+          "symbol": "\\mathrm{Conv}",
+          "meaning": "1D convolution over tokens"
+        },
+        {
+          "symbol": "X_2",
+          "meaning": "output of the non-SSM symmetric branch"
+        }
+      ],
+      "source": "Eq. 7"
+    },
+    {
+      "latex": "X_{out} = \\mathrm{Linear}(\\tfrac{C}{2}, C)(\\mathrm{Concat}(X_1, X_2))",
+      "explanation": "Concatenate the scan output and the plain-conv output (each of width $C/2$) and project back to full width $C$.",
+      "intuition": "Sequential state and spatial context travel side by side and are fused by one linear layer; replacing concat with the old gating mechanism costs 1.0% Top-1.",
+      "symbols": [
+        {
+          "symbol": "X_1, X_2",
+          "meaning": "SSM-branch and symmetric-branch outputs, each width $C/2$"
+        },
+        {
+          "symbol": "\\mathrm{Concat}",
+          "meaning": "channel-wise concatenation of the two branches"
+        },
+        {
+          "symbol": "\\mathrm{Linear}(\\tfrac{C}{2}, C)",
+          "meaning": "final projection restoring full embedding width"
+        },
+        {
+          "symbol": "X_{out}",
+          "meaning": "the mixer's output, added back as a residual"
+        }
+      ],
+      "source": "Eq. 7"
+    },
+    {
+      "latex": "\\hat{X}^n = \\mathrm{Mixer}(\\mathrm{Norm}(X^{n-1})) + X^{n-1}, \\quad X^n = \\mathrm{MLP}(\\mathrm{Norm}(\\hat{X}^n)) + \\hat{X}^n",
+      "explanation": "The pre-norm residual layer used throughout stages 3 and 4: mix, add residual, then an MLP, add residual again.",
+      "intuition": "The hybrid design is a drop-in swap of the Mixer slot - in the first $N/2$ layers of each late stage it is the MambaVision mixer, in the last $N/2$ it is windowed self-attention.",
+      "symbols": [
+        {
+          "symbol": "X^{n-1}, \\hat{X}^n, X^n",
+          "meaning": "block input, post-mixing activation, and final layer output"
+        },
+        {
+          "symbol": "\\mathrm{Mixer}",
+          "meaning": "token mixer: MambaVision block early, self-attention late"
+        },
+        {
+          "symbol": "\\mathrm{Norm}",
+          "meaning": "layer normalization"
+        },
+        {
+          "symbol": "\\mathrm{MLP}",
+          "meaning": "position-wise feed-forward network"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of layers per stage; split evenly between mixers"
+        }
+      ],
+      "source": "Eq. 6"
+    },
+    {
+      "latex": "h(t) = \\bar{A} h(t-1) + \\bar{B} x(t), \\quad y(t) = \\bar{C} h(t)",
+      "explanation": "The discretized selective state-space recursion the scan actually runs: state $h$ mixes in the new input $x$ through matrices that depend on the input via the timescale $\\Delta$.",
+      "intuition": "This is Mamba's core kept intact - input-dependent $B$, $C$, $\\Delta$ let the model filter irrelevant tokens; MambaVision changes what feeds it, not the recursion.",
+      "symbols": [
+        {
+          "symbol": "h(t)",
+          "meaning": "learnable hidden state at step $t$, dimension $M$"
+        },
+        {
+          "symbol": "x(t)",
+          "meaning": "input signal at step $t$"
+        },
+        {
+          "symbol": "\\bar{A}",
+          "meaning": "discretized state-transition matrix, $\\bar{A} = \\exp(\\Delta A)$"
+        },
+        {
+          "symbol": "\\bar{B}, \\bar{C}",
+          "meaning": "discretized input and output matrices"
+        },
+        {
+          "symbol": "\\Delta",
+          "meaning": "input-dependent timescale controlling discretization"
+        },
+        {
+          "symbol": "y(t)",
+          "meaning": "output of the scan at step $t$"
+        }
+      ],
+      "source": "Eq. 4"
+    }
+  ],
+  "experiments": "ImageNet-1K classification with the standard 300-epoch recipe on 32 A100 GPUs; MS COCO object detection and instance segmentation with a Cascade Mask R-CNN head on a 3x schedule; ADE20K semantic segmentation with a UperNet head; ablations of the token-mixer design (Table 4), the hybrid integration pattern (Table 5), attention window size (Table S.1), and ImageNet-21K pre-training scalability up to a 739.6M-parameter variant (Fig. 4).",
+  "limitations": "The paper reports no explicit limitations section. Observable caveats: the hybrid recipe was validated at ImageNet scale (and 21K pre-training) - larger-scale or other-domain validation is left open; attention windows (14 and 7) are chosen per stage without a learned mechanism; and the code repository referenced during review was anonymous, so exact training configurations live in supplementary material only.",
+  "impact": "MambaVision is the reference point for hybrid Mamba-Transformer vision backbones: it established the 'CNN front, half-Mamba half-attention tail' template, showed that concat-fused SSM + conv branches beat gating, and demonstrated that a Mamba hybrid can scale to ImageNet-21K (87.3-88.1% Top-1). Later Mamba-family vision backbones and the broader state-space-models-for-vision line cite its Pareto-front framing of accuracy versus throughput.",
+  "reading_guide": "If you only have ten minutes: Fig. 2 (macro architecture), Fig. 3 (the mixer), and Tables 4-5 (why each design choice won). Then read Eq. 7 against Fig. 3 - the three lines of math are exactly the diagram. The results sections 5.1-5.3 are short; the appendix adds the window-size and 21K-scaling details.",
+  "discussion_questions": [
+    "The symmetric conv branch has no state and no selectivity - what exactly does it contribute that the scan's own conv cannot, and would a second scan branch have been better?",
+    "Self-attention wins only in the last N/2 layers of stages 3-4. Does that ratio survive at higher resolutions, where stage 3-4 feature maps are denser?",
+    "VMamba's cross-scan is a macro fix; MambaVision's is a micro fix. Can the two be combined, and what does that say about where vision-Mamba design effort belongs?",
+    "The model keeps Mamba's scan for linear-time token mixing but pays attention where it matters. Is 'hybrid' here a principle, or just an admitted escape hatch?"
+  ],
+  "glossary": [
+    {
+      "term": "selective scan",
+      "explanation": "Mamba's hardware-friendly recursion in which the SSM matrices B, C and the timescale Delta depend on the input, letting the model filter tokens as it scans."
+    },
+    {
+      "term": "token mixer",
+      "explanation": "The layer inside a block that moves information between tokens; a CNN, a self-attention, or (here) a state-space scan with a parallel conv branch."
+    },
+    {
+      "term": "causal convolution",
+      "explanation": "A 1D convolution in which each output only sees past inputs - natural for language, artificially restrictive for images, which is why MambaVision replaces it."
+    },
+    {
+      "term": "hierarchical backbone",
+      "explanation": "A vision network with stages of decreasing resolution and increasing channel width, ending in a single feature map for classification or detection heads."
+    },
+    {
+      "term": "windowed self-attention",
+      "explanation": "Multi-head attention computed only inside local windows of tokens (14 in stage 3, 7 in stage 4 here), keeping the quadratic cost manageable."
+    },
+    {
+      "term": "Pareto front",
+      "explanation": "The set of models where no other model is both more accurate and faster; MambaVision's claim is a new front on ImageNet accuracy versus throughput."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2407.08083",
+    "https://arxiv.org/pdf/2407.08083"
+  ],
+  "verified": true,
+  "one_liner": "Redesign the Mamba block for vision - regular conv, a parallel non-SSM branch, attention only in late layers - and Mamba finally beats ViTs at higher throughput.",
+  "keywords": [
+    {
+      "term": "selective state-space model",
+      "meaning": "input-dependent linear recursion that filters tokens while scanning",
+      "foundation": "state-space-models"
+    },
+    {
+      "term": "token mixer",
+      "meaning": "the per-block layer that moves information between tokens",
+      "foundation": ""
+    },
+    {
+      "term": "windowed self-attention",
+      "meaning": "attention restricted to local token windows for speed",
+      "foundation": "multi-head-attention"
+    },
+    {
+      "term": "residual convolutional block",
+      "meaning": "conv-plus-skip block used in the high-resolution stages",
+      "foundation": "residual-connection"
+    },
+    {
+      "term": "hierarchical backbone",
+      "meaning": "stages of shrinking resolution and growing width",
+      "foundation": ""
+    },
+    {
+      "term": "image throughput",
+      "meaning": "images per second on an A100, the speed half of the Pareto claim",
+      "foundation": ""
+    },
+    {
+      "term": "concat fusion",
+      "meaning": "joining SSM and conv branch outputs before projecting back",
+      "foundation": ""
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "read_first": [
+    "vmamba-neurips2024",
+    "mamba2-icml2024"
+  ],
+  "read_next": [
+    "convnext-cvpr2022",
+    "swin-iccv2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Image H x W x 3] --> B[Stem: 2x 3x3 conv s2]\n  B --> C[Stage 1-2: residual CNN blocks]\n  C --> D[Stage 3: N/2 MambaVision mixers + N/2 windowed attention]\n  D --> E[Stage 4: N/2 MambaVision mixers + N/2 windowed attention]\n  E --> F[2D avg pool + linear]\n  D -.-> G[Mixer = Scan branch + Conv branch, concat]"
+  },
+  "idea_in_5": "Pure Mamba vision models lose to ViTs and CNNs because a causal scan cannot see the whole image in one pass. MambaVision redesigns the block: a regular convolution replaces the causal one, and a parameter-cheap parallel branch without any SSM recovers the context the scan loses. The two branches are concatenated and projected back. Self-attention is kept, but only in the last half of the deepest stages. The result is a new accuracy-throughput Pareto front on ImageNet-1K.",
+  "analogy": "Mamba's scan is a reader who only looks left-to-right and forgets the page. MambaVision gives that reader a colleague glancing at the whole spread, staples their notes together, and hires a full-picture editor only for the final chapter.",
+  "walkthrough": [
+    {
+      "title": "Stem and CNN front",
+      "what": "Two stride-2 3x3 convolutions make H/4 x W/4 patches; stages 1-2 are plain residual conv blocks grinding high-resolution features fast.",
+      "why": "CNNs are the cheapest way to process large feature maps; SSMs are saved for small maps."
+    },
+    {
+      "title": "Downsample between stages",
+      "what": "A 3x3 stride-2 convolution halves resolution and doubles width at each stage boundary.",
+      "why": "Keeps compute concentrated where tokens are few, as in ConvNeXt/Swin hierarchies."
+    },
+    {
+      "title": "First N/2 late-stage layers: MambaVision mixers",
+      "what": "Each mixer projects to C/2, runs a regular conv + SiLU, splits into a selective-scan branch and a conv-only branch, concatenates, and projects back to C.",
+      "why": "The scan gives input-filtered long-range memory; the conv branch and non-causality fix vision's blindness."
+    },
+    {
+      "title": "Last N/2 late-stage layers: windowed self-attention",
+      "what": "Standard multi-head attention inside windows of 14 tokens (stage 3) and 7 (stage 4), in the same pre-norm residual + MLP layer.",
+      "why": "Global context and long-range spatial dependencies are recovered exactly where the SSM's sequential bias hurts most."
+    },
+    {
+      "title": "Pool and classify; transfer to heads",
+      "what": "A 2D average pool and linear head do ImageNet classification; the pre-trained models then serve as backbones for Cascade Mask R-CNN (COCO) and UPerNet (ADE20K).",
+      "why": "A backbone earns its name only if detection and segmentation improve from the same pre-trained weights."
+    }
+  ],
+  "pseudocode": "# Step 1: stem and CNN front\nz = stem(image)                      # two 3x3 conv, stride 2 -> H/4 x W/4 x C\nfor stage in [1, 2]:\n    z = residual_conv_block(z)       # zhat = GELU(BN(Conv(z))); z = BN(Conv(zhat)) + z\n    z = downsample(z)                # 3x3 conv, stride 2\n\n# Step 2: late stages, first half - MambaVision mixers\nfor stage in [3, 4]:\n    for layer in range(N // 2):\n        xi = LayerNorm(z)\n        p = Linear(C, C // 2)(xi)                 # project to half width\n        x1 = selective_scan(SiLU(Conv1d(p)))      # SSM branch, regular conv\n        x2 = SiLU(Conv1d(p))                      # symmetric branch, no SSM\n        m = Linear(C // 2, C)(cat([x1, x2]))      # concat fusion\n        z = z + m                                 # residual\n        z = z + MLP(LayerNorm(z))                 # channel mix\n\n# Step 3: late stages, second half - windowed self-attention\n    for layer in range(N // 2):\n        a = WindowAttention(LayerNorm(z), window=14 if stage == 3 else 7)\n        z = z + a\n        z = z + MLP(LayerNorm(z))\n\n# Step 4: head\nlogits = Linear(GlobalAvgPool2d(z))               # ImageNet-1K classes",
+  "toy_example": "Take a 224x224 image. The stem and two CNN stages shrink it to 14x14x192 (stage 3 of MambaVision-T). One stage-3 layer first runs a MambaVision mixer: each branch projects the 192 dims to 96 with its own linear layer - one branch adds a conv and the selective scan, the other a plain conv - concatenate the two 96-dim outputs to 192 and project back. After N/2 such layers, the same 14x14 map passes N/2 windowed-attention layers with window 14 (here the whole 196-token map is one window). Stage 4 halves it again to 7x7 with window 7, i.e. full attention. Global average pooling then yields the class scores - at 6298 images/second on an A100 for the T variant.",
+  "results_tables": [
+    {
+      "source": "Table 1",
+      "title": "ImageNet-1K validation: accuracy at throughput (224px, A100, batch 128)",
+      "columns": [
+        "Model",
+        "Params (M)",
+        "FLOPs (G)",
+        "Img/Sec",
+        "Top-1 (%)"
+      ],
+      "rows": [
+        [
+          "MambaVision-T",
+          "31.8",
+          "4.4",
+          "6298",
+          "82.3"
+        ],
+        [
+          "MambaVision-S",
+          "50.1",
+          "7.5",
+          "4700",
+          "83.3"
+        ],
+        [
+          "MambaVision-B",
+          "97.7",
+          "15.0",
+          "3670",
+          "84.2"
+        ],
+        [
+          "MambaVision-L",
+          "227.9",
+          "34.9",
+          "2190",
+          "85.0"
+        ],
+        [
+          "VMamba-B",
+          "89.0",
+          "15.4",
+          "645",
+          "83.9"
+        ],
+        [
+          "ConvNeXt-B",
+          "88.6",
+          "15.4",
+          "1485",
+          "83.8"
+        ]
+      ],
+      "takeaway": "At every size MambaVision sits above CNN and Mamba rivals while running several times faster; VMamba-B needs 645 img/s for 83.9%, MambaVision-B does 84.2% at 3670 img/s."
+    },
+    {
+      "source": "Table 2",
+      "title": "MS COCO detection and instance segmentation (Cascade Mask R-CNN, 3x schedule)",
+      "columns": [
+        "Backbone",
+        "Params (M)",
+        "AP$^{box}$",
+        "AP$^{box}_{50}$",
+        "AP$^{mask}$",
+        "AP$^{mask}_{50}$"
+      ],
+      "rows": [
+        [
+          "Swin-T",
+          "86",
+          "50.4",
+          "69.2",
+          "43.7",
+          "66.6"
+        ],
+        [
+          "ConvNeXt-T",
+          "86",
+          "50.4",
+          "69.1",
+          "43.7",
+          "66.5"
+        ],
+        [
+          "MambaVision-T",
+          "86",
+          "51.1",
+          "70.0",
+          "44.3",
+          "67.3"
+        ],
+        [
+          "Swin-B",
+          "145",
+          "51.9",
+          "70.5",
+          "45.0",
+          "68.1"
+        ],
+        [
+          "MambaVision-B",
+          "145",
+          "52.8",
+          "71.3",
+          "45.7",
+          "68.7"
+        ]
+      ],
+      "takeaway": "MambaVision-T beats ConvNeXt-T by +0.7 box / +0.6 mask AP; MambaVision-B beats Swin-B by +0.9 box / +0.7 mask AP at equal parameter counts."
+    },
+    {
+      "source": "Table 3",
+      "title": "ADE20K semantic segmentation (UPerNet, 512x512 crop)",
+      "columns": [
+        "Backbone",
+        "Params (M)",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "Swin-T",
+          "60",
+          "44.5"
+        ],
+        [
+          "MambaVision-T",
+          "55",
+          "46.0"
+        ],
+        [
+          "Swin-S",
+          "81",
+          "47.6"
+        ],
+        [
+          "MambaVision-S",
+          "84",
+          "48.2"
+        ],
+        [
+          "Swin-B",
+          "121",
+          "48.1"
+        ],
+        [
+          "MambaVision-B",
+          "126",
+          "49.1"
+        ]
+      ],
+      "takeaway": "MambaVision-T/S/B beat Swin-T/S/B by +1.5, +0.6 and +1.0 mIoU with no task-specific hyperparameter tuning."
+    },
+    {
+      "source": "Table 4",
+      "title": "Token-mixer design ablation (MambaVision-T configuration)",
+      "columns": [
+        "Design",
+        "Top-1 (%)",
+        "AP$^{box}$",
+        "AP$^{mask}$",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "causal conv1, no conv2",
+          "80.5",
+          "44.8",
+          "40.4",
+          "44.2"
+        ],
+        [
+          "regular conv1, no conv2",
+          "80.9",
+          "45.0",
+          "40.8",
+          "44.7"
+        ],
+        [
+          "conv1 + conv2, gating",
+          "81.3",
+          "45.3",
+          "41.0",
+          "45.7"
+        ],
+        [
+          "conv1 + conv2, concat",
+          "82.3",
+          "46.4",
+          "41.8",
+          "46.0"
+        ]
+      ],
+      "takeaway": "Each change helps, but concatenating the symmetric branch is the biggest single win: +1.0 Top-1, +1.1 box AP, +0.8 mask AP, +0.9 mIoU over the previous row."
+    },
+    {
+      "source": "Table 5",
+      "title": "Where self-attention goes (iso-parameter, 31.8M, stages 3-4)",
+      "columns": [
+        "Pattern",
+        "Layout",
+        "Top-1 (%)"
+      ],
+      "rows": [
+        [
+          "random",
+          "-",
+          "81.3"
+        ],
+        [
+          "first N/2 layers",
+          "SSSSMMMM",
+          "81.5"
+        ],
+        [
+          "mixed layers-1",
+          "SMSMSMSM",
+          "81.4"
+        ],
+        [
+          "mixed layers-2",
+          "MSMSMSMS",
+          "81.6"
+        ],
+        [
+          "last N/4 layers",
+          "MMMMMMSS",
+          "81.9"
+        ],
+        [
+          "last N/2 layers",
+          "MMMMSSSS",
+          "82.3"
+        ]
+      ],
+      "takeaway": "Attention belongs at the end of each late stage: pushing it later monotonically improves Top-1, from 81.3% random to 82.3% last-N/2."
+    },
+    {
+      "source": "Fig. 4",
+      "title": "ImageNet-21K pre-training scalability (Top-1 %)",
+      "columns": [
+        "Model",
+        "Resolution",
+        "Top-1 (%)"
+      ],
+      "rows": [
+        [
+          "MambaVision-B (1K pretrain)",
+          "224",
+          "84.2"
+        ],
+        [
+          "MambaVision-B (21K pretrain)",
+          "224",
+          "84.9"
+        ],
+        [
+          "MambaVision-L (21K pretrain)",
+          "224",
+          "86.1"
+        ],
+        [
+          "MambaVision-L3, 739.6M",
+          "256",
+          "87.3"
+        ],
+        [
+          "MambaVision-L3, 739.6M",
+          "512",
+          "88.1"
+        ]
+      ],
+      "takeaway": "The first Mamba vision model scaled to ImageNet-21K: the 739.6M L3 variant reaches 87.3-88.1% Top-1, competitive with the largest Transformer backbones."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-1 accuracy",
+      "meaning": "fraction of ImageNet-1K validation images whose top prediction is correct",
+      "better": "higher",
+      "context": "82.3-85.3% across T to L2 at 224px"
+    },
+    {
+      "name": "image throughput",
+      "meaning": "images processed per second on an A100 GPU at batch size 128",
+      "better": "higher",
+      "context": "6298 img/s for MambaVision-T vs 1282 for VMamba-T"
+    },
+    {
+      "name": "AP (COCO)",
+      "meaning": "average precision of detection and instance segmentation with Cascade Mask R-CNN",
+      "better": "higher",
+      "context": "+0.7 box / +0.6 mask AP over ConvNeXt-T at equal size"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "A new accuracy-throughput Pareto front on ImageNet-1K",
+      "evidence": "MambaVision-B: 84.2% Top-1 at 3670 img/s vs ConvNeXt-B 83.8% at 1485 and VMamba-B 83.9% at 645",
+      "source": "Table 1, Fig. 1"
+    },
+    {
+      "claim": "The transferable backbone beats equal-size Swin and ConvNeXt on COCO and ADE20K",
+      "evidence": "+0.7/+0.6 box/mask AP vs ConvNeXt-T on COCO; +1.5/+0.6/+1.0 mIoU vs Swin-T/S/B on ADE20K",
+      "source": "Tables 2-3"
+    },
+    {
+      "claim": "Both redesigns are load-bearing and the placement rule is monotone",
+      "evidence": "concat fusion adds +1.0 Top-1 over gating; attention placed later in each stage improves Top-1 from 81.3% (random) to 82.3% (last N/2)",
+      "source": "Tables 4-5"
+    }
+  ],
+  "remember": [
+    "Regular conv plus a parallel non-SSM branch, concatenated - that is the redesigned Mamba block.",
+    "Self-attention belongs only in the last half of the deepest stages; that placement won 82.3%.",
+    "MambaVision-B: 84.2% ImageNet at 3670 img/s - five times VMamba-B's throughput."
+  ],
+  "self_check": [
+    {
+      "q": "Why does replacing the causal conv with a regular one matter for images but not for language?",
+      "a": "Image tokens have no meaningful left-to-right order, so causal masking throws away half the neighborhood for no reason; language genuinely depends on past tokens."
+    },
+    {
+      "q": "What does the symmetric branch contribute, and how do we know?",
+      "a": "Local and global context lost to the scan's sequential constraint. Ablation: swapping Mamba's gating for concat fusion of both branches gains +1.0% Top-1, +1.1 box AP, +0.9 mIoU (Table 4)."
+    },
+    {
+      "q": "Why not use self-attention everywhere, as in a ViT?",
+      "a": "It is quadratic in tokens and slow at high resolution. The ablation shows attention adds most value only at the end of stages 3-4; keeping it to N/2 late layers captures that value while the scan handles the rest linearly."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "state-space models and Mamba",
+      "one_line": "a linear-time recurrent layer whose B, C and timescale depend on the input",
+      "learn": ""
+    },
+    {
+      "concept": "Vision Transformer blocks",
+      "one_line": "pre-norm residual layers of self-attention and MLP over patch tokens",
+      "learn": ""
+    },
+    {
+      "concept": "hierarchical CNN backbones",
+      "one_line": "staged resolution/width pyramid used by detection and segmentation networks",
+      "learn": ""
+    },
+    {
+      "concept": "multi-head attention",
+      "one_line": "parallel softmax attention over query, key, value projections",
+      "learn": ""
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/mambavision-cvpr2025/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "One MambaVision block: the input splits into two half-width paths - one with an SSM, one without - that are concatenated and projected back."
+      },
+      {
+        "caption": "The input splits in two; each branch gets its own Linear that projects to half width $C/2$.",
+        "focus": [
+          [
+            0.19,
+            0.595,
+            0.46,
+            0.675
+          ],
+          [
+            0.49,
+            0.595,
+            0.77,
+            0.675
+          ]
+        ]
+      },
+      {
+        "caption": "Left branch: a regular (non-causal) 1D conv - images do not need causal masking - followed by SiLU activation $\\sigma$.",
+        "focus": [
+          [
+            0.24,
+            0.51,
+            0.4,
+            0.57
+          ],
+          [
+            0.285,
+            0.435,
+            0.345,
+            0.475
+          ]
+        ]
+      },
+      {
+        "caption": "Then the SSM scans the gated features, using selective state spaces that adapt to the content along the sequence.",
+        "focus": [
+          [
+            0.22,
+            0.3,
+            0.42,
+            0.39
+          ]
+        ]
+      },
+      {
+        "caption": "The symmetric branch mirrors conv and SiLU but skips the SSM - it enhances modeling of global context.",
+        "focus": [
+          [
+            0.55,
+            0.51,
+            0.7,
+            0.57
+          ],
+          [
+            0.595,
+            0.435,
+            0.66,
+            0.475
+          ]
+        ]
+      },
+      {
+        "caption": "The circle marked c concatenates the two half-width outputs, restoring full width $C$ and keeping parameters close to the original block.",
+        "focus": [
+          [
+            0.285,
+            0.225,
+            0.345,
+            0.265
+          ]
+        ]
+      },
+      {
+        "caption": "A final Linear projects the concatenated features back to $C$ channels; ablations show the symmetric path gives the largest single accuracy jump.",
+        "focus": [
+          [
+            0.18,
+            0.12,
+            0.46,
+            0.19
+          ]
+        ]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/mambavision-cvpr2025/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "MambaVision curves sit above and to the right of every Mamba, CNN, and ViT competitor - the Pareto front claim in one chart.",
+      "caption": "Figure 1: Figure 1 – Top-1 accuracy vs. image throughput comparisons on ImageNet-1K dataset. The MambaVision models achieve a new Pareto front for Top-1 accuracy and image throughput tradeoff. Specifically, MambaVision variants outperform Mamba-based models such as VMamba and Vim, sometimes by a significant margin. For all models, image throughput is measured on an A100 NVIDIA GPU with a batch size of 128."
+    },
+    {
+      "file": "assets/figs/mambavision-cvpr2025/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The four-stage pipeline: CNN stages first, then stages 3-4 each half MambaVision-mixer and half self-attention (blue dashed boxes).",
+      "caption": "Figure 2: Figure 2 – The architecture of hierarchical MambaVision models. The first two stages use residual convolutional blocks for fast feature extraction. Stages 3 and 4 employ both MambaVision and Transformer blocks. Specifically, given N layers, we use N/2 MambaVision and MLP blocks, which are followed by additional N/2 Transformer and MLP blocks. The Transformer blocks in the final layers allow for recovering lost global context and capturing long-range spatial dependencies."
+    },
+    {
+      "file": "assets/figs/mambavision-cvpr2025/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The mixer itself: left path Linear-Conv1D-SSM, right path Linear-Conv1D, both projected to half width and concatenated before the final Linear.",
+      "caption": "Figure 3: Figure 3 – Architecture of MambaVision block. In addition to replacing causal Conv layer with their regular counterparts, we create a symmetric path without SSM as a token mixer to enhance the modeling of global context."
+    },
+    {
+      "file": "assets/figs/mambavision-cvpr2025/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "ImageNet-21K pre-training scales: 84.9% for B at 224, up to 88.1% for the 739.6M L3 variant at 512.",
+      "caption": "Figure 4: Figure 4 – Performance scalability of MambaVision ImageNet-21K pretrained models with varying model sizes and resolutions."
+    },
+    {
+      "file": "assets/figs/mambavision-cvpr2025/fig5.png",
+      "label": "Figure 5",
+      "section": "story",
+      "what_to_see": "Attention maps from the late self-attention layers light up whole objects - plane bodies, bird heads and tails - without any supervision.",
+      "caption": "Figure 5: Figure 5 – Visualizations of MambaVision’s self-attention layers showing how the model learns to focus on semantically meaningful regions via attention maps (middle) and overlays (right)."
+    }
+  ]
+}

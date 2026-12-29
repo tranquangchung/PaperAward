@@ -1,0 +1,810 @@
+{
+  "id": "mdm-iclr2023",
+  "title": "Human Motion Diffusion Model",
+  "authors": [
+    "Guy Tevet",
+    "Sigal Raab",
+    "Brian Gordon",
+    "Yonatan Shafir",
+    "Daniel Cohen-Or",
+    "Amit H. Bermano"
+  ],
+  "year": 2023,
+  "conference": "ICLR",
+  "venue": "ICLR 2023",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "motion-generation",
+    "diffusion-model",
+    "text-to-motion",
+    "human-pose",
+    "transformer",
+    "classifier-free-guidance"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2209.14916",
+  "pdf_url": "https://arxiv.org/pdf/2209.14916",
+  "code_url": "https://github.com/GuyTevet/motion-diffusion-model",
+  "tldr": "A transformer diffusion model generating human motion from text, action classes, or nothing. It predicts clean motion frames instead of noise, adds geometric losses for foot contact and velocity, and uses guidance to trade fidelity against diversity.",
+  "why_it_matters": "First unified text-, action-, and unconstrained motion generator; its geometric losses and guidance sweep shaped later human-motion diffusion work.",
+  "prerequisites": "- Denoising diffusion probabilistic models (forward noising + learned reverse steps)\n- Transformers, positional embeddings, and token sequences\n- Classifier-free guidance (conditioning dropout + scaled conditional/unconditional blend)\n- Basic 3D skeletons: joints, rotations, and forward kinematics\n- CLIP text embeddings",
+  "problem": "Text-to-motion generation must map one description to many plausible movements, so models need to capture this many-to-many structure instead of collapsing to one average motion. Earlier autoregressive and VAE-based approaches produced stiff, noisy, or mode-collapsed skeletons, and separate models were needed for text conditioning, action-class conditioning, and unconditional motion synthesis. MDM asks whether a single diffusion model, trained with geometry-aware losses, can handle all of these settings with one architecture.",
+  "method": "MDM treats human motion as a sequence of skeletal poses and generates it by reversing a gradual noise-corruption process. Each frame is a set of joint poses, so a motion of $N$ frames is a tensor of per-frame joint representations, and the whole sequence is noised and denoised jointly rather than frame by frame.\n\nThe network is an encoder-only transformer chosen for being temporally aware: it accepts motion sequences of arbitrary length without padding tricks. Conditioning enters as a single extra token. The diffusion timestep $t$ and the condition code $c$ are each projected to the transformer dimension by separate feed-forward networks and summed into one token $z_t^k$ that is prepended to the sequence. The noisy frames $x_t^{1:N}$ are linearly projected and combined with positional embeddings. The encoder processes the token and the frames together, and the encoder output excluding the first token (the conditioning token itself) is projected back to the motion dimensions to produce the clean-motion prediction $\\hat{x}_0$. For text conditions, $c$ is a frozen CLIP (ViT-B/32) text embedding; for action-class conditioning, a learned class embedding replaces the text embedding, so the same architecture covers both.\n\nThe training objective departs from standard diffusion practice: instead of predicting the noise, the network directly predicts the clean motion, following Ramesh et al. (2022) with the objective formulation from Ho et al. (2020). The simple loss is the squared distance between the ground-truth clean motion and the prediction. On top of it, three geometric losses encode skeleton structure that a frame-wise error ignores. The position loss compares forward-kinematics positions of the ground truth and the prediction: forward kinematics maps joint rotations to 3D joint positions, and it acts as the identity when positions are already the representation, so the loss adapts across motion formats. The foot-contact loss penalizes movement of joints marked as grounded by a binary mask, which suppresses foot sliding. The velocity loss matches per-frame displacement differences between prediction and ground truth, discouraging jitter.\n\nThe total objective is the simple loss plus weighted geometric terms. The paper prints the weights as symbols and does not report their numeric values. For classifier-free guidance, the condition is randomly replaced with a null embedding in 10% of training samples, teaching the model both conditional and unconditional denoising; at sampling time the two predictions are blended with a guidance scale $s$, which the paper sweeps and finds to have an accuracy-fidelity sweet spot around $s = 2.5$.\n\nSampling starts from pure Gaussian noise at the shape of the desired motion and iterates the denoiser from step $T$ down to $1$. Training uses $T = 1000$ noising steps with a cosine noise schedule. Because the denoiser is encoder-only and processes the whole sequence, each sampling step refines every frame of the motion at once, with the conditioning token steering all frames jointly rather than any single one. Editing is handled by the same model through diffusion inpainting: at every sampling step the prediction is overwritten with known frames at the positions being fixed. In-betweening pins the first and last 25% of frames and generates the middle 50%; body-part editing pins the lower-body joints and regenerates the upper body to match a new text prompt.\n\nTraining ran on a single NVIDIA GeForce RTX 2080 Ti for roughly three days, with batch size 64 and latent dimension 512. Step counts differ per setting: 750K steps for HumanAct12, 2M for UESTC, and 500K for the text-to-motion experiments, which use no geometric losses. The checkpoint displayed for qualitative results minimizes FID. Evaluation follows Guo et al. (2022) with R-precision, multimodal distance, FID in the motion representation space, diversity, and multimodality, run 20 times (5 for multimodality) with 95% confidence intervals; the unconstrained-synthesis comparison follows the MoDi protocol.",
+  "key_equations": [
+    {
+      "latex": "q(x_t^{1:N} \\mid x_{t-1}^{1:N}) = \\mathcal{N}\\big(\\sqrt{\\alpha_t}\\, x_{t-1}^{1:N},\\; (1-\\alpha_t) I\\big)",
+      "explanation": "The forward process: each noising step blends the clean motion with Gaussian noise, scaling the motion by a factor below 1 and adding variance. With the chosen schedule, after $T$ steps the motion is indistinguishable from pure noise, which is what sampling starts from.",
+      "symbol": [
+        {
+          "symbol": "x_t^{1:N}",
+          "meaning": "the whole motion (N frames) at noising step t"
+        },
+        {
+          "symbol": "x_{t-1}^{1:N}",
+          "meaning": "the motion at the previous, slightly cleaner noising step"
+        },
+        {
+          "symbol": "\\alpha_t",
+          "meaning": "schedule scalar in (0,1): how much of the previous motion is kept at step t"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of frames in the motion sequence"
+        },
+        {
+          "symbol": "I",
+          "meaning": "identity covariance (isotropic Gaussian noise)"
+        },
+        {
+          "symbol": "q",
+          "meaning": "the fixed forward noising distribution (no parameters)"
+        }
+      ]
+    },
+    {
+      "latex": "L_{simple} = \\mathbb{E}_{x_0 \\sim q(x_0 \\mid c),\\; t \\sim [1, T]} \\big[ \\lVert x_0 - G(x_t, t, c) \\rVert_2^2 \\big]",
+      "explanation": "The main training loss. Instead of predicting the noise that was added, the network is scored on how close its prediction of the clean motion is to the ground truth. The expectation runs over motions paired with condition $c$ and over uniformly sampled timesteps.",
+      "symbol": [
+        {
+          "symbol": "L_{simple}",
+          "meaning": "the clean-prediction training loss"
+        },
+        {
+          "symbol": "x_0",
+          "meaning": "the ground-truth clean motion"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "the noisy motion input at noising step t"
+        },
+        {
+          "symbol": "t",
+          "meaning": "diffusion timestep, sampled uniformly from 1 to T"
+        },
+        {
+          "symbol": "T",
+          "meaning": "total number of noising steps (1000 in training)"
+        },
+        {
+          "symbol": "c",
+          "meaning": "conditioning code: CLIP text embedding, action class embedding, or null"
+        },
+        {
+          "symbol": "G",
+          "meaning": "the MDM network predicting clean motion from (x_t, t, c)"
+        },
+        {
+          "symbol": "q(x_0 \\mid c)",
+          "meaning": "distribution over real motions matching the condition c"
+        }
+      ]
+    },
+    {
+      "latex": "L_{pos} = \\frac{1}{N} \\sum_{i=1}^{N} \\lVert FK(x_0^{i}) - FK(\\hat{x}_0^{i}) \\rVert_2^2",
+      "explanation": "A geometric loss comparing 3D joint positions computed by forward kinematics (FK) for the ground truth and the predicted motion. Because FK is the identity when the representation is already positions, this single term adapts to different motion formats while always penalizing positions that drift.",
+      "symbol": [
+        {
+          "symbol": "L_{pos}",
+          "meaning": "position loss over all frames"
+        },
+        {
+          "symbol": "FK",
+          "meaning": "forward kinematics: maps joint rotations to 3D positions (identity otherwise)"
+        },
+        {
+          "symbol": "x_0^{i}",
+          "meaning": "ground-truth pose of frame i"
+        },
+        {
+          "symbol": "\\hat{x}_0^{i}",
+          "meaning": "predicted clean pose of frame i"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of frames"
+        }
+      ]
+    },
+    {
+      "latex": "L_{foot} = \\frac{1}{N-1} \\sum_{i=1}^{N-1} \\lVert \\big(FK(\\hat{x}_0^{i+1}) - FK(\\hat{x}_0^{i})\\big) \\cdot f_i \\rVert_2^2",
+      "explanation": "Keeps feet planted. For each consecutive frame pair, the movement of the joints selected by the binary foot-contact mask is penalized, so a predicted motion whose foot slides along the ground while marked as grounded pays a cost. The paper reports that removing this term gives slightly better numbers but visibly shaky artifacts in videos.",
+      "symbol": [
+        {
+          "symbol": "L_{foot}",
+          "meaning": "foot-contact (anti-sliding) loss"
+        },
+        {
+          "symbol": "f_i",
+          "meaning": "binary mask over joints: 1 for grounded foot joints at frame i"
+        },
+        {
+          "symbol": "FK(\\hat{x}_0^{i})",
+          "meaning": "3D positions of predicted frame i"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of frames (N-1 consecutive pairs)"
+        }
+      ]
+    },
+    {
+      "latex": "L_{vel} = \\frac{1}{N-1} \\sum_{i=1}^{N-1} \\lVert (x_0^{i+1} - x_0^{i}) - (\\hat{x}_0^{i+1} - \\hat{x}_0^{i}) \\rVert_2^2",
+      "explanation": "Matches the per-frame displacement of the prediction to the ground truth, penalizing jitter: a prediction that wobbles between frames has large velocity differences even if each frame looks plausible on its own.",
+      "symbol": [
+        {
+          "symbol": "L_{vel}",
+          "meaning": "velocity-consistency loss"
+        },
+        {
+          "symbol": "x_0^{i+1} - x_0^{i}",
+          "meaning": "ground-truth displacement between consecutive frames"
+        },
+        {
+          "symbol": "\\hat{x}_0^{i+1} - \\hat{x}_0^{i}",
+          "meaning": "predicted displacement between the same frames"
+        }
+      ]
+    },
+    {
+      "latex": "L = L_{simple} + \\lambda_{pos} L_{pos} + \\lambda_{vel} L_{vel} + \\lambda_{foot} L_{foot}",
+      "explanation": "The full training objective: the clean-prediction loss plus the three geometric terms with learned-schedule weights. The paper prints these weights only as symbols; the numeric values used in training are not reported in the text.",
+      "symbol": [
+        {
+          "symbol": "L",
+          "meaning": "total training loss"
+        },
+        {
+          "symbol": "\\lambda_{pos}",
+          "meaning": "weight on the position loss (numeric value not printed)"
+        },
+        {
+          "symbol": "\\lambda_{vel}",
+          "meaning": "weight on the velocity loss (numeric value not printed)"
+        },
+        {
+          "symbol": "\\lambda_{foot}",
+          "meaning": "weight on the foot-contact loss (numeric value not printed)"
+        }
+      ]
+    },
+    {
+      "latex": "G_s(x_t, t, c) = G(x_t, t, \\emptyset) + s \\cdot \\big(G(x_t, t, c) - G(x_t, t, \\emptyset)\\big)",
+      "explanation": "Classifier-free guidance at sampling time. The model is run twice, once with the condition and once with a null condition, and the difference is amplified by the scale $s$. Larger $s$ follows the text more closely but reduces variety; the paper's sweep finds a sweet spot near $s = 2.5$.",
+      "symbol": [
+        {
+          "symbol": "G_s",
+          "meaning": "the guided prediction actually used to step the sampler"
+        },
+        {
+          "symbol": "G(x_t, t, \\emptyset)",
+          "meaning": "unconditional prediction (null condition)"
+        },
+        {
+          "symbol": "G(x_t, t, c)",
+          "meaning": "conditional prediction for condition c"
+        },
+        {
+          "symbol": "s",
+          "meaning": "guidance scale (sweep shows best FID/accuracy balance near 2.5)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluation covers four conditional/unconditional settings plus human preference. On HumanML3D text-to-motion (14,616 motions, 44,970 descriptions), MDM reaches FID 0.544 versus 1.067 for T2M and 11.02 for JL2P, with the real-data reference at 0.002; T2M keeps a higher R-precision (0.740 vs 0.611). On the smaller KIT test set (3,911 samples) MDM again posts the best FID (0.497 vs T2M 2.770) but the lowest R-precision of all methods (0.396). In a user study with 31 participants, MDM was preferred over JL2P 90.4% of the time, over TEMOS 59.4%, over T2M 54.8%, and even over real ground-truth motion 42.3%. Action2Motion on HumanAct12 (~1,200 clips, 12 categories) reaches accuracy 0.990 and FID 0.100, leading three of four metrics; UESTC (40 classes, 25K samples) reaches test FID 12.81 against 15.00 for the best INR variation. Ablations show the encoder-only design with the conditioning token beats the decoder variant and a GRU, and a guidance-scale sweep on HumanML3D puts the accuracy-fidelity sweet spot around $s = 2.5$. For unconstrained generation, following the MoDi protocol, MDM (FID 31.92) trails the purpose-built MoDi (13.03) but beats ACTOR (48.80).",
+  "limitations": "The paper is candid about several limits. Inference is slow: a single motion costs around 1,000 forward passes, taking anything from under a second to about a minute depending on settings, though the authors argue this is tolerable because the model itself is small. On HumanML3D, T2M achieves higher R-precision than MDM, so MDM does not dominate every metric, and on KIT its R-precision (0.396) is the lowest among compared methods even though its FID is best. The unconstrained-generation results trail MoDi, a model designed specifically for that setting, on FID, KID, precision, and recall. The geometric-loss weights are never given as numbers, and the text-to-motion training runs use no geometric losses at all, so the recipe differs between sections. Foot-contact ablations are also awkward: dropping the term slightly improves some metrics while the supplementary video shows shakier, less natural gestures without it.",
+  "impact": "MDM became a standard baseline for text-driven human motion generation and showed that one diffusion transformer could cover text conditioning, action conditioning, unconditional synthesis, and editing without task-specific heads. Its clean-prediction parameterization, geometric losses for foot contact and velocity, and guidance-scale analysis were reused and extended by much of the following motion-diffusion literature, and the HumanML3D protocol it helped popularize remains the field's main benchmark. A version of this work was recognized as a notable top-25% paper at ICLR 2023 according to OpenReview records.",
+  "reading_guide": "Read Section 3 first for the clean-prediction objective and the three geometric losses (Equations 2-6), then Section 4.1 for the transformer architecture and the conditioning token, and Section 5.1 for the guidance sweep. Tables 1-2 give the text-to-motion numbers; Table 3-4 cover action conditioning; Table 5 covers unconstrained generation. If you only care about editing, the inpainting paragraph in Section 3 is self-contained.",
+  "discussion_questions": [
+    "Why does predicting the clean motion instead of the noise work better for motion than the usual noise-prediction parameterization, and does the choice interact with the geometric losses?",
+    "The foot-contact loss slightly hurts metrics but helps visually: what does that say about FID in motion representation spaces as a proxy for quality?",
+    "Guidance trades fidelity for diversity: could a per-step or per-frame schedule beat a single global scale $s$?",
+    "The model handles text, action, and null conditions by swapping embeddings - what breaks when conditioning becomes compositional, such as multiple interacting agents?",
+    "Could a distilled or consistency-style sampler eliminate the ~1,000 forward passes without visible artifacts?"
+  ],
+  "glossary": [
+    {
+      "term": "MDM",
+      "explanation": "Motion Diffusion Model: the paper's encoder-only transformer that denoises skeletal motion sequences conditioned on text, action class, or nothing."
+    },
+    {
+      "term": "clean prediction",
+      "explanation": "Parameterizing the diffusion network to output the estimated final motion directly, instead of the noise added at the current step."
+    },
+    {
+      "term": "forward kinematics (FK)",
+      "explanation": "Computing 3D joint positions from joint rotations along the skeleton hierarchy; acts as the identity when the representation already stores positions."
+    },
+    {
+      "term": "foot-contact loss",
+      "explanation": "Geometric loss penalizing movement of grounded-foot joints between frames, used to stop feet sliding across the ground."
+    },
+    {
+      "term": "classifier-free guidance",
+      "foundation": "classifier-free-guidance",
+      "explanation": "Blending conditional and unconditional predictions with a scale s; the condition is dropped in 10% of training samples so one model serves both."
+    },
+    {
+      "term": "HumanML3D",
+      "explanation": "The main text-to-motion benchmark: 14,616 motions annotated with 44,970 textual descriptions, built from AMASS and HumanAct12 data."
+    },
+    {
+      "term": "in-betweening",
+      "explanation": "Filling in the middle of a motion given its start and end: the paper pins the first and last 25% of frames and generates the middle 50%."
+    },
+    {
+      "term": "multimodality",
+      "explanation": "Metric comparing how many distinct modes generated motions span against real data; better when closer to the real distribution."
+    },
+    {
+      "term": "FID (motion)",
+      "explanation": "Frechet distance between feature distributions of generated and real motions, computed in a motion representation space rather than pixels."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2209.14916",
+    "https://github.com/GuyTevet/motion-diffusion-model",
+    "https://openreview.net/forum?id=P8TmaT0r6J7"
+  ],
+  "one_liner": "A transformer that denoises noise into skeletal motion, conditioned on text, actions, or nothing, trained with geometry-aware losses.",
+  "keywords": [
+    {
+      "term": "text-to-motion",
+      "meaning": "generating skeletal human motion from a natural-language description"
+    },
+    {
+      "term": "diffusion models",
+      "foundation": "diffusion",
+      "meaning": "generators that reverse gradual noise corruption of a data sample"
+    },
+    {
+      "term": "classifier-free guidance",
+      "foundation": "classifier-free-guidance",
+      "meaning": "sampling-time knob blending conditional and unconditional predictions"
+    },
+    {
+      "term": "geometric losses",
+      "meaning": "skeleton-aware terms for positions, foot contact, and velocity"
+    },
+    {
+      "term": "motion in-betweening",
+      "meaning": "filling the middle of a motion between known start and end frames"
+    },
+    {
+      "term": "HumanML3D",
+      "meaning": "main text-to-motion benchmark: 14,616 motions, 44,970 descriptions"
+    },
+    {
+      "term": "unconditional synthesis",
+      "meaning": "generating plausible motion from noise with no text or class input"
+    }
+  ],
+  "time_to_read": {
+    "quick": 20,
+    "full": 45
+  },
+  "read_first": [
+    "ddpm-neurips2020",
+    "classifier-free-guidance-arxiv2022"
+  ],
+  "read_next": [
+    "latent-diffusion-cvpr2022",
+    "edm-neurips2022",
+    "audioldm2-taslp2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[\"Text prompt\"] --> B[\"Frozen CLIP text encoder\"]\n    B --> C[\"Drop condition with prob 0.1 (classifier-free training)\"]\n    C --> D[\"Project c and timestep t, sum into token z_t^k\"]\n    E[\"Noisy motion frames x_t\"] --> F[\"Linear projection + positional embedding\"]\n    D --> G[\"Transformer encoder\"]\n    F --> G\n    G --> H[\"Drop first token, project to motion dims\"]\n    H --> I[\"Clean-motion prediction x0_hat\"]\n    I --> J{\"Classifier-free guidance: blend conditional and unconditional with scale s\"}\n    J --> K[\"Diffuse prediction back to x_{t-1}\"]\n    K --> L{\"t > 1?\"}\n    L -- yes --> J\n    L -- \"no\" --> M[\"Final generated motion\"]",
+    "caption": "One model, one loop: the encoder takes noisy frames plus a token holding the timestep and the (possibly dropped) condition, predicts clean motion every step, and the sampler walks from noise to a finished sequence."
+  },
+  "idea_in_5": "Human motion is a sequence of skeletal poses, and one description can match many plausible movements. A diffusion model learns to reverse the gradual noise corruption of pose sequences. Instead of predicting noise, the transformer predicts the clean motion directly from noisy frames. Extra losses keep feet planted and velocities realistic, since frame-wise error alone ignores skeleton structure. Classifier-free guidance lets one model tune text fidelity against motion diversity at sampling time.",
+  "analogy": "Sculpting from a block of marble: the model repeatedly removes small chips of random noise, guided by the description, until a figure emerges. Guidance is like insisting more loudly on the description - the statue matches the prompt better, but every copy starts looking more alike.",
+  "toy_example": "**Toy example (invented numbers, not from the paper).** Suppose motion is 3 frames of a 2-joint skeleton and we run 3 noising steps. At $t = 3$ we ask the model to denoise frames where the right foot should be grounded. The model guesses a pose whose foot has drifted 0.4 units sideways; the position loss charges $0.4^2 = 0.16$ for that joint. The foot-contact loss charges the same drift because the mask marks that foot as grounded, while the velocity loss adds 0.09 because the guessed foot jumps between frames 2 and 3. After a few gradient steps the model instead keeps the foot fixed at the same position in all three frames: every loss term shrinks toward zero. At sampling time, the same skeleton is produced by starting from pure noise and letting the model repeat this correction until the sequence is clean.",
+  "walkthrough": [
+    {
+      "title": "Represent motion as pose sequences",
+      "what": "Each frame stores per-joint poses of a skeleton; a motion of N frames is one tensor. Root velocity, joint positions, velocities, rotations, and foot-contact flags form the representation.",
+      "why": "A single tensor format lets one diffusion process noise and denoise whole sequences, and the foot-contact flags later power the anti-sliding loss.",
+      "input": "motion capture or annotated datasets (HumanML3D, KIT, HumanAct12, UESTC)",
+      "output": "noised training target x_0 of shape frames x joints x dims"
+    },
+    {
+      "title": "Noise the motion (forward process)",
+      "what": "At a random timestep t, mix clean motion with Gaussian noise: keep the fraction alpha_t, add the rest as noise. At t = T the motion is pure noise.",
+      "why": "This defines the corruption the network must learn to reverse, and guarantees the sampling starting point is simple Gaussian noise.",
+      "input": "clean motion x_0 and sampled timestep t",
+      "output": "noisy motion x_t"
+    },
+    {
+      "title": "Build the conditioning token",
+      "what": "Text becomes a frozen CLIP embedding, replaced by a null embedding 10% of the time in training. Timestep and condition are each projected and summed into one token.",
+      "why": "One prepended token injects both the diffusion stage and the condition, and the 10% dropout trains the unconditional branch that guidance needs.",
+      "input": "text prompt (or action class, or nothing) and timestep t",
+      "output": "input token z_$t^{k}$"
+    },
+    {
+      "title": "Encode and predict clean motion",
+      "what": "Noisy frames get linear projections plus positional embeddings; the transformer encoder processes them with the token, and the output (minus the token) is projected back to motion dims.",
+      "why": "Predicting the clean motion x0_hat directly, rather than the noise, is the paper's key parameterization choice, following Ramesh et al. 2022.",
+      "input": "noisy frames x_t, token z_$t^{k}$",
+      "output": "clean-motion prediction x0_hat"
+    },
+    {
+      "title": "Add geometric losses",
+      "what": "Beyond the simple loss, penalize position error under forward kinematics, movement of grounded foot joints, and mismatched frame-to-frame velocities.",
+      "why": "Frame-wise error ignores skeleton structure; these terms suppress foot sliding and jitter that raw scores do not see.",
+      "input": "prediction x0_hat and ground truth x_0",
+      "output": "total loss L (weights are symbols only; values not printed)"
+    },
+    {
+      "title": "Sample from noise, T to 1",
+      "what": "Start from Gaussian noise shaped like the target motion, then iterate: predict clean motion, apply guidance, diffuse the prediction back one step, repeat until t = 1.",
+      "why": "This is the reverse diffusion process; 1000 steps with a cosine schedule were used, costing about 1000 forward passes per motion.",
+      "input": "random noise x_T, condition c, scale s",
+      "output": "generated motion x_0"
+    },
+    {
+      "title": "Tune guidance at sampling time",
+      "what": "Run the network with and without the condition and extrapolate by scale s. Sweeping s on HumanML3D shows FID and R-precision balancing near s = 2.5.",
+      "why": "One trained model spans a fidelity-diversity spectrum: louder conditions follow the text better but produce more similar motions.",
+      "input": "conditional and unconditional predictions",
+      "output": "guided prediction used for the diffusion step"
+    },
+    {
+      "title": "Edit by inpainting",
+      "what": "During sampling, overwrite the prediction at frames being fixed. In-betweening pins the first and last 25% and generates the middle; body editing pins the lower body to a new prompt.",
+      "why": "The same denoiser becomes an editor with no retraining, because fixing frames is just replacing part of each prediction.",
+      "input": "known frames (start/end clips or fixed body parts) plus optional text",
+      "output": "edited motion consistent with the fixed frames"
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "x = motion_frames                     # Step 1: motion as N-frame pose tensor\nx_t = sqrt(alpha_t) * x + sqrt(1 - alpha_t) * randn_like(x)\nc = clip_text(prompt); drop with prob 0.1\nz = proj_t(t) + proj_c(c)              # Step 2-3: noise + conditioning token\nfor step in range(num_train_steps):\n    x0_hat = encoder(frames(x_t) + pos_enc, token=z)\n    loss = l2(x, x0_hat) + lp * Lpos(x, x0_hat) + lv * Lvel(x, x0_hat) + lf * Lfoot(x0_hat)\n    loss.backward(); optimizer.step()\nx_T = randn_like(x)\nfor t in range(T, 0, -1):              # Step 4-6: sampling loop\n    x0_hat = encoder(noisy_frames(x_t), t, c)\n    uncond = encoder(noisy_frames(x_t), t, null)\n    x0_hat = uncond + s * (x0_hat - uncond)   # Step 7: guidance\n    x_t = diffuse_back(x0_hat, t)      # Step 6: one reverse step\n    x_t[known_frames] = input[known_frames]   # Step 8: inpainting edit\nreturn x_t",
+    "caption": "Training loop and sampling loop in one file: clean-prediction loss with geometric terms, then a guided reverse-diffusion sampler with optional inpainting."
+  },
+  "results_tables": [
+    {
+      "caption": "Text-to-motion on the HumanML3D test set. All methods use the real motion length from the ground truth; runs repeated 20 times (5 for Multimodality) with 95% confidence intervals.",
+      "columns": [
+        "Method",
+        "R Precision (top 3)",
+        "FID",
+        "Multimodal Dist",
+        "Diversity",
+        "Multimodality"
+      ],
+      "rows": [
+        [
+          "Real",
+          "0.797",
+          "0.002",
+          "2.974",
+          "9.503",
+          "-"
+        ],
+        [
+          "JL2P",
+          "0.486",
+          "11.02",
+          "5.296",
+          "7.676",
+          "-"
+        ],
+        [
+          "Text2Gesture",
+          "0.345",
+          "7.664",
+          "6.030",
+          "6.409",
+          "-"
+        ],
+        [
+          "T2M",
+          "0.740",
+          "1.067",
+          "3.340",
+          "9.188",
+          "2.090"
+        ],
+        [
+          "MDM (ours)",
+          "0.611",
+          "0.544",
+          "5.566",
+          "9.559",
+          "2.799"
+        ],
+        [
+          "MDM (decoder)",
+          "0.608",
+          "0.767",
+          "5.507",
+          "9.176",
+          "2.927"
+        ],
+        [
+          "MDM + input token",
+          "0.621",
+          "0.567",
+          "5.424",
+          "9.425",
+          "2.834"
+        ],
+        [
+          "MDM (GRU)",
+          "0.645",
+          "4.569",
+          "5.325",
+          "7.688",
+          "1.2646"
+        ]
+      ],
+      "source": "Table 1: Quantitative results on the HumanML3D test set (values shown without the printed +/- confidence intervals)."
+    },
+    {
+      "caption": "Text-to-motion on the KIT-ML test set with the same protocol and metric directions as HumanML3D.",
+      "columns": [
+        "Method",
+        "R Precision (top 3)",
+        "FID",
+        "Multimodal Dist",
+        "Diversity",
+        "Multimodality"
+      ],
+      "rows": [
+        [
+          "Real",
+          "0.779",
+          "0.031",
+          "2.788",
+          "11.08",
+          "-"
+        ],
+        [
+          "JL2P",
+          "0.483",
+          "6.545",
+          "5.147",
+          "9.073",
+          "-"
+        ],
+        [
+          "Text2Gesture",
+          "0.338",
+          "12.12",
+          "6.964",
+          "9.334",
+          "-"
+        ],
+        [
+          "T2M",
+          "0.693",
+          "2.770",
+          "3.401",
+          "10.91",
+          "1.482"
+        ],
+        [
+          "MDM (ours)",
+          "0.396",
+          "0.497",
+          "9.191",
+          "10.847",
+          "1.907"
+        ]
+      ],
+      "source": "Table 2: Quantitative results on the KIT-ML test set."
+    },
+    {
+      "caption": "Action-to-motion on HumanAct12. MDM leads the board in three out of four metrics; real-data rows show metrics measured by INR and by this work.",
+      "columns": [
+        "Method",
+        "FID",
+        "Accuracy",
+        "Diversity",
+        "Multimodality"
+      ],
+      "rows": [
+        [
+          "Real (INR)",
+          "0.020",
+          "0.997",
+          "6.850",
+          "2.450"
+        ],
+        [
+          "Real (ours)",
+          "0.050",
+          "0.990",
+          "6.880",
+          "2.590"
+        ],
+        [
+          "Action2Motion",
+          "0.338",
+          "0.917",
+          "6.879",
+          "2.511"
+        ],
+        [
+          "ACTOR",
+          "0.120",
+          "0.955",
+          "6.840",
+          "2.530"
+        ],
+        [
+          "INR",
+          "0.088",
+          "0.973",
+          "6.881",
+          "2.569"
+        ],
+        [
+          "MDM",
+          "0.100",
+          "0.990",
+          "6.860",
+          "2.520"
+        ],
+        [
+          "MDM w/o foot contact",
+          "0.080",
+          "0.990",
+          "6.810",
+          "2.580"
+        ]
+      ],
+      "source": "Table 3: Action2Motion results on the HumanAct12 test set."
+    },
+    {
+      "caption": "Action-to-motion on UESTC (cross-subject, 40 classes). The performance improvement with the model shows a clear gap from state-of-the-art on test FID.",
+      "columns": [
+        "Method",
+        "FID_train",
+        "FID_test",
+        "Accuracy",
+        "Diversity",
+        "Multimodality"
+      ],
+      "rows": [
+        [
+          "Real",
+          "2.92",
+          "2.79",
+          "0.988",
+          "33.34",
+          "14.16"
+        ],
+        [
+          "ACTOR",
+          "20.49",
+          "23.43",
+          "0.911",
+          "31.96",
+          "14.52"
+        ],
+        [
+          "INR (best variation)",
+          "9.55",
+          "15.00",
+          "0.941",
+          "31.59",
+          "14.68"
+        ],
+        [
+          "MDM",
+          "9.98",
+          "12.81",
+          "0.950",
+          "33.02",
+          "14.26"
+        ],
+        [
+          "MDM w/o foot contact",
+          "9.69",
+          "13.08",
+          "0.960",
+          "33.10",
+          "14.06"
+        ]
+      ],
+      "source": "Table 4: Action2Motion results on the UESTC test set."
+    },
+    {
+      "caption": "Unconstrained motion generation on HumanAct12 following the MoDi protocol: the conditional input is removed and the token is built from the timestep only.",
+      "columns": [
+        "Method",
+        "FID",
+        "KID",
+        "Precision",
+        "Recall",
+        "Multimodality"
+      ],
+      "rows": [
+        [
+          "ACTOR",
+          "48.80",
+          "0.53",
+          "0.72",
+          "0.74",
+          "14.10"
+        ],
+        [
+          "MoDi",
+          "13.03",
+          "0.12",
+          "0.71",
+          "0.81",
+          "17.57"
+        ],
+        [
+          "MDM",
+          "31.92",
+          "0.36",
+          "0.66",
+          "0.62",
+          "17.00"
+        ]
+      ],
+      "source": "Table 5: Comparison with MoDi on unconstrained generation."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "FID (motion)",
+      "meaning": "Frechet distance between generated and real motion feature distributions",
+      "better": "lower",
+      "context": "HumanML3D: MDM 0.544 vs T2M 1.067, JL2P 11.02, real data 0.002"
+    },
+    {
+      "name": "R-precision (top 3)",
+      "meaning": "share of generated motions whose nearest neighbors match the text",
+      "better": "higher",
+      "context": "MDM 0.611 on HumanML3D; T2M leads at 0.740, and MDM is lowest on KIT at 0.396"
+    },
+    {
+      "name": "Multimodality",
+      "meaning": "spread of generated modes versus real data",
+      "better": "closer to real",
+      "context": "MDM 2.799 vs real 2.974 and T2M 2.090 on HumanML3D"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "MDM posts the best FID on both text-to-motion benchmarks.",
+      "evidence": "HumanML3D FID 0.544 vs T2M 1.067 and JL2P 11.02; KIT FID 0.497 vs T2M 2.770.",
+      "source": "Table 1, Table 2"
+    },
+    {
+      "claim": "Humans prefer MDM motion over the baselines, but not over real ground truth.",
+      "evidence": "In a 31-user study MDM beat JL2P 90.4%, TEMOS 59.4%, T2M 54.8%, and MDM was preferred over ground truth only 42.3% of the time.",
+      "source": "Figure 4a"
+    },
+    {
+      "claim": "Guidance scale balances accuracy against fidelity.",
+      "evidence": "The FID and R-precision sweep over s draws a sweet spot around s = 2.5 on HumanML3D.",
+      "source": "Figure 4b"
+    }
+  ],
+  "remember": [
+    "MDM predicts clean motion, not noise, at every denoising step.",
+    "Geometric losses plant the feet; without them, videos show sliding and jitter.",
+    "Guidance scale s trades text fidelity against diversity; 2.5 worked best."
+  ],
+  "self_check": [
+    {
+      "q": "Why does MDM predict the clean motion instead of the added noise?",
+      "a": "The paper states it follows Ramesh et al. (2022) for the parameterization and Ho et al. (2020) for the objective, training with a simple squared-distance loss between ground-truth motion and the predicted clean motion; it does not give a deeper theoretical reason."
+    },
+    {
+      "q": "What do the three geometric losses add over the simple loss?",
+      "a": "A forward-kinematics position term, a foot-contact term that penalizes movement of grounded joints to stop foot sliding, and a velocity term matching frame-to-frame displacements to reduce jitter."
+    },
+    {
+      "q": "How does the same model edit motion?",
+      "a": "Through diffusion inpainting: at every sampling step the prediction is overwritten with the known frames, so pinning start and end frames performs in-betweening and pinning lower-body joints edits the upper body to a new text prompt."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Denoising diffusion probabilistic models",
+      "one_line": "Train a network to reverse gradual Gaussian corruption of data; sample by starting from noise.",
+      "learn": "ddpm-neurips2020"
+    },
+    {
+      "concept": "Classifier-free guidance",
+      "one_line": "Drop the condition during training so one model can blend conditional and unconditional predictions at sampling time.",
+      "learn": "classifier-free-guidance-arxiv2022"
+    },
+    {
+      "concept": "CLIP text embeddings",
+      "one_line": "A contrastive image-text encoder whose text embeddings condition generative models.",
+      "learn": "latent-diffusion-cvpr2022"
+    },
+    {
+      "concept": "Transformers",
+      "one_line": "Attention-based sequence models; here an encoder-only stack over pose frames plus a conditioning token.",
+      "learn": "transformer"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/2209.14916/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "MDM in one picture. Left: a transformer that predicts the clean motion from noisy frames, a text prompt and the current timestep. Right: generation starts from pure noise and denoises step by step into a full body motion."
+      },
+      {
+        "caption": "Conditioning. The text prompt passes through a CLIP text encoder and a random mask to give the motion descriptor c. The timestep goes through an MLP. Both are projected and added into a single token $z_{tk}$.",
+        "focus": [[0.0, 0.05, 0.266, 0.9]]
+      },
+      {
+        "caption": "Token construction. Noisy motion frames enter as tokens along the bottom, are combined with the conditioning at each token position, and pass through a linear layer into the transformer encoder.",
+        "focus": [[0.22, 0.335, 0.52, 1.0]]
+      },
+      {
+        "caption": "Clean motion prediction. A second linear layer predicts the clean motion of every frame in one shot — the top row of circles.",
+        "focus": [[0.26, 0.0, 0.53, 0.33]]
+      },
+      {
+        "caption": "Sampling starts at noise. From a Gaussian prior the model predicts the clean motion, and a diffusion step re-noises it one timestep back so the chain can continue.",
+        "focus": [[0.55, 0.14, 0.68, 0.92]]
+      },
+      {
+        "caption": "Loop down to zero. Each pass drops the noise level by one and the final call of the model outputs the finished motion. One trained network serves every link of the chain."
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/2209.14916/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: noisy frames and the timestep-plus-condition token z_$t^{k}$ enter the transformer encoder, which outputs the clean-motion prediction. Right: sampling starts from noise x_T and iterates t to 1, predicting x0_hat and diffusing it back each step.",
+      "caption": "Figure 2: (Left) Motion Diffusion Model (MDM) overview. The model is fed a motion sequence x1:N t of length N in a noising step t, as well as t itself and a conditioning code c. c, a CLIP (Radford et al., 2021) based textual embedding in this case, is first randomly masked for classifier-free learning and then projected together with t into the input token ztk. In each sampling step, the transformer-encoder predicts the final clean motion ˆx1:N 0 . (Right) Sampling MDM. Given a condition c, we sample random noise xT at the dimensions of the desired motion, then iterate from T to 1. At each step t, MDM predicts the clean sample ˆx0, and diffuses it back to xt−1."
+    },
+    {
+      "file": "assets/figs/2209.14916/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The same text prompt yields several different plausible motions (many-to-many); darker frames are later in each sequence.",
+      "caption": "Figure 1: Our Motion Diffusion Model (MDM) reﬂects the many-to-many nature of text-to-motion mapping by generating diverse motions given a text prompt. Our custom architecture and geometric losses help yielding high-quality motion. Darker color indicates later frames in the sequence."
+    },
+    {
+      "file": "assets/figs/2209.14916/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Light blue frames are input, bronze frames are generated: in-betweening fills the middle of a motion, and fixing lower-body joints lets a new text prompt reshape only the upper body.",
+      "caption": "Figure 3: Editing applications. Light blue frames represent motion input and bronze frames are the generated motion. Motion in-betweening (left+center) can be performed conditioned on text or without condition by the same model. speciﬁc body part editing using text is demonstrated on the right: the lower body joints are ﬁxed to the input motion while the upper body is altered to ﬁt the input text prompt."
+    },
+    {
+      "file": "assets/figs/2209.14916/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "(a) Preference rates in the KIT user study, with the 50% dashed line - MDM wins 90.4% vs JL2P and 42.3% vs ground truth. (b) The guidance-scale sweep: FID and R-precision balance near s = 2.5.",
+      "caption": "Figure 4: (a) Text-to-motion user study for the KIT dataset. Each bar represents the preference rate of MDM over the compared model. MDM was preferred over the other models in most of the time, and 42.3% of the cases even over ground truth samples. The dashed line marks 50%. (b) Guidance-scale sweep for HumanML3D dataset. FID (lower is better) and R-precision (higher is better) metrics as a function of the scale s, draws an accuracy-ﬁdelity sweet spot around s = 2.5."
+    }
+  ]
+}

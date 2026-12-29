@@ -1,0 +1,585 @@
+{
+  "id": "yoco-neurips2024",
+  "title": "You Only Cache Once: Decoder-Decoder Architectures for Language Models",
+  "authors": [
+    "Yutao Sun",
+    "Li Dong",
+    "Yi Zhu",
+    "Shaohan Huang",
+    "Wenhui Wang",
+    "Shuming Ma",
+    "Quanlu Zhang",
+    "Jianyong Wang",
+    "Furu Wei"
+  ],
+  "year": 2024,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "LLM architecture",
+    "KV cache",
+    "long context",
+    "efficient attention",
+    "gated retention",
+    "cross-attention",
+    "inference efficiency"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2405.05254",
+  "pdf_url": "https://arxiv.org/pdf/2405.05254",
+  "code_url": "https://github.com/microsoft/unilm/blob/master/YOCO/README.md",
+  "tldr": "YOCO splits a decoder in two: a self-decoder that computes one shared key/value cache, and a cross-decoder that reuses it. The 3B model matches same-trained baselines, serves 1M-token contexts in 12.4 GB, and prefills 71.8x faster.",
+  "one_liner": "A decoder-decoder LLM that caches keys and values only once, cutting long-context memory and prefilling time while matching Transformer quality.",
+  "why_it_matters": "In a standard decoder-only Transformer, every layer stores keys and values for every token, so the KV cache grows with depth and length -- the dominant memory cost at 512K-1M token contexts, and prefilling grows quadratically. A 7B model on four H100 GPUs needs roughly 110 s to prefill 450K tokens and 380 s for 1M. YOCO breaks this coupling: half the layers read a single shared cache, KV memory becomes $\\mathcal{O}((N+L)D)$ instead of $\\mathcal{O}(LND)$, and prefill can early-exit before the cross-decoder. A 3B YOCO trained on 1.6T tokens scores 0.636 average zero-shot versus 0.634 for YOCO at 1T and beats the OpenLLaMA-3B (0.619) and StableLM-base-3B (0.612) baselines, while a 1M-context YOCO-3B answers needle-in-a-haystack questions near-perfectly at 12.4 GB of GPU memory and prefills 1M tokens in under 6 s (71.8x faster). For serving long-context models, the paper turns the cache from a per-layer liability into a single shared object.",
+  "problem": "Autoregressive transformers cache keys and values per layer so generation does not recompute them, but that cache scales as $\\mathcal{O}(LND)$ -- layers times tokens times dimension. At a 512K context, a 65B model with grouped-query attention and 8-bit quantization still needs about 86 GB just for the cache, and prefilling a long prompt is quadratically expensive: roughly 110 s for 450K tokens and 380 s for 1M tokens on a 7B model with four H100 GPUs. Prior efficiency work (sparse or linear attention, compression) attacks attention itself; the cache structure -- one copy per layer -- is left untouched.",
+  "analogy": "In a standard Transformer, every floor of a building keeps its own full copy of the meeting minutes. YOCO stations one stenographer on the ground floor: the lower layers transcribe the meeting once, and every upper floor reads from that single shared notebook instead of re-transcribing.",
+  "idea_in_5": "A decoder-only Transformer caches keys and values in every layer, so memory and prefill grow with depth. YOCO turns the first half of the layers into a self-decoder that attends only locally. Its output feeds one shared global key/value cache. The second half, a cross-decoder, attends to that single cache instead of building its own. Quality matches same-trained baselines while 1M-token contexts fit in about 12 GB.",
+  "keywords": [
+    {
+      "term": "YOCO",
+      "meaning": "You Only Cache Once; decoder-decoder LLM with a single shared KV cache."
+    },
+    {
+      "term": "self-decoder",
+      "meaning": "First $L/2$ layers with local attention; they generate the global KV cache."
+    },
+    {
+      "term": "cross-decoder",
+      "meaning": "Last $L/2$ layers attending to the shared cache via cross-attention."
+    },
+    {
+      "term": "gated retention",
+      "meaning": "Linear-attention mechanism with decay and a recurrent KV state (gRet)."
+    },
+    {
+      "term": "sliding-window attention",
+      "meaning": "Local attention over the last $C$ tokens; cache-light self-decoder option."
+    },
+    {
+      "term": "prefilling",
+      "meaning": "Encoding the input prompt in parallel before the first token is generated.",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "chunk parallelism",
+      "meaning": "Training trick: split sequences into chunks, gather cross keys/values once."
+    },
+    {
+      "term": "needle-in-a-haystack",
+      "meaning": "Retrieval test hiding a fact in a long document; near-perfect at 1M here."
+    }
+  ],
+  "prerequisites": "Familiarity with the decoder-only Transformer: self-attention with causal masking, the key/value cache used for autoregressive generation, and pre-RMSNorm blocks with SwiGLU feed-forwards. The self-decoder options use gated retention (an exponential-decay linear attention with a recurrent form) or sliding-window attention; both are explained inline, and only the recurrent update $S_n = \\gamma_n S_{n-1} + K_n^\\top V_n$ needs any linear-attention background. Nothing beyond a standard LLM architecture course is assumed.",
+  "prerequisites_v2": [
+    {
+      "concept": "Decoder-only Transformer",
+      "one_line": "Stack of causal self-attention plus feed-forward blocks generating tokens left to right.",
+      "learn": "attention"
+    },
+    {
+      "concept": "KV cache",
+      "one_line": "Per-layer storage of past keys and values so generation does not recompute them.",
+      "learn": null
+    },
+    {
+      "concept": "Prefill vs decode",
+      "one_line": "Prefill encodes the prompt in parallel; decode emits tokens one at a time.",
+      "learn": null
+    },
+    {
+      "concept": "Gated retention (gRet)",
+      "one_line": "Linear attention with exponential decay, computable recurrently with a fixed state.",
+      "learn": null
+    },
+    {
+      "concept": "Grouped-query attention",
+      "one_line": "Several query heads share one key/value head, shrinking the cache.",
+      "learn": null
+    }
+  ],
+  "key_equations": [
+    {
+      "name": "Self-decoder block",
+      "latex": "Y^l = \\mathrm{ESA}(\\mathrm{LN}(X^l)) + X^l, \\qquad X^{l+1} = \\mathrm{SwiGLU}(\\mathrm{LN}(Y^l)) + Y^l",
+      "explanation": "Each of the first $L/2$ layers is a standard pre-norm block, except self-attention is replaced by an efficient self-attention (ESA) operator: either gated retention or sliding-window attention, both restricted to a local window so each token attends only to nearby past tokens. $\\mathrm{LN}$ is RMSNorm and $\\mathrm{SwiGLU}$ is the gated feed-forward. Nothing in this half looks beyond its window.",
+      "intuition": "A normal Transformer block whose attention only sees a short window -- cheap, constant memory per token.",
+      "symbols": [
+        {
+          "symbol": "$X^l$",
+          "meaning": "hidden states entering layer $l$"
+        },
+        {
+          "symbol": "$\\mathrm{ESA}$",
+          "meaning": "efficient self-attention operator (gated retention or sliding window)"
+        },
+        {
+          "symbol": "$\\mathrm{LN}$",
+          "meaning": "RMSNorm layer normalization"
+        },
+        {
+          "symbol": "$\\mathrm{SwiGLU}$",
+          "meaning": "gated feed-forward network"
+        },
+        {
+          "symbol": "$l$",
+          "meaning": "layer index among the first $L/2$ layers"
+        }
+      ]
+    },
+    {
+      "name": "Shared global KV cache (computed once)",
+      "latex": "\\hat{K} = \\mathrm{LN}(X^{L/2}) W_K, \\qquad \\hat{V} = \\mathrm{LN}(X^{L/2}) W_V",
+      "explanation": "Exactly one global cache for the whole model: keys and values are projected from the self-decoder's output $X^{L/2}$, the intermediate representation after the bottom half. This projection is the only place a global KV cache is ever created, which is what 'you only cache once' means.",
+      "intuition": "One stenographer transcribes the meeting once; every upper layer reads the same transcript.",
+      "symbols": [
+        {
+          "symbol": "$\\hat{K}, \\hat{V}$",
+          "meaning": "the single shared global keys and values"
+        },
+        {
+          "symbol": "$X^{L/2}$",
+          "meaning": "self-decoder output, the intermediate representation"
+        },
+        {
+          "symbol": "$W_K, W_V$",
+          "meaning": "key and value projection matrices"
+        },
+        {
+          "symbol": "$L$",
+          "meaning": "total number of layers"
+        }
+      ]
+    },
+    {
+      "name": "Cross-decoder layer",
+      "latex": "\\hat{Q}^l = \\mathrm{LN}(X^l) W_Q^l, \\qquad Y^l = \\mathrm{Attention}(\\hat{Q}^l, \\hat{K}, \\hat{V}) + X^l",
+      "explanation": "Each of the top $L/2$ layers computes its own queries but attends against the shared $\\hat{K}, \\hat{V}$ instead of per-layer keys and values. It is still causally masked, and after attention a SwiGLU feed-forward follows as usual. Because no new cache is built, memory stops growing with the number of upper layers.",
+      "intuition": "Upper layers reuse one cache instead of each keeping their own copy.",
+      "symbols": [
+        {
+          "symbol": "$\\hat{Q}^l$",
+          "meaning": "queries of cross-decoder layer $l$"
+        },
+        {
+          "symbol": "$\\mathrm{Attention}$",
+          "meaning": "causal cross-attention against the shared cache"
+        },
+        {
+          "symbol": "$W_Q^l$",
+          "meaning": "per-layer query projection"
+        }
+      ]
+    },
+    {
+      "name": "Gated retention: parallel and recurrent forms",
+      "latex": "gRet(X) = (QK^\\top \\odot D)V, \\quad D_{nm} = \\prod_{i=m+1}^{n} \\gamma_i, \\qquad S_n = \\gamma_n S_{n-1} + K_n^\\top V_n",
+      "explanation": "The default self-decoder operator. Positions are scaled by rotated angles ($\\Theta_n = e^{in\\theta}$ applied head-wise) and multiplied by a decay $\\gamma = \\sigma(XW_\\gamma)^{1/\\tau}$ per token; $D_{nm}$ is the cumulative decay between positions $m$ and $n$. The parallel form computes the full masked product with $D$; the recurrent form keeps a fixed-size state $S_n$ per head, updated by decayed addition of the outer product $K_n^\\top V_n$. Multi-head gRet adds a GroupNorm and a swish gate.",
+      "intuition": "Attention with a fading memory: recent tokens count fully, old ones decay geometrically, and the state never grows.",
+      "symbols": [
+        {
+          "symbol": "$Q, K, V$",
+          "meaning": "queries, keys, values of the retention layer"
+        },
+        {
+          "symbol": "$\\odot$",
+          "meaning": "elementwise (Hadamard) product"
+        },
+        {
+          "symbol": "$D_{nm}$",
+          "meaning": "cumulative decay from position $m$ to $n$"
+        },
+        {
+          "symbol": "$\\gamma_i$",
+          "meaning": "per-token decay factor in $(0,1)$"
+        },
+        {
+          "symbol": "$S_n$",
+          "meaning": "recurrent KV state at position $n$ (constant size)"
+        },
+        {
+          "symbol": "$\\tau$",
+          "meaning": "temperature for the decay sigmoid"
+        }
+      ]
+    }
+  ],
+  "experiments": "Three experiment tracks. (1) Quality: a 3B YOCO with gated retention is trained from scratch on 1.6T tokens with the StableLM-3B-4E1T recipe (hidden 3072, 26 layers, head dim 128, GQA with 24 query / 8 key-value heads, 2.8B non-embedding parameters, sequence length 4096, 4M-token batches, AdamW, max lr 3.2e-4, 400K steps) and evaluated zero-shot on the LM Evaluation Harness against OpenLLaMA-3B-v2 and StableLM models trained on the same data. (2) Scaling: models from 160M to 13B parameters are trained on 10B tokens with identical settings, comparing plain Transformers, YOCO with sliding-window attention (window 1,024), and YOCO with gated retention; long-context runs extend the 3B model progressively 64K, 256K, then 1M tokens. (3) Systems: inference profiling on H100-80GB GPUs with a 3B gRet model (chunk size 256, Triton kernels, generating the last 1,024 tokens), measured against a strongly optimized Transformer baseline with grouped-query attention, Flash-Decoding and kernel fusion; needle-in-a-haystack and multi-needle retrieval tests probe the 1M context.",
+  "limitations": "Quality is validated at 3B parameters and 1.6T tokens; the scaling-law comparison runs only to 13B with a fixed 10B-token budget, so behavior at frontier scale and data budgets is not shown. The self-decoder attends only within its local window, so distant information reaches the cross-decoder solely through the shared cache computed from local context -- the paper shows this works empirically (loss keeps improving with length) rather than proving it. In the multi-needle test scores drop as needles multiply: YOCO-3B-1M scores 0.56 at $N=8$ needles versus 0.98 at $N=1$. The 1M model was not tuned on long instruction data, and the NLL-vs-length evaluation filters out validation examples longer than 1M tokens. The strongest serving numbers (71.8x prefill speedup) rely on the paper's own Triton kernels and an optimized Transformer baseline (the authors' code is released at aka.ms/YOCO).",
+  "impact": "YOCO reframed the KV cache as an architecture-level design choice rather than a fixed cost of attention. The decoder-decoder split -- cheap local layers that produce one shared cache, expensive global layers that read it -- influenced subsequent cache-efficient and long-context LLM designs, and its serving story (12.4 GB for 1M tokens on one H100, 128K tokens on 1 GB of GPU memory for a 65B model versus 1.6K tokens for a Transformer-GQA at the same memory) is the kind of number inference engineers plan around. The paper's conclusion points at follow-ups: combining YOCO with BitNet and Groq LPUs, multimodal variants with multiple self-decoders fused by cross-attention, and native cache mechanisms such as compression, indexing and pre-caching for retrieval-augmented generation.",
+  "reading_guide": "Read Section 2 first for the two building blocks (gated retention and sliding-window attention), then Section 3 for the decoder-decoder architecture and the complexity comparison in the inference-cost table. Section 4 carries all the evidence: zero-shot benchmarks, the scaling curves, needle tests, and the H100 profiling figures (memory, KV per token, prefill latency, throughput). Appendix A's chunk parallelism explains how the 1M-token training fits on one node; Appendix D lists hyperparameters including RoPE theta.",
+  "discussion_questions": [
+    "Why does the shared cache come from the self-decoder's output $X^{L/2}$ rather than from the input embeddings, and what would each choice cost in quality?",
+    "Prefilling can early-exit before the cross-decoder without changing the final output. Trace why: which terms of the computation actually depend on the upper layers during prefill?",
+    "The self-decoder only sees a local window. Construct a task where global-only information (e.g., a fact stated at position 10 and needed at position 900K) must pass through the shared cache -- how much can the local layers compress it?",
+    "YOCO's KV memory is $\\mathcal{O}((N+L)D)$ versus $\\mathcal{O}(LND)$. At what ratio of layers to sequence length does grouped-query attention on a standard Transformer become competitive with YOCO?"
+  ],
+  "glossary": [
+    {
+      "term": "self-decoder",
+      "explanation": "The bottom $L/2$ layers of YOCO; efficient local attention (gated retention or sliding window) that produces the intermediate representation $X^{L/2}$."
+    },
+    {
+      "term": "cross-decoder",
+      "explanation": "The top $L/2$ layers of YOCO; cross-attention layers that query the single shared KV cache."
+    },
+    {
+      "term": "gated retention (gRet)",
+      "explanation": "Linear attention with per-token exponential decay, usable in parallel or recurrent form with a constant-size state; YOCO's default self-decoder."
+    },
+    {
+      "term": "efficient self-attention (ESA)",
+      "explanation": "Umbrella term for the local-attention operators allowed in the self-decoder: gated retention or sliding-window attention."
+    },
+    {
+      "term": "early exit",
+      "explanation": "Serving trick: stop after the self-decoder during prefilling; the output distribution is unchanged, so generation is unaffected."
+    },
+    {
+      "term": "chunk parallelism",
+      "explanation": "Training strategy that partitions long sequences into chunks and gathers cross-decoder keys/values once, making 1M-token training tractable."
+    },
+    {
+      "term": "needle-in-a-haystack",
+      "explanation": "Long-context retrieval probe: an inserted fact ('needle') is asked about after a long document; YOCO-3B-1M scores near-perfect across depths up to 1M tokens."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2405.05254",
+    "https://arxiv.org/pdf/2405.05254"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 6,
+    "full": 12
+  },
+  "read_first": [
+    "retnet-arxiv2023"
+  ],
+  "read_next": [
+    "mamba2-icml2024",
+    "flashattention3-arxiv2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[input tokens] --> B[embedding]\n  B --> C[self-decoder: L/2 layers, local attention]\n  C --> M[intermediate X at layer L/2]\n  M --> K[project once: shared global K,V cache]\n  M --> D[cross-decoder: L/2 layers, cross-attention]\n  K --> D\n  D --> O[output logits]\n  K -.-> S[decode: reuse cache, no new entries per upper layer]"
+  },
+  "toy_example": "Toy accounting (values illustrative, not from the paper): a 32-layer Transformer with hidden size 4096 stores keys and values for every token in every layer -- $2 \\times 32$ vectors of 4096 floats per token, about 0.5 MB in fp16. Double the context to 1M tokens and the cache alone approaches 500 GB. YOCO stores the shared cache only: $2 \\times 4096$ floats per token (~16 KB), plus the self-decoder's small local state for its window. The per-token memory stops depending on the 32 layers; only the single shared copy and the local window remain. That is the mechanism behind the measured 9.38x memory gap at 1M tokens in the paper's Figure 7 -- not a faster implementation trick, but a different place to put the cache.",
+  "walkthrough": [
+    {
+      "title": "Split the stack in half",
+      "what": "Take an $L$-layer decoder. Layers $1$ to $L/2$ become the self-decoder; layers $L/2+1$ to $L$ become the cross-decoder.",
+      "why": "The split is what lets half the model stop building caches of its own."
+    },
+    {
+      "title": "Run the self-decoder with local attention",
+      "what": "Bottom layers use gated retention (default) or sliding-window attention, each token seeing only a local window; state stays constant size.",
+      "why": "Local attention is the cheap operator -- $\\mathcal{O}(1)$ cache per token instead of growing with length."
+    },
+    {
+      "title": "Project the shared cache once",
+      "what": "From the self-decoder output $X^{L/2}$, compute $\\hat{K} = \\mathrm{LN}(X^{L/2})W_K$ and $\\hat{V} = \\mathrm{LN}(X^{L/2})W_V$, the model's only global cache.",
+      "why": "This single projection is 'you only cache once' -- the whole model shares these keys and values."
+    },
+    {
+      "title": "Cross-decoder attends to the shared cache",
+      "what": "Each upper layer computes queries $\\hat{Q}^l = \\mathrm{LN}(X^l)W_Q^l$ and runs causal attention against $\\hat{K}, \\hat{V}$, then SwiGLU.",
+      "why": "Upper layers get global context without storing per-layer keys and values."
+    },
+    {
+      "title": "Prefill with an early exit",
+      "what": "For the prompt, run only the self-decoder and cache projection; skip the cross-decoder entirely and start generating.",
+      "why": "The first generated token's distribution is unchanged, so prefilling gets cheaper for free."
+    },
+    {
+      "title": "Decode autoregressively",
+      "what": "Generate tokens one at a time; the self-decoder extends its local state and the shared cache grows by one entry per token, once.",
+      "why": "Total cache is $\\mathcal{O}((N+L)D)$: shared cache plus local state, independent of depth."
+    },
+    {
+      "title": "Train long contexts with chunk parallelism",
+      "what": "Partition a long sequence into chunks; the self-decoder processes chunks while cross keys/values are gathered once from the shared representation.",
+      "why": "Makes 1M-token training fit on a node -- used for the progressive 64K to 256K to 1M schedule."
+    }
+  ],
+  "pseudocode": [
+    "# YOCO forward pass, decoder-decoder architecture",
+    "# Step 1: embed input; X <- Embedding(tokens)",
+    "# Step 2: self-decoder -- layers 1..L/2 with LOCAL attention (gated retention, window w)",
+    "#   each layer: X <- gRet(LN(X)) + X   (constant-size state S_n, no growing cache)",
+    "# Step 3: project the ONE shared global cache from the split point",
+    "#   K_hat = LN($X^{L/2}$) W_K ;  V_hat = LN($X^{L/2}$) W_V",
+    "# Step 4: cross-decoder -- layers L/2+1..L attend to the shared cache",
+    "#   each layer l: Q_hat <- LN($X^{l}$) W_$Q^{l}$ ;  $X^{l}$ <- causal_attn(Q_hat, K_hat, V_hat) ;  $X^{l}$ <- SwiGLU($X^{l}$)",
+    "# Step 5: prefill early exit -- for prompt-only pass, skip Step 4 and go straight to sampling",
+    "#   (distribution over the first generated token is unchanged)",
+    "# Step 6: decode loop -- per new token, self-decoder updates its local state,",
+    "#   shared cache grows by one entry, cross-decoder runs on the last token only"
+  ],
+  "results_tables": [
+    {
+      "caption": "Zero-shot results on the LM Eval Harness after training on up to 1.6T tokens (Table 3); YOCO-3B is trained on the same token budget and data as the baselines.",
+      "columns": [
+        "model",
+        "Avg",
+        "ARC-C",
+        "ARC-E",
+        "BoolQ",
+        "HellaSwag",
+        "OBQA",
+        "PIQA",
+        "Winogrande",
+        "SciQ"
+      ],
+      "rows": [
+        [
+          "OpenLLaMA-3B-v2 (baseline)",
+          "0.619",
+          "0.339",
+          "0.676",
+          "0.657",
+          "0.700",
+          "0.260",
+          "0.767",
+          "0.629",
+          "0.924"
+        ],
+        [
+          "StableLM-base-alpha-3B-v2 (baseline)",
+          "0.612",
+          "0.324",
+          "0.673",
+          "0.646",
+          "0.686",
+          "0.264",
+          "0.760",
+          "0.621",
+          "0.921"
+        ],
+        [
+          "YOCO-3B",
+          "0.634",
+          "0.379",
+          "0.731",
+          "0.645",
+          "0.689",
+          "0.298",
+          "0.763",
+          "0.639",
+          "0.924"
+        ],
+        [
+          "YOCO-3B (1.6T tokens)",
+          "0.636",
+          "0.396",
+          "0.733",
+          "0.644",
+          "0.698",
+          "0.300",
+          "0.764",
+          "0.631",
+          "0.921"
+        ],
+        [
+          "YOCO-3B-1M (1.6T tokens)",
+          "0.645",
+          "0.413",
+          "0.747",
+          "0.638",
+          "0.705",
+          "0.300",
+          "0.773",
+          "0.651",
+          "0.932"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Multi-needle retrieval accuracy at 128K context: fraction of questions answered correctly when N needles are planted at random depths (Table 4). Higher is better.",
+      "columns": [
+        "model (params)",
+        "N=1",
+        "N=2",
+        "N=4",
+        "N=8"
+      ],
+      "rows": [
+        [
+          "YaRN-Mistral (7B)",
+          "0.02",
+          "0.12",
+          "0.08",
+          "0.20"
+        ],
+        [
+          "LWM-1M-text (7B)",
+          "1.00",
+          "0.90",
+          "0.76",
+          "0.62"
+        ],
+        [
+          "MiniCPM (2.4B)",
+          "1.00",
+          "1.00",
+          "0.54",
+          "0.56"
+        ],
+        [
+          "ChatGLM3 (6B)",
+          "0.94",
+          "0.72",
+          "0.52",
+          "0.44"
+        ],
+        [
+          "YOCO-3B-1M (3B)",
+          "0.98",
+          "0.98",
+          "0.84",
+          "0.56"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Inference cost at long context on one H100-80GB GPU, 3B-scale models (profiling in Section 4.4 and Figures 7, 9, 10). Transformer baseline is made fair with GQA, Flash-Decoding and fused kernels.",
+      "columns": [
+        "setting",
+        "Transformer",
+        "YOCO",
+        "gain"
+      ],
+      "rows": [
+        [
+          "GPU memory @ 1M tokens",
+          "9.4x that of YOCO",
+          "12.4 GB total",
+          "9.4x less memory"
+        ],
+        [
+          "Prefilling latency @ 512K tokens",
+          "~180 s",
+          "<6 s",
+          "30.3x faster"
+        ],
+        [
+          "Prefilling latency @ 1M tokens",
+          "~300 s",
+          "<6 s",
+          "71.8x faster"
+        ],
+        [
+          "Throughput @ 512K tokens",
+          "4.5 token/s",
+          "43.1 token/s",
+          "9.6x faster"
+        ]
+      ],
+      "source": "Section 4.3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Zero-shot average (LM Eval Harness)",
+      "meaning": "Mean normalized accuracy over eight zero-shot tasks (ARC-C/E, BoolQ, HellaSwag, OBQA, PIQA, Winogrande, SciQ).",
+      "better": "higher",
+      "context": "Quality parity check: YOCO-3B 0.634 avg vs 0.619 (OpenLLaMA-3B) and 0.612 (StableLM-3B) at 1T tokens."
+    },
+    {
+      "name": "KV cache / GPU memory",
+      "meaning": "Total inference memory, dominated by the key/value cache at long context.",
+      "better": "lower",
+      "context": "Serving budget: 12.4 GB for a 1M-token context, 9.4x less than the Transformer at the same scale."
+    },
+    {
+      "name": "Prefilling latency",
+      "meaning": "Wall-clock time to encode the prompt before the first generated token.",
+      "better": "lower",
+      "context": "Responsiveness: <6 s at 512K vs ~180 s for the Transformer; 71.8x gap at 1M tokens."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "YOCO-3B beats same-data baselines: 0.634 avg vs 0.619 and 0.612 at 1T tokens.",
+      "evidence": "LM Eval Harness average after 1T tokens: YOCO-3B 0.634 vs OpenLLaMA-3B-v2 0.619 and StableLM-base-alpha-3B-v2 0.612.",
+      "source": "Table 3"
+    },
+    {
+      "claim": "YOCO serves 1M-token context in 12.4 GB, 9.4x less memory than Transformer.",
+      "evidence": "Profiling on one H100-80GB at 3B scale: YOCO uses 12.4 GB total while the Transformer needs 9.4x that memory for the same 1M-token context.",
+      "source": "Section 4.3, Figure 7"
+    },
+    {
+      "claim": "Prefilling 1M tokens takes under 6s versus ~300s -- a 71.8x speedup.",
+      "evidence": "Prompt encoding time: YOCO stays under 6 seconds where the Transformer needs ~300 s at 1M tokens; the gap is 71.8x.",
+      "source": "Section 4.3, Figure 9"
+    }
+  ],
+  "remember": [
+    "One cache for the whole model: compute global keys/values once at the layer split.",
+    "KV memory drops from $\\mathcal{O}(LND)$ to $\\mathcal{O}((N+L)D)$.",
+    "Prompt pass can exit before the cross-decoder; first token unchanged, 2x+ faster."
+  ],
+  "self_check": [
+    {
+      "q": "Where does YOCO compute its global key/value cache?",
+      "a": "Once, from the self-decoder output $X^{L/2}$ at the layer split: $\\hat{K} = \\mathrm{LN}(X^{L/2})W_K$, $\\hat{V} = \\mathrm{LN}(X^{L/2})W_V$. Both decoder halves and every cross-decoder layer share this single cache."
+    },
+    {
+      "q": "Why does the self-decoder use local attention instead of global attention?",
+      "a": "Local attention (gated retention or a sliding window) keeps per-token state at constant size, so the bottom half contributes $\\mathcal{O}(LD)$ instead of a second cache growing with sequence length. The paper's scaling study finds gated retention beats a 1,024 sliding window at 160M-13B."
+    },
+    {
+      "q": "What does the prefill early exit exploit?",
+      "a": "The first generated token needs only the self-decoder output and the shared cache; running the cross-decoder on the prompt cannot change that token's distribution, so skipping it is free quality and saves most of the prefill cost."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/yoco-neurips2024/overview.png",
+      "label": "Decoder-decoder architecture",
+      "section": "method",
+      "what_to_see": "Bottom half self-decoder builds one shared KV cache bar; top half cross-decoder attends to it. Both halves causal-masked.",
+      "caption": "Figure 2: Overview of the decoder-decoder architecture. Self-decoder generates the global KV cache. Then cross-decoder employs cross-attention to reuse the shared KV caches. Both self-decoder and cross-decoder use causal masking. The overall architecture behaves like a decoder-only Transformer, autoregressively generating tokens."
+    },
+    {
+      "file": "assets/figs/yoco-neurips2024/teaser.png",
+      "label": "YOCO teaser and cost gaps",
+      "section": "story",
+      "what_to_see": "Schematic of the split plus three bars at 512K context: GPU memory 6.4X, throughput 9.6X, prefilling latency 30.3X in YOCO's favor.",
+      "caption": "Figure 1: We propose a decoder-decoder architecture, YOCO, for large language model, which only caches key/value once. YOCO markedly reduces the KV cache memory and the prefilling time, while being scalable in terms of training tokens, model size, and context length. The inference cost is reported to be 512K as the context length, and Figures 7–10 present more results for different lengths."
+    },
+    {
+      "file": "assets/figs/yoco-neurips2024/gpu-memory.png",
+      "label": "GPU memory vs context length",
+      "section": "results",
+      "what_to_see": "Memory lines from 32K to 1M: Transformer climbs steeply while YOCO stays flat; 9.38x gap at 1M with KV/weight/other breakdown bars.",
+      "caption": "Figure 7: GPU memory consumption during inference."
+    },
+    {
+      "file": "assets/figs/yoco-neurips2024/prefill-latency.png",
+      "label": "Prefilling latency",
+      "section": "results",
+      "what_to_see": "Transformer prefill grows quadratically with prompt length, YOCO linearly; 2.87x at 32K rising to 71.82x at 1M tokens.",
+      "caption": "Figure 9: Prefilling latency for different length, i.e., the encoding time of given input prompt before generating the first token. Transformer's time grows quadratically while YOCO's grows linearly. Even for a short input length, such as 32K, YOCO can still accelerate 2.87×."
+    },
+    {
+      "file": "assets/figs/yoco-neurips2024/throughput.png",
+      "label": "Inference throughput",
+      "section": "results",
+      "what_to_see": "YOCO bars rise with context length while Transformer bars collapse; throughput gap widens to 9.56x at 512K tokens.",
+      "caption": "Figure 10: Inference throughput of Transformer and YOCO varying the context length."
+    },
+    {
+      "file": "assets/figs/yoco-neurips2024/needle-1m.png",
+      "label": "Needle-in-a-haystack at 1M",
+      "section": "results",
+      "what_to_see": "Heatmap of retrieval accuracy over needle depths and positions stays near-perfect across the full 1M-token context.",
+      "caption": "Figure 5: Needle-in-a-haystack results in 1M length."
+    }
+  ],
+  "method": "The cost problem YOCO attacks is concrete. A decoder-only Transformer stores a key and a value vector for every token in every layer, so serving a context of $N$ tokens with $L$ layers and hidden size $D$ needs $\\mathcal{O}(LND)$ cache memory, and prefilling the prompt costs $\\mathcal{O}(LN^2D)$ because every layer attends over the whole prompt. The paper's motivating numbers: a 7B model on four H100 GPUs needs roughly 110 seconds to prefill 450K tokens and about 380 seconds for a 1M-token prompt. YOCO's answer is a decoder-decoder architecture that splits the network in half and shares one cache between the halves.\n\nThe bottom half, the self-decoder, runs layers $1$ to $L/2$ with local attention only: each token attends to a limited window of recent tokens, never to the full sequence. The paper implements this operator with gated retention, whose parallel form is $gRet(X) = (QK^\\top \\odot D)V$, where $Q, K, V$ are projections of the layer input and $D$ is a fixed decay matrix; at inference the same operator runs in its recurrent form $S_n = \\gamma_n S_{n-1} + K_n^\\top V_n$, keeping a constant-size state $S_n$ per token position rather than a growing cache. A sliding-window attention variant (window 1,024) also works, but in scaling experiments from 160M to 13B parameters on 10B tokens, gated retention wins and beats both variants of a standard Transformer baseline. Because local attention never sees the full sequence, the self-decoder produces no long-context cache of its own.\n\nAt the split point, the self-decoder's output $X^{L/2}$ becomes the model's single global cache. Each token's keys and values are projected exactly once: $\\hat{K} = \\mathrm{LN}(X^{L/2}) W_K$ and $\\hat{V} = \\mathrm{LN}(X^{L/2}) W_V$. This is the title's claim -- 'you only cache once' -- made literal. The top half, the cross-decoder, then runs layers $L/2+1$ to $L$ as global-attention layers that read from this shared cache. Layer $l$ of the cross-decoder computes its queries from its own input, $\\hat{Q}^l = \\mathrm{LN}(X^l) W_Q^l$, and attends causally to $\\hat{K}, \\hat{V}$; the attention output then passes through SwiGLU and a residual connection. Nothing above the split stores a growing cache: every one of the $L/2$ upper layers reuses the same $\\hat{K}, \\hat{V}$. Total inference cache is now $\\mathcal{O}((N+L)D)$ -- the shared cache plus the self-decoder's local state -- instead of $\\mathcal{O}(LND)$, a reduction factor of roughly $L$.\n\nTwo serving tricks compound the architectural saving. First, prefilling can exit early: to produce the first generated token, the system runs only the self-decoder and the cache projection and skips the cross-decoder entirely, because the token distribution does not depend on the cross-decoder's prompt pass -- the paper reports at least a 2x speedup with unchanged output. Second, during autoregressive decoding each new token extends the self-decoder's local state and adds one entry to the shared cache, once; the cross-decoder processes only the last token. Prefill complexity drops from $\\mathcal{O}(LN^2D)$ to $\\mathcal{O}(LND)$: linear in prompt length.\n\nTraining the 1M-context variant needs its own trick: chunk parallelism. A long sequence is partitioned into chunks; the self-decoder processes chunks with its local state, and cross-attention keys/values are gathered from the shared representation in one pass, so a single node can hold a 1M-token batch. YOCO-3B-1M was built by progressively extending context 64K, then 256K, then 1M. The main 3B model uses hidden size 3072, 26 layers, head dimension 128, grouped-query attention with 24 query and 8 key/value heads, and 2.8B non-embedding parameters; training runs 400K steps of 4M-token batches (1.6T tokens, tiktoken-cl100k tokenizer) with AdamW ($\\beta = 0.9, 0.95$), peak learning rate 3.2e-4 decaying to 1.28e-5 after 1000 warmup steps.\n\nThe payoff, measured on one H100-80GB with a fairly optimized Transformer baseline (grouped-query attention, Flash-Decoding, fused Triton kernels): 12.4 GB total serving memory at a 1M-token context -- 9.4x less than the Transformer; prefilling under 6 seconds at 512K versus about 180 seconds, and 71.8x faster at 1M; 43.1 versus 4.5 tokens/second throughput at 512K. At 65B scale the KV cache shrinks about 80x. Quality holds up: trained on the same 1T tokens as its baselines, YOCO-3B scores 0.634 average on the LM Eval Harness against 0.619 and 0.612 for OpenLLaMA-3B-v2 and StableLM-base-alpha-3B-v2, and the 1.6T-token long-context variant YOCO-3B-1M reaches 0.645 while keeping near-perfect needle-in-a-haystack accuracy up to 1M tokens. The paper is careful to note the 3B scale as the scope of these claims: whether the decoder-decoder split keeps quality at larger scales, or trades differently against context length, is left open.",
+  "figure_anim": {"figure": "assets/figs/yoco-neurips2024/overview.png", "source": "Figure 2 of the paper", "steps": [{"caption": "YOCO's architecture: two decoder stacks reading the same tokens. The bottom half self-decodes, the top half uses cross-attention, and only the bottom half keeps a KV cache.", "focus": []}, {"caption": "Token sequence at the bottom: the embedding layer turns tokens — a start symbol, You, Only, Cache — into vectors that flow upward through the network.", "focus": [[0.26, 0.8, 0.76, 0.97]]}, {"caption": "The self-decoder, the bottom gray panel, runs efficient self-attention then feed-forward. Its keys and values are written once into the shared cache on the left.", "focus": [[0.21, 0.51, 0.8, 0.8]]}, {"caption": "The single KV cache on the left stores keys and values from the bottom decoder only. Every cross-attention layer above reads from this one cache.", "focus": [[0.005, 0.27, 0.1, 0.61]]}, {"caption": "In the cross-decoder, the top gray panel, queries come from the layer below while keys and values come from the shared cache — no second cache needed.", "focus": [[0.21, 0.19, 0.8, 0.48]]}, {"caption": "The top decoder's feed-forward produces the final output tokens: You, Only, Cache, Once — generated with only one KV cache in memory.", "focus": [[0.26, 0.11, 0.76, 0.19]]}]}
+}

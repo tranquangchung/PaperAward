@@ -1,0 +1,597 @@
+{
+  "id": "glm-acl2022",
+  "title": "GLM: General Language Model Pretraining with Autoregressive Blank Infilling",
+  "authors": [
+    "Zhengxiao Du",
+    "Yujie Qian",
+    "Xiao Liu",
+    "Ming Ding",
+    "Jiezhong Qiu",
+    "Zhilin Yang",
+    "Jie Tang"
+  ],
+  "year": 2022,
+  "venue": "ACL 2022",
+  "conference": "ACL",
+  "domain": "nlp",
+  "difficulty": 2,
+  "arxiv_id": "2103.10360",
+  "code_url": "https://github.com/THUDM/GLM",
+  "pdf_url": "https://arxiv.org/pdf/2103.10360",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "pretraining",
+    "language-model",
+    "blank-infilling",
+    "unified-nlu-generation",
+    "masked-language-model",
+    "cloze",
+    "transformer"
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "tldr": "BERT reads but cannot write, GPT writes but reads one-way. GLM blanks random text spans with a single [MASK] and regenerates them in shuffled order, so one Transformer both understands and generates.",
+  "one_liner": "Autoregressive blank infilling with shuffled spans gives one pretrained Transformer the abilities of a BERT encoder, a GPT decoder, and a T5 generator at once.",
+  "why_it_matters": "Before GLM, the NLP world had three pretraining camps and you had to pick one: autoencoding models like BERT gave the best understanding but could not generate; autoregressive models like GPT generated but read only left-to-right; encoder-decoder models like T5 could do both but needed far more parameters to catch up. GLM showed that a **single masked-LM-style Transformer** can sit in all three camps simultaneously, because the blank-infilling objective is simultaneously a denoising autoencoder, a language model, and a seq2seq task. This idea became the backbone of ChatGLM and of the general principle that generation-style pretraining subsumes understanding-style pretraining.",
+  "prerequisites": "Comfort with the Transformer, masked language modeling (BERT), and left-to-right language modeling (GPT). Helpful but not required: T5-style span corruption and PET-style cloze fine-tuning.",
+  "problem": "The three pretraining frameworks of the era each had a fatal trade-off:\n\n- **Autoencoding (BERT)**: bidirectional context makes understanding tasks strong, but the model cannot generate text, and MLM assumes masked tokens are independent — it cannot even fill a multi-token blank without enumerating lengths.\n- **Autoregressive (GPT)**: natural generation, but attention only sees the left context, which hurts NLU tasks that need to look at both sides.\n- **Encoder-decoder (T5, BART)**: unifies both, but pays a parameter tax — T5Large needed 770M parameters to stay ahead of 340M-parameter encoders, and BART underperformed on SuperGLUE.\n\nThe question: can **one** model, of BERT-like size, win understanding tasks *and* generate text?",
+  "idea_in_5": "Sample random spans from the text and replace each with one [MASK] token. Shuffle the spans and predict them one by one, autoregressively, left to right. A masked attention split gives the model a bidirectional encoder and a unidirectional decoder in one stack. Classification becomes fill-in-the-blank via PET-style cloze patterns and verbalizers. One model then tops SuperGLUE while still generating fluent text.",
+  "analogy": "It is a fill-in-the-blank exam where the teacher removes several sentences and hands them back to you in random order. To complete the paper you must read the whole remaining text carefully (understanding) and compose each missing sentence yourself (generation).",
+  "sources": [
+    "https://arxiv.org/abs/2103.10360",
+    "https://github.com/THUDM/GLM"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"original text x\"] --> S[\"sample spans s1..sm\"]\n  S --> A[\"Part A: spans replaced by [MASK]<br/>bidirectional attention\"]\n  S --> B[\"Part B: spans shuffled,<br/>[S] prepended [E] appended\"]\n  A --> M[\"GLM Transformer<br/>masked self-attention\"]\n  B --> M\n  M --> G[\"autoregressive generation<br/>of each span\"]"
+  },
+  "toy_example": "Take the sentence $x = [x_1, x_2, x_3, x_4, x_5, x_6]$ and sample two spans $s_1 = [x_3]$ and $s_2 = [x_5, x_6]$.\n\n**Part A (input)**: $[x_1, x_2, [M], x_4, [M]]$ — each blanked span becomes a single `[M]`.\n\n**Part B (targets, shuffled order)**: $[[S], x_5, x_6, [E]]$ then $[[S], x_3, [E]]$.\n\nThe model reads Part A with bidirectional attention, then generates $x_5$, $x_6$ conditioned on Part A *and* on $[S], x_5$ already generated, then generates $x_3$ conditioned on everything so far. If instead the sentence were *\"It is really [MASK].\"*, generating *\"good\"* or *\"bad\"* would answer a sentiment question — that is exactly how GLM does classification.",
+  "method": "## Autoregressive blank infilling\n\nThe pretraining objective is blank infilling with **span shuffling**. Given a text $\\mathbf{x}$, the model samples $m$ spans $\\{\\mathbf{s}_1, \\ldots, \\mathbf{s}_m\\}$ from it. Span lengths follow a Poisson distribution with $\\lambda = 3$; if the masked tokens cover less than **15%** of the text, sampling is repeated — the paper finds this 15% coverage is critical for NLU performance, because too few blanks leave the encoder little to infer from both sides.\n\nEach sampled span is replaced by a **single** `[MASK]` token, producing the corrupted text $\\mathbf{x}_{corrupt}$. The spans are then **shuffled** into a random order and the model must reconstruct them autoregressively: it predicts span $\\mathbf{s}_{\\mathbf{z}_i}$ (the $i$-th span in the shuffled order $\\mathbf{z}$) conditioned on the corrupted text and all spans generated before it:\n\n$$\\max_\\theta \\; \\mathbb{E}_{\\mathbf{z} \\sim Z_m}\\left[ \\sum_{i=1}^{m} \\log p_\\theta(\\mathbf{s}_{\\mathbf{z}_i} \\mid \\mathbf{x}_{corrupt}, \\mathbf{s}_{\\mathbf{z}_{<i}}) \\right]$$\n\nWithin one span, tokens are generated left to right, so the span probability factorizes as a product of token-level conditional probabilities. Compared to MLM, this objective (a) models the dependencies *between* tokens inside a blank instead of assuming independence, and (b) handles blanks of any length without knowing the length in advance — BERT and XLNet both need to know or enumerate the answer length.\n\n## One network: a bidirectional encoder and a unidirectional decoder\n\nThe input is split in two. **Part A** is the corrupted text $\\mathbf{x}_{corrupt}$: its tokens use **bidirectional self-attention** but cannot attend to Part B. **Part B** holds the masked spans in shuffled order, each padded with `[START]` as input and `[END]` as output; Part B tokens attend to all of Part A and to their antecedents within Part B, but never to later Part B tokens. A single Transformer with one masked self-attention mask thus behaves as a bidirectional encoder over the context and a unidirectional decoder over the answers — no two-stream attention (XLNet) and no separate encoder/decoder stacks (T5, BART).\n\n## 2D positional encoding\n\nBecause Part B tokens are decoupled from their original positions, a plain position id would confuse the model. Each token therefore carries **two** positions: (i) its position in $\\mathbf{x}_{corrupt}$ — a masked span takes the position of its `[MASK]`; and (ii) its *intra-span* position — 0 for Part A tokens, $1, 2, \\ldots$ for the tokens inside a span in Part B. Both are looked up in learnable embedding tables and added. The intra-span coordinate makes the model unaware of the total length of the masked span, which matches downstream reality where generated answers have unknown length.\n\n## Architecture\n\nGLM keeps the BERT-style Transformer but with three changes: layer normalization moved *before* the residual branch (pre-LN, for training stability at scale), a **single linear output layer** shared by all positions, and GeLU activations.\n\n## Multi-task pretraining\n\nTo also teach long-form generation, two objectives are mixed into the same batch with equal probability. **Document-level**: a single span whose length is uniform between 50% and 100% of the document is masked, so the model learns to extend a long context into a full document. **Sentence-level**: every sampled span is a complete sentence and about 15% of tokens are masked, which matches conditional generation tasks (summarization, question generation). Models trained this way are GLMDoc and GLMSent.\n\n## Finetuning: cloze or generate\n\nFor NLU, GLM follows PET: the input is rewritten as a natural-language cloze question $c(\\mathbf{x})$ with a single blank (e.g. *\"{SENTENCE}. It's really [MASK].\"*), and each label is mapped to a word or phrase — a **verbalizer** $v(y)$ (\"positive\" $\\to$ \"good\"). The label posterior is the normalized probability of filling the blank with each verbalizer, trained with cross-entropy. For generation, the context is simply Part A with a `[MASK]` appended, and Part B is generated autoregressively. The authors stress that cloze finetuning matters enormously: switching GLMLarge from a sequence classifier to cloze finetuning improves SuperGLUE by about **7 points**, and GLM beats cloze-tuned BERT especially on ReCoRD and WSC, where answers span multiple tokens.",
+  "keywords": [
+    {
+      "term": "blank infilling",
+      "meaning": "pretraining objective that masks spans and regenerates them autoregressively",
+      "foundation": "bert-naacl2019"
+    },
+    {
+      "term": "span shuffling",
+      "meaning": "predicting masked spans in random order instead of left to right",
+      "foundation": "xlnet-neurips2019"
+    },
+    {
+      "term": "Part A / Part B",
+      "meaning": "corrupted context tokens vs shuffled masked-span tokens, with split attention",
+      "foundation": "attention-neurips2017"
+    },
+    {
+      "term": "2D positional encoding",
+      "meaning": "inter-span position plus intra-span position per token",
+      "foundation": "ape-iclr2023"
+    },
+    {
+      "term": "cloze pattern",
+      "meaning": "natural-language template turning classification into one blank",
+      "foundation": "glue-emnlp2018"
+    },
+    {
+      "term": "verbalizer",
+      "meaning": "word or phrase that a label is mapped to inside the blank",
+      "foundation": "prompt-tuning-emnlp2021"
+    },
+    {
+      "term": "sentinel tokens",
+      "meaning": "per-span markers used by T5; GLM replaces them with one [MASK]",
+      "foundation": "t5-jmlr2020"
+    }
+  ],
+  "experiments": "- **SuperGLUE** (8 tasks, dev set): GLMBase beats BERTBase by 4.6 points on average and GLMLarge beats BERTLarge by 5.0 (77.0 vs 72.0); the only regression is WiC. In the RoBERTa regime, GLMRoBERTa (250k steps, 158GB corpus) reaches 82.9 average, beating T5Large (81.2) and RoBERTaLarge (81.5) with about half of T5Large's parameters.\n- **Multi-task models**: GLMSent beats GLMDoc by 1.1 on SuperGLUE average; scaling GLMDoc to 410M (1.25x BERTLarge) reaches 78.0 and 515M reaches 78.8.\n- **Seq2seq**: Gigaword summarization (GLMSent ROUGE-L 36.3 vs UniLMLarge 35.8) and SQuAD question generation (GLM410M BLEU-4 22.9 vs UniLMLarge 22.1); on the larger corpus, GLMRoBERTa matches BARTLarge on CNN/DailyMail and XSum (ROUGE-L 40.5 vs 40.9; 37.3 vs 37.3) while beating T5 and UniLMv2.\n- **Text infilling (Yahoo Answers)**: GLMLarge sets a new SOTA, beating BLM by 1.3-3.9 BLEU across mask ratios 10%-50% (87.8 vs 86.5 at 10%; 38.7 vs 34.8 at 50%).\n- **Zero-shot language modeling (LAMBADA + held-out BookWiki)**: GLMLarge alone cannot do LM (perplexity > 100), but with bidirectional context encoding GLM410M outperforms a same-data GPTLarge, and 515M goes further ahead; removing 2D positional encoding hurts both perplexity and LAMBADA accuracy.",
+  "limitations": "- **WiC regression**: word-sense disambiguation is the one SuperGLUE task where GLM trails BERT (64.7 vs 68.8 for base; 68.5 vs 71.0 for large).\n- **Document-level objective hurts conditional generation**: GLMDoc is slightly worse than GLMLarge on Gigaword, SQuAD QG, and Yahoo infilling, because extending context teaches continuation, not extraction.\n- **LM capability requires multi-task training**: the plain blank-infilling model is a poor language model (perplexity > 100 on BookWiki); only the document-level multi-task variants close the gap with GPT.\n- **Scale ceiling**: the largest model is 515M parameters — far from the regime where emergent few-shot ability appears; comparisons with GPT-3-scale models are out of scope.\n- **Cloze quality-dependence**: NLU scores rely on hand-crafted patterns and verbalizers per task (following PET), so task coverage depends on pattern engineering.",
+  "impact": "GLM's autoregressive blank infilling became one of the two dominant Chinese-LLM pretraining recipes (with ChatGLM series) and cemented the idea that **generation-style objectives can replace understanding-style ones**. Its design choices — single [MASK] per span, span shuffling, split attention, 2D positional encoding — are directly reused in GLM-130B and successors, and the cloze-finetuning line of work it validated fed into prompt-based NLU. It is the bridge between the BERT/T5/GPT taxonomy of 2019 and the unified generative LLMs of today.",
+  "reading_guide": "Read Section 2.1.1 twice — it is the whole paper (Equations 1-2 plus the Part A/B figure). Then Table 1 for the headline claim and Table 6 for what actually matters (span shuffling, cloze finetuning, sentinel tokens). Section 2.4 is a fast tour of why BERT, XLNet, T5, and UniLM each fall short. Skip Appendix B (pattern lists) unless you plan to reuse the cloze templates.",
+  "discussion_questions": [
+    "Why does replacing each masked span with a single [MASK] (instead of one [MASK] per token) matter for downstream generation?",
+    "What breaks if you remove span shuffling and always predict spans left to right, and what does Table 6 tell you about the size of the drop?",
+    "How do the 2D positional encodings keep the model unaware of masked-span length, and which downstream ability depends on that?",
+    "GLMLarge is a poor zero-shot language model yet wins SuperGLUE — what does this say about what the blank-infilling objective actually teaches?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Sample and mask spans",
+      "what": "Draw spans with Poisson lengths (lambda=3) until at least 15% of tokens are covered; replace each span by one [MASK].",
+      "why": "Fewer, longer blanks teach the model to reconstruct multi-token answers from both sides."
+    },
+    {
+      "title": "Split into Part A and Part B",
+      "what": "Part A is the corrupted text; Part B holds the spans in shuffled random order, each wrapped [S]...[E].",
+      "why": "One attention mask then yields a bidirectional encoder (A) and unidirectional decoder (B) in a single stack."
+    },
+    {
+      "title": "Assign 2D positions",
+      "what": "Every token gets its [MASK] position in A plus its intra-span index (0 in A, 1..len in B).",
+      "why": "Decouples generation from original span length, matching unknown-length answers downstream."
+    },
+    {
+      "title": "Generate spans autoregressively",
+      "what": "Predict each shuffled span token by token, conditioned on Part A and previously generated spans.",
+      "why": "Span shuffling forces cross-span dependencies to be modeled, unlike plain left-to-right order."
+    },
+    {
+      "title": "Finetune as cloze or generate",
+      "what": "NLU: rewrite input as a one-blank cloze question, score verbalizers. Generation: feed context as Part A and decode Part B.",
+      "why": "Keeps pretraining and finetuning in the same format, which the ablation shows is worth ~7 SuperGLUE points."
+    }
+  ],
+  "pseudocode": "# Step 1: sample spans\ns = sample_spans(x, length_dist=Poisson(3))\nwhile coverage(s) < 0.15: s = sample_spans(x, ...)   # resample\n# Step 2: corrupt and split\nx_corrupt = replace_each_span_with_single_mask(x, s)   # Part A\npart_b = shuffle([prepend_S(append_E(span)) for span in s])\n# Step 3: positions\npos1[t] = position of t in x_corrupt   # inter-span\npos2[t] = 0 if t in A else intra_span_index(t)\n# Step 4: autoregressive blank infilling\nfor i in 1..m:            # shuffled span order\n    generate span z_i token-by-token, left to right\n    loss += log p(s_zi | x_corrupt, s_z_<i)\n# Step 5: finetune as cloze or generation\nNLU:  score verbalizers v(y) inside blank c(x)\nGEN:  feed context as Part A, decode Part B",
+  "key_equations": [
+    {
+      "latex": "\\max_\\theta \\; \\mathbb{E}_{\\mathbf{z} \\sim Z_m}\\left[ \\sum_{i=1}^{m} \\log p_\\theta(\\mathbf{s}_{\\mathbf{z}_i} \\mid \\mathbf{x}_{corrupt}, \\mathbf{s}_{\\mathbf{z}_{<i}}) \\right]",
+      "name": "Autoregressive blank infilling objective (Eq. 1)",
+      "explanation": "Sampled spans are reordered by a random permutation and reconstructed one span at a time. Each span's log-probability is conditioned on the corrupted text plus every span generated before it, so cross-span dependencies are modeled while tokens inside a span stay autoregressive.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "Transformer parameters being maximized"
+        },
+        {
+          "symbol": "\\mathbf{z}",
+          "meaning": "random permutation of the m span indices, drawn from Z_m"
+        },
+        {
+          "symbol": "m",
+          "meaning": "number of sampled spans in the document"
+        },
+        {
+          "symbol": "\\mathbf{s}_{\\mathbf{z}_i}",
+          "meaning": "the i-th span to reconstruct, in shuffled order"
+        },
+        {
+          "symbol": "\\mathbf{x}_{corrupt}",
+          "meaning": "text with every sampled span replaced by a single [MASK]"
+        },
+        {
+          "symbol": "\\mathbf{s}_{\\mathbf{z}_{<i}}",
+          "meaning": "all spans generated before the i-th one"
+        }
+      ]
+    },
+    {
+      "latex": "p_\\theta(\\mathbf{s}_{\\mathbf{z}_i} \\mid \\mathbf{x}_{corrupt}, \\mathbf{s}_{\\mathbf{z}_{<i}}) = \\prod_{j=1}^{l_i} p_\\theta(s_{i,j} \\mid \\mathbf{x}_{corrupt}, \\mathbf{s}_{\\mathbf{z}_{<i}}, s_{i,<j})",
+      "name": "Left-to-right factorization inside a span (Eq. 2)",
+      "explanation": "A multi-token blank is decoded token by token: the probability of the whole span is the product of per-token probabilities conditioned on the context and the tokens of the same span already generated. The span length never has to be known in advance.",
+      "symbols": [
+        {
+          "symbol": "l_i",
+          "meaning": "length (number of tokens) of span i"
+        },
+        {
+          "symbol": "s_{i,j}",
+          "meaning": "the j-th token of span i"
+        },
+        {
+          "symbol": "s_{i,<j}",
+          "meaning": "tokens of span i generated before position j"
+        }
+      ]
+    },
+    {
+      "latex": "p(y \\mid \\mathbf{x}) = \\frac{p(v(y) \\mid c(\\mathbf{x}))}{\\sum_{y' \\in \\mathcal{Y}} p(v(y') \\mid c(\\mathbf{x}))}",
+      "name": "Cloze classification with a verbalizer (Eq. 3)",
+      "explanation": "A classification example is rewritten as a natural-language blank c(x) (e.g. \"It is really [MASK].\") and each label y is mapped to a word v(y) (\"good\"/\"bad\"). The label posterior is the blank-filling probability normalized over all labels, trained with cross-entropy — the same generative format as pretraining.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}, y",
+          "meaning": "input sentence and its label"
+        },
+        {
+          "symbol": "\\mathcal{Y}",
+          "meaning": "the finite label set"
+        },
+        {
+          "symbol": "c(\\mathbf{x})",
+          "meaning": "cloze pattern: x turned into a one-blank question"
+        },
+        {
+          "symbol": "v(y)",
+          "meaning": "verbalizer: the word or phrase representing label y"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "SuperGLUE Avg",
+      "meaning": "average accuracy/F1/EM over the 8 SuperGLUE dev tasks",
+      "better": "higher",
+      "context": "Table 1: GLMBase +4.6 and GLMLarge +5.0 over same-size BERT"
+    },
+    {
+      "name": "ROUGE (RG-1/2/L)",
+      "meaning": "n-gram and longest-common-subsequence overlap with reference summaries",
+      "better": "higher",
+      "context": "Tables 2-4: Gigaword, SQuAD QG, CNN/DailyMail, XSum summarization"
+    },
+    {
+      "name": "LAMBADA Accuracy",
+      "meaning": "fraction of passages whose final word is predicted correctly, zero-shot",
+      "better": "higher",
+      "context": "Figure 4: bidirectional-context GLM410M passes the GPTLarge dashed line"
+    }
+  ],
+  "results_tables": [
+    {
+      "title": "SuperGLUE dev results",
+      "source": "Table 1",
+      "columns": [
+        "Model",
+        "ReCoRD F1/Acc.",
+        "COPA",
+        "WSC",
+        "Avg"
+      ],
+      "rows": [
+        [
+          "BERTBase",
+          "65.4 / 64.9",
+          "66.0",
+          "65.4",
+          "66.1"
+        ],
+        [
+          "GLMBase",
+          "73.5 / 72.8",
+          "71.0",
+          "72.1",
+          "70.7"
+        ],
+        [
+          "BERTLarge",
+          "76.3 / 75.6",
+          "69.0",
+          "64.4",
+          "72.0"
+        ],
+        [
+          "GLMLarge",
+          "81.7 / 81.1",
+          "76.0",
+          "81.7",
+          "77.0"
+        ],
+        [
+          "GLMSent",
+          "80.7 / 80.2",
+          "77.0",
+          "79.8",
+          "76.8"
+        ],
+        [
+          "GLM515M",
+          "82.3 / 81.7",
+          "85.0",
+          "81.7",
+          "78.8"
+        ],
+        [
+          "T5Large",
+          "85.7 / 85.0",
+          "78.0",
+          "84.6",
+          "81.2"
+        ],
+        [
+          "RoBERTaLarge",
+          "89.0 / 88.4",
+          "90.0",
+          "63.5",
+          "81.5"
+        ],
+        [
+          "GLMRoBERTa",
+          "89.6 / 89.0",
+          "82.0",
+          "83.7",
+          "82.9"
+        ]
+      ],
+      "takeaway": "Same-size GLM beats BERT on most tasks (+4.6 / +5.0 avg); GLMRoBERTa beats T5Large with half the parameters."
+    },
+    {
+      "title": "Yahoo text infilling BLEU by mask ratio",
+      "source": "Table 5",
+      "columns": [
+        "Model",
+        "10%",
+        "20%",
+        "30%",
+        "40%",
+        "50%"
+      ],
+      "rows": [
+        [
+          "BERT",
+          "82.8",
+          "66.3",
+          "50.3",
+          "37.4",
+          "26.2"
+        ],
+        [
+          "BLM",
+          "86.5",
+          "73.2",
+          "59.6",
+          "46.8",
+          "34.8"
+        ],
+        [
+          "GLMLarge",
+          "87.8",
+          "76.7",
+          "64.2",
+          "48.9",
+          "38.7"
+        ],
+        [
+          "GLMDoc",
+          "87.5",
+          "76.0",
+          "63.2",
+          "47.9",
+          "37.6"
+        ]
+      ],
+      "takeaway": "GLM beats the dedicated infilling model BLM by 1.3-3.9 BLEU at every mask ratio — new SOTA."
+    },
+    {
+      "title": "SuperGLUE ablation (average column)",
+      "source": "Table 6",
+      "columns": [
+        "Variant",
+        "ReCoRD F1/Acc.",
+        "WSC",
+        "Avg"
+      ],
+      "rows": [
+        [
+          "BERTLarge (reproduced)",
+          "82.1 / 81.5",
+          "63.5",
+          "71.2"
+        ],
+        [
+          "BERTLarge (cloze)",
+          "70.0 / 69.4",
+          "76.0",
+          "73.2"
+        ],
+        [
+          "GLMLarge",
+          "81.7 / 81.1",
+          "81.7",
+          "77.0"
+        ],
+        [
+          "GLMLarge - cloze finetune",
+          "81.3 / 80.6",
+          "63.5",
+          "70.0"
+        ],
+        [
+          "GLMLarge - shuffle spans",
+          "82.0 / 81.4",
+          "79.8",
+          "68.5"
+        ],
+        [
+          "GLMLarge + sentinel tokens",
+          "81.8 / 81.3",
+          "78.8",
+          "76.0"
+        ]
+      ],
+      "takeaway": "Cloze finetuning is worth ~7 points; removing span shuffling costs 8.5; sentinel tokens (T5-style) cost 1 point."
+    },
+    {
+      "title": "Abstractive summarization on larger corpora",
+      "source": "Table 2",
+      "columns": [
+        "Model",
+        "CNN/DM RG-1",
+        "CNN/DM RG-L",
+        "XSum RG-1",
+        "XSum RG-L"
+      ],
+      "rows": [
+        [
+          "T5Large",
+          "42.5",
+          "39.8",
+          "40.9",
+          "33.0"
+        ],
+        [
+          "BARTLarge",
+          "44.2",
+          "40.9",
+          "45.1",
+          "37.3"
+        ],
+        [
+          "UniLMv2Base",
+          "43.2",
+          "40.1",
+          "44.0",
+          "36.1"
+        ],
+        [
+          "GLMRoBERTa",
+          "43.8",
+          "40.5",
+          "45.5",
+          "37.3"
+        ]
+      ],
+      "takeaway": "GLMRoBERTa matches the seq2seq-specialized BART (XSum RG-L 37.3 = 37.3) while beating T5 and UniLMv2."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "One model wins both camps: GLMLarge (+5.0 over BERTLarge) matches or beats T5/BART-style models on NLU while generating well.",
+      "evidence": "SuperGLUE average 77.0 vs 72.0 for BERTLarge; Gigaword ROUGE-L 36.0 and SQuAD QG BLEU-4 22.4 at 340M parameters.",
+      "source": "Tables 1, 3, 4"
+    },
+    {
+      "claim": "Span shuffling is not cosmetic — it is the largest single design factor in the ablations.",
+      "evidence": "Predicting spans strictly left-to-right drops the SuperGLUE average from 77.0 to 68.5 (-8.5).",
+      "source": "Table 6"
+    },
+    {
+      "claim": "Bidirectional context encoding plus 2D positions lets GLM beat an equally-sized GPT at zero-shot language modeling.",
+      "evidence": "GLM410M passes GPTLarge on LAMBADA accuracy and BookWiki perplexity under bidirectional encoding; removing 2D PE hurts both.",
+      "source": "Figure 4"
+    }
+  ],
+  "remember": [
+    "One [MASK] per span, spans generated in shuffled order.",
+    "Part A reads bidirectionally; Part B decodes left-to-right.",
+    "Cloze finetuning is worth ~7 SuperGLUE points."
+  ],
+  "self_check": [
+    {
+      "q": "Why can GLM fill a blank of unknown length while BERT cannot?",
+      "a": "BERT must change the number of [MASK] tokens to match the answer length; GLM decodes a single [MASK] autoregressively until [END], so length is discovered, not specified."
+    },
+    {
+      "q": "What does Part B see when generating the second span?",
+      "a": "All of Part A (bidirectionally) plus the first span including its [START]/[END] tokens — but never later spans in the shuffled order."
+    },
+    {
+      "q": "Why is GLMLarge bad at zero-shot LAMBADA yet good at SuperGLUE?",
+      "a": "Plain blank infilling teaches reconstruction from context, not long-range continuation; the document-level multi-task objective (GLMDoc/515M) is what adds GPT-like LM ability."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Masked language modeling",
+      "one_line": "BERT-style denoising: predict masked tokens from bidirectional context.",
+      "learn": "bert-naacl2019"
+    },
+    {
+      "concept": "Autoregressive LM",
+      "one_line": "GPT-style: predict the next token from left context only.",
+      "learn": "gpt2-openai2019"
+    },
+    {
+      "concept": "Span corruption",
+      "one_line": "T5/BART mask contiguous spans and decode them as text-to-text.",
+      "learn": "t5-jmlr2020"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/glm-acl2022/fig1.png",
+      "label": "Figure 1",
+      "section": "story",
+      "what_to_see": "Green tokens are the blanks: the model reads the blue/green context with arrows crossing layers, then regenerates the green span autoregressively.",
+      "caption": "Figure 1: Illustration of GLM. We blank out text spans (green part) and generate them autoregressively. (Some attention edges are omitted; cf. Figure 2.)"
+    },
+    {
+      "file": "assets/figs/glm-acl2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Four panels: span sampling, the Part A / Part B split, autoregressive generation with 2D positions, and the self-attention mask where Part B sees Part A plus earlier spans only.",
+      "caption": "Figure 2: GLM pretraining. (a) The original text is [x1, x2, x3, x4, x5, x6]. Two spans [x3] and [x5, x6] are sampled. (b) Replace the sampled spans with [M] in Part A, and shuffle the spans in Part B. (c) GLM autoregressively generates Part B. Each span is prepended with [S] as input and appended with [E] as output. 2D positional encoding represents inter- and intra-span positions. (d) Self-attention mask. Grey areas are masked out. Part A tokens can attend to themselves (blue frame) but not B. Part B tokens can attend to A and their antecedents in B (yellow and green frames correspond to the two spans). [M] := [MASK], [S] := [START], and [E] := [END]."
+    },
+    {
+      "file": "assets/figs/glm-acl2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Sentiment classification as one blank: the sentence plus \"It is really [MASK]\" goes through GLM, and the label \"Positive\" is answered by the verbalizer word \"good\".",
+      "caption": "Figure 3: Formulation of the sentiment classification task as blank infilling with GLM."
+    },
+    {
+      "file": "assets/figs/glm-acl2022/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Zero-shot bars: under bidirectional context encoding the bigger GLMs cross the GPTLarge dashed line on both LAMBADA accuracy and BookWiki perplexity; dropping 2D PE (orange) hurts.",
+      "caption": "Figure 4: Zero-shot language modeling results."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/glm-acl2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {"caption": "GLM pretraining in one picture: spans are sampled from the input text, the input is split into Part A and Part B, Part B is generated autoregressively, and the self-attention mask shows which tokens may see which."},
+      {"caption": "Panel (a): from the original text $x_1, x_2, x_3, x_4, x_5, x_6$ two spans are sampled, the single token $x_3$ in green and the pair $x_5, x_6$ in yellow.", "focus": [[0.011, 0.095, 0.29, 0.329]]},
+      {"caption": "Panel (b): the input is divided into Part A and Part B; Part A keeps the sentence with the sampled spans replaced by $[M]$, giving $x_1, x_2, [M], x_4, [M]$, while Part B holds the shuffled spans $x_3$ and $x_5, x_6$.", "focus": [[0.009, 0.508, 0.29, 0.887]]},
+      {"caption": "Panel (c): Part B is generated autoregressively; the model emits $x_5, x_6$ then $[E]$, then $x_3$ then $[E]$, every generated span re-enters the input with a leading $[S]$, and the Position 1 and Position 2 rows give the 2D positional encoding.", "focus": [[0.3008, 0.043, 0.697, 0.887]]},
+      {"caption": "Panel (d): the self-attention mask of the whole sequence; a grey cross marks a key that the query token of that row may not attend to.", "focus": [[0.711, 0.015, 0.991, 0.887]]},
+      {"caption": "The blue frame: the five Part A queries $x_1, x_2, [M], x_4, [M]$ attend only to the five Part A keys and see grey crosses over every Part B column.", "focus": [[0.7258, 0.148, 0.876, 0.48]]},
+      {"caption": "The yellow and green frames: tokens of the first span see Part A plus the earlier tokens of their own span, and the second span sees Part A, the whole first span and itself.", "focus": [[0.7258, 0.475, 0.987, 0.817]]}
+    ]
+  },
+  "glossary": [
+    {
+      "term": "blank infilling",
+      "explanation": "pretraining objective: mask spans of text and regenerate them, here autoregressively and in shuffled order"
+    },
+    {
+      "term": "span",
+      "explanation": "a contiguous run of tokens sampled from the document; lengths drawn from Poisson(lambda=3)"
+    },
+    {
+      "term": "span shuffling",
+      "explanation": "reconstructing masked spans in a random order instead of the original left-to-right order"
+    },
+    {
+      "term": "Part A",
+      "explanation": "the corrupted text with [MASK] placeholders; tokens attend bidirectionally within it"
+    },
+    {
+      "term": "Part B",
+      "explanation": "the shuffled masked spans wrapped in [START]/[END]; decoded autoregressively"
+    },
+    {
+      "term": "2D positional encoding",
+      "explanation": "two position ids per token: position in the corrupted text plus position inside its span"
+    },
+    {
+      "term": "cloze pattern",
+      "explanation": "natural-language template with one blank that turns a classification input into a fill-in question"
+    },
+    {
+      "term": "verbalizer",
+      "explanation": "the word or phrase a class label is mapped to, e.g. positive -> good"
+    },
+    {
+      "term": "PET",
+      "explanation": "pattern-exploiting training; GLM borrows its cloze formulation for NLU finetuning"
+    },
+    {
+      "term": "sentinel token",
+      "explanation": "distinct per-span marker used by T5; GLM instead uses one shared [MASK]"
+    },
+    {
+      "term": "RoBERTa regime",
+      "explanation": "training on ~160GB of web text; GLMRoBERTa uses a 158GB mixture"
+    },
+    {
+      "term": "LAMBADA",
+      "explanation": "zero-shot benchmark predicting the last word of a passage; tests long-range context use"
+    }
+  ],
+  "read_first": [
+    "bert-naacl2019",
+    "xlnet-neurips2019"
+  ],
+  "read_next": [
+    "t5-jmlr2020",
+    "bart-acl2020"
+  ],
+  "animation": {
+    "src": "assets/anim/glm-acl2022.js",
+    "caption": "Watch two spans get blanked into single [MASK]s, shuffled, and regenerated one by one: Part A reads bidirectionally while Part B decodes left to right, then the cloze trick turns sentiment into fill-in-the-blank."
+  }
+}

@@ -1,0 +1,694 @@
+{
+ "id": "kivi-icml2024",
+ "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+ "authors": [
+  "Zirui Liu",
+  "Jiayi Yuan",
+  "Hongye Jin",
+  "Shaochen Zhong",
+  "Zhaozhuo Xu",
+  "Vladimir Braverman",
+  "Beidi Chen",
+  "Xia Hu"
+ ],
+ "year": 2024,
+ "conference": "ICML",
+ "venue": "ICML 2024",
+ "domain": "ml",
+ "award": null,
+ "tags": [
+  "quantization",
+  "kv-cache",
+  "llm-inference",
+  "model-compression",
+  "efficiency"
+ ],
+ "difficulty": 2,
+ "arxiv_id": "2402.02750",
+ "pdf_url": "https://arxiv.org/pdf/2402.02750",
+ "code_url": "https://github.com/jy-yuan/KIVI",
+ "tldr": "KIVI quantizes the KV cache to 2 bits with no retraining: keys per-channel, values per-token, newest 128 tokens kept in FP16. Peak memory drops 2.6x and throughput rises up to 3.47x.",
+ "why_it_matters": "Serving cost is set by the KV cache, not the weights. KIVI shrinks that cache 8x at 2 bits without any calibration, so one GPU serves longer contexts and bigger batches - 2.6x less peak memory and 2.35x-3.47x throughput - while task accuracy stays near FP16.",
+ "prerequisites": "Transformer attention and the KV cache; basic quantization (scale / zero-point); GPU memory basics.",
+ "problem": "At large batch sizes and long contexts the KV cache outgrows the model itself - about 3TB for PaLM-540B at batch 512 and context 2048, roughly 3x the parameter size - and every decoding step must stream it through the GPU, idling compute cores while data moves. Weight-only quantization leaves the cache untouched, and naive 2-bit cache quantization collapses quality: Llama-2-13B CoQA falls from 66.37 to 52.93 with per-token quantization, or to 2.88 when the value cache is quantized per-channel.",
+ "method": "Large language model serving batches many requests to amortize cost, and during generation it avoids recomputing attention by caching each token's key and value vectors - the KV cache. Its size grows with batch size, sequence length, and hidden dimension. The motivating number: PaLM-540B at batch 512 and context length 2048 needs about 3TB for the KV cache alone, roughly 3x the model's own parameters. There is also a bandwidth cost: every decoding step reads the whole cache from GPU memory, leaving compute cores idle while data moves. Weight-only quantization methods such as GPTQ shrink the weights but leave this cache untouched, so KIVI attacks the cache itself.\n\nThe first contribution is an empirical study of the element distributions in the key and value caches of Llama-2 and Falcon. Two facts drive the design. First, the key cache contains a few channels whose magnitudes are dramatically larger than the rest - persistent outlier channels - while the value cache shows no such pattern. Second, a simulated group-wise quantization study (Table 1, group size 32, Llama-2-13B) shows that per-token quantization of both caches survives at 4 bits but collapses at 2 bits (CoQA 66.37 to 52.93); quantizing the value cache per-channel is catastrophic no matter how the keys are quantized (CoQA drops to 2.88); and the best 2-bit recipe is keys per-channel with values per-token (CoQA 63.53, close to the 16-bit 66.37). The paper also measures the downstream effect: per-token keys give almost 5x larger attention-score error than per-channel keys (Table 2).\n\nThe mechanism behind this is error containment. Per-channel quantization of the key cache confines rounding error within each outlier channel, instead of letting one huge value stretch a shared scale and crush the normal channels; values, which have no outlier channels, are quantized per-token so their error stays inside each token. Because attention scores are sparse and softmax-normalized, a few noisy tokens barely move the output - which is why per-token values are safe at 2 bits.\n\nThe second contribution makes per-channel keys compatible with streaming. Tokens arrive one at a time, but a per-channel group spans many tokens, so KIVI quantizes keys in blocks of $G = 32$ tokens and zero-pads the last incomplete block. Newly generated tokens cannot wait for a full block, so KIVI is asymmetric: the most recent $R = 128$ tokens of both keys and values stay in FP16 as a sliding residual window, while only the older grouped part is stored at 2 bits. Attention then mixes precisions: scores against the quantized past are computed with dequantization fused into the matrix multiplication at the tiling level (their $Q\\_MatMul$ CUDA kernel), while scores against the FP16 window stay exact. KIVI ships Triton kernels for group quantization, composes with weight-only quantization, and needs no retraining or calibration - hence 'tuning-free.'\n\nThe payoff is measured on an A100-80GB with Llama-2-7B under ShareGPT-style workloads: peak memory (including model weights) drops 2.6x, which buys up to 4x larger batches and 2.35x to 3.47x higher throughput. Accuracy is nearly intact - Llama-2-13B GSM8K goes from 22.67 in FP16 to 20.77 at 2 bits - and ablations show the FP16 residual window is what protects hard generation tasks: shrinking it from 128 to 64 tokens costs a point on GSM8K. A needle-in-a-haystack test on Llama-3-8B and Mistral-7B confirms 2-bit retrieval accuracy is preserved, and LongBench averages hold up (44.52 to 44.27 for Llama2-7B), though single long-document benchmarks like MultiNews still feel the compression. Because nothing is retrained, recalibrated, or re-permuted, the recipe drops into existing serving stacks as a pure cache-format change - the same reason GPTQ-style post-training methods won adoption, aimed here at the tensor everybody forgot.",
+ "key_equations": [
+  {
+   "latex": "X_K = X W_K, \\qquad X_V = X W_V, \\qquad X \\in \\mathbb{R}^{b \\times l_{prompt} \\times d}",
+   "explanation": "After prefilling a prompt of length l_prompt in batch b, the projection matrices W_K and W_V (each d x d) produce the key and value tensors that fill the cache for every layer.",
+   "intuition": "The cache is just two big matrices - the keys and values of every past token - that later steps reuse instead of recomputing.",
+   "symbols": [
+    {
+     "symbol": "X",
+     "meaning": "prefill hidden states, batch x prompt length x hidden dim"
+    },
+    {
+     "symbol": "W_K,\\; W_V",
+     "meaning": "key and value projection matrices, each d x d"
+    },
+    {
+     "symbol": "X_K,\\; X_V",
+     "meaning": "resulting key and value cache tensors"
+    },
+    {
+     "symbol": "b",
+     "meaning": "batch size (number of concurrent requests)"
+    },
+    {
+     "symbol": "l_{prompt}",
+     "meaning": "prompt length in tokens"
+    },
+    {
+     "symbol": "d",
+     "meaning": "hidden dimension (per-head feature width)"
+    }
+   ]
+  },
+  {
+   "latex": "X' = Q(X)\\, s_X + z_X, \\qquad z_X = \\min X, \\qquad s_X = \\frac{\\max X - \\min X}{2^B - 1}",
+   "explanation": "Uniform affine quantization of a group: the group's minimum becomes the zero-point and its range is divided into $2^{B}$ - 1 levels; Q(X) stores integer codes and dequantization multiplies by scale s_X and adds z_X back.",
+   "intuition": "One scale and one offset per group map the group's float range onto B-bit integers; everything outside the group's min/max was never representable anyway.",
+   "symbols": [
+    {
+     "symbol": "X",
+     "meaning": "the float tensor or group being quantized"
+    },
+    {
+     "symbol": "Q(X)",
+     "meaning": "integer codes in [0, $2^{B}$ - 1]"
+    },
+    {
+     "symbol": "s_X",
+     "meaning": "scale factor (group range divided over levels)"
+    },
+    {
+     "symbol": "z_X",
+     "meaning": "zero-point, the group's minimum value"
+    },
+    {
+     "symbol": "B",
+     "meaning": "bit-width per element (2 in KIVI)"
+    }
+   ]
+  },
+  {
+   "latex": "s_c = \\frac{\\max_{i \\in g} X_{K,i,c} - \\min_{i \\in g} X_{K,i,c}}{2^B - 1}",
+   "explanation": "Keys are quantized per-channel: for each channel c and each block of G = 32 tokens g, the scale and zero-point come only from that channel's 32 values. An outlier channel therefore gets its own scale instead of inflating a shared one.",
+   "intuition": "Give each key channel its own measuring stick, so one huge outlier channel cannot crush all the normal channels into zero.",
+   "symbols": [
+    {
+     "symbol": "s_c",
+     "meaning": "scale factor of channel c inside block g"
+    },
+    {
+     "symbol": "X_{K,i,c}",
+     "meaning": "value of key token i, channel c"
+    },
+    {
+     "symbol": "g",
+     "meaning": "a block of G = 32 consecutive tokens (last block zero-padded)"
+    },
+    {
+     "symbol": "c",
+     "meaning": "channel index of the key vector"
+    },
+    {
+     "symbol": "B",
+     "meaning": "bit-width per element (2 in KIVI)"
+    }
+   ]
+  },
+  {
+   "latex": "X_{Kg} = X_K[:\\, l - r], \\qquad X_{Kr} = X_K[\\, l - r\\, :\\,]",
+   "explanation": "At sequence length l the cache is split: tokens older than r stay in the grouped, quantized part X_Kg, while the most recent r = 128 tokens form the FP16 residual window X_Kr (and likewise for values). Attention scores are computed against both parts.",
+   "intuition": "Keep the last 128 tokens pristine in FP16 because decoding cannot wait for a full 32-token quantization block; only the old past is compressed.",
+   "symbols": [
+    {
+     "symbol": "X_K,\\; X_V",
+     "meaning": "full key and value caches at length l"
+    },
+    {
+     "symbol": "X_{Kg},\\; X_{Vg}",
+     "meaning": "grouped 2-bit part (all but the newest r tokens)"
+    },
+    {
+     "symbol": "X_{Kr},\\; X_{Vr}",
+     "meaning": "FP16 sliding residual window of the newest r tokens"
+    },
+    {
+     "symbol": "l",
+     "meaning": "current sequence length"
+    },
+    {
+     "symbol": "r",
+     "meaning": "residual window length, R = 128 tokens"
+    }
+   ]
+  },
+  {
+   "latex": "A' = \\operatorname{Softmax}(t_Q\\, {X'_K}^{\\top}), \\qquad \\frac{\\lVert A - A' \\rVert_F}{\\lVert A \\rVert_F}",
+   "explanation": "The paper's diagnostic: A is the exact attention score matrix and A' the one computed from dequantized keys, with t_Q the query transpose. Table 2 shows per-token keys inflate this relative error almost 5x versus per-channel keys - score error, not cache reconstruction error, is what matters.",
+   "intuition": "Judge quantization by the attention scores it produces, not by how well the cache is rebuilt; softmax amplifies key errors unevenly.",
+   "symbols": [
+    {
+     "symbol": "A,\\; A'",
+     "meaning": "exact and quantized attention score matrices"
+    },
+    {
+     "symbol": "t_Q",
+     "meaning": "query matrix (transposed for the score product)"
+    },
+    {
+     "symbol": "X'_K",
+     "meaning": "dequantized key cache"
+    },
+    {
+     "symbol": "\\lVert \\cdot \\rVert_F",
+     "meaning": "Frobenius norm of a matrix"
+    },
+    {
+     "symbol": "\\operatorname{Softmax}",
+     "meaning": "row-wise softmax producing attention weights"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathrm{Mem}_{KV} \\propto b \\cdot l \\cdot d \\cdot L_{layers}",
+   "explanation": "The KV cache grows linearly in batch size b, sequence length l, hidden width d, and number of layers - which is why batch 512 with context 2048 turns PaLM-540B's cache into ~3TB and why compressing it (8x at 2 bits) directly buys larger batches.",
+   "intuition": "Cache memory is the product of everything that scales a serving deployment; shrink it 8x and the batch grows up to 4x.",
+   "symbols": [
+    {
+     "symbol": "\\mathrm{Mem}_{KV}",
+     "meaning": "total KV cache memory"
+    },
+    {
+     "symbol": "b",
+     "meaning": "batch size (concurrent requests)"
+    },
+    {
+     "symbol": "l",
+     "meaning": "sequence length in tokens"
+    },
+    {
+     "symbol": "d",
+     "meaning": "hidden dimension"
+    },
+    {
+     "symbol": "L_{layers}",
+     "meaning": "number of transformer layers"
+    }
+   ]
+  }
+ ],
+ "experiments": "Quality is measured on CoQA (EM), TruthfulQA (BLEU) and GSM8K (EM) for Llama-2-7B/13B, Falcon-7B and Mistral-7B against FP16 and fake-quantization baselines (Tables 1, 3); long-context ability on 8 LongBench tasks (Table 4); needle-in-a-haystack retrieval on Llama-3-8B-Instruct and Mistral-7B-Instruct (Figure 4); ablations of group size G and residual length R on GSM8K (Table 5); and memory/throughput on an A100-80GB with ShareGPT-synthesized workloads until the baseline runs out of memory (Figure 5). Headline: 2.6x lower peak memory, up to 4x larger batch, 2.35x-3.47x throughput.",
+ "limitations": "The 2-bit recipe is not uniformly safe: MultiNews on LongBench drops from 3.51 to 1.14 for KIVI-2, and GSM8K loses ~2 points on Llama-2-13B. The FP16 residual window and per-group metadata add memory and kernel complexity; the authors note further fusion opportunities remain. Evaluation covers 7B-13B models on one GPU generation, and the concurrent KVQuant system reached similar per-channel-key conclusions independently.",
+ "impact": "KIVI established per-channel keys plus per-token values as the standard 2-bit KV-cache recipe and made the case that the cache, not the weights, is the serving bottleneck. Tuning-free compression that composes with weight-only quantization lets a single GPU serve 4x larger batches at near-FP16 quality, and it shaped follow-ups like KVQuant.",
+ "reading_guide": "Read Section 2 for the bottleneck, then Table 1 and Figure 2 for the two distributional observations, then Section 3.3 with Figure 3 and Algorithm 1 for the algorithm. Tables 3-4 show quality, Figure 5 the systems payoff, Table 5 the ablations. Trivia: the authors note their author order was decided by coin flip because of equal contribution.",
+ "discussion_questions": [
+  "Why do outlier channels persist in the key cache but not in the value cache?",
+  "What would happen to generation quality if the FP16 residual window were removed entirely?",
+  "How does KIVI interact with multi-query attention, which shares one key/value head across many query heads?",
+  "Can dequantization-fused matmul (Q_MatMul) be merged into FlashAttention-style tiled kernels without losing speed?"
+ ],
+ "glossary": [
+  {
+   "term": "KV cache",
+   "explanation": "Per-token key and value tensors stored during autoregressive decoding so attention is not recomputed."
+  },
+  {
+   "term": "prefill",
+   "explanation": "The phase that processes the whole prompt at once and fills the cache."
+  },
+  {
+   "term": "decoding",
+   "explanation": "Token-by-token generation phase that appends to and reads from the cache."
+  },
+  {
+   "term": "per-channel quantization",
+   "explanation": "One scale/zero-point per feature channel, shared across the tokens in a block."
+  },
+  {
+   "term": "per-token quantization",
+   "explanation": "One scale/zero-point per token, shared across that token's channels."
+  },
+  {
+   "term": "outlier channel",
+   "explanation": "A channel whose activation magnitudes are persistently far larger than others."
+  },
+  {
+   "term": "residual window",
+   "explanation": "KIVI's sliding window of the newest R = 128 tokens kept in FP16."
+  },
+  {
+   "term": "scale / zero-point",
+   "explanation": "The affine parameters mapping a float range onto integer codes and back."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2402.02750",
+  "https://proceedings.mlr.press/v235/"
+ ],
+ "verified": true,
+ "one_liner": "Per-channel keys, per-token values, FP16 recent window: a 2-bit KV cache that barely hurts quality and multiplies serving throughput.",
+ "keywords": [
+  {
+   "term": "kv-cache",
+   "meaning": "Per-token key/value tensors cached during autoregressive decoding",
+   "foundation": "kv-cache"
+  },
+  {
+   "term": "quantization",
+   "meaning": "Mapping floats to low-bit integers via scale and zero-point",
+   "foundation": "quantization"
+  },
+  {
+   "term": "attention",
+   "meaning": "Query-key scores weight a convex mix of value vectors",
+   "foundation": "attention"
+  },
+  {
+   "term": "transformer",
+   "meaning": "Attention-based architecture behind Llama, Falcon, Mistral",
+   "foundation": "transformer"
+  },
+  {
+   "term": "outlier channel",
+   "meaning": "Channels whose magnitudes persistently dwarf the rest",
+   "foundation": null
+  },
+  {
+   "term": "llm-inference",
+   "meaning": "Serving generated tokens under memory and latency budgets",
+   "foundation": null
+  },
+  {
+   "term": "throughput",
+   "meaning": "Tokens generated per second across concurrent requests",
+   "foundation": null
+  }
+ ],
+ "time_to_read": {
+  "quick": 8,
+  "full": 25
+ },
+ "read_first": [
+  "gptq-iclr2023",
+  "flashattention-neurips2022"
+ ],
+ "read_next": [
+  "awq-mlsys2024",
+  "sparsegpt-icml2023"
+ ],
+ "diagram": {
+  "mermaid": "flowchart TD\n  P[Prompt prefill] --> XK[Keys and values X_K, X_V in FP16]\n  XK --> SP{Split at l - r}\n  SP --> RW[Residual window: newest 128 tokens FP16]\n  SP --> KB[Old keys: blocks of G=32 tokens, per-channel 2bit]\n  SP --> VB[Old values: per-token 2bit]\n  NEW[New decoded token] --> RW\n  RW --> AT[Q_MatMul: dequant fused into matmul]\n  KB --> AT\n  VB --> AT\n  AT --> OUT[Next token]\n  OUT --> NEW"
+ },
+ "idea_in_5": "The KV cache, not the weights, now dominates LLM serving memory. Its keys hide a few huge outlier channels; its values hide none. So KIVI quantizes keys per-channel and values per-token to 2 bits, keeping the newest 128 tokens in FP16. Old keys are grouped in blocks of 32 tokens so quantization survives streaming. Result: 2.6x less peak memory, 4x bigger batches, up to 3.47x throughput.",
+ "analogy": "Think of the KV cache as a notebook: recent pages stay pristine in FP16, older pages get microfilmed to 2 bits. Keys are microfilmed column-by-column because a few channels are oversized originals; values page-by-page because no value page hides outliers.",
+ "toy_example": "Take one key channel whose 32 block values range from 0.1 to 12.0. Per-channel 2-bit quantization uses scale s = (12.0 - 0.1) / 3 ~= 3.97 and zero-point 0.1, so 12.0 maps to code 3 and 0.1 to code 0 - the channel keeps its own resolution. If instead one shared scale covered all 128 channels of the token, that single 12.0 would stretch the range and most normal values near 0.5 would round to code 0: exactly the collapse Table 1 shows (CoQA 63.53 -> 2.88 for per-channel values).",
+ "walkthrough": [
+  {
+   "title": "Prefill the cache",
+   "what": "Process the prompt and store X_K = X W_K and X_V = X W_V for every layer in FP16.",
+   "why": "The cache is what makes every later decoding step cheap instead of quadratic."
+  },
+  {
+   "title": "Split off the residual window",
+   "what": "Split each cache at l - r and keep the newest r = 128 tokens of keys and values in FP16.",
+   "why": "Fresh tokens cannot wait for a quantization block, so recent context stays exact."
+  },
+  {
+   "title": "Block the old keys",
+   "what": "Divide the older keys into consecutive blocks of G = 32 tokens; zero-pad the final partial block.",
+   "why": "Per-channel groups need a fixed token count, and padding makes streaming possible."
+  },
+  {
+   "title": "Quantize keys per-channel",
+   "what": "For each channel c and block, take min/max over that channel's 32 values and store 2-bit codes plus scale and zero-point.",
+   "why": "Outlier channels get their own scale instead of crushing every normal channel."
+  },
+  {
+   "title": "Quantize values per-token",
+   "what": "For each old token, group its channels together (group size 32) and quantize with one scale and zero-point.",
+   "why": "Values have no outlier channels, and per-token error stays contained inside each token."
+  },
+  {
+   "title": "Stream new tokens in FP16",
+   "what": "Append each new token's key/value to the residual window; when it exceeds 128 tokens, move the oldest block into the 2-bit store.",
+   "why": "The window slides, so memory stays bounded while quality-critical context stays FP16."
+  },
+  {
+   "title": "Fused mixed-precision attention",
+   "what": "Q_MatMul dequantizes key tiles on the fly inside the matmul, then concatenates scores against the FP16 window.",
+   "why": "Never materializing a full FP16 cache is what turns storage savings into real bandwidth savings."
+  },
+  {
+   "title": "Decode with bigger batches",
+   "what": "The 2.6x smaller cache lets one A100-80GB hold up to 4x more concurrent requests.",
+   "why": "This is where quality-neutral compression becomes 2.35x-3.47x measured throughput."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "code": "# Step 1: prefill - fill FP16 caches\nX_K = X @ W_K          # keys for the whole prompt\nX_V = X @ W_V          # values for the whole prompt\ncache = {'Kg': [], 'Kr': X_K, 'Vg': [], 'Vr': X_V}   # Kr, Vr: FP16 window\n\n# Step 2: split off the residual window (R = 128)\nr = 128\ncache['Kg'] = quantize_per_channel(cache['Kr'][:-r])\ncache['Vg'] = quantize_per_token(cache['Vr'][:-r])\n\n# Step 3: block old keys in groups of G = 32 tokens (zero-pad last)\nblocks = [pad(b, G=32) for b in chunks(cache['Kg'], G=32)]\n\n# Step 4: keys per-channel - scale/zero from each channel's 32 values\nfor blk in blocks:\n    for c in range(d):\n        z[c] = blk[:, c].min();  s[c] = (blk[:, c].max() - z[c]) / (2**2 - 1)\n\n# Step 5: values per-token - one scale/zero per token\nfor tok in cache['Vg']:\n    z_t = tok.min();  s_t = (tok.max() - z_t) / (2**2 - 1)\n\n# Step 6: streaming - append new tokens; slide window past r\ndef step(t_k, t_v):\n    cache['Kr'].append(t_k);  cache['Vr'].append(t_v)\n    if len(cache['Kr']) > r:\n        push_oldest_block_to(cache['Kg'], cache['Vg'])\n\n# Step 7: fused attention - dequant inside matmul, then FP16 window\nscores_q = Q_MatMul(t_Q, cache['Kg'])        # 2-bit past, fused\nscores_r = t_Q @ cache['Kr'].T               # exact FP16 window\nout = softmax(scores_q + scores_r) @ (cache['Vg'] + cache['Vr'])\n\n# Step 8: bigger batches - 2.6x less memory -> up to 4x requests on one GPU\nserve(batch_size=min(4 * batch_fp16, mem_budget // kv_bytes_2bit))\n"
+ },
+ "results_tables": [
+  {
+   "caption": "Simulated group-wise KV quantization on Llama-2-13B (group size 32): the axis choice decides everything at 2 bits.",
+   "columns": [
+    "Configuration",
+    "CoQA (EM)",
+    "TruthfulQA (BLEU)"
+   ],
+   "rows": [
+    [
+     "16bit",
+     "66.37",
+     "29.53"
+    ],
+    [
+     "4bit (K per-token, V per-token)",
+     "66.48",
+     "29.51"
+    ],
+    [
+     "2bit (K per-token, V per-token)",
+     "52.93",
+     "24.98"
+    ],
+    [
+     "2bit (K per-channel, V per-channel)",
+     "2.88",
+     "0.74"
+    ],
+    [
+     "2bit (K per-token, V per-channel)",
+     "2.80",
+     "0.26"
+    ],
+    [
+     "2bit (K per-channel, V per-token)",
+     "63.53",
+     "28.60"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "KIVI end-to-end accuracy vs FP16 (CoQA EM / TruthfulQA BLEU / GSM8K EM).",
+   "columns": [
+    "Model",
+    "Method",
+    "CoQA",
+    "TruthfulQA",
+    "GSM8K"
+   ],
+   "rows": [
+    [
+     "Llama-2-7B",
+     "16bit",
+     "63.88",
+     "30.76",
+     "13.50"
+    ],
+    [
+     "Llama-2-7B",
+     "KIVI-2",
+     "63.05",
+     "33.95",
+     "12.74"
+    ],
+    [
+     "Llama-2-13B",
+     "16bit",
+     "66.37",
+     "29.53",
+     "22.67"
+    ],
+    [
+     "Llama-2-13B",
+     "KIVI-2",
+     "66.23",
+     "29.84",
+     "20.77"
+    ],
+    [
+     "Falcon-7B",
+     "16bit",
+     "59.83",
+     "23.20",
+     "4.55"
+    ],
+    [
+     "Falcon-7B",
+     "KIVI-2",
+     "57.48",
+     "24.98",
+     "3.41"
+    ],
+    [
+     "Mistral-7B",
+     "16bit",
+     "67.40",
+     "30.45",
+     "38.36"
+    ],
+    [
+     "Mistral-7B",
+     "KIVI-2",
+     "66.35",
+     "32.17",
+     "36.01"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "LongBench 8-task average for Llama2-7B: compression is nearly free on average.",
+   "columns": [
+    "Model",
+    "16bit avg",
+    "KIVI-4 avg",
+    "KIVI-2 avg"
+   ],
+   "rows": [
+    [
+     "Llama2-7B",
+     "44.52",
+     "44.59",
+     "44.27"
+    ]
+   ],
+   "source": "Table 4"
+  },
+  {
+   "caption": "Ablations on GSM8K (Llama2-13B): residual window length and key group size.",
+   "columns": [
+    "Variant",
+    "GSM8K"
+   ],
+   "rows": [
+    [
+     "Group size 32",
+     "20.77"
+    ],
+    [
+     "Group size 64",
+     "21.00"
+    ],
+    [
+     "Group size 128",
+     "17.29"
+    ],
+    [
+     "Residual length 32",
+     "20.62"
+    ],
+    [
+     "Residual length 64",
+     "19.86"
+    ],
+    [
+     "Residual length 96",
+     "20.55"
+    ],
+    [
+     "Residual length 128",
+     "20.77"
+    ]
+   ],
+   "source": "Table 5"
+  },
+  {
+   "caption": "Serving on A100-80GB (Llama-2-7B, ShareGPT-style workloads): memory savings become throughput.",
+   "columns": [
+    "Metric",
+    "FP16 baseline",
+    "KIVI 2bit"
+   ],
+   "rows": [
+    [
+     "Peak memory (incl. weights)",
+     "baseline",
+     "2.6x less"
+    ],
+    [
+     "Max batch before OOM",
+     "1x",
+     "up to 4x"
+    ],
+    [
+     "Throughput",
+     "1x",
+     "2.35x - 3.47x"
+    ]
+   ],
+   "source": "Figure 5"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "peak GPU memory",
+   "meaning": "Total memory incl. model weights at max batch",
+   "better": "lower",
+   "context": "2.6x less with 2-bit KIVI on A100-80GB"
+  },
+  {
+   "name": "throughput",
+   "meaning": "Tokens per second across concurrent requests",
+   "better": "higher",
+   "context": "2.35x-3.47x over FP16 baseline"
+  },
+  {
+   "name": "GSM8K accuracy",
+   "meaning": "Grade-school math exact match",
+   "better": "higher",
+   "context": "Llama-2-13B: 20.77 at 2bit vs 22.67 FP16"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Asymmetric 2-bit nearly matches FP16; the wrong axis collapses accuracy.",
+   "evidence": "Llama-2-13B CoQA: K per-channel + V per-token scores 63.53 vs 66.37 FP16, while per-channel V collapses to 2.88 (2.80 with per-token keys).",
+   "source": "Table 1"
+  },
+  {
+   "claim": "The FP16 residual window is what protects hard generation.",
+   "evidence": "GSM8K drops from 20.77 at residual length 128 to 19.86 at 64; group size 128 costs 3.5 points.",
+   "source": "Table 5"
+  },
+  {
+   "claim": "KV memory savings convert directly into serving throughput.",
+   "evidence": "2.6x lower peak memory enables up to 4x larger batches, yielding 2.35x-3.47x throughput on one A100-80GB.",
+   "source": "Figure 5"
+  }
+ ],
+ "remember": [
+  "Quantize keys per-channel, values per-token - never values per-channel.",
+  "Keep the newest 128 tokens in FP16; only the old past goes to 2 bits.",
+  "Block old keys in groups of 32 tokens so streaming quantization works."
+ ],
+ "self_check": [
+  {
+   "q": "Why does per-channel quantization destroy the value cache at 2 bits?",
+   "a": "Values have no persistent outlier channels, so per-channel grouping has nothing to isolate - it shares one scale across unrelated tokens and blows up reconstruction error. Table 1: CoQA 2.88."
+  },
+  {
+   "q": "Why can't per-channel key quantization just be applied to new tokens directly?",
+   "a": "A per-channel group spans G = 32 tokens, but decoding produces one token at a time. KIVI blocks the old keys and keeps new tokens in the FP16 residual window until a block completes."
+  },
+  {
+   "q": "Where does the throughput gain come from if accuracy is unchanged?",
+   "a": "The 2-bit cache cuts peak memory 2.6x, so one GPU holds up to 4x more concurrent requests; measured 2.35x-3.47x throughput on an A100-80GB (Figure 5)."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Transformer attention and the KV cache",
+   "one_line": "Each layer stores per-token key/value vectors so decoding never recomputes attention.",
+   "learn": null
+  },
+  {
+   "concept": "Uniform affine quantization",
+   "one_line": "A scale and zero-point map a float range onto B-bit integer codes.",
+   "learn": null
+  },
+  {
+   "concept": "Autoregressive prefill and decoding",
+   "one_line": "Prompts are processed in parallel; generation appends one token at a time.",
+   "learn": null
+  },
+  {
+   "concept": "GPU memory bandwidth vs capacity",
+   "one_line": "Serving is often bandwidth-bound; smaller caches also mean faster steps.",
+   "learn": null
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/kivi-icml2024/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "Left: keys quantized by channel, values by token, gray full-precision residuals kept next to the green cache. Right: residual feeds MatMul; quantized keys feed Q-MatMul; the two outputs concatenate into the final attention matrix.",
+   "caption": "Figure 3: The overview of KIVI algorithm. For ease of illustration, we omit the value cache and attention output parts. The detailed pseudo-code is provided in Algorithm 1. Here \"Q_Matmul\" is the mix-precision matrix multiplication which fuses the dequantization with matrix multiplication at the tiling level."
+  },
+  {
+   "file": "assets/figs/kivi-icml2024/fig2.png",
+   "label": "Figure 2",
+   "section": "idea",
+   "what_to_see": "Key-cache heatmaps show a few tall red outlier channels; value-cache heatmaps stay uniformly flat.",
+   "caption": "Figure 2: Magnitude of key and value cache for Llama-2-13B and Falcon-7B. We observe (1) for key cache, there are a few channels whose magnitudes are very large. (2) for value cache, there is no obvious outlier pattern."
+  },
+  {
+   "file": "assets/figs/kivi-icml2024/fig5.png",
+   "label": "Figure 5",
+   "section": "results",
+   "what_to_see": "The FP16 baseline curve stops early (out of memory) while KIVI extends to far larger batches, with throughput rising alongside.",
+   "caption": "Figure 5: Memory usage and throughput comparison between 2bit KIVI and 16bit baseline. KIVI can achieve higher throughput by enabling a larger batch size."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/kivi-icml2024/fig3.png",
+  "source": "Figure 3 of the paper",
+  "steps": [
+   {
+    "caption": "KIVI compresses the key/value cache to roughly two bits per number so long-context inference fits in GPU memory. The prefill phase on the left fills the cache; the decoding phase on the right performs attention against this mixed-precision cache."
+   },
+   {
+    "caption": "During prefill the whole prompt is processed at once. Keys are quantized channel by channel while values are quantized token by token, and the resulting low-precision tensors are stored in the KV cache.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.45,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "The legend distinguishes full-precision tensors from low-precision ones. Only a small window of the most recent entries is kept at full precision, which is what preserves generation quality.",
+    "focus": [
+     [
+      0.3,
+      0.0,
+      0.56,
+      0.95
+     ]
+    ]
+   },
+   {
+    "caption": "During decoding each new query is matched against the recent full-precision keys with an ordinary matrix multiply, while the quantized keys are handled by a grouped matrix product; the two partial outputs are concatenated.",
+    "focus": [
+     [
+      0.56,
+      0.0,
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Mixing precision inside the cache — full precision for the newest tokens, two bits for the rest — lets KIVI cut peak memory and speed up generation dramatically while keeping accuracy nearly unchanged."
+   }
+  ]
+ }
+}

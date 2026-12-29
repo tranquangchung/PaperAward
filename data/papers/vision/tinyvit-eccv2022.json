@@ -1,0 +1,686 @@
+{
+  "id": "tinyvit-eccv2022",
+  "title": "TinyViT: Fast Pretraining Distillation for Small Vision Transformers",
+  "authors": [
+    "Kan Wu",
+    "Jinnian Zhang",
+    "Houwen Peng",
+    "Mengchen Liu",
+    "Bin Xiao",
+    "Jianlong Fu",
+    "Lu Yuan"
+  ],
+  "year": 2022,
+  "venue": "ECCV 2022",
+  "conference": "ECCV",
+  "domain": "vision",
+  "difficulty": 3,
+  "arxiv_id": "2207.10666",
+  "code_url": "https://github.com/microsoft/Cream/tree/main/TinyViT",
+  "pdf_url": "https://arxiv.org/pdf/2207.10666",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "knowledge-distillation",
+    "vision-transformer",
+    "efficient-models",
+    "pretraining",
+    "model-compression"
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 12
+  },
+  "tldr": "TinyViT distills a large teacher during pretraining, not finetuning: teacher logits are sparsified and stored on disk in advance, so tiny students absorb ImageNet-21k knowledge without ever running the teacher, reaching 84.8% top-1 on ImageNet-1k with 21M parameters.",
+  "one_liner": "Store a big model's sparse logits once, then train tiny ViTs from disk without the teacher.",
+  "why_it_matters": "21M-parameter models reach Swin-B-class accuracy, so edge devices get large-dataset quality without large-model training costs.",
+  "problem": "Small vision transformers cannot cash in massive pretraining data: training Swin-T or DeiT-S on ImageNet-21k adds only about 0.7% top-1 on ImageNet-1k, and accuracy saturates as data grows because small models underfit the hard examples. Distillation could in principle unlock that data, but doing it during pretraining is expensive: every iteration must push the image through the giant teacher, which consumes GPU memory, shrinks batch size, and stretches training time (a Swin-L teacher costs 1.7-2.4x longer). Prior distillation for ViTs like DeiT or FKD targets the finetune stage, where the transfer gains are much smaller. The open question: can a small model actually benefit from ImageNet-21k-scale data without paying the teacher's compute at every step?",
+  "idea_in_5": "Run the teacher once, offline. Keep only the top-K logits per image plus their indices, and store them on disk with an encoded seed for each augmentation. During training the student loads these sparse soft labels instead of teacher outputs. Label smoothing redistributes the mass of dropped classes, and a tiny pseudo-random decoder reconstructs strong augmentations from 4 bytes. The teacher branch and student branch stay fully independent and asynchronous.",
+  "analogy": "Like a student copying an expert's graded answer key: the expert solves every problem once, writes only the top answers per question on a cheat sheet, and the student studies that sheet for weeks. No expert is needed in the room, yet the student still absorbs the expert's judgment.",
+  "toy_example": "Imagine pretraining Swin-T on ImageNet-21k's ~14M images with CLIP-ViT-L/14 as teacher. Offline, the teacher scores every augmented image once; you keep the top-100 logits (0.46% of 21,841 classes) plus indices and a 4-byte augmentation seed, writing a few hundred bytes per image to disk, 481 GB in total. During 90 epochs of training, each batch reads its stored rows, decodes the crop and Mixup parameters, runs only the student, and minimizes cross-entropy against the redistributed sparse targets. No teacher forward pass, no extra GPU memory, same 3,360 GPU-hours as plain training. Finetuned on ImageNet-1k, Swin-T jumps from 81.2% to 83.4% top-1, and TinyViT-21M from 83.1% to 84.8%.",
+  "method": "Knowledge distillation for pretraining is expensive because a large teacher must score every augmented image during every epoch. TinyViT removes the teacher from the training loop entirely. In an offline pass, a frozen teacher $T$ scores each image after the same strong augmentation $\\mathcal{A}(x)$ that the student will later see, and the prediction $\\hat{\\mathbf{y}} = T(\\mathcal{A}(x))$ is written to disk together with a compact description of that augmentation. Training the student is then ordinary supervised learning against the stored answers: the loss is the cross-entropy $\\mathcal{L} = \\mathrm{CE}(\\hat{\\mathbf{y}}, S(\\mathcal{A}(x)))$ between the teacher's soft prediction and the student's output on the decoded augmentation. Because the targets come from the teacher rather than ground truth, the recipe is label-free; the authors found this matters on ImageNet-21k, whose 21,841 classes are not mutually exclusive (an image labeled \"chair\" could also be \"furniture\"), so one-hot labels inject noise the teacher does not have. The offline pass costs one extra forward through the teacher, but it is done once and in parallel, so student training runs at the same speed and memory as plain supervised pretraining - 3,360 GPU-hours for the 21M model with or without distillation in their budget.\n\nStoring full teacher distributions is the bottleneck: 21,841 logits per image across ImageNet-21k. The framework therefore keeps only the top-$K$ logits $\\{\\hat{y}_{\\mathcal{I}(k)}\\}$ and their class indices $\\{\\mathcal{I}(k)\\}$, a sparsity factor $K$ set to 100 for IN-21k (0.46% of all logits, 481 GB total) and 10 for IN-1k. At training time, every dropped class $c$ receives an equal share of the leftover probability mass, $\\hat{y}_c = (1 - \\sum_{k=1}^{K} \\hat{y}_{\\mathcal{I}(k)}) / (C - K)$, which is label smoothing applied to the tail. The kept classes retain the teacher's exact values. Accuracy climbs with $K$ and then saturates while storage grows linearly, so most of the knowledge lives in a few confident classes; the noisy tail is denoised rather than memorized.\n\nThe student must reproduce the exact augmented image the teacher scored, so the augmentation parameters $d$ must travel to disk. Writing them explicitly costs hundreds of bytes; instead the framework stores a single 4-byte seed $d_0 = E(d)$, and a decoder $E^{-1}$ based on a pseudo-random generator such as PCG deterministically regenerates the same augmentation stream. The encoder reuses the decoder's generator to produce $d_0$, so the pair is symmetric and compact. This also makes the scheme work with strong stochastic pipelines - Mixup and Cutmix included - that prior fast-KD methods cannot replay; those methods used a small CNN at the finetuning stage, while TinyViT's runs at the pretraining stage on a vision transformer. Because only seeds and sparse logits are stored, one dataset pass can be reused by any student model.\n\nThe student architecture comes from progressive model contraction of a large seed model: a constrained local search adjusts factors for embedding dimensions $\\gamma_{D_{1\\text{-}4}}$, block counts $\\gamma_{N_{1\\text{-}4}}$, window sizes $\\gamma_{W_{2\\text{-}4}}$, MBConv expansion $\\gamma_R$, MLP expansion $\\gamma_M$, and head dimension $\\gamma_E$ until a parameter budget and throughput target are met. The base is a hierarchical four-stage transformer: a patch-embedding stem of two stride-2 convolutions, a stage of MobileNetV3-style MBConv blocks, then three stages of transformer blocks with windowed attention, learnable attention biases, a 3x3 depthwise convolution between attention and MLP, GELU, and BatchNorm on convolutions and LayerNorm on linear layers. Residual connections wrap every block. Three sizes result: TinyViT-5M (dims 64/128/160/320), TinyViT-11M (64/128/256/448), and TinyViT-21M (96/192/384/576), each with block counts 2/2/6/2 and window sizes 7/14/7 at 224px; higher-resolution finetuning scales the windows to 12/24/12 at 384px and 16/32/16 at 512px with bilinearly interpolated attention biases.\n\nIN-21k pretraining runs 90 epochs with AdamW (weight decay 0.01, learning rate 0.002, cosine schedule, batch 4096) using resize-crop, flip, color jitter, erasing, RandAugment, Mixup, and Cutmix - though Mixup and Cutmix are disabled when the student is distilled, so the stored pairs stay clean. IN-1k finetuning runs 30 epochs with batch 1024, frozen BatchNorm, and layerwise learning-rate decay. The distilled TinyViT-21M reaches 84.8% top-1 on ImageNet-1k with 21M parameters - on par with 88M-parameter Swin-B at 4.2x fewer parameters - and 86.5% at 512 resolution with about 11% of Swin-L's parameters. Distillation adds roughly two points of top-1 to existing small ViTs (DeiT-Ti, DeiT-S, Swin-T) where plain IN-21k pretraining adds less than one, lifts COCO detection from 48.1 AP (Swin-T) to 50.2 AP (distilled TinyViT-21M), and gains hold at every data scale the authors tested.",
+  "experiments": "Pretraining runs 90 epochs on ImageNet-21k with AdamW (batch 4,096, lr 2e-3 cosine), then 30-epoch finetuning on ImageNet-1k. Ablations show the framework lifts any small ViT: DeiT-Ti +2.2, DeiT-S +2.1, Swin-T +2.2 top-1, versus under +1 from plain IN-21k pretraining. Distillation helps at every data scale, accuracy rises with the number of saved logits K until saturation (K=10 suffices for IN-1k, K=100 for IN-21k at 481 GB), and better teachers (Florence 86.2 probe) give better students. TinyViT-21M reaches 84.8% top-1, and 86.5% at 512 resolution. Transfer: linear-probe gains over 10% on CIFAR-100/Flowers/Cars, few-shot wins on ISIC/EuroSAT/CropDisease, and 50.2 AP on COCO detection, +2.1 over Swin-T.",
+  "limitations": "The recipe depends on a strong pretrained teacher, whose logits must be produced once on real GPUs (thousands of GPU-hours for ImageNet-21k); the student can only approach, not exceed, the teacher. Storage grows linearly with the number of saved logits (481 GB at K=100 over 90 epochs). Accuracy still saturates as pretraining data grows, hinting the 21M budget is the binding constraint. The architecture is validated mainly on classification; detection and segmentation use standard backbones on top. And the framework as published disables Mixup/CutMix during distilled IN-21k pretraining, so the encoding trick is exercised mostly in ablation-scale settings.",
+  "impact": "TinyViT showed that pretraining distillation, not just finetune distillation, is where small models gain from big data, and that teacher logits can be treated as a dataset rather than a compute cost. The sparse-logit-stored-on-disk pattern was picked up by later efficient-model work and the Microsoft Cream line it ships in. With 84.8% at 21M parameters it became a standard edge-deployment baseline, and its label-free framing opens distilled pretraining on unlabeled web-scale corpora.",
+  "reading_guide": "Know what a ViT and a Swin block are; skip Section 2 unless you care about FKD. Read Section 3.1 first: Equations 1-2 are the whole framework, and Figure 2 shows the two asynchronous branches. Section 3.2 explains the contraction factors that produce the 5M/11M/21M family. In Section 5, Table 1 explains why plain IN-21k pretraining underdelivers, Table 2 shows the framework generalizes beyond TinyViT, Figure 5 is how to pick K, and Table 4 plus Figure 6 hold the headline results.",
+  "prerequisites": "Comfort with vision transformers (ViT, Swin), cross-entropy loss, and the basics of knowledge distillation (teacher, student, soft labels). Data augmentation pipelines (Mixup, CutMix) help but are not required.",
+  "sources": [
+    "https://arxiv.org/abs/2207.10666",
+    "https://github.com/microsoft/Cream/tree/main/TinyViT"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Teacher scores each augmented image once, offline] --> B[Keep top-K logits and a 4-byte augmentation seed]\n  B --> C[Store image seeds and sparse soft labels on disk]\n  C --> D[Student decodes seed to replay the exact augmentation]\n  D --> E[Cross-entropy toward stored teacher prediction]\n  E --> F[TinyViT student, no teacher in the training loop]"
+  },
+  "keywords": [
+    {
+      "term": "knowledge distillation",
+      "meaning": "training a small student to imitate a large teacher's soft predictions",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "pretraining distillation",
+      "meaning": "distillation applied during large-dataset pretraining, not finetuning",
+      "foundation": null
+    },
+    {
+      "term": "transformer",
+      "meaning": "patch-token architecture underlying ViT and Swin backbones",
+      "foundation": "transformer"
+    },
+    {
+      "term": "soft labels",
+      "meaning": "full teacher class distributions instead of hard one-hot labels",
+      "foundation": null
+    },
+    {
+      "term": "label smoothing",
+      "meaning": "spreading probability mass over classes to regularize targets",
+      "foundation": null
+    },
+    {
+      "term": "data augmentation encoding",
+      "meaning": "storing a 4-byte RNG seed instead of explicit augmentation parameters",
+      "foundation": null
+    },
+    {
+      "term": "model contraction",
+      "meaning": "progressive shrinking of a large seed model under compute constraints",
+      "foundation": null
+    },
+    {
+      "term": "fine-tuning",
+      "meaning": "adapting a pretrained model to a new dataset and resolution",
+      "foundation": "fine-tuning"
+    }
+  ],
+  "discussion_questions": [
+    "Why does distilling during pretraining transfer better to downstream tasks than DeiT-style finetune-stage distillation?",
+    "The method is label-free. Construct the argument for why ground-truth ImageNet-21k labels actually hurt slightly, and what that implies about web-scale data.",
+    "Storage grows linearly with K but accuracy saturates early. If your disk budget were 50 GB for a 90-epoch IN-21k run, how would you allocate K across epochs or classes, and what would you measure?"
+  ],
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Score offline",
+      "what": "Run the frozen teacher once over every augmented ImageNet-21k image, recording its dense logits before any student training starts.",
+      "why": "The teacher's judgment on each augmented view is deterministic once the augmentation is fixed, so it never needs recomputing."
+    },
+    {
+      "step": 2,
+      "title": "Sparsify the logits",
+      "what": "Keep only the top-K logits with their class indices; label smoothing then spreads the dropped probability mass evenly over the remaining classes.",
+      "why": "Top-K logits carry the class relationships; the rest is mostly noise, so storage drops by orders of magnitude."
+    },
+    {
+      "step": 3,
+      "title": "Encode the augmentation",
+      "what": "Compress each strong augmentation's random parameters into a 4-byte seed using a pseudo-random generator, instead of storing crop coordinates directly.",
+      "why": "Four bytes replay Mixup, CutMix, and RandAugment exactly, versus hundreds of bytes FKD-style."
+    },
+    {
+      "step": 4,
+      "title": "Train teacher-free",
+      "what": "The student loop reads stored seeds and sparse labels from disk, decodes the augmentations on the fly, and minimizes cross-entropy against them.",
+      "why": "Removing the teacher from the loop makes distillation as fast as plain training and allows much larger batches."
+    },
+    {
+      "step": 5,
+      "title": "Contract and distill",
+      "what": "Progressively shrink a pretrained large model along the contraction factors into TinyViT-21M/11M/5M, then apply the same sparse-label distillation.",
+      "why": "Contraction keeps the small model on a good loss surface; distillation then unlocks the large-dataset knowledge."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "import torch\n\n# Step 1: offline, one teacher pass over all augmented images\nseed = encode_augmentation(aug)          # 4-byte PCG seed\nx = decode_augmentation(image, seed)     # the exact augmented view\nlogits = teacher(x)                      # dense over C = 21,841 classes\n\n# Step 2: sparsify; redistribute dropped mass (Eq. 2)\nidx, vals = logits.topk(K)\nrest = (1.0 - vals.sum()) / (C - K)\nstorage.write(image_id, seed, idx, vals) # a few hundred bytes per image\n\n# Step 3: nothing more to store - augmentation is just the seed\nassert seed.numel() == 4\n\n# Step 4: student training loop, teacher never runs\nfor image_id, seed, idx, vals in stream(storage):\n    x = decode_augmentation(image[image_id], seed)   # augmentation replayed\n    out = student(x)                                  # Eq. 1: CE with stored y\n    target = torch.full((C,), rest).scatter_(0, idx, vals)\n    torch.nn.functional.cross_entropy(out, target).backward()\n\n# Step 5: contract a pretrained large model into the tiny family\nstudent = contract(pretrained_large, gamma_D, gamma_N, gamma_W)  # TinyViT-21M",
+    "caption": "Teacher logits stored once; student training replays augmentations from seeds and never runs the teacher."
+  },
+  "key_equations": [
+    {
+      "latex": "\\mathcal{L} = \\mathrm{CE}\\left(\\hat{\\mathbf{y}},\\, S(\\mathcal{A}(x))\\right)",
+      "name": "Teacher-free distillation objective (Eq. 1)",
+      "explanation": "The student $S$ is trained on augmented images $\\mathcal{A}(x)$ to match the teacher's prediction $\\hat{\\mathbf{y}} = T(\\mathcal{A}(x))$ that was stored on disk before training. Because the target is the teacher's soft prediction rather than a ground-truth one-hot label, the objective is label-free and the teacher model never enters the training loop - the expensive part of distillation happens once, offline.",
+      "intuition": "Cross-entropy pulls the student's output distribution toward a stored answer key, so training costs exactly as much as plain supervised pretraining.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "distillation loss minimized during pretraining"
+        },
+        {
+          "symbol": "\\mathrm{CE}",
+          "meaning": "cross-entropy loss between target and student outputs"
+        },
+        {
+          "symbol": "\\hat{\\mathbf{y}}",
+          "meaning": "stored teacher prediction (soft label) for the augmented image"
+        },
+        {
+          "symbol": "S",
+          "meaning": "the small student model being trained"
+        },
+        {
+          "symbol": "\\mathcal{A}(x)",
+          "meaning": "strong data augmentation applied to image $x$"
+        },
+        {
+          "symbol": "T",
+          "meaning": "large frozen teacher model, used only in the offline pass"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y}_c = \\begin{cases} \\hat{y}_{\\mathcal{I}(k)} & \\text{if } c = \\mathcal{I}(k), \\\\ \\dfrac{1 - \\sum_{k=1}^{K} \\hat{y}_{\\mathcal{I}(k)}}{C - K} & \\text{otherwise} \\end{cases}",
+      "name": "Sparse soft labels with label smoothing (Eq. 2)",
+      "explanation": "Only the top-$K$ logits $\\hat{y}_{\\mathcal{I}(k)}$ and their class indices $\\mathcal{I}(k)$ are stored, so a $C$-dimensional teacher output (21,841 for ImageNet-21k) collapses to $K$ numbers per image. At training time every dropped class $c$ is assigned an equal share of the leftover probability mass, which keeps the reconstructed target a valid distribution summing to one.",
+      "intuition": "The few classes the teacher is confident about carry the knowledge; spreading the rest evenly denoises the tail instead of storing 21,841 noisy numbers.",
+      "symbols": [
+        {
+          "symbol": "\\hat{y}_c",
+          "meaning": "recovered target logit for class $c$ during student training"
+        },
+        {
+          "symbol": "K",
+          "meaning": "sparsity factor: number of teacher logits saved per image"
+        },
+        {
+          "symbol": "C",
+          "meaning": "total number of classes (21,841 on ImageNet-21k)"
+        },
+        {
+          "symbol": "\\mathcal{I}(k)",
+          "meaning": "class index of the $k$-th largest teacher logit"
+        },
+        {
+          "symbol": "\\hat{y}_{\\mathcal{I}(k)}",
+          "meaning": "$k$-th kept teacher logit value"
+        }
+      ]
+    },
+    {
+      "latex": "d_0 = E(d), \\qquad d = E^{-1}(d_0)",
+      "name": "Data-augmentation encoding",
+      "explanation": "A strong augmentation is fully described by its random parameters $d$ (crop coordinates, jitter strengths, Mixup weights). Storing $d$ directly costs hundreds of bytes; instead the framework stores a single 4-byte seed $d_0$ produced by the encoder $E$, and the decoder $E^{-1}$ - a pseudo-random number generator such as PCG - deterministically regenerates the exact same $d$, so the student sees the identical augmented image the teacher scored.",
+      "intuition": "One 4-byte seed replays a whole RandAugment-plus-Mixup pipeline bit-for-bit, making stored pairs reusable by any student model.",
+      "symbols": [
+        {
+          "symbol": "d",
+          "meaning": "random parameters of one data-augmentation draw"
+        },
+        {
+          "symbol": "d_0",
+          "meaning": "4-byte encoded seed stored on disk"
+        },
+        {
+          "symbol": "E",
+          "meaning": "encoder mapping augmentation parameters to a seed"
+        },
+        {
+          "symbol": "E^{-1}",
+          "meaning": "pseudo-random generator (e.g., PCG) decoding the seed"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "top-1 accuracy",
+      "meaning": "fraction of validation images whose true class is the top prediction",
+      "better": "higher",
+      "context": "ImageNet-1k validation; TinyViT-21M reaches 84.8% and 86.5% at 512 resolution"
+    },
+    {
+      "name": "throughput",
+      "meaning": "images classified per second on a V100 GPU at the stated input size",
+      "better": "higher",
+      "context": "TinyViT-21M runs 1,571 images/s at 224 vs 1,393 for Swin-T"
+    },
+    {
+      "name": "AP",
+      "meaning": "COCO average precision over IoU thresholds and object scales",
+      "better": "higher",
+      "context": "detection transfer with Cascade Mask R-CNN; TinyViT-21M scores 50.2 vs Swin-T's 48.1"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Impact of pretraining strategy on ImageNet-1k / IN-Real / IN-V2 (Table 1).",
+      "columns": [
+        "Model",
+        "Pretraining on IN-21k",
+        "IN-1k top-1 (%)",
+        "IN-Real top-1 (%)",
+        "IN-V2 top-1 (%)"
+      ],
+      "rows": [
+        [
+          "Swin-T",
+          "train from scratch on IN-1k",
+          "81.2",
+          "86.7",
+          "69.7"
+        ],
+        [
+          "Swin-T",
+          "original IN-21k",
+          "81.9 (+0.7)",
+          "87.0 (+0.3)",
+          "70.6 (+0.9)"
+        ],
+        [
+          "Swin-T",
+          "cleaned IN-21k (Florence filter)",
+          "82.2 (+1.0)",
+          "87.3 (+0.6)",
+          "71.1 (+1.4)"
+        ],
+        [
+          "Swin-T",
+          "original IN-21k w/ distillation",
+          "83.4 (+2.2)",
+          "88.0 (+1.3)",
+          "72.6 (+2.9)"
+        ],
+        [
+          "TinyViT-21M",
+          "train from scratch on IN-1k",
+          "83.1",
+          "88.1",
+          "73.1"
+        ],
+        [
+          "TinyViT-21M",
+          "original IN-21k",
+          "83.8 (+0.7)",
+          "88.4 (+0.3)",
+          "73.8 (+0.7)"
+        ],
+        [
+          "TinyViT-21M",
+          "original IN-21k w/ distillation",
+          "84.8 (+1.7)",
+          "88.9 (+0.8)",
+          "75.1 (+2.0)"
+        ]
+      ]
+    },
+    {
+      "caption": "Fast pretraining distillation also lifts existing small ViTs (Table 2).",
+      "columns": [
+        "Model",
+        "#Params (M)",
+        "IN-1k from scratch (%)",
+        "w/o distill. (%)",
+        "w/ distill. (%)"
+      ],
+      "rows": [
+        [
+          "DeiT-Ti",
+          "5",
+          "72.2",
+          "73.0 (+0.8)",
+          "74.4 (+2.2)"
+        ],
+        [
+          "DeiT-S",
+          "22",
+          "79.9",
+          "80.5 (+0.6)",
+          "82.0 (+2.1)"
+        ],
+        [
+          "Swin-T",
+          "28",
+          "81.2",
+          "81.9 (+0.7)",
+          "83.4 (+2.2)"
+        ]
+      ]
+    },
+    {
+      "caption": "Teacher choice for IN-21k pretraining distillation (Table 3); brackets show teacher size and linear-probe accuracy.",
+      "columns": [
+        "Teacher",
+        "IN-1k top-1 (%)",
+        "IN-Real (%)",
+        "IN-V2 (%)",
+        "Training time (GPU h)",
+        "Memory (GB)"
+      ],
+      "rows": [
+        [
+          "no distillation",
+          "83.8",
+          "88.4",
+          "73.8",
+          "3,360",
+          "0"
+        ],
+        [
+          "BEiT-L (326M, 84.1)",
+          "84.1",
+          "88.4",
+          "73.8",
+          "6,415 (1.9x)",
+          "3.9"
+        ],
+        [
+          "Swin-L (229M, 84.4)",
+          "84.2",
+          "88.6",
+          "73.9",
+          "5,804 (1.7x)",
+          "6.8"
+        ],
+        [
+          "CLIP-ViT-L/14 (321M, 85.2)",
+          "84.8",
+          "88.9",
+          "75.1",
+          "7,087 (2.1x)",
+          "2.7"
+        ],
+        [
+          "Florence (682M, 86.2)",
+          "84.8",
+          "89.0",
+          "74.8",
+          "7,942 (2.4x)",
+          "10.7"
+        ]
+      ]
+    },
+    {
+      "caption": "Selected ImageNet-1k results (Table 4); 'distill' = IN-21k pretraining with the fast framework using CLIP-ViT-L/14 teacher.",
+      "columns": [
+        "Model",
+        "Top-1 (%)",
+        "Top-5 (%)",
+        "#Params (M)",
+        "MACs (G)",
+        "Throughput (img/s)",
+        "Input"
+      ],
+      "rows": [
+        [
+          "DeiT-S",
+          "79.9",
+          "95.0",
+          "22",
+          "4.6",
+          "2,276",
+          "224"
+        ],
+        [
+          "Swin-T",
+          "81.2",
+          "95.5",
+          "28",
+          "4.5",
+          "1,393",
+          "224"
+        ],
+        [
+          "LeViT-256",
+          "81.6",
+          "-",
+          "19",
+          "1.1",
+          "7,386",
+          "224"
+        ],
+        [
+          "TinyViT-5M",
+          "79.1",
+          "94.8",
+          "5.4",
+          "1.3",
+          "3,060",
+          "224"
+        ],
+        [
+          "TinyViT-5M (distill)",
+          "80.7",
+          "95.6",
+          "5.4",
+          "1.3",
+          "3,060",
+          "224"
+        ],
+        [
+          "TinyViT-11M (distill)",
+          "83.2",
+          "96.5",
+          "11",
+          "2.0",
+          "2,468",
+          "224"
+        ],
+        [
+          "TinyViT-21M",
+          "83.1",
+          "96.5",
+          "21",
+          "4.3",
+          "1,571",
+          "224"
+        ],
+        [
+          "TinyViT-21M (distill)",
+          "84.8",
+          "97.3",
+          "21",
+          "4.3",
+          "1,571",
+          "224"
+        ],
+        [
+          "TinyViT-21M (distill, 512)",
+          "86.5",
+          "97.9",
+          "21",
+          "27.0",
+          "167",
+          "512"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Distillation unlocks data that plain pretraining wastes on small models.",
+      "evidence": "DeiT-Ti/DeiT-S/Swin-T gain only +0.8/+0.6/+0.7 top-1 from plain IN-21k pretraining but +2.2/+2.1/+2.2 with fast distillation.",
+      "source": "Table 2, Sec. 5.2"
+    },
+    {
+      "claim": "Sparse logits keep the knowledge and drop the noise.",
+      "evidence": "Accuracy rises with the number of saved logits K then saturates while storage grows linearly; K=100 (0.46% of logits) is chosen for IN-21k at 481 GB.",
+      "source": "Figure 5, Sec. 5.2"
+    },
+    {
+      "claim": "Better teachers make better students at no training-time cost.",
+      "evidence": "CLIP-ViT-L/14 lifts IN-Real to 88.9 and Florence to 89.0 top-1, while the fast framework's training time equals the no-distillation 3,360 GPU-hours.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Distill during pretraining, not finetuning: transfer capacity comes from the data, not the head.",
+    "Top-100 logits plus indices replace 21,841-class vectors; accuracy saturates while storage grows linearly.",
+    "TinyViT-21M: 84.8% ImageNet-1k, matching Swin-B with 4.2x fewer parameters."
+  ],
+  "self_check": [
+    {
+      "q": "Why can the student training loop skip the teacher entirely?",
+      "a": "Because the teacher's logits and the augmentation randomness are stored on disk ahead of time; training only reads them back and matches them, so no teacher forward pass is needed."
+    },
+    {
+      "q": "What does the label smoothing in Equation 2 do to the classes outside the top-K?",
+      "a": "It gives every dropped class an equal share of the leftover probability mass (1 minus the sum of kept logits, divided by C-K), so the sparse target still sums to one and stays a valid soft label."
+    },
+    {
+      "q": "Why does distillation help more than plain IN-21k pretraining for small models?",
+      "a": "Small models underfit ImageNet-21k's hard examples with one-hot labels; the teacher's soft logits encode class relationships and denoise the labels, letting the small student absorb the large dataset's structure (train accuracy 53.2% vs 57.1% for Swin-L)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "knowledge distillation",
+      "one_line": "a small student model learns to imitate a large teacher's outputs",
+      "learn": "knowledge-distillation"
+    },
+    {
+      "concept": "transformer backbone",
+      "one_line": "images become patch tokens attended to by self-attention",
+      "learn": "transformer"
+    },
+    {
+      "concept": "finetuning",
+      "one_line": "continuing training of a pretrained model on a new dataset",
+      "learn": "fine-tuning"
+    }
+  ],
+  "glossary": [
+    {
+      "term": "teacher model",
+      "explanation": "a large pretrained network (here Swin-L, BEiT-L, CLIP-ViT-L/14, or Florence) whose predictions supervise a smaller student"
+    },
+    {
+      "term": "student model",
+      "explanation": "the small network being trained, e.g. TinyViT-21M, which imitates the teacher's soft labels"
+    },
+    {
+      "term": "logits",
+      "explanation": "the raw unnormalized scores a classifier produces for each class before softmax"
+    },
+    {
+      "term": "soft labels",
+      "explanation": "targets made of the teacher's full class distribution instead of a single hard one-hot class"
+    },
+    {
+      "term": "sparsity factor K",
+      "explanation": "how many of the teacher's logits per image are kept; 10 for IN-1k, 100 for IN-21k in this paper"
+    },
+    {
+      "term": "PCG",
+      "explanation": "a compact pseudo-random number generator used to replay an augmentation from a 4-byte seed"
+    },
+    {
+      "term": "progressive model contraction",
+      "explanation": "repeatedly slimming a large seed model along contraction factors until it meets a parameter and throughput budget"
+    },
+    {
+      "term": "linear probe",
+      "explanation": "freezing a pretrained backbone and training only a linear classifier to measure representation quality"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/tinyvit-eccv2022/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Distillation arrows add +1.6 to +2.2 top-1 for TinyViT, Swin-T, and DeiT at every size; the distilled TinyViT curve tops the chart.",
+      "caption": "Fig. 1: Comparison of our TinyViT with other small vision transformer models [64,43] on ImageNet-1k in terms of w/ and w/o ImageNet-21k pretraining and distillation. Pretraining with distillation can effectively improve the performance of all these small transformer models, further unveiling their capacities. Best viewed in color."
+    },
+    {
+      "file": "assets/figs/tinyvit-eccv2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Top branch stores teacher logits and encoded augmentations; bottom branch trains the student from disk. The two branches never interact.",
+      "caption": "Fig. 2: Our fast pretraining distillation framework. Top: the branch for saving teacher logits. Encoded data augmentation and sparsified teacher logits are saved. Middle: the disk for storing information. Bottom: the branch for training the student. The decoder reconstructs the data augmentation, and distillation is conducted between the teacher logits and student outputs. Note that the two branches are independent and asynchronous."
+    },
+    {
+      "file": "assets/figs/tinyvit-eccv2022/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Top-1 rises with the number of saved logits K and then plateaus while storage grows linearly; the right panel spends 481 GB at K=100.",
+      "caption": "Fig. 5: The accuracy on IN-1k and storage cost of TinyViT-21M along different saved logits K. Left: distill TinyViT-21M on IN-1k Right: distill TinyViT-21M on IN-21k then finetune it on IN-1k."
+    },
+    {
+      "file": "assets/figs/tinyvit-eccv2022/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Red star markers (distilled TinyViT) sit above MobileNetV3, LeViT, MobileFormer, Swin, and DeiT in both accuracy-vs-params and accuracy-vs-throughput views.",
+      "caption": "Fig. 6: Comparison with state-of-the-art methods on IN-1k."
+    }
+  ],
+  "read_first": [
+    "vit-iclr2021",
+    "deit-icml2021",
+    "swin-iccv2021"
+  ],
+  "read_next": [
+    "mobilevit-iclr2022",
+    "maxvit-eccv2022",
+    "ats-eccv2022"
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/tinyvit-eccv2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "TinyViT pretraining in one picture: top branch stores a frozen teacher's sparse logits once; bottom branch trains the student from disk with no teacher in the loop.",
+        "focus": []
+      },
+      {
+        "caption": "The offline pass starts from original images. Strong data augmentation plus the encoder produce augmented images, and the encoder also saves a compact description of each augmentation.",
+        "focus": [
+          [
+            0.01,
+            0.04,
+            0.46,
+            0.37
+          ]
+        ]
+      },
+      {
+        "caption": "The frozen pretrained teacher scores every augmented image, producing a dense logit distribution over all classes.",
+        "focus": [
+          [
+            0.47,
+            0.04,
+            0.71,
+            0.36
+          ],
+          [
+            0.72,
+            0.06,
+            0.97,
+            0.37
+          ]
+        ]
+      },
+      {
+        "caption": "Nothing heavy is kept: storage holds image IDs, augmentation parameters, and only the top-K sparse logits with their indices.",
+        "focus": [
+          [
+            0.01,
+            0.39,
+            0.99,
+            0.6
+          ]
+        ]
+      },
+      {
+        "caption": "Student training reads from disk: a decoder restores the stored augmentation parameters, the same augmentation is re-applied, and an ordinary student model is trained.",
+        "focus": [
+          [
+            0.17,
+            0.63,
+            0.6,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Knowledge distillation then matches student logits against the stored teacher sparse logits. Training costs the same as plain supervised learning, with no teacher needed.",
+        "focus": [
+          [
+            0.6,
+            0.63,
+            0.99,
+            0.95
+          ]
+        ]
+      }
+    ]
+  }
+}

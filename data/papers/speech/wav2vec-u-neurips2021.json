@@ -26,14 +26,14 @@
   "pdf_url": "https://arxiv.org/pdf/2105.11084",
   "code_url": "https://github.com/pytorch/fairseq/tree/master/examples/wav2vec/unsupervised",
   "tldr": "wav2vec-U learns ASR with zero labeled audio: frozen wav2vec 2.0 features, k-means segmentation, and a 90k-parameter generator mapped adversarially to phonemes. With self-training it reaches 5.9 WER on Librispeech test-other and cuts TIMIT PER from 26.1 to 11.3.",
-  "why_it_matters": "Speech recognition works for only about 125 of the world's roughly 7,000 languages, and almost always because someone paid for transcription. wav2vec-U shows that the two ingredients that actually matter — unlabeled audio and unlabeled text — are far more available than transcribed speech. The paper turns self-supervised speech representations into a complete unsupervised ASR recipe, demonstrates it on nine languages including Kyrgyz, Swahili, and Tatar, and introduces an unsupervised cross-validation metric that lets you develop models without any labeled development set. It also established the 'segment + adversarial mapping to phonemes' paradigm that later unit-based speech work (e.g., HuBERT-style discrete units and LLM-based ASR) builds on.",
+  "why_it_matters": "Speech recognition works for only about 125 of the world's roughly 7,000 languages, and almost always because someone paid for transcription. wav2vec-U shows that the two ingredients that actually matter — unlabeled audio and unlabeled text — are far more available than transcribed speech. The paper turns self-supervised speech representations into a complete unsupervised ASR recipe, demonstrates it on nine languages including Kyrgyz, Swahili, and Tatar, and introduces an unsupervised cross-validation metric that lets you develop models without any labeled development set. It also established the 'segment + adversarial mapping to phonemes' recipe as a practical baseline for later unsupervised ASR work.",
   "prerequisites": "## Background needed\n\n- **Automatic speech recognition basics**: acoustic models, language models, and how hybrid or end-to-end systems turn audio into text (Section 2 of the paper is an excellent self-contained review).\n- **wav2vec 2.0**: you should know that it produces contextual speech representations by contrasting masked timesteps against quantized targets from a Gumbel-softmax codebook. The earlier paper in this folder (wav2vec-2.0) covers this.\n- **GANs**: the min-max game between a generator and a discriminator, plus practical stabilizers like the gradient penalty from WGAN-GP.\n- **CTC (connectionist temporal classification)**: needed to understand the self-training stage, where the fine-tuned wav2vec 2.0 model is trained with a CTC loss on pseudo-labels.\n- **k-means clustering and PCA**: the segmentation and dimensionality-reduction tools are deliberately simple.\n- **HMMs**: used in the self-training stage as an intermediate pseudo-labeler; a rough understanding suffices.",
   "problem": "Supervised speech recognition needs transcribed audio, which exists for only a small fraction of the world's languages. Prior unsupervised approaches (Liu et al. 2018; Chen et al. 2019) tried to align unlabeled audio with unlabeled text via adversarial training, but they relied on weaker acoustic features and segmented audio, achieving error rates too high to be practical (26.1 PER on TIMIT), and they still tuned models with labeled development data. The core difficulty is that mapping continuous speech to discrete phonemes without any alignment supervision is a chicken-and-egg problem: you need labeled data to segment audio into phone-like units, and you need phone-like units to use the data. The paper asks whether the quality of self-supervised speech representations — specifically wav2vec 2.0's contextual features — can break this deadlock, and whether an entire ASR pipeline can be built from unlabeled audio and unlabeled text alone, including model selection without any labels.",
-  "method": "## Pipeline overview\n\nwav2vec-U follows a four-stage recipe that deliberately mirrors the unsupervised machine translation playbook of Conneau et al. (2018) and Lample et al. (2018): self-supervised pre-training, unsupervised alignment via a GAN, and finally semi-supervised self-training. The striking design choice is how little is learned: the only network trained during adversarial alignment is a single-layer convolution with about 90k parameters. Everything meaningful is inherited from the frozen wav2vec 2.0 representations.\n\n## Stage 1: self-supervised speech representations\n\nSpeech audio is embedded with a pretrained wav2vec 2.0 model — the English Large model pre-trained on 53k hours of Libri-Light, or XLSR-53 for multilingual experiments. Each timestep yields a 1,024-dimensional contextual vector (Large configuration: 24 Transformer blocks). Two findings drive the rest of the design. First, silences are removed from the audio with rVAD, an unsupervised voice activity detector, because silent stretches correspond to nothing in the text and corrupt the mapping. Second, not all Transformer blocks are equally useful: probing each block with a supervised phoneme classifier reveals that the lowest and highest blocks are poor, while blocks 14–19 work well, with **block 15 the clear best (7.5 PER)**, consistent across eight MLS languages. All later experiments use block-15 representations, one vector per 20 ms.\n\n## Stage 2: k-means segmentation and segment representations\n\nBecause phonemes last longer than 20 ms, the paper segments the audio before mapping. All block-15 vectors from the unlabeled training set are clustered with k-means (K = 128, run on GPUs with FAISS); a segment boundary is placed wherever the cluster ID changes between consecutive timesteps. This produces highly granular segments — high precision (0.935) but low recall (0.379) against gold phoneme boundaries on TIMIT — but that granularity is harmless because the downstream model merges adjacent segments with the same label. Each segment's representation is built by: (1) projecting all frame vectors through a 512-dimensional PCA fit on the training set, (2) mean-pooling within each segment, and (3) mean-pooling pairs of adjacent segments again to smooth over noisy boundaries. The result is a sequence of 512-dimensional segment representations.\n\n## Stage 3: adversarial alignment with a tiny generator\n\nThe text side is prepared in parallel: unlabeled text is phonemized (G2P with the CMU dictionary for English, the Phonemizer tool elsewhere) and augmented with silence tokens — SIL inserted at sentence boundaries and randomly between words at rate 0.25 — so that residual silences in audio have something to match. The generator is a single non-causal convolution (kernel 4) mapping each 512-d segment representation to a distribution over the phoneme inventory plus SIL; consecutive segments with the same argmax label are collapsed (with gradients backpropagated through the sampled one). The discriminator is a small causal CNN (3 blocks, hidden 384, kernel 6, receptive field 16 segments) that scores whole sequences as real phonemized text or fake generator output. Training uses the standard GAN objective plus three regularizers: a WGAN-GP gradient penalty, a segment smoothness penalty that rewards similar outputs for adjacent segments, and a phoneme diversity loss that maximizes the entropy of the batch-average output distribution so the generator does not collapse onto a few phones. Both networks are trained with Adam for 150k alternating steps (batches of 160 audio segments + 160 text samples), taking about 12 hours on one V100.\n\n## Unsupervised cross-validation\n\nA subtle but essential contribution: with no labeled data, how do you early-stop and tune? The metric combines two quantities over Viterbi-decoded phoneme transcriptions of unlabeled audio: the language-model negative log-likelihood (fluency) and vocabulary usage U(P) (the fraction of the phoneme inventory actually produced, which detects degenerate models emitting fluent but trivial output). Configurations are ranked by NLL minus log U against the best anchor, filtered by a margin constraint, then the winner maximizes unnormalized total log-probability to avoid pathologically long outputs. Compared with tuning on a labeled dev set, this unsupervised metric costs only 0.3–1.2 PER.\n\n## Stage 4: self-training\n\nThe GAN output is used to pseudo-label the unlabeled audio. An HMM is first trained on the pseudo-labels and used to relabel the data, then the original wav2vec 2.0 model is fine-tuned with a CTC loss on those labels (predicting letters rather than phonemes). Decoding composes the acoustic model, a phoneme-to-word lexicon, and an n-gram or Transformer language model into a WFST. The HMM-then-fine-tune order matters: fine-tuning alone overfits (300M+ parameters), while the HMM step is robust enough to seed it.",
+  "method": "## Pipeline overview\n\nwav2vec-U follows a four-stage recipe that deliberately mirrors the unsupervised machine translation playbook of Conneau et al. (2018) and Lample et al. (2018): self-supervised pre-training, unsupervised alignment via a GAN, and finally semi-supervised self-training. The striking design choice is how little is learned: the only network trained during adversarial alignment is a single-layer convolution with about 90k parameters. Everything meaningful is inherited from the frozen wav2vec 2.0 representations.\n\n## Stage 1: self-supervised speech representations\n\nSpeech audio is embedded with a pretrained wav2vec 2.0 model — the English Large model pre-trained on 53k hours of Libri-Light, or XLSR-53 for multilingual experiments. Each timestep yields a 1,024-dimensional contextual vector (Large configuration: 24 Transformer blocks). Two findings drive the rest of the design. First, silences are removed from the audio with rVAD, an unsupervised voice activity detector, because silent stretches correspond to nothing in the text and corrupt the mapping. Second, not all Transformer blocks are equally useful: probing each block with a supervised phoneme classifier reveals that the lowest and highest blocks are poor, while blocks 14–19 work well, with **block 15 the clear best (7.5 PER)**, consistent across eight MLS languages. All later experiments use block-15 representations, one vector per 20 ms.\n\n## Stage 2: k-means segmentation and segment representations\n\nBecause phonemes last longer than 20 ms, the paper segments the audio before mapping. All block-15 vectors from the unlabeled training set are clustered with k-means (K = 128, run on GPUs with FAISS); a segment boundary is placed wherever the cluster ID changes between consecutive timesteps. This produces highly granular segments — high precision (0.935) but low recall (0.379) against gold phoneme boundaries on TIMIT — but that granularity is harmless because the downstream model merges adjacent segments with the same label. Each segment's representation is built by: (1) projecting all frame vectors through a 512-dimensional PCA fit on the training set, (2) mean-pooling within each segment, and (3) mean-pooling pairs of adjacent segments again to smooth over noisy boundaries. The result is a sequence of 512-dimensional segment representations.\n\n## Stage 3: adversarial alignment with a tiny generator\n\nThe text side is prepared in parallel: unlabeled text is phonemized (G2P with the CMU dictionary for English, the Phonemizer tool elsewhere) and augmented with silence tokens — SIL inserted at sentence boundaries and randomly between words at rate 0.25 — so that residual silences in audio have something to match. The generator is a single non-causal convolution (kernel 4) mapping each 512-d segment representation to a distribution over the phoneme inventory plus SIL; consecutive segments with the same argmax label are collapsed (with gradients backpropagated through the sampled one). The discriminator is a small causal CNN (3 blocks, hidden 384, kernel 6, receptive field 16 segments) that scores whole sequences as real phonemized text or fake generator output. Training uses the standard GAN objective plus three regularizers: a WGAN-GP gradient penalty, a segment smoothness penalty that rewards similar outputs for adjacent segments, and a phoneme diversity loss that maximizes the entropy of the batch-average output distribution so the generator does not collapse onto a few phones. Both networks are trained with Adam for 150k alternating steps (batches of 160 audio segments + 160 text samples), taking about 12 hours on one V100.\n\n## Unsupervised cross-validation\n\nA subtle but essential contribution: with no labeled data, how do you early-stop and tune? The metric combines two quantities over Viterbi-decoded phoneme transcriptions of unlabeled audio: the language-model negative log-likelihood (fluency) and vocabulary usage U(P) (the fraction of the phoneme inventory actually produced, which detects degenerate models emitting fluent but trivial output). Configurations are ranked by NLL minus log U against the best anchor, filtered by a margin constraint, then the winner maximizes unnormalized total log-probability to avoid pathologically long outputs. Compared with tuning on a labeled dev set, this unsupervised metric costs only 0.3–1.2 PER.\n\n## Stage 4: self-training\n\nThe GAN output is used to pseudo-label the unlabeled audio. An HMM is first trained on the pseudo-labels and used to relabel the data, then the original wav2vec 2.0 model is fine-tuned with a CTC loss on those labels (predicting letters rather than phonemes). Decoding composes the acoustic model, a phoneme-to-word lexicon, and an n-gram or Transformer language model into a WFST. The HMM-then-fine-tune order matters: direct fine-tuning on GAN labels works well, but an HMM round first does better; a second fine-tuning round does not help, likely because the 300M+ parameter model overfits.",
   "key_equations": [
     {
       "latex": "\\min_{\\mathcal{G}}\\ \\max_{\\mathcal{C}}\\ \\mathbb{E}_{P^{r}}\\big[\\log\\mathcal{C}(P^{r})\\big] + \\mathbb{E}_{S}\\big[\\log\\big(1-\\mathcal{C}(\\mathcal{G}(S))\\big)\\big] - \\lambda\\mathcal{L}_{gp} + \\gamma\\mathcal{L}_{sp} + \\eta\\mathcal{L}_{pd}",
-      "explanation": "The adversarial objective: the discriminator C must tell real phonemized text (P^r) from generator outputs G(S), while the generator maps 512-d segment representations S to phoneme distributions that fool it. Three penalties stabilize training: WGAN-GP gradient penalty, segment smoothness (adjacent segments get similar outputs, matching k-means' over-granular boundaries), and phoneme diversity (maximizing output entropy prevents collapse onto a few phones).",
+      "explanation": "The adversarial objective: the discriminator C must tell real phonemized text $(P^r)$ from generator outputs G(S), while the generator maps 512-d segment representations S to phoneme distributions that fool it. Three penalties stabilize training: WGAN-GP gradient penalty, segment smoothness (adjacent segments get similar outputs, matching k-means' over-granular boundaries), and phoneme diversity (maximizing output entropy prevents collapse onto a few phones).",
       "intuition": "Sound and text never meet as pairs; they meet only through the discriminator's opinion.",
       "symbols": [
         {
@@ -78,9 +78,9 @@
       ]
     }
   ],
-  "experiments": "## Headline results\n\n- **Librispeech**: wav2vec-U Large with self-training and a Transformer LM reaches **5.9 WER on test-other** (3.4 dev-clean / 6.5 dev-other / 3.8 test-clean), computed from *zero* labeled audio — comparable to the best supervised systems of 2019 that used 960 hours of transcription. The GAN alone (no self-training) gives 18.0 test-other, so self-training contributes most of the accuracy.\n- **TIMIT**: phoneme error rate drops from 26.1 (previous best unsupervised, Chen et al. 2019) to **11.3** on all-test in the matched setting — a 57% relative reduction — and to 15.0 core-test in the more realistic unmatched setting where the text corpus does not contain the test transcripts. Supervised wav2vec 2.0 gets 8.3.\n- **MLS (six European languages)**: with only 100 hours of unlabeled audio per language and XLSR-53 features, unsupervised + self-training averages 18.6 WER versus 10.0 for supervised systems trained on 161–2,000 labeled hours. German (11.8) and Spanish (11.3) come closest.\n- **Low-resource languages**: Swahili WER 32.2 unsupervised+ST versus 27.36 for the supervised ALFFA baseline; Tatar PER 13.7 and Kyrgyz 14.9 with HMM self-training, versus 5.1/6.1 for XLSR-53 fine-tuned on 17 labeled hours — the point being that wav2vec-U used only 1.8–4.6 hours of *unlabeled* audio.\n\n## Ablations and analysis\n\n- **Data efficiency**: on Librispeech dev-other, just 9.6 hours of unlabeled audio and ~3,000 sentences of text reach near-saturated performance (21.1–21.2 PER vs 21.4 baseline), so the method is not data-hungry in the unsupervised regime.\n- **Segmentation is essential**: removing clustering, PCA, or the second mean-pooling step drops the converged-run rate to 0%.\n- **Self-training strategy**: HMM self-training then wav2vec 2.0 fine-tuning (11.3 PER core-test) beats fine-tuning alone (12.0) and beats HMM re-segmentation + re-trained GAN (13.6), the iterative scheme of prior work. A second fine-tuning round does not help, likely due to overfitting of the 300M-parameter model.\n- **Unsupervised cross-validation**: selecting checkpoints and hyperparameters with the NLL + vocabulary-usage metric costs only 0.3–1.2 PER relative to using a labeled dev set.\n- **Preprocessing**: inserting SIL tokens at sentence boundaries improves PER from 25.8 to 21.4; skipping audio silence removal degrades it to 29.3.",
-  "limitations": "The method still requires unlabeled *text* in the target language and a phonemizer (grapheme-to-phoneme tool) for that language; phonemizer quality varies (G2P vs Phonemizer on English measurably changes results) and many low-resource languages simply lack one. k-means segmentation is crude — precision 0.935 but recall 0.379 against gold boundaries — and relies on downstream label collapsing to merge over-segmented units. Absolute accuracy still trails supervised and semi-supervised systems by a wide margin (11.3 vs 8.3 PER on TIMIT; 5.9 vs ~3.3 WER on Librispeech test-other once self-training uses the pseudo-labeled audio extensively). The approach also inherits wav2vec 2.0's dependence on the quality and domain coverage of the pre-training corpus, and the self-training stage effectively re-introduces labeled-style fine-tuning on pseudo-labels, blurring the 'fully unsupervised' claim — the GAN stage alone reaches only 17.8–18.0.",
-  "impact": "wav2vec-U was the first unsupervised speech recognition system to be competitive on a large benchmark (Librispeech) rather than only TIMIT, proving that self-supervised representations plus adversarial alignment can substitute for transcription. Its segment-and-map paradigm influenced the line of work on discrete speech units: HuBERT's k-means targets, unit-based speech synthesis, and later 'speech as discrete tokens' approaches that feed unit sequences to language models all descend from this insight that unlabeled audio contains phonetic structure discoverable without labels. The unsupervised cross-validation metric addressed a practical blocker — model development without any labeled data — and the demonstration on Kyrgyz, Swahili, and Tatar made a concrete case for building ASR in languages where no transcription effort exists. It is routinely cited as the canonical reference for unsupervised ASR.",
+  "experiments": "## Headline results\n\n- **Librispeech**: wav2vec-U Large with self-training and a Transformer LM reaches **5.9 WER on test-other** (3.2 dev-clean / 5.5 dev-other / 3.4 test-clean), computed from *zero* labeled audio — comparable to the best supervised systems of 2019 that used 960 hours of transcription. The GAN alone (no self-training) gives 18.0 test-other, so self-training contributes most of the accuracy.\n- **TIMIT**: phoneme error rate drops from 26.1 (previous best unsupervised, Chen et al. 2019) to **11.3** on all-test in the matched setting — a 57% relative reduction — and to 15.0 core-test in the more realistic unmatched setting where the text corpus does not contain the test transcripts. Supervised wav2vec 2.0 gets 8.3 on core-test (wav2vec-U + ST matched: 12.0).\n- **MLS (six European languages)**: with only 100 hours of unlabeled audio per language and XLSR-53 features, unsupervised + self-training averages 18.6 WER versus 10.0 for supervised systems trained on 161–2,000 labeled hours. German (11.8) and Spanish (11.3) come closest.\n- **Low-resource languages**: Swahili WER 32.2 unsupervised+ST versus 27.36 for the supervised ALFFA baseline; Tatar PER 13.7 and Kyrgyz 14.9 with HMM self-training, versus 5.1/6.1 for XLSR-53 fine-tuned on 17 labeled hours — the point being that wav2vec-U used only 1.8–4.6 hours of *unlabeled* audio.\n\n## Ablations and analysis\n\n- **Data efficiency**: on Librispeech dev-other, just 9.6 hours of unlabeled audio and ~3,000 sentences of text reach near-saturated performance (21.1–21.2 PER vs 21.4 baseline), so the method is not data-hungry in the unsupervised regime.\n- **Segmentation is essential**: removing clustering, PCA, or the second mean-pooling step drops the converged-run rate to 0%.\n- **Self-training strategy**: HMM self-training then wav2vec 2.0 fine-tuning (11.3 PER core-dev) beats fine-tuning alone (12.0) and beats HMM re-segmentation + re-trained GAN (13.6), the iterative scheme of prior work. A second fine-tuning round does not help, likely due to overfitting of the 300M-parameter model.\n- **Unsupervised cross-validation**: selecting checkpoints and hyperparameters with the NLL + vocabulary-usage metric costs only 0.3–1.2 PER relative to using a labeled dev set.\n- **Preprocessing**: inserting SIL tokens at sentence boundaries improves PER from 25.8 to 21.4; skipping audio silence removal degrades it to 29.3.",
+  "limitations": "The method still requires unlabeled *text* in the target language and a phonemizer (grapheme-to-phoneme tool) for that language; phonemizer quality varies (G2P vs Phonemizer on English measurably changes results) and many low-resource languages simply lack one. k-means segmentation is crude — precision 0.935 but recall 0.379 against gold boundaries — and relies on downstream label collapsing to merge over-segmented units. Absolute accuracy still trails supervised and semi-supervised systems by a wide margin (12.0 vs 8.3 PER on TIMIT core-test; 5.9 vs 3.3 WER on Librispeech test-other). The approach also inherits wav2vec 2.0's dependence on the quality and domain coverage of the pre-training corpus, and the self-training stage effectively re-introduces labeled-style fine-tuning on pseudo-labels, blurring the 'fully unsupervised' claim — the GAN stage alone reaches only 18.0 WER on Librispeech test-other.",
+  "impact": "wav2vec-U was the first unsupervised speech recognition system to be competitive on a large benchmark (Librispeech) rather than only TIMIT, proving that self-supervised representations plus adversarial alignment can substitute for transcription. It showed that unlabeled audio contains phonetic structure that can be mapped to phonemes without labels, alongside related work on discrete speech units. The unsupervised cross-validation metric addressed a practical blocker — model development without any labeled data — and the demonstration on Kyrgyz, Swahili, and Tatar made a concrete case for building ASR in languages where no transcription effort exists.",
   "reading_guide": "Start with Figure 1 (the pipeline illustration) and Section 3 to understand how frozen wav2vec 2.0 block-15 representations are segmented with k-means and pooled into segment vectors — this is the paper's central trick. Section 4.1–4.2 gives the generator/discriminator architecture and the full GAN objective with its three penalties; the architecture is deliberately trivial (90k parameters), so focus on *why* each regularizer exists. Section 4.3's unsupervised cross-validation metric is easy to skim but conceptually important — it is what makes the method self-contained. Skip the long Section 2 background review unless you need a refresher on CTC or hybrid ASR. In Section 6, Table 2 (Librispeech), Table 3 (TIMIT comparison), and Table 7 (self-training strategies) carry the main empirical story; Section 6.6's data-efficiency curves reassure you the method works with little data. Appendix A's ablations confirm segmentation and PCA are non-negotiable.",
   "discussion_questions": [
     "Why does block 15 of the wav2vec 2.0 Transformer work best for phoneme mapping while the top blocks are much worse? What does this tell you about what the contrastive pre-training objective actually encodes at different depths?",
@@ -150,7 +150,8 @@
     },
     {
       "term": "k-means segmentation",
-      "meaning": "boundaries where cluster IDs change; K equals 128"
+      "meaning": "boundaries where cluster IDs change; K equals 128",
+      "foundation": "audio-codec-tokens"
     },
     {
       "term": "adversarial alignment",
@@ -207,7 +208,11 @@
       "why": "GAN alone gives 18.0 WER; self-training reaches 5.9."
     }
   ],
-  "pseudocode": "def adversarial_step(audio_batch, text_batch):                     # Step 1 - block-15 features of rVAD-cleaned audio; text phonemized, SIL at 0.25\n    segs = segment_kmeans(audio_batch, K=128)                      # Step 2 - boundary wherever cluster ID changes between timesteps\n    S = pool_pairs(mean_pool(pca512(segs)))                        # Step 2 - PCA 512, mean-pool segment, then pool adjacent pairs\n    labels = conv1d(S, kernel=4)                                   # Step 3 - generator: one non-causal convolution, 90k params, dropout 0.1\n    P = collapse_softmax(labels)                                   # Step 3 - merge adjacent identical labels before the discriminator\n    L_G = -log(C(P)) + lam*gp(C) + gam*sp(P) + eta*pd(P)           # Step 3 - lam 1.5-2.0, gam 0.5-0.75, eta 2-4, tuned unsupervised\n    L_G.backward(opt_G, lr=1e-4)                                   # Step 3 - Adam b1=0.5 b2=0.98, no weight decay\n    L_C = log(C(phonemized(text))) + log(1 - C(P.detach()))        # Step 3 - WGAN-GP gradient penalty on real-fake interpolates\n    L_C.backward(opt_C, lr=1e-5, weight_decay=1e-4)                # Step 3 - 150k alternating steps, batch 160 audio + 160 text\ndef self_train(audio):                                             # Step 4 - GAN pseudo-labels the unlabeled audio\n    hmm = train_hmm(pseudo_labels(audio)); labels = hmm.relabel()  # Step 4 - HMM smoothing is robust; direct fine-tune overfits\n    finetune_ctc(wav2vec2, labels, masking=0.25, batch='800k frames')  # Step 4 - 80k updates on 8 GPUs, letters not phonemes\n    return wfst_decode(acoustic, lexicon, transformer_lm)          # Step 4 - composes acoustic model, lexicon, LM into one WFST\n",
+  "pseudocode": {
+    "lang": "python",
+    "code": "def prepare(audio):                      # Step 1 - rVAD, frozen block-15 features, segments\n    feats = wav2vec_block15(rvad(audio))\n    ids = kmeans_ids(feats, K=128)       # boundary wherever the ID changes\n    return pool_pairs(mean_pool(pca512(feats), boundaries(ids)))\ndef adversarial_step(audio, text):       # Step 2 - alignment game, 150k alternating steps\n    P = softmax(collapse_repeats(conv1d(prepare(audio), kernel=4)))   # G: ~90k params\n    real = one_hot(add_sil(phonemize(text), rate=0.25))\n    loss_C = -(log(C(real)) + log(1 - C(P.detach()))) + lam * grad_penalty(C)\n    loss_G = log(1 - C(P)) + gam * smoothness(P) + eta * diversity(P)\n    update(C, loss_C, lr=1e-5); update(G, loss_G, lr=1e-4)\ndef select_model(candidates):            # Step 3 - no labeled dev set\n    return unsupervised_cv(candidates)   # LM likelihood + vocabulary usage\ndef self_train(audio):                   # Step 4 - close the gap\n    hmm = train_hmm(audio, pseudo_labels(audio))\n    model = finetune_ctc(wav2vec2, audio, hmm.relabel(audio))         # letters\n    return wfst_decode(model, lexicon, lm)",
+    "caption": "Each '# Step N' comment matches step N of the walkthrough above."
+  },
   "results_table": {
     "caption": "Librispeech WER (lower is better). wav2vec-U rows use zero labeled audio (wav2vec 2.0 Large trained on 53.2k h of unlabeled Libri-Light); the last two rows are supervised, fine-tuned on 960 h of transcribed data.",
     "columns": [
@@ -267,29 +272,29 @@
       "name": "PER (TIMIT)",
       "meaning": "phoneme error rate on the small TIMIT benchmark",
       "better": "lower",
-      "context": "11.3 all-test (matched) versus 26.1 for the previous best unsupervised method; supervised wav2vec 2.0 scores 8.3."
+      "context": "11.3 all-test (matched) versus 26.1 for the previous best unsupervised method; supervised wav2vec 2.0 scores 8.3 on core-test (wav2vec-U + ST: 12.0)."
     },
     {
       "name": "Unsupervised CV metric",
-      "meaning": "LM fluency minus log vocabulary usage ranks model configs",
+      "meaning": "LM negative log-likelihood minus log vocabulary usage ranks model configs",
       "better": "lower",
       "context": "Enables early stopping and hyperparameter tuning with no labeled dev set, at a cost of 0.3-1.2 PER."
     }
   ],
   "results_takeaways": [
     {
-      "claim": "This proves unsupervised training reaches past-supervised accuracy on a major benchmark.",
-      "evidence": "wav2vec-U + ST with a Transformer LM scores 5.9 WER on test-other (3.4 dev-clean) from zero labeled audio, rivaling the best supervised 2019-era systems trained on 960 hours of transcriptions.",
+      "claim": "Unsupervised training rivals some 2019-era supervised systems on a major benchmark.",
+      "evidence": "wav2vec-U + ST with a Transformer LM scores 5.9 WER on test-other (3.2 dev-clean) from zero labeled audio, rivaling some of the best supervised 2019-era systems trained on 960 hours of transcriptions.",
       "source": "Table 2"
     },
     {
-      "claim": "This proves self-training, not the GAN, supplies most of the accuracy.",
+      "claim": "Self-training, not the GAN alone, supplies most of the accuracy.",
       "evidence": "GAN-only training stalls at 18.0 test-other WER; adding HMM relabeling plus CTC fine-tuning drops it to 5.9, and a second fine-tuning round does not help further.",
       "source": "Tables 2, 7"
     },
     {
-      "claim": "This proves unsupervised methods can more than halve TIMIT phoneme error.",
-      "evidence": "PER drops from 26.1 (previous best unsupervised, Chen et al. 2019) to 11.3 on all-test, versus 8.3 for supervised wav2vec 2.0.",
+      "claim": "Unsupervised methods more than halve TIMIT phoneme error.",
+      "evidence": "PER drops from 26.1 (previous best unsupervised, Chen et al. 2019) to 11.3 on all-test, supervised wav2vec 2.0 gets 8.3 on core-test, where wav2vec-U + ST gets 12.0.",
       "source": "Table 3"
     }
   ],
@@ -301,7 +306,7 @@
   "self_check": [
     {
       "q": "Why does block 15 of wav2vec 2.0 work best for phoneme mapping?",
-      "a": "Supervised probing on eight MLS languages shows the lowest blocks are too acoustic and the top blocks too abstract; blocks 14-19 balance phonetic detail, with block 15 best at 7.5 PER. Deeper layers drift toward language-level information that no longer maps cleanly to phones."
+      "a": "Supervised probing (Librispeech, confirmed on eight MLS languages) shows the lowest blocks are too acoustic and the top blocks too abstract; blocks 14-19 balance phonetic detail, with block 15 best (7.5 PER on Librispeech dev-other). Deeper layers drift toward language-level information that no longer maps cleanly to phones."
     },
     {
       "q": "k-means segmentation has recall only 0.379 against gold boundaries — why does it still work?",
@@ -342,5 +347,131 @@
   "animation": {
     "src": "assets/anim/wav2vec-u-neurips2021.js",
     "caption": "Zero labeled audio: rVAD + frozen wav2vec 2.0 block-15 vectors segmented by k-means (K=128), a 90k-param convolution maps segments to phonemes until a discriminator can't tell them from phonemized text, then self-training with CTC reaches 5.9 WER on Librispeech test-other"
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/wav2vec-u-neurips2021/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Seven steps: wav2vec 2.0 encodes unlabeled speech, k-means clusters its time steps, segments are pooled and PCA'd into segment representations, a generator outputs phoneme sequences, a discriminator contrasts them with phonemized unlabeled text.",
+      "caption": "Figure 1: Illustration of wav2vec Unsupervised: we learn self-supervised representations with wav2vec 2.0 on unlabeled speech audio (Step 1), then identify clusters in the representations with k-means (Step 2) to segment the audio data (Step 3). Next, we build segment representations by mean pooling the wav2vec 2.0 representations, performing PCA and a second mean pooling step between adjacent segments (Step 4). This is input to the generator which outputs a phoneme sequence (Step 5) that is fed to the discriminator, similar to phonemized unlabeled text (Step 6) to perform adversarial training (Step 7)."
+    },
+    {
+      "file": "assets/figs/wav2vec-u-neurips2021/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "PER on TIMIT core-dev/test: models picked by unsupervised cross-validation (blue bars) almost exactly match those tuned with labeled dev data (hatched bars), for both GAN and +self-training.",
+      "caption": "Figure 7: Effectiveness of the unsupervised cross-validation metric for model development compared to using a labeled development set (Supervised). We report PER on TIMIT core-dev/test (§ 5.1) for the GAN (wav2vec-U) and with self-training (wav2vec-U + ST)."
+    },
+    {
+      "file": "assets/figs/wav2vec-u-neurips2021/fig8.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Left: PER on Librispeech dev-other barely moves (~20.5–22) as unlabeled audio grows 9.6h to 960h. Right: text from 300 to 31M sentences — PER dips slightly, then flattens.",
+      "caption": "Figure 8: Effect of the amount of unlabeled audio data (left) and text data (right) on unsupervised training in terms of PER on Librispeech dev-other."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/wav2vec-u-neurips2021/fig1.png",
+    "source": "Unsupervised Speech Recognition paper, Figure 1 (Alexei Baevski, Wei-Ning Hsu, Alexis Conneau, Michael Auli, NeurIPS 2021) - Illustration of wav2vec Unsupervised: we learn self-supervised representations with wav2vec 2.0 on unlabeled speech audio (Step 1), then identify clusters in the representations with k-means (Step 2) to segment the audio data (Step 3). Next, we build segment representations by mean pooling the wav2vec 2.0 representations, performing PCA and a second mean pooling step between adjacent segments (Step 4). This is input to the generator which outputs a phoneme sequence (Step 5) that is fed to the discriminator, similar to phonemized unlabeled text (Step 6) to perform adversarial training (Step 7).",
+    "steps": [
+      {
+        "caption": "Step 1: wav2vec 2.0 processes unlabeled speech audio to get self-supervised representations for each time-step.",
+        "focus": [
+          [
+            0.0,
+            0.05,
+            0.51,
+            0.35
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 2: k-means clustering is applied to the representations of each time-step, assigning quantized cluster labels.",
+        "focus": [
+          [
+            0.51,
+            0.0,
+            0.8,
+            0.33
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 3: the audio is segmented into phonemic units using the detected cluster boundaries.",
+        "focus": [
+          [
+            0.78,
+            0.0,
+            1.0,
+            0.35
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 4: segment representations are built by mean pooling, PCA, and pooling across adjacent segments.",
+        "focus": [
+          [
+            0.65,
+            0.32,
+            1.0,
+            0.56
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 5: a generator maps the segment representations to a predicted phoneme sequence.",
+        "focus": [
+          [
+            0.64,
+            0.53,
+            1.0,
+            0.7
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 6: unlabeled text is phonemized to provide comparison sequences.",
+        "focus": [
+          [
+            0.0,
+            0.42,
+            0.46,
+            0.68
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Step 7: a discriminator tells the generated phoneme sequences apart from phonemized text, giving adversarial GAN training (real or fake).",
+        "focus": [
+          [
+            0.42,
+            0.65,
+            0.63,
+            1.0
+          ]
+        ],
+        "arrows": [
+          [
+            0.64,
+            0.64,
+            0.6,
+            0.77
+          ],
+          [
+            0.25,
+            0.63,
+            0.44,
+            0.76
+          ]
+        ]
+      }
+    ]
   }
 }

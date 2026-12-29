@@ -1,0 +1,997 @@
+{
+  "id": "setr-cvpr2021",
+  "title": "SETR: Rethinking Semantic Segmentation from a Sequence-to-Sequence Perspective with Transformers",
+  "authors": [
+    "Sixiao Zheng",
+    "Jiachen Lu",
+    "Hengshuang Zhao",
+    "Xiatian Zhu",
+    "Zekun Luo",
+    "Yabiao Wang",
+    "Yanwei Fu",
+    "Jianfeng Feng",
+    "Tao Xiang",
+    "Philip H.S. Torr",
+    "Li Zhang"
+  ],
+  "year": 2021,
+  "conference": "CVPR",
+  "venue": "CVPR 2021",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "semantic segmentation",
+    "transformer",
+    "ViT",
+    "sequence-to-sequence",
+    "ADE20K",
+    "Cityscapes",
+    "Pascal Context"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2012.15840",
+  "pdf_url": "https://arxiv.org/pdf/2012.15840",
+  "code_url": "https://fudan-zvg.github.io/SETR",
+  "tldr": "SETR deletes convolutions from segmentation: a plain Vision Transformer encoder reads 16x16 patches as a sequence, and three tiny decoders (Naive, PUP, MLA) restore full resolution, reaching 50.28 mIoU on ADE20K val and 55.83 on Pascal Context.",
+  "why_it_matters": "Before SETR, semantic segmentation was CNN territory: encoder-decoder convnets that shrink the image to a coarse feature map and grow it back with pyramids, dilations, or skip connections. SETR asked the opposite question - what if segmentation were just sequence-to-sequence, like machine translation? The answer worked: a pure transformer encoder with no convolution and no resolution reduction, plus deliberately simple decoders, topped three standard benchmarks at the time and claimed first place on the ADE20K test server on submission day. The paper also settled two practical questions that the rest of the field reused: where ViT pre-training actually transfers to dense prediction (everywhere - encoder plus input projection), and that a CNN backbone can be swapped out for a transformer one without loss. Its decoder trio became the standard ablation bed for the wave of segmentation transformers that followed (SegFormer, Segmenter, Mask2Former all compare against or build on it).",
+  "prerequisites": "## Background needed\n\n- Semantic segmentation basics: per-pixel classification, mIoU, output stride, the FCN encoder-decoder view\n- ViT: splitting an image into patches, linear projection, position embeddings, plain transformer encoder\n- Multi-head scaled dot-product attention and residual MLP blocks\n- Bilinear upsampling and the feature-pyramid idea (multi-scale fusion)",
+  "problem": "Can semantic segmentation be done with a pure transformer - no convolutions, no progressive down-sampling - by treating the image as a sequence of patches and the output as per-patch labels? Two obstacles make this non-obvious. First, attention costs $O(N^2)$ in sequence length: a 480x480 image flattened into pixels would be a 691,200-token sequence, hopelessly infeasible. Second, ViT was designed for image-level classification, while segmentation needs a dense, full-resolution output - and ViT's features live at a coarse 1/16 stride with a global receptive field from layer one, unlike the multi-scale hierarchy a CNN builds.",
+  "method": "## Step A - the image as a patch sequence\n\nSETR keeps the ViT input stage exactly as-is: a $480 \\times 480$ image is cut into a $30 \\times 30$ grid of $16 \\times 16$ patches, giving $N = 900$ tokens. Each flattened patch is linearly projected to a $C$-dimensional vector (implemented as a $16 \\times 16$ stride-16 convolution), and a learned position embedding is added, producing $Z^0 \\in \\mathbb{R}^{900 \\times C}$. This patching step is what makes attention affordable: pixel-level tokens would mean a 691,200-long sequence and quadratic cost that no GPU of 2020 could carry, while 900 tokens is routine. The trade-off is that features are produced at output stride 16, so resolution must be recovered by the decoder.\n\n## Step B - the transformer encoder: global context from layer one\n\nThe encoder is a plain stack of $L_e$ transformer layers, each a multi-head self-attention (MSA) block followed by an MLP block, both with residual connections and layer normalization. Queries, keys and values are linear projections of the previous layer's output:\n\n$$Q = Z^{l-1}W_Q, \\quad K = Z^{l-1}W_K, \\quad V = Z^{l-1}W_V$$\n\nSelf-attention lets every patch attend to every other patch - including patches on the opposite corner of the image - in a single layer:\n\n$$\\text{SA}(Z^{l-1}) = Z^{l-1} + \\text{softmax}\\left(\\frac{Z^{l-1}W_Q (Z^{l-1}W_K)^T}{\\sqrt{d}}\\right) Z^{l-1}W_V$$\n\nand the full block is\n\n$$Z^l = \\text{MSA}(Z^{l-1}) + \\text{MLP}(\\text{MSA}(Z^{l-1}))$$\n\nwhere MSA concatenates $m$ attention heads of dimension $d = C/m$ and projects the concatenation with $W_O \\in \\mathbb{R}^{md \\times C}$. Two properties matter for segmentation. (1) The receptive field is global from the first layer: a CNN needs many stacked layers (and dilations) to see beyond a local window, so CNN encoders spend depth building context; SETR gets it immediately. (2) No resolution is ever reduced inside the encoder - the feature map stays at $\\frac{H}{16} \\times \\frac{W}{16}$ for all layers, in sharp contrast to CNN encoders that shrink 32x or 64x. Two sizes are used: T-Base (12 layers, hidden 768, 12 heads) and T-Large (24 layers, hidden 1024, 16 heads).\n\n## Step C - three decoders, from naive to multi-level\n\nSince the encoder outputs stride-16 features, the only real design question is how to grow them back to full resolution. SETR studies three answers of increasing sophistication.\n\n**SETR-Naive** treats the last encoder layer as a per-patch classification problem: a two-layer projection ($1 \\times 1$ conv, SyncBN, ReLU, $1 \\times 1$ conv) maps features to class scores, and a single bilinear upsample by $16 \\times$ restores full resolution. Training loss is plain cross-entropy. It is the simplest possible seq-to-seq decoder - and it already beats the FCN baseline.\n\n**SETR-PUP** (progressive upsampling) grows the feature map gradually instead: four rounds of ($2 \\times$ bilinear upsample, conv layer), interleaved so resolution doubles step by step - a deliberately plain CNN-style decoder borrowed from the segmentation literature.\n\n**SETR-MLA** (multi-level features with learnable aggregation) fuses several encoder layers instead of only the last. $L_M$ uniformly spaced layers are taken; each feature $Z^l$ of shape $\\frac{HW}{256} \\times C$ is reshaped to a $\\frac{H}{16} \\times \\frac{W}{16} \\times C$ map. Each stream passes a 3-layer conv net (kernels $1 \\times 1$, $3 \\times 3$, $3 \\times 3$) with channels halved at the first and third layers, and after the first layer a top-down element-wise addition (plus an extra $3 \\times 3$ conv) injects deeper context. After the third layer the streams are concatenated channel-wise and upsampled $4 \\times$ bilinearly to full resolution. It is a minimal, transformer-flavored cousin of FPN: multi-level fusion, but without FPN's resolution pyramid - the paper's own ablation finds this costs it on Cityscapes.\n\n## Backbones, pre-training, and training details\n\nAll transformer layers and the input linear projection are initialized from ViT (ImageNet-21k) or DeiT (ImageNet-1k) weights; pre-trained position embeddings are 2D-interpolated to the input grid; everything else is randomly initialized. A Hybrid baseline replaces the encoder with a ResNet-50 FCN (output stride 1/16) feeding SETR-Naive-Base, testing whether the conv encoder is replaceable. Training follows mmsegmentation defaults: random resize $0.5\\text{-}2$, random crop ($768/512/480$), random horizontal flip; batch 16 with 160k iterations on ADE20K and 80k on Pascal, batch 8 on Cityscapes; polynomial LR decay, SGD momentum 0.9, weight decay 0, LR 0.001 (ADE20K/Pascal) or 0.01 (Cityscapes). Two-layer auxiliary heads with SyncBN supervise intermediate layers (e.g. $Z^{10}, Z^{15}, Z^{20}$ for Naive). Testing uses multi-scale factors $0.5$ to $1.75$ and a $480 \\times 480$ sliding window for Pascal; no OHEM. Output stride is 16 everywhere (GPU memory), while the dilated FCN baseline uses stride 8 - making the wins more impressive, not less.",
+  "key_equations": [
+    {
+      "latex": "Q = Z^{l-1}W_Q, \\quad K = Z^{l-1}W_K, \\quad V = Z^{l-1}W_V",
+      "explanation": "Equation (1) of the paper: at transformer layer $l$, queries, keys and values are just linear projections of the previous layer's token matrix $Z^{l-1}$. Every patch token simultaneously asks questions (Q), advertises what it contains (K), and offers content to share (V).",
+      "intuition": "The standard attention recipe lifted verbatim from NLP: an image is processed exactly like a sentence, one patch per token - which is why ViT/DeiT weights drop right in.",
+      "symbols": [
+        {
+          "symbol": "Z^{l-1}",
+          "meaning": "token matrix entering layer l, shape N × C (N = 900 patches, C = hidden width)"
+        },
+        {
+          "symbol": "W_Q, W_K, W_V",
+          "meaning": "learned projection matrices (C × d each) producing queries, keys, values"
+        },
+        {
+          "symbol": "Q, K, V",
+          "meaning": "query, key, value matrices used by self-attention"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{SA}(Z^{l-1}) = Z^{l-1} + \\text{softmax}\\left(\\frac{Z^{l-1}W_Q (Z^{l-1}W_K)^T}{\\sqrt{d}}\\right) Z^{l-1}W_V",
+      "explanation": "Equation (2): single-head self-attention. The term $Z^{l-1}W_Q (Z^{l-1}W_K)^T$ is an $N \\times N$ matrix of query-key dot products; softmax turns each row into a distribution over all $N$ patches; the result weights the value vectors. The residual $+ Z^{l-1}$ keeps the token's own content.",
+      "intuition": "One layer mixes information across the whole image: a road patch reads sky, buildings and cars anywhere. A CNN patch sees only a local window, so CNNs need depth.",
+      "symbols": [
+        {
+          "symbol": "Z^{l-1}",
+          "meaning": "input token matrix of layer l (N × C)"
+        },
+        {
+          "symbol": "W_Q, W_K, W_V",
+          "meaning": "query/key/value projections"
+        },
+        {
+          "symbol": "d",
+          "meaning": "head dimension, d = C/m for m heads"
+        },
+        {
+          "symbol": "N",
+          "meaning": "sequence length = number of patches (900 for a 480x480 input at patch 16)"
+        },
+        {
+          "symbol": "softmax",
+          "meaning": "row-wise exponential normalization producing attention weights summing to 1"
+        },
+        {
+          "symbol": "\\sqrt{d}",
+          "meaning": "scaling that keeps dot-product magnitudes - and thus softmax gradients - stable"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{MSA}(Z^{l-1}) = \\text{concat}(\\text{head}_1, \\dots, \\text{head}_m)W_O, \\quad Z^l = \\text{MSA}(Z^{l-1}) + \\text{MLP}(\\text{MSA}(Z^{l-1}))",
+      "explanation": "Multi-head attention runs $m$ independent single-head attentions on different learned subspaces and concatenates them, projecting with $W_O \\in \\mathbb{R}^{md \\times C}$. Equation (3) then wraps the attention output in a residual MLP block to form the layer output $Z^l$.",
+      "intuition": "Heads specialize: one tracks object boundaries, another texture, another scene layout. The residual+MLP block stays standard, so ViT pre-trained weights drop in.",
+      "symbols": [
+        {
+          "symbol": "m",
+          "meaning": "number of attention heads (12 for T-Base, 16 for T-Large)"
+        },
+        {
+          "symbol": "d",
+          "meaning": "per-head dimension, d = C/m"
+        },
+        {
+          "symbol": "W_O",
+          "meaning": "output projection $ℝ^{md × C}$ mixing concatenated heads"
+        },
+        {
+          "symbol": "Z^l",
+          "meaning": "output token matrix of layer l"
+        },
+        {
+          "symbol": "\\text{MLP}",
+          "meaning": "position-wise two-layer feed-forward network with GELU"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Decoder and backbone ablations (Table 2)\n\nOn Cityscapes val (fine set, batch 8, single-scale): SETR-PUP is the best variant - 79.34 mIoU at 80k iterations with T-Large and ImageNet-21k pre-training, vs 77.90 for Naive and 77.24 for MLA. T-Base versions land at 76.25/76.87/78.02 (Naive/MLA/PUP), so T-Large > T-Base as expected. Randomly-initialized SETR-PUP collapses to 42.27 - pre-training is critical. The Hybrid (ResNet-50 FCN encoder + Naive-Base) reaches 76.76 at 40k but only 76.57 at 80k, while SETR-PUP-Base passes it (76.71 at 40k, 78.02 at 80k): the CNN encoder is replaceable. DeiT pre-training (ImageNet-1k) slightly beats ViT (ImageNet-21k): Naive-DeiT 78.66 vs Naive 77.90 at 80k - the gain comes from sequence-to-sequence modeling, not pre-training data size.\n\n## Pre-training comparison (Table 3)\n\nSingle-scale, ADE20K val / Cityscapes val: FCN with ImageNet-1k pre-training gets 39.91/73.93; with ImageNet-21k it gets 42.17/76.38 (fair ResNet-101 comparison). SETR-MLA-21K reaches 48.64/76.65 and SETR-PUP-21K 48.58/78.39; the DeiT variants (T-Large) get 46.15/78.98 and 46.24/79.45.\n\n## ADE20K (Table 4)\n\nSETR-MLA sets the record at the time: 48.64 mIoU single-scale, 50.28 with multi-scale inference, vs DeepLab V3+ 46.40, OCRNet 45.70, DANet 45.30, FCN 39.91 SS / 41.40 MS. SETR-PUP follows at 48.58 SS / 50.09 MS, Naive at 48.06/48.80. On submission day SETR held first place on the ADE20K test-server leaderboard (single model, 160k iterations, train+val).\n\n## Pascal Context (Table 5)\n\nSETR-MLA (80k, MS) reaches 55.83 mIoU (54.87 SS), ahead of APCNet 54.70, Strip pooling 54.50, SVCNet 53.20, FCN 44.47/45.74. SETR-PUP gets 54.40/55.27; Naive 52.89/53.61.\n\n## Cityscapes val and test (Tables 6-7)\n\nOn val, SETR-PUP (80k) scores 79.34 SS / 82.15 MS, vs CCNet 80.20 (single entry), Axial-DeepLab-L (MS) 81.50 - and Axial uses full 1024x2048 inputs with 60k iterations at batch 32 while SETR trains on 768x768 crops at batch 8. On the test server, SETR-PUP (100k, fine only) scores 81.08 and with fine+coarse data 81.64, close to CCNet's 81.90 and above DANet 81.50, DenseASPP 80.60, Axial-XL 79.90.",
+  "limitations": "SETR is a proof-of-concept that paid off, with real costs. The patch-16 encoder produces stride-16 features, so fine boundaries rely entirely on the decoder - and the paper's own GPU-memory constraint forced output stride 16 while the FCN baseline used stride 8. Attention's quadratic cost caps input resolution and makes training expensive: T-Large SETR-PUP has 318.31M parameters versus 68.59M for the FCN baseline, and SETR-MLA underperforms PUP on Cityscapes precisely because transformer layers lack FPN's resolution pyramid (their features are all stride-16, so 'multi-level' fusion has less to offer). Performance also depends heavily on ViT/DeiT pre-training (random init drops Cityscapes mIoU from ~79 to 42.27), so 'pure transformer' comes with a large pre-trained-model tax. Single-scale Cityscapes results trail several CNN competitors; the wins appear mainly with multi-scale inference and on ADE20K/Pascal.",
+  "impact": "SETR is the paper that made 'segmentation as sequence-to-sequence' a legitimate research program. By showing a convolution-free encoder plus tiny decoders could top ADE20K and Pascal Context, it opened the door to the segmentation-transformer family that followed - Segmenter, SegFormer, Swin-based decoders, and Mask2Former all cite and benchmark against it, and its decoder trio (Naive/PUP/MLA) remains the standard ablation for how much architecture the decoder actually needs. Practically, it demonstrated that ViT/DeiT pre-training transfers wholesale to dense prediction (encoder + input projection, position-embedding interpolation), a recipe every vision transformer downstream task reused. It also reframed the CNN encoder as an optional component: the Hybrid experiments showed a ResNet encoder could be swapped for a transformer one without loss, accelerating the field's shift toward plain backbones.",
+  "reading_guide": "## How to read this paper\n\n1. Start with Section 3.1-3.2 (patch sequence + encoder) - if you know ViT, this is already familiar; notice there is NO resolution reduction anywhere.\n2. Study Figure 1 and the three decoder definitions in Section 3.3 (Naive, PUP, MLA) - the decoder is the only novel design in the paper, and the Naive/PUP/MLA comparison is the paper's real contribution about 'how much decoder do you need'.\n3. Read Table 2 slowly - it is the ablation that separates pre-training, backbone size, and decoder choice.\n4. Skim Tables 4-7 for the SOTA claims; note the output-stride-16-vs-8 caveat and the input-resolution caveat for Axial-DeepLab.\n5. Skip the dataset descriptions (Section 4.1) unless you need them.\n\n**Skim:** Sections 1-2 (intro/related work).\n**Skip:** mmsegmentation training minutiae unless reproducing.",
+  "discussion_questions": [
+    "SETR-MLA fuses multiple encoder layers but loses to SETR-PUP on Cityscapes. The paper blames the missing resolution pyramid - but all encoder features share stride 16. What does FPN's pyramid actually contribute that multi-level fusion alone cannot replace?",
+    "Naive decoder (one 16x bilinear upsample) already beats the FCN baseline. How much of segmentation's architectural complexity (ASPP, pyramids, skips) is compensating for CNN encoders' weak global context rather than being intrinsically needed?",
+    "DeiT (ImageNet-1k) pre-training slightly beats ViT (ImageNet-21k) here. Does that mean dense-prediction transfer benefits more from training recipe than data scale - or that 21k-pretrained ViT is simply under-tuned?",
+    "The encoder never reduces resolution, so position embeddings must be 2D-interpolated for different crop sizes. How fragile is this for inputs whose aspect ratio or size differs wildly from pre-training?",
+    "Output stride 16 was chosen for GPU memory while the FCN baseline used stride 8. If memory were unlimited, would the SETR vs FCN gap on fine-boundary classes shrink?",
+    "Why do auxiliary deep-supervision heads (Z10/Z15/Z20 etc.) help a transformer encoder whose layers all share the same resolution, when in CNNs they mainly exploit multi-scale features?"
+  ],
+  "glossary": [
+    {
+      "term": "Semantic segmentation",
+      "explanation": "Assigning a class label to every pixel of an image (19 classes on Cityscapes, 150 on ADE20K)."
+    },
+    {
+      "term": "Patch",
+      "explanation": "A fixed-size square block of pixels (here 16x16) treated as one token; a 480x480 image becomes 900 patches."
+    },
+    {
+      "term": "mIoU",
+      "explanation": "Mean intersection-over-union: per class, overlap area between prediction and truth divided by union area, averaged over classes. The standard segmentation metric."
+    },
+    {
+      "term": "Output stride",
+      "explanation": "Factor by which the feature map is smaller than the input image; stride 16 means one feature cell per 16x16 pixel block."
+    },
+    {
+      "term": "SETR-Naive",
+      "explanation": "SETR variant whose decoder is a two-layer projection plus a single 16x bilinear upsample - the minimal seq-to-seq decoder."
+    },
+    {
+      "term": "SETR-PUP",
+      "explanation": "SETR variant with progressive upsampling: four 2x bilinear upsampling steps interleaved with conv layers."
+    },
+    {
+      "term": "SETR-MLA",
+      "explanation": "SETR variant aggregating uniformly-spaced encoder layers through parallel 3-layer conv streams with top-down addition and channel-wise concatenation."
+    },
+    {
+      "term": "Hybrid",
+      "explanation": "Baseline mixing a ResNet-50 FCN encoder (stride 1/16) with the SETR-Naive-Base transformer decoder stack."
+    },
+    {
+      "term": "SyncBN",
+      "explanation": "Synchronized batch normalization: batchnorm statistics shared across GPUs, standard in mmsegmentation for large-batch dense prediction."
+    },
+    {
+      "term": "Multi-scale (MS) inference",
+      "explanation": "Testing on several resized copies of the image (factors 0.5-1.75) and averaging predictions; typically worth 1-2 mIoU points."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2012.15840",
+    "https://fudan-zvg.github.io/SETR",
+    "https://openalex.org/W3170841864"
+  ],
+  "verified": true,
+  "one_liner": "Semantic segmentation with a pure Vision Transformer encoder and three deliberately simple decoders that topped ADE20K and Pascal Context in 2020.",
+  "keywords": [
+    {
+      "term": "sequence-to-sequence segmentation",
+      "meaning": "Framing segmentation as translating an image-patch sequence into a label sequence, exactly like machine translation.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "patch embedding",
+      "meaning": "Cutting the image into 16x16 blocks, each linearly projected into a token vector.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "position embedding",
+      "meaning": "Learned vectors added to patch tokens so attention knows where each patch sits.",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "multi-head self-attention",
+      "meaning": "Every patch attends to every other patch in several learned subspaces.",
+      "foundation": "multi-head-attention"
+    },
+    {
+      "term": "output stride 16",
+      "meaning": "Encoder features stay at 1/16 resolution throughout; the decoder restores full resolution.",
+      "foundation": "u-net"
+    },
+    {
+      "term": "progressive upsampling",
+      "meaning": "SETR-PUP's decoder: four 2x bilinear upsamples interleaved with conv layers.",
+      "foundation": null
+    },
+    {
+      "term": "multi-level fusion",
+      "meaning": "SETR-MLA's decoder: fusing uniformly-spaced encoder layers, a minimal FPN-like design.",
+      "foundation": "pooling"
+    },
+    {
+      "term": "ViT/DeiT pre-training",
+      "meaning": "Initializing the encoder from classification-pretrained weights; position embeddings are 2D-interpolated.",
+      "foundation": "transfer-learning"
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 25
+  },
+  "read_first": [
+    "vit-iclr2021"
+  ],
+  "read_next": [
+    "fcn-cvpr2015",
+    "deit-icml2021",
+    "segformer-neurips2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"480x480 image\"] --> B[\"30x30 grid of 16x16 patches (900 tokens)\"]\n  B --> C[\"linear projection + position embeddings\"]\n  C --> D[\"Transformer encoder: L layers of MSA + MLP, global attention, no resolution change\"]\n  D --> E[\"SETR-Naive: 2-layer projection, one 16x bilinear upsample\"]\n  D --> F[\"SETR-PUP: 4x (2x upsample + conv)\"]\n  D --> G[\"SETR-MLA: fuse evenly-spaced layers, top-down addition, concat\"]\n  E --> H[\"full-resolution segmentation mask\"]\n  F --> H\n  G --> H",
+    "caption": "SETR pipeline: patchify, encode with a plain ViT stack at constant 1/16 resolution, then any of three decoders restores full resolution."
+  },
+  "animation": {
+    "src": "assets/anim/setr-cvpr2021.js",
+    "caption": "From 900 patch tokens to a segmentation mask: patchify, global self-attention across layers, the three decoders, and the headline mIoU results."
+  },
+  "idea_in_5": "Treat a 480x480 image as a sentence of $N = 30 \\times 30 = 900$ patch tokens. A plain ViT encoder gives every patch a global view from layer one, and no layer shrinks the feature map. Small decoders then grow the coarse features back to pixels. Naive upsamples once by $16\\times$; PUP does four $2\\times$ steps; MLA fuses all levels. The payoff: 50.28 mIoU on ADE20K val, state of the art at the time.",
+  "analogy": "A CNN encoder is a newsroom where each reporter sees only their desk and news climbs floor by floor. A transformer encoder is a video call: from minute one, every patch sees every other. SETR turns segmentation into translation: patch-sentence in, label-sentence out, upscaling the draft at the end.",
+  "toy_example": "Take a $480 \\times 480$ street scene. Patchify at $16 \\times 16$ and you get $30 \\times 30 = 900$ tokens - flatten pixels instead and you would need a 691,200-token sequence, whose attention matrix would hold $691{,}200^2 \\approx 4.8 \\times 10^{11}$ entries: infeasible. With 900 tokens, layer 1's attention matrix is just $900 \\times 900 = 810{,}000$ entries, so a road patch can directly attend to the sky patch in the opposite corner - one layer gives the global context a dilated CNN needs many layers to build. The encoder outputs $900 \\times 1024$ features (T-Large); SETR-Naive projects them to 19 class scores and upsamples $16\\times$ in one shot; SETR-PUP instead does $2\\times$ upsampling four times ($2^4 = 16$), recovering detail gradually. On Cityscapes val this PUP variant reaches 79.34 mIoU single-scale vs 73.93 for the FCN baseline.",
+  "walkthrough": [
+    {
+      "title": "Patchify the image",
+      "what": "Cut the $480 \\times 480$ input into a $30 \\times 30$ grid of $16 \\times 16$ patches - 900 tokens.",
+      "why": "Keeps the attention sequence length (900) tractable; pixel-level tokens (691,200) would make $O(N^2)$ attention infeasible."
+    },
+    {
+      "title": "Project + embed positions",
+      "what": "Linearly project each flattened patch to $C$ dimensions and add a learned position embedding (2D-interpolated from pre-training if the crop size differs).",
+      "why": "Turns patches into ViT-compatible tokens; position info is essential because attention itself is order-blind."
+    },
+    {
+      "title": "Global self-attention",
+      "what": "In each layer, every patch computes query-key dot products with all 900 patches, softmaxes, and mixes values: $\\text{SA}(Z) = Z + \\text{softmax}(QK^T/\\sqrt{d})V$.",
+      "why": "Gives every token a global receptive field in one layer - the core reason a transformer encoder can replace a deep dilated CNN encoder."
+    },
+    {
+      "title": "Residual MLP blocks, stacked $L_e$ deep",
+      "what": "Each of the 12 (T-Base) or 24 (T-Large) layers is MSA + MLP with residuals; feature resolution never changes - it stays $\\frac{H}{16} \\times \\frac{W}{16}$ throughout.",
+      "why": "Depth adds context reasoning, not down-sampling; constant resolution is what forces output stride 16 and motivates the decoder designs."
+    },
+    {
+      "title": "Decode the naive way",
+      "what": "SETR-Naive: two-layer projection ($1 \\times 1$ conv, SyncBN, ReLU, $1 \\times 1$ conv) to class scores, then ONE bilinear $16\\times$ upsample, trained with cross-entropy.",
+      "why": "The minimal seq-to-seq decoder - and it already beats FCN, showing how much CNN segmentation machinery is compensating for weak global context."
+    },
+    {
+      "title": "Decode progressively",
+      "what": "SETR-PUP: four rounds of $2\\times$ bilinear upsample followed by a conv layer ($2^4 = 16$ total), recovering resolution gradually.",
+      "why": "Best Cityscapes variant (79.34 SS / 82.15 MS): gradual growth preserves local detail that a single 16x jump loses."
+    },
+    {
+      "title": "Fuse multiple levels",
+      "what": "SETR-MLA: take evenly-spaced encoder layers, reshape each to a 2D map, run parallel 3-layer conv streams, add deeper features top-down, concat, then one 4x bilinear upsample.",
+      "why": "FPN's multi-level idea without a resolution pyramid: best on ADE20K (50.28 MS), slightly behind PUP on Cityscapes."
+    },
+    {
+      "title": "Initialize and train",
+      "what": "Load ViT/DeiT weights into encoder + input projection, train with mmsegmentation defaults (crop/flip augmentation, polynomial LR, SGD momentum 0.9), auxiliary 2-layer heads on intermediate layers ($Z^{10}, Z^{15}, Z^{20}$ etc.), SyncBN, no OHEM.",
+      "why": "Pre-training is load-bearing: random-init SETR-PUP collapses to 42.27 on Cityscapes vs 79.34 pre-trained."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# SETR: segmentation as sequence-to-sequence with a pure ViT encoder\nimg = load_image(480, 480)                      # any input; crops 768/512/480 in training\n\n# Step 1: patchify - image becomes a sequence of tokens\npatches = split_into(img, size=16)              # 30x30 grid -> N = 900 tokens (pixels would be 691,200: infeasible)\n\n# Step 2: linear projection + position embeddings\nZ = linear_project(patches) + pos_embed         # Z in R^{900 x C}; pos_embed 2D-interpolated for new crop sizes\n\n# Step 3-4: transformer encoder - global attention, constant resolution\nfor l in range(L):                              # L = 12 (T-Base) or 24 (T-Large)\n    Q, K, V = Z @ Wq, Z @ Wk, Z @ Wv            # Eq (1): projections per head subspace\n    A = softmax(Q @ K.T / sqrt(d))               # 900x900 attention: every patch sees every patch\n    Z = Z + (concat_heads(A @ V) @ Wo)           # Eq (2): multi-head self-attention + residual\n    Z = Z + mlp(Z)                               # Eq (3): position-wise MLP + residual\n                                                # NOTE: Z keeps shape 900 x C - no down-sampling anywhere\n\n# Step 5: decoder Naive - minimal seq-to-seq head\nlogits = conv1x1(relu(syncbn(conv1x1(Z))))       # two-layer projection to class scores\nmask = bilinear_upsample(logits, 16)             # ONE 16x jump to full resolution\n\n# Step 6: decoder PUP - progressive upsampling (best on Cityscapes)\nf = Z\nfor _ in range(4):\n    f = conv(bilinear_upsample(f, 2))            # 2x upsample + conv, four times (2^4 = 16)\nmask = classify(f)                               # f already at full resolution after the four 2x steps\n\n# Step 7: decoder MLA - multi-level fusion (best on ADE20K)\nstreams = [reshape(Z_l, H//16, W//16, C) for Z_l in evenly_spaced_layers(Z)]\nfor i, f in enumerate(streams):\n    f = conv3x3(conv3x3(conv1x1(f)))             # 3-layer stream, channels halved at layers 1 and 3\n    f = bilinear_upsample(f, 4)                  # 4x bilinear upsample after the third layer\n    if i > 0: f = conv3x3(f + deeper_stream)     # top-down element-wise addition\nfused = concat(streams)                          # channel-wise concat\nmask = bilinear_upsample(classify(fused), 4)\n\n# Step 8: pre-trained initialization + auxiliary-head training\nload_vit_or_deit_weights(encoder_and_input_proj) # random init collapses Cityscapes: 79.34 -> 42.27\nloss = cross_entropy(mask, label) + sum(aux_heads(Z[10], Z[15], Z[20]))  # deep supervision, train only",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_tables": [
+    {
+      "caption": "SETR variants vs pre-training strategies and backbones - Cityscapes val, single-scale mIoU (%)",
+      "columns": [
+        "Model",
+        "Pre",
+        "Backbone",
+        "#Params",
+        "40k iters",
+        "80k iters"
+      ],
+      "rows": [
+        [
+          "FCN",
+          "1K",
+          "R-101",
+          "68.59M",
+          "73.93",
+          "75.52"
+        ],
+        [
+          "Semantic FPN",
+          "1K",
+          "R-101",
+          "47.51M",
+          "-",
+          "75.80"
+        ],
+        [
+          "Hybrid-Base",
+          "R (random)",
+          "T-Base",
+          "112.59M",
+          "74.48",
+          "77.36"
+        ],
+        [
+          "Hybrid-Base",
+          "21K",
+          "T-Base",
+          "112.59M",
+          "76.76",
+          "76.57"
+        ],
+        [
+          "Hybrid-DeiT",
+          "21K",
+          "T-Base",
+          "112.59M",
+          "77.42",
+          "78.28"
+        ],
+        [
+          "SETR-Naive",
+          "21K",
+          "T-Large",
+          "305.67M",
+          "77.37",
+          "77.90"
+        ],
+        [
+          "SETR-MLA",
+          "21K",
+          "T-Large",
+          "310.57M",
+          "76.65",
+          "77.24"
+        ],
+        [
+          "SETR-PUP",
+          "21K",
+          "T-Large",
+          "318.31M",
+          "78.39",
+          "79.34"
+        ],
+        [
+          "SETR-PUP",
+          "R (random)",
+          "T-Large",
+          "318.31M",
+          "42.27",
+          "-"
+        ],
+        [
+          "SETR-Naive-Base",
+          "21K",
+          "T-Base",
+          "87.69M",
+          "75.54",
+          "76.25"
+        ],
+        [
+          "SETR-MLA-Base",
+          "21K",
+          "T-Base",
+          "92.59M",
+          "75.60",
+          "76.87"
+        ],
+        [
+          "SETR-PUP-Base",
+          "21K",
+          "T-Base",
+          "97.64M",
+          "76.71",
+          "78.02"
+        ],
+        [
+          "SETR-Naive-DeiT",
+          "1K",
+          "T-Base",
+          "87.69M",
+          "77.85",
+          "78.66"
+        ],
+        [
+          "SETR-MLA-DeiT",
+          "1K",
+          "T-Base",
+          "92.59M",
+          "78.04",
+          "78.98"
+        ],
+        [
+          "SETR-PUP-DeiT",
+          "1K",
+          "T-Base",
+          "97.64M",
+          "78.79",
+          "79.45"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "ViT vs DeiT pre-training transfers to both ADE20K and Cityscapes",
+      "columns": [
+        "Model",
+        "Pre",
+        "Backbone",
+        "ADE20K mIoU",
+        "Cityscapes mIoU"
+      ],
+      "rows": [
+        [
+          "FCN",
+          "1K",
+          "R-101",
+          "39.91",
+          "73.93"
+        ],
+        [
+          "FCN",
+          "21K",
+          "R-101",
+          "42.17",
+          "76.38"
+        ],
+        [
+          "SETR-MLA",
+          "21K",
+          "T-Large",
+          "48.64",
+          "76.65"
+        ],
+        [
+          "SETR-PUP",
+          "21K",
+          "T-Large",
+          "48.58",
+          "78.39"
+        ],
+        [
+          "SETR-MLA-DeiT",
+          "1K",
+          "T-Large",
+          "46.15",
+          "78.98"
+        ],
+        [
+          "SETR-PUP-DeiT",
+          "1K",
+          "T-Large",
+          "46.24",
+          "79.45"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "ADE20K val mIoU (%) - SETR vs contemporary methods (160k iterations)",
+      "columns": [
+        "Method",
+        "Pre",
+        "Backbone",
+        "#Params",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "FCN (single-scale)",
+          "1K",
+          "R-101",
+          "68.59M",
+          "39.91"
+        ],
+        [
+          "FCN (multi-scale)",
+          "1K",
+          "R-101",
+          "68.59M",
+          "41.40"
+        ],
+        [
+          "DANet",
+          "-",
+          "-",
+          "69.0M",
+          "45.30"
+        ],
+        [
+          "UperNet",
+          "-",
+          "-",
+          "86.0M",
+          "44.90"
+        ],
+        [
+          "CCNet",
+          "-",
+          "-",
+          "-",
+          "45.22"
+        ],
+        [
+          "Strip pooling",
+          "-",
+          "-",
+          "-",
+          "45.60"
+        ],
+        [
+          "OCRNet",
+          "-",
+          "-",
+          "71.0M",
+          "45.70"
+        ],
+        [
+          "DeepLab V3+",
+          "-",
+          "-",
+          "63.0M",
+          "46.40"
+        ],
+        [
+          "SETR-Naive (SS / MS)",
+          "21K",
+          "T-Large",
+          "305.67M",
+          "48.06 / 48.80"
+        ],
+        [
+          "SETR-PUP (SS / MS)",
+          "21K",
+          "T-Large",
+          "318.31M",
+          "48.58 / 50.09"
+        ],
+        [
+          "SETR-MLA (SS / MS)",
+          "21K",
+          "T-Large",
+          "310.57M",
+          "48.64 / 50.28"
+        ],
+        [
+          "SETR-MLA-DeiT (SS / MS)",
+          "1K",
+          "T-Large",
+          "-",
+          "46.15 / 47.71"
+        ],
+        [
+          "SETR-PUP-DeiT (SS / MS)",
+          "1K",
+          "T-Large",
+          "-",
+          "46.34 / 47.30"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Pascal Context val mIoU (%) - 80k iterations",
+      "columns": [
+        "Method",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "FCN (SS / MS)",
+          "44.47 / 45.74"
+        ],
+        [
+          "DANet",
+          "52.60"
+        ],
+        [
+          "EMANet",
+          "53.10"
+        ],
+        [
+          "SVCNet",
+          "53.20"
+        ],
+        [
+          "GFFNet",
+          "54.20"
+        ],
+        [
+          "Strip pooling",
+          "54.50"
+        ],
+        [
+          "APCNet",
+          "54.70"
+        ],
+        [
+          "SETR-Naive (SS / MS)",
+          "52.89 / 53.61"
+        ],
+        [
+          "SETR-PUP (SS / MS)",
+          "54.40 / 55.27"
+        ],
+        [
+          "SETR-MLA (SS / MS)",
+          "54.87 / 55.83"
+        ],
+        [
+          "SETR-PUP-DeiT (SS / MS)",
+          "52.71 / 53.71"
+        ],
+        [
+          "SETR-MLA-DeiT (SS / MS)",
+          "52.91 / 53.74"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Cityscapes val mIoU (%) - single-scale (SS) vs multi-scale (MS) inference",
+      "columns": [
+        "Method",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "FCN (40k) SS / MS",
+          "73.93 / 75.14"
+        ],
+        [
+          "FCN (80k) SS / MS",
+          "75.52 / 76.61"
+        ],
+        [
+          "GCNet",
+          "78.10"
+        ],
+        [
+          "PSPNet",
+          "78.50"
+        ],
+        [
+          "NonLocal",
+          "79.10"
+        ],
+        [
+          "DeepLab-v3 (MS)",
+          "79.30"
+        ],
+        [
+          "CCNet",
+          "80.20"
+        ],
+        [
+          "Axial-DeepLab-XL (MS)",
+          "81.10"
+        ],
+        [
+          "Axial-DeepLab-L (MS)",
+          "81.50"
+        ],
+        [
+          "SETR-PUP (40k) SS / MS",
+          "78.39 / 81.57"
+        ],
+        [
+          "SETR-PUP (80k) SS / MS",
+          "79.34 / 82.15"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Cityscapes test server mIoU (%)",
+      "columns": [
+        "Method",
+        "mIoU"
+      ],
+      "rows": [
+        [
+          "PSPNet",
+          "78.40"
+        ],
+        [
+          "BiSeNet",
+          "78.90"
+        ],
+        [
+          "PSANet",
+          "80.10"
+        ],
+        [
+          "OCNet",
+          "80.10"
+        ],
+        [
+          "DenseASPP",
+          "80.60"
+        ],
+        [
+          "SETR-PUP (100k)",
+          "81.08"
+        ],
+        [
+          "DANet",
+          "81.50"
+        ],
+        [
+          "Axial-DeepLab-XL",
+          "79.90"
+        ],
+        [
+          "CCNet",
+          "81.90"
+        ],
+        [
+          "SETR-PUP (fine + coarse data)",
+          "81.64"
+        ]
+      ],
+      "source": "Table 7"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "mIoU",
+      "meaning": "mean Intersection-over-Union across classes: per class, overlap area divided by union area of prediction and ground truth, averaged over classes",
+      "better": "higher",
+      "context": "the primary metric on all three benchmarks; Cityscapes uses the 19-class fine set, ADE20K 150 classes, Pascal Context 60 classes"
+    },
+    {
+      "name": "#Params",
+      "meaning": "total trainable parameters of the full segmentation model (encoder + decoder)",
+      "better": "lower",
+      "context": "T-Large SETR costs 305-318M params vs 47-69M for CNN baselines - the accuracy win is not free"
+    },
+    {
+      "name": "Output stride",
+      "meaning": "ratio of input resolution to feature-map resolution",
+      "better": "lower",
+      "context": "SETR is pinned at 16 by patch size (GPU memory); dilated FCN baselines run stride 8, so SETR's decoders must recover the lost detail"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Pre-training is load-bearing: random init collapses SETR-PUP to 42.27 on Cityscapes vs 79.34 from ViT/DeiT weights",
+      "evidence": "SETR-PUP with Pre='R' scores 42.27 at 40k iterations; the identical architecture with ImageNet pre-training scores 79.34 at 80k",
+      "source": "Table 2"
+    },
+    {
+      "claim": "A pure transformer encoder with a tiny progressive decoder beats every CNN competitor on Cityscapes",
+      "evidence": "SETR-PUP reaches 79.34 single-scale / 82.15 multi-scale at 80k, above Axial-DeepLab-L (81.50 MS) and CCNet (80.20) - though Axial uses full 1024x2048 inputs and batch 32 vs SETR's 768x768 crops and batch 8",
+      "source": "Table 6"
+    },
+    {
+      "claim": "MLA sets the ADE20K record: 48.64 SS / 50.28 MS, first place on the test server on submission day",
+      "evidence": "SETR-MLA 50.28 MS vs DeepLab V3+ 46.40, OCRNet 45.70, CCNet 45.22; single model, 160k iterations, train+val data",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "SETR = plain ViT encoder (stride-16, no down-sampling) plus one of three tiny decoders.",
+    "PUP wins Cityscapes (82.15 MS); MLA wins ADE20K (50.28 MS) via multi-level fusion.",
+    "Naive already beats FCN; random init collapses to 42.27 - attention plus pre-training wins."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't SETR simply flatten pixels into tokens like it flattens patches?",
+      "a": "A 480x480 image has 691,200 pixels; self-attention needs an N x N matrix, so $691,200^2 \\sim 4.8e11$ entries - infeasible. Patchifying at 16x16 shrinks N to 900 and the attention matrix to 810,000 entries."
+    },
+    {
+      "q": "Why does PUP upsample 2x four times instead of one 16x step like Naive?",
+      "a": "One large bilinear jump blurs and amplifies noisy low-resolution predictions. PUP alternates 2x upsampling with conv layers $(2^4 = 16$ total), letting the network refine features at each intermediate resolution - worth ~1 point on Cityscapes (78.39 vs 77.90-class results, up to 82.15 MS)."
+    },
+    {
+      "q": "MLA borrows FPN's multi-level idea, but what is fundamentally different from a real FPN?",
+      "a": "In FPN, different layers have different spatial resolutions (a pyramid). In SETR all encoder features share stride 16, so MLA takes uniformly-spaced layers, reshapes each to H/16 x W/16 x C, runs parallel 3-layer conv streams with top-down addition, and concatenates - depth provides the multi-level semantics that resolution provides in a CNN."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vision Transformer (ViT)",
+      "one_line": "The encoder SETR reuses: linear patch projection + position embeddings + standard transformer blocks",
+      "learn": "vit-iclr2021"
+    },
+    {
+      "concept": "Multi-head self-attention",
+      "one_line": "Per-head softmax($QK^{T}$/sqrt(d))V mixing gives every patch a global receptive field in one layer",
+      "learn": "multi-head-attention"
+    },
+    {
+      "concept": "Fully convolutional networks",
+      "one_line": "The CNN segmentation baseline SETR compares against (and Hybrid-Base keeps as encoder)",
+      "learn": "fcn-cvpr2015"
+    },
+    {
+      "concept": "mIoU",
+      "one_line": "Class-averaged Intersection-over-Union between predicted and ground-truth masks - the paper's metric everywhere",
+      "learn": "iou-map"
+    },
+    {
+      "concept": "Feature pyramids",
+      "one_line": "Multi-scale fusion that inspires MLA - but with all features at stride 16 instead of a resolution pyramid",
+      "learn": null
+    },
+    {
+      "concept": "Transfer learning",
+      "one_line": "ImageNet-pretrained ViT/DeiT weights initialize the encoder; random init collapses accuracy (42.27 vs 79.34)",
+      "learn": "transfer-learning"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/setr-cvpr2021/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "SETR turns an image into a segmentation mask with a pure transformer: (a) patch embeddings feed a 24-layer encoder, then one of three simple decoders - (b) PUP progressive upsampling or (c) MLA multi-level feature fusion.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Every $16 \\times 16$ patch of the image is flattened, linearly projected, and given a learned position embedding, producing a sequence of tokens - 900 tokens for a $480 \\times 480$ input.",
+        "focus": [
+          [
+            0.015,
+            0.77,
+            0.165,
+            0.945
+          ],
+          [
+            0.19,
+            0.62,
+            0.44,
+            0.95
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The tokens pass through 24 stacked transformer layers. Inside the encoder the resolution never shrinks - features stay on a $1/16$ grid the whole way.",
+        "focus": [
+          [
+            0.19,
+            0.27,
+            0.44,
+            0.82
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Zooming into one layer: a multi-head self-attention block and an MLP block, each wrapped with layer norm and a residual connection.",
+        "focus": [
+          [
+            0.0,
+            0.06,
+            0.17,
+            0.69
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The decoder maps features to a class for every patch; the simplest variant predicts per-patch classes and upsamples by $16\\times$ in one step.",
+        "focus": [
+          [
+            0.19,
+            0.0,
+            0.46,
+            0.26
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "PUP (b) grows features gradually: four rounds of bilinear $2\\times$ upsampling interleaved with conv layers, stepping from $1/16$ resolution up to full size.",
+        "focus": [
+          [
+            0.44,
+            0.04,
+            0.98,
+            0.56
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "MLA (c) takes evenly spaced layers $Z^{6}, Z^{12}, Z^{18}, Z^{24}$, reshapes each to a 2D map, refines them with small conv nets, fuses them with top-down additions, then concatenates and upsamples $4\\times$.",
+        "focus": [
+          [
+            0.44,
+            0.58,
+            0.98,
+            0.97
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Takeaway: a pure transformer encoder plus three deliberately simple decoders is enough to top ADE20K and Pascal Context - no conv encoder needed.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/setr-cvpr2021/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "(a) Patch and Position Embedding feed a 24x Transformer Layer, then Decoder; (b) reshape, conv→2x upsamples through H/16 to H×W×19; (c) Z6/Z12/Z18/Z24 reshape, fuse via conv-conv-4x and ⊕.",
+      "caption": "Figure 1. Schematic illustration of the proposed SEgmentation TRansformer (SETR) (a). We first split an image into fixed-size patches, linearly embed each of them, add position embeddings, and feed the resulting sequence of vectors to a standard Transformer encoder. To perform pixel-wise segmentation, we introduce different decoder designs: (b) progressive upsampling (resulting in a variant called SETR-PUP); and (c) multi-level feature aggregation (a variant called SETR-MLA)."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Two rows; each: a photo at left, four feature maps right. Airplane silhouette or cow shape appears in each map, colors shifting from green/purple to flat two-tone blobs.",
+      "caption": "Figure 5. Visualization of output feature of layer Z1, Z9, Z17, Z24 of SETR trained on Pascal Context. Best viewed in color."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig8.png",
+      "label": "Figure 8",
+      "section": "story",
+      "what_to_see": "Eight groups: photo with one red dot beside its blue map. Each map glows over exactly one object - cow, raft with dog, horse, jet, airplane, tram, child, white cat.",
+      "caption": "Figure 8. The first and third columns show images from Pascal Context. The second and fourth columns illustrate the attention map of the picked points (red)."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig9.png",
+      "label": "Figure 9",
+      "section": "method",
+      "what_to_see": "Airplane photo top-left, then three tile rows of 12, 12, and 5. Every tile shows the airplane silhouette on colored backgrounds; hues run green, purple, blue across the rows.",
+      "caption": "Figure 9. Visualization of output feature of layer Z1-Z24 and U1-U5 of SETR-PUP trained on Pascal Context. Best view in color. First row: The input image. Second row: Layer Z1-Z12. Third row: Layer Z13-Z24. Fourth row: Layer U1-U5."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Street-scene pairs in three rows; magenta masks cover roads and sidewalks, pedestrians tinted red. Red rectangles mark differing regions: pedestrians, a pole, building walls, small distant vehicles.",
+      "caption": "Figure 4. Qualitative results on Cityscapes: SETR (right column) vs. dilated FCN baseline (left column) in each pair. Best viewed in color and zoom in."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "ADE20K pairs: SETR (right) vs dilated FCN (left). The transformer keeps lamp, bed and furniture boundaries crisp where the CNN baseline bleeds colors across objects (red boxes).",
+      "caption": "Figure 2. Qualitative results on ADE20K: SETR (right column) vs. dilated FCN baseline (left column) in each pair. Best viewed in color and zoom in."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Pascal Context pairs: SETR (right) vs dilated FCN (left). SETR segments the plane and the person as coherent whole objects instead of scattered fragments.",
+      "caption": "Figure 3. Qualitative results on Pascal Context: SETR (right column) vs. dilated FCN baseline (left column) in each pair. Best viewed in color and zoom in."
+    },
+    {
+      "file": "assets/figs/setr-cvpr2021/fig10.png",
+      "label": "Figure 10",
+      "section": "story",
+      "what_to_see": "Two 5×5 grids of photos: planes, trains, buses, animals and people glow bright while backgrounds fade to near-black - each highlighted region matches one whole object.",
+      "caption": "Figure 10. More examples of attention maps from SETR-PUP trained on Pascal Context."
+    }
+  ]
+}

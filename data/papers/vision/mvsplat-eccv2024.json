@@ -1,0 +1,695 @@
+{
+  "id": "mvsplat-eccv2024",
+  "title": "MVSplat: Efficient 3D Gaussian Splatting from Sparse Multi-view Images",
+  "authors": [
+    "Yuedong Chen",
+    "Haofei Xu",
+    "Chuanxia Zheng",
+    "Bohan Zhuang",
+    "Marc Pollefeys",
+    "Andreas Geiger",
+    "Tat-Jen Cham",
+    "Jianfei Cai"
+  ],
+  "year": 2024,
+  "conference": "ECCV",
+  "venue": "ECCV 2024",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "3d-gaussians",
+    "novel-view-synthesis",
+    "feed-forward",
+    "cost-volume",
+    "depth-estimation",
+    "sparse-views"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2403.14627",
+  "pdf_url": "https://arxiv.org/pdf/2403.14627",
+  "code_url": "https://github.com/donydchen/mvsplat",
+  "tldr": "MVSplat predicts clean feed-forward 3D Gaussians from a few posed images. A plane-swept cost volume localizes Gaussian centers, photometric loss alone trains the model, and it beats pixelSplat with 10× fewer parameters.",
+  "why_it_matters": "3D Gaussian Splatting renders at hundreds of frames per second, but the original method fits one scene by optimizing millions of Gaussians for minutes. Feed-forward models try to predict those Gaussians in a single network pass instead. MVSplat shows that the decisive design choice is where Gaussian centers come from: a plane-swept cost volume that explicitly measures cross-view feature similarity at 128 candidate depths, followed by softmax depth and deterministic unprojection. The result is the state of the art on RealEstate10K (PSNR 26.39) and ACID (PSNR 28.25) with only 12M parameters, 10× fewer than pixelSplat's 125M, and the fastest feed-forward inference among compared methods at 0.044s per scene. Because the cost volume encodes relative feature similarities rather than absolute feature values, the model also generalizes far better across datasets, which matters for anyone who wants to train once and deploy on many domains.",
+  "prerequisites": "Familiarity with camera projection matrices, multi-view geometry basics, and the 3D Gaussian Splatting representation is assumed; a working knowledge of transformers and attention helps but is not essential.",
+  "problem": "Feed-forward novel view synthesis must predict a full 3D Gaussian scene from only two (or a few) posed images. pixelSplat does this by regressing a probabilistic depth per pixel and placing three Gaussians along it, which is fast but yields blurry renderings, floating artifacts, and geometry that only becomes usable after 50,000 steps of per-scene fine-tuning with depth regularization. Its pure feature-aggregation decoder also ties everything to the absolute scale of learned features, so performance collapses when input images come from a different dataset. MVSplat asks whether a classical stereo technique - the cost volume - can supply explicit geometric evidence instead, without giving up single-pass feed-forward efficiency.",
+  "method": "MVSplat learns a mapping $f_{\\theta}$ from $K$ posed images $\\{(I^i, P_i)\\}_{i=1}^K$, with $P_i = K_i[R_i|t_i]$, directly to a pixel-aligned set of $H \\times W \\times K$ 3D Gaussians $\\{(\\mu_j, \\alpha_j, \\Sigma_j, c_j)\\}$ (Eq. 1). The architecture has two branches: a multi-view depth estimator whose unprojected depth maps become the Gaussian centers, and a small parameter branch predicting opacity, covariance and color. Everything is built only from 2D convolutions and attention - no 3D convolutions - which is the source of its speed.\n\nMulti-view feature extraction. A shallow ResNet-like CNN first produces per-view features at $\\frac{H}{4} \\times \\frac{W}{4}$ resolution. A multi-view transformer then exchanges information between views with self-attention and cross-attention layers (6 layers in total), using Swin-style local window attention for efficiency. With more than two views, each view attends to all other views with identical parameters, so the model accepts an arbitrary number of inputs. The output is a set of cross-view aware features $\\{F^i\\}$.\n\nCost volume construction. For each view $i$, the model samples $D = 128$ inverse-depth candidates $\\{d_m\\}$ between a near and a far bound. View $j$'s features are warped into view $i$ at each candidate depth with the plane-sweep operation $F^{j \\to i}_{d_m} = \\mathcal{W}(F^j, P_i, P_j, d_m)$ (Eq. 2), then correlated with the unwarped features by scaled dot product $C^i_{d_m} = \\frac{F^i \\cdot F^{j \\to i}_{d_m}}{\\sqrt{C}}$ (Eq. 3). Correlations from all other views are averaged pixel-wise, giving view $i$'s cost volume $C^i \\in \\mathbb{R}^{\\frac{H}{4} \\times \\frac{W}{4} \\times D}$ (Eq. 4). This is where the geometry lives: each voxel answers 'how much does this pixel look like that pixel if it sits at depth $d_m$?'\n\nCost volume refinement. A lightweight 2D U-Net takes the concatenation of $F^i$ and $C^i$ and predicts a residual $\\Delta C^i$ added back to the volume (Eq. 5), producing $\\tilde{C}^i$. Three cross-view attention layers sit at the U-Net's lowest resolution so views keep exchanging information, and a CNN upsampler lifts the refined volume to $\\hat{C}^i \\in \\mathbb{R}^{H \\times W \\times D}$.\n\nDepth estimation and refinement. Depth is read out as $V^i = \\mathrm{softmax}(\\hat{C}^i)\\, G$ with $G = [d_1, \\dots, d_D]$ (Eq. 6) - a soft argmin over candidates rather than a raw regression. The softmax distribution also doubles as matching confidence: its maximum predicts opacity. A second lightweight 2D U-Net, again with cross-view attention at the lowest resolution, predicts residual depths that are added to $V^i$ to form the final per-view depth map.\n\nGaussian parameters. Each per-view depth map is unprojected with the camera matrices into a world-frame point cloud, and the clouds are combined by a simple deterministic union - these points are the Gaussian centers $\\mu$. Opacity $\\alpha$ comes from two convolutions applied to the softmax matching confidence. Covariance is parameterized as $\\Sigma = R(\\theta)^T \\mathrm{diag}(s) R(\\theta)$ from a quaternion rotation and scale, and color $c$ is computed from predicted spherical-harmonic coefficients; both are produced by two convolution layers reading the concatenated image features, refined cost volume and original images.\n\nTraining. Novel views are rendered with a CUDA 3DGS rasterizer, and the model is supervised only photometrically: a linear combination of $\\ell_2$ and LPIPS losses with weights 1 and 0.05, on RealEstate10K (67,477 scenes) or ACID (11,075 scenes), at $256 \\times 256$ resolution, 300,000 iterations on a single A100 with Adam. No depth supervision, no normal or smoothness regularizers, no per-scene fine-tuning. Efficiency follows from the design: the encoder runs in 0.043s versus pixelSplat's 0.102s, and predicting one Gaussian per pixel instead of three makes rendering faster too (0.0015s vs 0.0025s), for roughly 500 FPS rendering.\n\nThree design decisions carry the efficiency story. First, no 3D convolutions anywhere: all refinement happens in 2D on the cost volume, unlike classic MVS pipelines that convolve in 3D. Second, MVSplat predicts one Gaussian per pixel rather than pixelSplat's three, cutting both model memory and render time while the deterministic union of unprojected point clouds replaces sampling from a probabilistic depth distribution. Third, correlation-based matching is invariant to the absolute scale of features - the paper attributes pixelSplat's cross-dataset failures to its reliance on raw feature aggregation - which is why a single RealEstate10K-trained model matches an ACID-trained pixelSplat. In supplementary ablations the authors report that the cost volume design also boosts pixelSplat itself, that Swin Transformer beats Epipolar Transformer as the backbone, and that predicting more Gaussians still helps, showing the recipe composes with its predecessor.",
+  "key_equations": [
+    {
+      "latex": "f_{\\theta}: \\{(I^i, P_i)\\}_{i=1}^{K} \\mapsto \\{(\\mu_j, \\alpha_j, \\Sigma_j, c_j)\\}_{j=1}^{H \\times W \\times K}",
+      "explanation": "The whole model (Eq. 1). Given K posed images, the network directly outputs H·W·K pixel-aligned 3D Gaussians, each with a center, opacity, covariance and color. This single-pass mapping is what makes MVSplat feed-forward.",
+      "intuition": "One network pass turns posed photos into a renderable 3D scene - no per-scene optimization, no test-time training.",
+      "symbols": [
+        {
+          "symbol": "f_{\\theta}",
+          "meaning": "the feed-forward network with learnable parameters θ"
+        },
+        {
+          "symbol": "I^i",
+          "meaning": "the i-th input image, shape H×W×3"
+        },
+        {
+          "symbol": "P_i",
+          "meaning": "camera projection matrix of view i"
+        },
+        {
+          "symbol": "K",
+          "meaning": "number of input views"
+        },
+        {
+          "symbol": "H \\times W",
+          "meaning": "image resolution; each pixel of each view owns one Gaussian"
+        },
+        {
+          "symbol": "\\mu_j",
+          "meaning": "center position of the j-th 3D Gaussian"
+        },
+        {
+          "symbol": "\\alpha_j",
+          "meaning": "opacity of the j-th Gaussian"
+        },
+        {
+          "symbol": "\\Sigma_j",
+          "meaning": "3D covariance (shape + orientation) of the j-th Gaussian"
+        },
+        {
+          "symbol": "c_j",
+          "meaning": "color of the j-th Gaussian, from spherical-harmonic coefficients"
+        }
+      ]
+    },
+    {
+      "latex": "F^{j \\to i}_{d_m} = \\mathcal{W}(F^j, P_i, P_j, d_m) \\in \\mathbb{R}^{\\frac{H}{4} \\times \\frac{W}{4} \\times C}",
+      "explanation": "Plane-sweep warping (Eq. 2). View j's features are re-sampled into view i's image plane, assuming the content sits at inverse-depth candidate d_m. Doing this for all 128 candidates builds the hypothesis stack of classical stereo matching.",
+      "intuition": "If a point really lies at depth d_m, warping by d_m should make view j's features land exactly on view i's features.",
+      "symbols": [
+        {
+          "symbol": "F^j",
+          "meaning": "cross-view-aware Transformer features of view j"
+        },
+        {
+          "symbol": "F^{j \\to i}_{d_m}",
+          "meaning": "view j's features warped into view i's frame at depth candidate d_m"
+        },
+        {
+          "symbol": "\\mathcal{W}",
+          "meaning": "the warping (homography-based resampling) operation"
+        },
+        {
+          "symbol": "P_i, P_j",
+          "meaning": "camera projection matrices of views i and j"
+        },
+        {
+          "symbol": "d_m",
+          "meaning": "the m-th sampled inverse-depth candidate, m = 1…D with D = 128"
+        },
+        {
+          "symbol": "C",
+          "meaning": "feature channel dimension"
+        }
+      ]
+    },
+    {
+      "latex": "C^i_{d_m} = \\frac{F^i \\cdot F^{j \\to i}_{d_m}}{\\sqrt{C}} \\in \\mathbb{R}^{\\frac{H}{4} \\times \\frac{W}{4}}",
+      "explanation": "Cross-view correlation (Eq. 3). A scaled dot product between the unwarped features and each warped hypothesis measures matching evidence per pixel. Correlations from every other view are averaged pixel-wise, which is what makes the model invariant to the number of input views.",
+      "intuition": "Each depth slice stores 'how well do the two views agree here?' - high where the hypothesis puts the same surface in both images.",
+      "symbols": [
+        {
+          "symbol": "C^i_{d_m}",
+          "meaning": "matching score at depth d_m for view i's cost volume"
+        },
+        {
+          "symbol": "F^i",
+          "meaning": "features of the reference view i"
+        },
+        {
+          "symbol": "F^{j \\to i}_{d_m}",
+          "meaning": "view j's features warped to view i at depth d_m"
+        },
+        {
+          "symbol": "\\sqrt{C}",
+          "meaning": "scaling by the square root of channels, as in attention"
+        },
+        {
+          "symbol": "D",
+          "meaning": "number of depth candidates (128 in the paper)"
+        }
+      ]
+    },
+    {
+      "latex": "C^i = [C^i_{d_1}, C^i_{d_2}, \\dots, C^i_{d_D}] \\in \\mathbb{R}^{\\frac{H}{4} \\times \\frac{W}{4} \\times D}",
+      "explanation": "The per-view cost volume (Eq. 4): a 3D stack holding the matching score of every pixel at every depth candidate, computed for all K views. This is the explicit geometric memory of the model, and the ablation shows removing it costs more than 3 dB PSNR.",
+      "intuition": "A 3D 'hypothesis cube': pixel × depth × similarity. Softmax later turns each column into a probability distribution over depths.",
+      "symbols": [
+        {
+          "symbol": "C^i",
+          "meaning": "view i's cost volume"
+        },
+        {
+          "symbol": "C^i_{d_m}",
+          "meaning": "its m-th depth slice, the matching score at depth d_m"
+        },
+        {
+          "symbol": "\\frac{H}{4} \\times \\frac{W}{4}",
+          "meaning": "quarter-resolution spatial grid where the volume is built"
+        },
+        {
+          "symbol": "D",
+          "meaning": "depth candidates per column, D = 128"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{C}^i = C^i + \\Delta C^i",
+      "explanation": "Cost volume refinement (Eq. 5). A lightweight 2D U-Net, fed with the concatenated Transformer features and raw cost volume and running three cross-view attention layers at its lowest resolution, predicts a residual ΔCⁱ that sharpens ambiguous matches (e.g. texture-less regions). A CNN upsampler then lifts $\\tilde{C}^i$ to full resolution as $\\hat{C}^i$.",
+      "intuition": "Raw stereo correlations are noisy and blind in texture-less areas; the U-Net fills in plausible structure using context and other views.",
+      "symbols": [
+        {
+          "symbol": "\\tilde{C}^i",
+          "meaning": "refined cost volume of view i"
+        },
+        {
+          "symbol": "C^i",
+          "meaning": "raw cost volume from correlations"
+        },
+        {
+          "symbol": "\\Delta C^i",
+          "meaning": "residual predicted by the refinement U-Net, shape (H/4)×(W/4)×D"
+        },
+        {
+          "symbol": "\\hat{C}^i",
+          "meaning": "refined volume after CNN upsampling to H×W×D"
+        }
+      ]
+    },
+    {
+      "latex": "V^i = \\mathrm{softmax}(\\hat{C}^i)\\, G \\in \\mathbb{R}^{H \\times W}, \\quad G = [d_1, d_2, \\dots, d_D]",
+      "explanation": "Softmax depth readout (Eq. 6). Normalizing the refined cost volume along the depth axis and taking a weighted average of the candidates G gives a differentiable soft-argmin depth map per view. Its per-pixel maximum also serves as matching confidence and drives opacity prediction. A second U-Net adds residual depths on top.",
+      "intuition": "Instead of regressing depth directly, pick it probabilistically from 128 discrete hypotheses - the same trick that makes MVSNet-style stereo robust, now baked into a Gaussian predictor.",
+      "symbols": [
+        {
+          "symbol": "V^i",
+          "meaning": "predicted inverse-depth map of view i"
+        },
+        {
+          "symbol": "\\mathrm{softmax}(\\hat{C}^i)",
+          "meaning": "per-pixel probability distribution over the D depth candidates"
+        },
+        {
+          "symbol": "G",
+          "meaning": "the vector of depth candidates [d₁ … d_D]"
+        },
+        {
+          "symbol": "H \\times W",
+          "meaning": "output depth map resolution"
+        }
+      ]
+    },
+    {
+      "latex": "\\Sigma = R(\\theta)^{T} \\, \\mathrm{diag}(s) \\, R(\\theta)",
+      "explanation": "Covariance parameterization of Section 3.2. The network predicts a scale vector s and a quaternion θ encoding rotation; the covariance is their composition, the standard 3DGS trick that guarantees a positive-semidefinite shape. Color comes separately from spherical-harmonic coefficients.",
+      "intuition": "Every Gaussian is a stretched, rotated ellipsoid - here each of the H·W·K ellipsoids is placed exactly where multi-view stereo says a surface point is.",
+      "symbols": [
+        {
+          "symbol": "\\Sigma",
+          "meaning": "the Gaussian's 3D covariance matrix"
+        },
+        {
+          "symbol": "s",
+          "meaning": "predicted scaling vector (per-axis sizes)"
+        },
+        {
+          "symbol": "R(\\theta)",
+          "meaning": "rotation matrix decoded from quaternion θ"
+        },
+        {
+          "symbol": "\\mathrm{diag}(s)",
+          "meaning": "diagonal scale matrix built from s"
+        }
+      ]
+    }
+  ],
+  "experiments": "All models are trained and evaluated on two large-scale benchmarks: RealEstate10K (67,477 train / 7,289 test scenes, indoor video game and real-estate footage) and ACID (11,075 / 1,972 scenes, aerial nature footage), both at 256×256 with two input views and three rendered novel views; DTU (16 validation scenes, 4 novel views) is used for cross-dataset and multi-view tests. Training uses a single A100, Adam, and 300,000 iterations with a CUDA 3DGS renderer. In Table 1, MVSplat surpasses pixelNeRF, GPNR, AttnRend, MuRF and pixelSplat on every metric on both benchmarks - 26.39 PSNR / 0.869 SSIM / 0.128 LPIPS on RealEstate10K and 28.25 / 0.843 / 0.144 on ACID - while being the fastest (0.044s total time including encoding and rendering, ~22 fps end-to-end) and one of the smallest (12M parameters). Its encoder alone takes 0.043s versus pixelSplat's 0.102s, and rendering one Gaussian per pixel instead of three takes 0.0015s versus 0.0025s. Figure 4 shows MVSplat's Gaussians and depth maps are far cleaner than pixelSplat's feed-forward output, which needs 50,000 steps of fine-tuning plus depth regularization to reach comparable geometry. Cross-dataset (Table 2): trained only on RealEstate10K, MVSplat zero-shots to ACID at 28.15 PSNR - slightly above pixelSplat's model actually trained on ACID (28.14) - and to DTU at 13.94 versus pixelSplat's 12.89, with LPIPS gains that grow as the domain gap grows (DTU LPIPS 0.385 vs 0.560). With 3 input views on DTU, MVSplat improves to 14.30 PSNR while pixelSplat degrades to 12.52. Ablations (Table 3, Fig. 6): removing the cost volume collapses PSNR from 26.12 to 22.83 (+0.064 LPIPS, nearly 50% relative) and visually degenerates to an overlay of the two input views; removing cross-view attention costs ~1 dB and causes over-fitting; removing the refinement U-Net costs ~0.7 dB, hurting most on content visible in only one input; adding depth refinement ('base + refine', the final model) reaches 26.39.",
+  "limitations": "MVSplat still needs accurate camera poses for every input view, since unprojection is deterministic; it is evaluated at 256×256 resolution, and object-centric DTU reconstruction remains hard (PSNR ~14 even cross-dataset). Because it predicts one Gaussian per pixel per view, scene detail is ultimately capped by input resolution, and multi-view benefit was verified only up to 3 context views. The near/far depth bounds must be set per scene type, and the softmax depth readout quantizes toward the 128 sampled candidates, with the residual refinement U-Net compensating rather than fully removing that effect.",
+  "impact": "MVSplat became the standard recipe for feed-forward 3DGS novel view synthesis: cost-volume-based pixel-aligned Gaussians trained with photometric loss only. It showed that explicit stereo geometry beats probabilistic depth regression for both quality and cross-dataset generalization, at a fraction of the parameters, and its code and fast 3DGS rendering pipeline (roughly 500 FPS rendering) are widely reused in follow-up work on sparse-view reconstruction and generative scene models.",
+  "reading_guide": "Start with the teaser (Fig. 1) and the pipeline overview (Fig. 2) to see where each piece sits. Then read Section 3.1 top-down: features → cost volume (Eqs. 2-4) → refinement (Eq. 5) → softmax depth (Eq. 6); if you have done MVSNet-style stereo, this will feel familiar - the novelty is what happens after depth. Table 1 is the headline, Table 2 is the generalization argument, and Table 3 plus Fig. 6 tell you which component actually matters (the cost volume, by far). Skip the related work unless you are comparing feature-aggregation decoders.",
+  "discussion_questions": [
+    "Why does the cost volume's relative-similarity representation generalize across datasets while pixelSplat's absolute feature aggregation does not?",
+    "MVSplat predicts one Gaussian per pixel while pixelSplat predicts three; what would a hybrid that adds a few Gaussians in low-confidence regions cost and gain?",
+    "Could the deterministic unprojection be replaced with a learned depth prior for regions with no cross-view evidence, such as texture-less walls?",
+    "The transformer uses Swin local window attention for efficiency; when would global cross-view attention be worth its cost?"
+  ],
+  "glossary": [
+    {
+      "term": "Feed-forward reconstruction",
+      "explanation": "Predicting a full 3D scene representation in one network pass, with no per-scene optimization at test time."
+    },
+    {
+      "term": "Cost volume",
+      "explanation": "A 3D stack of matching scores, one per pixel per depth hypothesis, built by warping features across views."
+    },
+    {
+      "term": "Plane-sweep stereo",
+      "explanation": "Classical MVS technique that sweeps depth planes to build a cost volume, here reused inside a neural Gaussian predictor."
+    },
+    {
+      "term": "Pixel-aligned Gaussians",
+      "explanation": "Placing one 3D Gaussian at every pixel of every input view, so the Gaussian set grows with resolution and view count."
+    },
+    {
+      "term": "Softmax depth",
+      "explanation": "Reading depth as a probability-weighted average over discrete depth candidates instead of regressing it directly."
+    },
+    {
+      "term": "Photometric supervision",
+      "explanation": "Training only by comparing rendered novel views with ground-truth pixels (here $\\ell_2$ plus LPIPS), with no depth labels."
+    },
+    {
+      "term": "Spherical harmonics color",
+      "explanation": "View-dependent color encoding used by 3DGS; MVSplat predicts its coefficients per Gaussian."
+    },
+    {
+      "term": "Cross-view attention",
+      "explanation": "Transformer attention where each view's tokens query all other views', letting the model share geometry evidence."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2403.14627",
+    "https://arxiv.org/pdf/2403.14627",
+    "https://doi.org/10.1007/978-3-031-72664-4_21",
+    "https://donydchen.github.io/mvsplat"
+  ],
+  "verified": true,
+  "one_liner": "A plane-swept cost volume turns sparse posed photos into clean feed-forward 3D Gaussians, beating pixelSplat with 10× fewer parameters.",
+  "figure_anim": {
+    "figure": "assets/figs/mvsplat-eccv2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "The full pipeline: posed photos become multi-view features, a plane-swept cost volume, predicted 3D Gaussians, and a rendered novel view.",
+        "focus": []
+      },
+      {
+        "caption": "The input: two posed photos of the same scene. A Multi-View Transformer with cross-view attention encodes them into image features.",
+        "focus": [[0.01, 0.0, 0.26, 0.92]]
+      },
+      {
+        "caption": "Matching across views: feature pairs are compared to build a plane-swept cost volume that says where each 3D point likely lies.",
+        "focus": [[0.255, 0.05, 0.48, 0.9]]
+      },
+      {
+        "caption": "A 2D U-Net with cross-view attention turns each cost volume into per-pixel Gaussian attributes: opacity, covariance, and color.",
+        "focus": [[0.45, 0.0, 0.67, 0.85]]
+      },
+      {
+        "caption": "Unprojecting the per-view attributes into one shared space yields the set of 3D Gaussians for the scene.",
+        "focus": [[0.55, 0.0, 1.0, 0.92]]
+      },
+      {
+        "caption": "Key takeaway: the Gaussians render a novel view, and photometric loss alone trains the whole model — no depth supervision needed.",
+        "focus": [[0.70, 0.02, 1.0, 0.92]]
+      }
+    ]
+  },
+  "keywords": [
+    {
+      "term": "3D Gaussian Splatting",
+      "meaning": "rendering with millions of anisotropic ellipsoids rasterized instead of ray-marched",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "cost volume",
+      "meaning": "per-pixel matching scores across 128 depth hypotheses, built by plane-sweep warping",
+      "foundation": "optical-flow"
+    },
+    {
+      "term": "feed-forward 3DGS",
+      "meaning": "predicting Gaussian scenes in one pass instead of per-scene optimization",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "pixel-aligned prediction",
+      "meaning": "one Gaussian owned by each pixel of each input view, total H·W·K"
+    },
+    {
+      "term": "softmax depth",
+      "meaning": "differentiable soft-argmin over discrete depth candidates instead of regression"
+    },
+    {
+      "term": "cross-view attention",
+      "meaning": "each view's features attend to all other views, enabling arbitrary view counts",
+      "foundation": "attention"
+    },
+    {
+      "term": "photometric loss",
+      "meaning": "train only on rendered-vs-ground-truth pixels, here $\\ell_2$ plus 0.05·LPIPS",
+      "foundation": "nerf-rendering"
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "read_first": [
+    "3dgs-siggraph2023",
+    "pixelnerf-cvpr2020"
+  ],
+  "read_next": [
+    "fsgs-eccv2024",
+    "4dgs-cvpr2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[K posed images] --> B[CNN + Swin transformer features]\n  B --> C[Plane-sweep warp to 128 depths]\n  C --> D[Correlation → cost volume]\n  D --> E[2D U-Net refinement + cross-view attention]\n  E --> F[Softmax over depths → per-view depth]\n  F --> G[Unproject + union → Gaussian centers]\n  B --> H[Conv heads: opacity, Σ, SH color]\n  G --> I[3D Gaussians]\n  H --> I\n  I --> J[CUDA 3DGS render → ℓ2 + 0.05·LPIPS loss]",
+    "caption": "MVSplat pipeline: multi-view features are correlated across 128 depth hypotheses, refined, softmax-read into depths, and unprojected into pixel-aligned 3D Gaussians supervised only by rendered photometric loss."
+  },
+  "idea_in_5": "Feed-forward 3DGS predicts splats in one pass, but pixelSplat's probabilistic depth leaves floaters. MVSplat instead builds a cost volume by plane sweeping, matching features across views at 128 candidate depths. A 2D U-Net refines it, softmax picks the depth, and unprojection places clean Gaussian centers. Photometric loss alone trains everything end-to-end. It beats pixelSplat on RealEstate10K and ACID with 10× fewer parameters at double the speed.",
+  "analogy": "It works like a stereo engineer holding up 128 depth guesses: instead of regressing 'where is the surface?', MVSplat photographs the scene at each guess and keeps whichever makes the two input views agree - then paints one Gaussian at every agreeing pixel.",
+  "toy_example": "Two photos of a room 1 meter apart. Warping the left photo's features at 128 depths and correlating with the right photo produces, at each pixel, a bump in the score column at the depth where the surfaces actually align (say 3.2 m). Softmax gives a sharp distribution peaked at 3.2 m; unprojection puts the room's Gaussian ellipsoids exactly on that shell. Rendering a camera 30 cm to the right shows the doorframe crisp instead of pixelSplat's smeared overlay, because each ellipsoid knows precisely which surface it came from.",
+  "walkthrough": [
+    {
+      "title": "Extract multi-view features",
+      "what": "A shallow ResNet-like CNN downsamples each posed image 4×; a 6-layer transformer with Swin window attention and cross-view attention fuses information across views.",
+      "why": "Cross-view aware features are the raw material for matching; 2D-only design keeps the model fast."
+    },
+    {
+      "title": "Warp features across depth hypotheses",
+      "what": "Sample D = 128 inverse-depth candidates; warp each other view's features into the reference view at every candidate via plane sweeping (Eq. 2).",
+      "why": "Each depth hypothesis is a guess about where surfaces lie; warping tests that guess."
+    },
+    {
+      "title": "Correlate to build the cost volume",
+      "what": "Compute scaled dot-product correlations per depth (Eq. 3), average over all other views pixel-wise, and stack into Cⁱ ∈ $R^{H/4 × W/4 × D}$ (Eq. 4).",
+      "why": "The cost volume is explicit geometric evidence: matching score per pixel per depth, invariant to view count."
+    },
+    {
+      "title": "Refine the cost volume",
+      "what": "A lightweight 2D U-Net takes features + raw volume, adds residual ΔCⁱ (Eq. 5) with three cross-view attention layers at lowest resolution, and upsamples to H × W × D.",
+      "why": "Raw correlations are ambiguous in texture-less regions; the U-Net completes them, worth ~0.7 dB."
+    },
+    {
+      "title": "Read out depth by softmax",
+      "what": "Normalize the refined volume along depth and take a weighted average over candidates G: Vⁱ = softmax(Ĉⁱ)G (Eq. 6).",
+      "why": "Soft-argmin over discrete hypotheses is more robust than direct depth regression and yields confidence for free."
+    },
+    {
+      "title": "Refine depth with a second U-Net",
+      "what": "Another lightweight 2D U-Net, again with cross-view attention, predicts residual depths added to Vⁱ.",
+      "why": "Recovers sub-hypothesis precision; lifts the full model from 26.12 to 26.39 PSNR."
+    },
+    {
+      "title": "Unproject and assemble Gaussians",
+      "what": "Unproject per-view depths into world-frame point clouds and union them deterministically as Gaussian centers μ; predict opacity from softmax matching confidence, covariance from quaternion + scale, color from spherical harmonics.",
+      "why": "Deterministic centers give float-free geometry without fine-tuning; H·W·K pixel-aligned Gaussians."
+    },
+    {
+      "title": "Render and supervise photometrically",
+      "what": "Render novel views with a CUDA 3DGS rasterizer and minimize ℓ2 + 0.05·LPIPS against ground truth; train 300K iterations on one A100.",
+      "why": "No depth labels or regularizers needed - the cost volume supplies geometry through the rendering loss alone."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "caption": "MVSplat forward pass and training step; the 8 comments match the 8 walkthrough steps.",
+    "code": "# Step 1: multi-view features\nF = transformer(cnn_stack(images))            # Swin window + cross-view attention, 6 layers\nfor i in range(K):\n    # Step 2: plane-sweep warping\n    warped = [warp(F[j], P_i, P_j, d) for j != i for d in depths]   # D = 128 inverse-depth candidates\n    # Step 3: correlation -> cost volume\n    corr = [dot(F[i], w) / sqrt(C) for w in warped]\n    C[i] = stack_mean(corr)                   # (H/4, W/4, D), averaged over other views\n    # Step 4: cost volume refinement\n    dC = unet_refine(cat(F[i], C[i]))         # 3 cross-attn layers at lowest resolution\n    Chat[i] = upsample(C[i] + dC)             # (H, W, D)\n    # Step 5: softmax depth readout\n    V[i] = softmax(Chat[i], dim=-1) @ G       # G = [d_1 ... d_D]\n    conf[i] = softmax(Chat[i], dim=-1).max()  # matching confidence\n    # Step 6: depth refinement\n    V[i] = V[i] + depth_unet(images, F[i], V[i])\n    # Step 7: Gaussian assembly (pixel-aligned, H*W*K gaussians)\n    mu = unproject_union(V, P)                # per-view clouds -> world frame, deterministic union\n    alpha = conv2(conf)\n    Sigma = R(quat) @ diag(scale) @ R(quat).T\n    color = sh_coefficients(conv2(cat(F, Chat, images)))\n    # Step 8: photometric training\n    render = rasterize_3dgs(mu, alpha, Sigma, color, novel_camera)\n    loss = mse(render, gt) + 0.05 * lpips(render, gt)\n    loss.backward(); opt.step()               # 300K iters, single A100"
+  },
+  "results_tables": [
+    {
+      "caption": "Main comparison on RealEstate10K and ACID (2 input views, 3 novel views, 256×256). Time is encoder + rendering; MVSplat is fastest among all compared methods with 12M parameters.",
+      "columns": [
+        "Method",
+        "Time (s)",
+        "Params (M)",
+        "RE10K PSNR",
+        "RE10K SSIM",
+        "RE10K LPIPS",
+        "ACID PSNR",
+        "ACID SSIM",
+        "ACID LPIPS"
+      ],
+      "rows": [
+        [
+          "pixelNeRF",
+          "5.299",
+          "28.2",
+          "20.43",
+          "0.589",
+          "0.550",
+          "20.97",
+          "0.547",
+          "0.533"
+        ],
+        [
+          "GPNR",
+          "13.340",
+          "9.6",
+          "24.11",
+          "0.793",
+          "0.255",
+          "25.28",
+          "0.764",
+          "0.332"
+        ],
+        [
+          "AttnRend",
+          "1.325",
+          "125.1",
+          "24.78",
+          "0.820",
+          "0.213",
+          "26.88",
+          "0.799",
+          "0.218"
+        ],
+        [
+          "MuRF",
+          "0.186",
+          "5.3",
+          "26.10",
+          "0.858",
+          "0.143",
+          "28.09",
+          "0.841",
+          "0.155"
+        ],
+        [
+          "pixelSplat",
+          "0.104",
+          "125.4",
+          "25.89",
+          "0.858",
+          "0.142",
+          "28.14",
+          "0.839",
+          "0.150"
+        ],
+        [
+          "MVSplat (ours)",
+          "0.044",
+          "12.0",
+          "26.39",
+          "0.869",
+          "0.128",
+          "28.25",
+          "0.843",
+          "0.144"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Cross-dataset generalization: models trained only on RealEstate10K, tested zero-shot on ACID and DTU. The gain over pixelSplat grows with the domain gap; MVSplat's zero-shot ACID even slightly beats pixelSplat's ACID-trained model (28.14 PSNR).",
+      "columns": [
+        "Method",
+        "ACID PSNR",
+        "ACID SSIM",
+        "ACID LPIPS",
+        "DTU PSNR",
+        "DTU SSIM",
+        "DTU LPIPS"
+      ],
+      "rows": [
+        [
+          "pixelSplat",
+          "27.64",
+          "0.830",
+          "0.160",
+          "12.89",
+          "0.382",
+          "0.560"
+        ],
+        [
+          "MVSplat",
+          "28.15",
+          "0.841",
+          "0.147",
+          "13.94",
+          "0.473",
+          "0.385"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Ablations on RealEstate10K. 'base + refine' is the final model; all other rows are the base model without depth refinement. The cost volume is indispensable; 'w/o cross-view attention' over-fits, so its best run is reported.",
+      "columns": [
+        "Setup",
+        "PSNR",
+        "SSIM",
+        "LPIPS"
+      ],
+      "rows": [
+        [
+          "base + refine",
+          "26.39",
+          "0.869",
+          "0.128"
+        ],
+        [
+          "base",
+          "26.12",
+          "0.864",
+          "0.133"
+        ],
+        [
+          "w/o cost volume",
+          "22.83",
+          "0.753",
+          "0.197"
+        ],
+        [
+          "w/o cross-view attention",
+          "25.19",
+          "0.852",
+          "0.152"
+        ],
+        [
+          "w/o U-Net",
+          "25.45",
+          "0.847",
+          "0.150"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "PSNR",
+      "meaning": "peak signal-to-noise ratio between rendered and ground-truth novel views",
+      "better": "higher",
+      "context": "26.39 dB on RealEstate10K, 28.25 dB on ACID with 2 input views"
+    },
+    {
+      "name": "SSIM",
+      "meaning": "structural similarity index over image patches",
+      "better": "higher",
+      "context": "0.869 on RealEstate10K, best among all compared methods"
+    },
+    {
+      "name": "LPIPS",
+      "meaning": "perceptual distance in a deep feature space, aligned with human judgment",
+      "better": "lower",
+      "context": "0.128 on RealEstate10K; MVSplat's biggest win over baselines"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "MVSplat beats every prior feed-forward method on both benchmarks while being the fastest.",
+      "evidence": "26.39 PSNR / 0.128 LPIPS on RealEstate10K, 28.25 / 0.144 on ACID, at 0.044s per scene.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Cost-volume geometry transfers across datasets where feature aggregation collapses.",
+      "evidence": "Zero-shot from RealEstate10K to ACID: 28.15 vs pixelSplat's 27.64; DTU LPIPS 0.385 vs 0.560.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The cost volume is the critical component of the design.",
+      "evidence": "Removing it drops PSNR 26.12 → 22.83 and LPIPS +0.064, rendering a direct overlay of the input views.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Cost volume beats probabilistic depth: explicit cross-view matching gives float-free feed-forward Gaussians.",
+    "One Gaussian per pixel, deterministic unprojection: geometry from stereo evidence, not learned feature scales.",
+    "Relative-similarity features generalize: zero-shot RealEstate10K to ACID even beats pixelSplat's trained model."
+  ],
+  "self_check": [
+    {
+      "q": "Why does removing the cost volume collapse MVSplat's quality?",
+      "a": "Without cross-view matching evidence, per-view Gaussian predictions cannot align in a shared 3D space - the ablation renders a direct overlay of the two input views, losing more than 3 dB PSNR."
+    },
+    {
+      "q": "How does MVSplat accept any number of input views?",
+      "a": "Correlations from every other view are averaged pixel-wise and cross-view attention is per-view-against-all-others with shared parameters, so the computation never depends on K."
+    },
+    {
+      "q": "Why is MVSplat both smaller and faster than pixelSplat?",
+      "a": "The cost volume + lightweight 2D refinement replaces pixelSplat's heavy decoding (12M vs 125M params; encoder 0.043s vs 0.102s), and one Gaussian per pixel instead of three cuts rendering to 0.0015s vs 0.0025s."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Camera geometry",
+      "one_line": "Projection matrices map 3D points to pixels; unprojection reverses it with depth.",
+      "learn": "camera-geometry"
+    },
+    {
+      "concept": "3D Gaussian Splatting",
+      "one_line": "Scenes as anisotropic ellipsoids with opacity and color, rendered by rasterization at hundreds of FPS.",
+      "learn": "camera-geometry"
+    },
+    {
+      "concept": "Attention",
+      "one_line": "Query-key dot products let tokens exchange information; cross-attention does this across views.",
+      "learn": "attention"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig1.png",
+      "label": "Teaser: appearance and geometry vs pixelSplat",
+      "section": "idea",
+      "what_to_see": "Cleaner novel views, float-free 3D Gaussians, and bar charts: 125.1→12.0M parameters, 104→44 ms, ~380K→~131K Gaussians, 25.3→26.4 PSNR.",
+      "caption": "Fig. 1: Our MVSplat outperforms pixelSplat [1] in terms of both appearance and geometry quality with 10× fewer parameters and more than 2× faster inference speed."
+    },
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig2.png",
+      "label": "Pipeline overview",
+      "section": "method",
+      "what_to_see": "Left to right: multi-view transformer features, plane-sweep matching into per-view cost volumes, 2D U-Net refinement with cross-view attention, unprojected per-view depths combined into one Gaussian set, then rendering.",
+      "caption": "Fig. 2: Overview of MVSplat. Given multiple posed images as input, MVSplat first extracts multi-view image features with a Transformer. Then, the per-view cost volumes using plane sweeping are constructed. The Transformer features and cost volumes are concatenated together as input to a 2D U-Net (with cross-view attention) for cost volume refinement and predicting per-view depth maps. The per-view depth maps are unprojected to 3D and combined using a simple deterministic union operation as the 3D Gaussian centers. The opacity, covariance and color Gaussian parameters are predicted jointly with the depth maps. Finally, novel views are rendered from the predicted 3D Gaussians with the rasterization operation."
+    },
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig3.png",
+      "label": "Qualitative comparison with state of the art",
+      "section": "results",
+      "what_to_see": "Rows of RealEstate10K indoor scenes plus one ACID outdoor row; MVSplat keeps window frames, the stair handrail, lampshade and the distant bridge crisp while MuRF and pixelSplat smear them.",
+      "caption": "Fig. 3: Comparisons with the state of the art. The first three rows are from RealEstate10K (indoor scenes), while the last one is from ACID (outdoor scenes). Models are trained with a collection of training scenes from each indicated dataset, and tested on novel scenes from the same dataset. MVSplat surpasses all other competitive models in rendering challenging regions due to the effectiveness of our cost volume-based geometry representation."
+    },
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig4.png",
+      "label": "Gaussian and depth quality vs pixelSplat",
+      "section": "results",
+      "what_to_see": "Top: zoomed-out 3D Gaussian point clouds - pixelSplat's are covered in floating artifacts while MVSplat's are clean room shells. Bottom: matching depth maps; no fine-tuning was used for either model.",
+      "caption": "Fig. 4: Comparisons of 3D Gaussians (top) and depth maps (bottom). We compare the reconstructed geometry quality by visualizing zoom-out views of 3D Gaussians predicted by pixelSplat and our MVSplat, along with the predicted depth maps of two reference views. Extra fine-tuning is not performed on either model. Unlike pixelSplat that contains obvious floating artifacts, our MVSplat produces much higher quality 3D Gaussians and smoother depth, demonstrating the effectiveness of our cost volume-based 3D representation."
+    },
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig5.png",
+      "label": "Cross-dataset generalization",
+      "section": "results",
+      "what_to_see": "Models trained on RealEstate10K render zero-shot on ACID (coastline) and DTU (object-centric cans and cartons); pixelSplat blurs and hallucinates, MVSplat stays sharp in both domains.",
+      "caption": "Fig. 5: Cross-dataset generalization. Models trained on the source dataset RealEstate10K (indoor scenes) are used to conduct zero-shot test on scenes from target datasets ACID (outdoor scenes) and DTU (object-centric scenes), without any fine-tuning. pixelSplat tends to render blurry images with obvious artifacts since feature distributions in the target datasets differ from the one in the source, while our MVSplat renders competitive outputs thanks to the feature-invariant cost volume based design."
+    },
+    {
+      "file": "assets/figs/mvsplat-eccv2024/fig6.png",
+      "label": "Ablation error maps",
+      "section": "results",
+      "what_to_see": "Color-coded error maps against ground truth: 'w/o cost volume' degenerates into an input-view overlay; 'w/o U-Net' degrades single-view regions; 'w/o cross-attn' raises error everywhere; base and base + refine are darkest.",
+      "caption": "Fig. 6: Ablations on RealEstate10K. Colored error maps obtained by calculating the differences between the rendered images and the ground truth are attached for better comparison. All models are based on the “base” model, w/o depth refinement module. “w/o cross-attn” is short for “w/o cross-view attention”. Compared to “base”, “base+refine” slightly reduces errors, “w/o cost volume” leads to the largest drop, “w/o U-Net” harms contents on the right that only exist in one input view, while “w/o cross-attn” increases the overall error intensity."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/mvsplat-eccv2024.js",
+    "caption": "Five scenes: the floater problem, the five-stage pipeline, plane-sweep cost volume construction, softmax depth into pixel-aligned Gaussians, and the Table 1 leaderboard with 26.39 PSNR at 0.044 s and 12M parameters."
+  }
+}

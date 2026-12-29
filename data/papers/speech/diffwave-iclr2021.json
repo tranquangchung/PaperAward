@@ -1,0 +1,712 @@
+{
+  "id": "diffwave-iclr2021",
+  "title": "DiffWave: A Versatile Diffusion Model for Audio Synthesis",
+  "authors": [
+    "Zhifeng Kong",
+    "Wei Ping",
+    "Jiaji Huang",
+    "Kexin Zhao",
+    "Bryan Catanzaro"
+  ],
+  "year": 2021,
+  "conference": "ICLR",
+  "venue": "ICLR 2021",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "diffusion-models",
+    "vocoder",
+    "speech-synthesis",
+    "waveform-generation",
+    "audio-generation"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2009.09761",
+  "pdf_url": "https://arxiv.org/pdf/2009.09761",
+  "code_url": null,
+  "tldr": "DiffWave trains one network to denoise a noised waveform, turning speech synthesis into iterative denoising. The same recipe vocodes mel-spectrograms, generates unconditional audio, and produces class-conditional speech — in as few as 6 sampling steps.",
+  "why_it_matters": "Before DiffWave, waveform generation was split between autoregressive models (WaveNet: too slow to synthesize), GANs (WaveGAN: unstable training, mode collapse) and normalizing flows (WaveGlow/WaveFlow: fast but large and memory-hungry). DiffWave showed a single denoising objective covers all three audio-generation tasks — vocoding, unconditional generation, and class-conditional generation — with stable regression-style training, no adversarial loss, and fast sampling (5.6x real-time from 6 steps). Later diffusion audio models build on this line (not surveyed in the paper).",
+  "prerequisites": "You should know WaveNet-style autoregressive waveform modeling (`wavenet-arxiv2016`) and the mel-vocoder pipeline (`glow-tts-neurips2020`, `hifigan-neurips2020`), plus Gaussian distributions, Markov chains, and the ELBO. Dilated and residual convolutions help, but the paper's Appendix C reviews them.",
+  "problem": "Generate raw speech waveforms directly. A vocoder must turn an 80-band mel-spectrogram into 22.05 kHz samples; an unconditional model must invent coherent speech-like audio from nothing; a class-conditional model must produce a specific digit ('seven') on demand. Waveforms are brutal targets: 16,000-48,000 correlated samples per second with structure at every timescale. The 2019-2020 toolbox each had a fatal flaw: WaveNet is autoregressive (one sample at a time, ~500x slower than real-time without engineered kernels), WaveGAN-style adversarial training is unstable and collapses modes, and flow-based models like WaveGlow/WaveFlow are fast but need 22-88M parameters and careful invertibility constraints. DiffWave asks: can one stable, non-autoregressive formulation do all three jobs?",
+  "method": "DiffWave recasts waveform generation as iterative denoising. A fixed forward process gradually corrupts the waveform $x_0$ with Gaussian noise over $T$ steps along a Markov chain $q(x_t\\mid x_{t-1})=\\mathcal{N}(\\sqrt{1-\\beta_t}\\,x_{t-1},\\ \\beta_t I)$, where the schedule $\\beta_t$ grows with $t$. With $\\alpha_t=1-\\beta_t$ and $\\bar\\alpha_t=\\prod_s\\alpha_s$, every intermediate state has a closed form: $x_t=\\sqrt{\\bar\\alpha_t}\\,x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon$ for $\\epsilon\\sim\\mathcal{N}(0,I)$ — so training never needs to simulate the chain, it just noises a sample once at a random step. Nothing in this formulation mentions speech, which is exactly why the same machinery later serves vocoding, unconditional and class-conditional generation alike.\n\nThe reverse process is what gets learned. The model $p_\\theta$ approximates each backward transition $p_\\theta(x_{t-1}\\mid x_t)$ with a Gaussian of mean $\\mu_\\theta(x_t,t)$ and std $\\sigma_\\theta$; because the forward chain is Gaussian and closed-form, the optimal mean reduces to $\\mu_\\theta=\\frac{1}{\\sqrt{\\alpha_t}}\\big(x_t-\\frac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\epsilon_\\theta(x_t,t)\\big)$. The network only has to predict the added noise $\\epsilon_\\theta(x_t,t)$; everything else is algebra.\n\nTraining follows from the ELBO: a $\\kappa_t$-weighted sum of squared errors between the true noise $\\epsilon$ and the prediction on the noised waveform $\\sqrt{\\bar\\alpha_t}x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon$, with $\\kappa_t=\\frac{\\beta_t}{2\\alpha_t(1-\\bar\\alpha_{t-1})}$. DiffWave makes the key simplification — drop the $\\kappa_t$ weights entirely and minimize a plain unweighted $L_2$ loss $\\|\\epsilon-\\epsilon_\\theta(\\cdot,t)\\|^2$ with $t$ uniform over $\\{1,\\dots,T\\}$. The authors report this 'simple' objective trains better than the weighted one, and it turns generation into stable regression: no adversarial loss, no discriminators, no invertibility constraints. In practice, training drew random 16,000-sample clips on 8 Nvidia 2080Ti GPUs with Adam (learning rate $2\\times10^{-4}$, batch 16) for 1M steps, and the linear schedule used $\\beta_t\\in[10^{-4},0.02]$ for $T=200$ but $\\beta_t\\in[10^{-4},0.05]$ for $T\\leq 50$ — larger betas for smaller $T$ keep $q(x_T\\mid x_0)$ close to the Gaussian prior, so sampling can honestly start from pure noise.\n\nThe denoiser $\\epsilon_\\theta:\\mathbb{R}^L\\times\\mathbb{N}\\to\\mathbb{R}^L$ maps a noisy waveform plus the diffusion step to predicted noise. It is a bidirectional dilated-convolution residual network — the WaveNet backbone family, but non-causal (causal convolutions performed worse here). $N$ residual layers of $C$ channels are organized in $m$ blocks, each cycling dilations $[1,2,\\dots,2^{n-1}]$, with skip connections summed across layers. A stack's receptive field is $r=(k-1)\\sum_i d_i+1$: a 30-layer kernel-3 model with dilation cycle $[1,\\dots,512]$ reaches $r=6139$, only 0.38 s of 16 kHz audio per pass. The diffusion loop is what stretches this — iterating from $x_T$ to $x_0$ grows the effective receptive field up to $T\\times r$, which is why DiffWave produces coherent long-form unconditional audio where a single WaveNet pass cannot. The step $t$ enters as a 128-dim sinusoidal embedding pushed through three fully-connected layers (first two shared, last layer-specific) and broadcast-added into every residual layer. Deeper stacks and larger dilation cycles were also tried, but quality degraded — a ceiling the authors attribute to WaveNet-style convolutions.\n\nConditioning is additive. For vocoding, a local conditioner upsamples the 80-band mel-spectrogram 256x with two transposed 2-D conv layers (time stride 16, filters $[32,3]$, leaky ReLU $\\alpha=0.4$), maps it to $2C$ channels with layer-specific $1\\times1$ convolutions, and adds it as a bias to the dilated convolutions before the gated-tanh nonlinearity. For class-conditional generation, a global conditioner embeds the label (128-dim), maps it through a layer-specific $1\\times1$ conv to $2C$ channels, and adds the bias after the dilated convolution in each residual layer — unlike the local conditioner, it is not fed into the convolution itself. One architecture and one training recipe therefore cover vocoding, unconditional generation, and class-conditional generation.\n\nSampling starts from $x_T\\sim\\mathcal{N}(0,I)$ and steps $t=T,\\dots,1$: compute $\\mu_\\theta$ from Eq. 5, then draw $x_{t-1}\\sim\\mathcal{N}(\\mu_\\theta,\\tilde\\beta_t I)$ with $\\tilde\\beta_t=\\frac{1-\\bar\\alpha_{t-1}}{1-\\bar\\alpha_t}\\beta_t$. The authors observe that the effective denoising concentrates near $t=0$ — most early steps barely change the signal — so they collapse the chain: train with $T=200$ but infer with $T_{\\text{infer}}=6$ steps, losing only 0.02 MOS (4.42 vs 4.44) while reaching 5.6x (BASE) and 3.5x (LARGE) real-time on a V100 GPU without engineered kernels. Fast sampling reuses the same trained model — no retraining, no distillation — and both BASE and LARGE keep nearly all their quality at six steps. The whole system stays refreshingly simple: a Gaussian forward process nobody designs around, one regression loss, and a convolution stack borrowed wholesale from WaveNet, changed only where iteration makes causal masking unnecessary.",
+  "key_equations": [
+    {
+      "latex": "q(x_{1},\\dots,x_{T}\\mid x_{0})=\\prod_{t=1}^{T}q(x_{t}\\mid x_{t-1}),\\qquad q(x_{t}\\mid x_{t-1})=\\mathcal{N}\\!\\left(\\sqrt{1-\\beta_{t}}\\,x_{t-1},\\ \\beta_{t}I\\right)",
+      "explanation": "The fixed forward process: a Markov chain that shrinks the waveform by $\\sqrt{1-\\beta_t}$ and injects Gaussian noise of variance $\\beta_t$ at each of the $T$ steps. Nothing here is learned.",
+      "intuition": "Like submerging a photo in static: after enough steps the speech is pure noise — but every step is a known Gaussian, so any intermediate state is exactly computable.",
+      "symbols": [
+        {
+          "symbol": "x_0",
+          "meaning": "the clean target waveform"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "waveform after t noising steps"
+        },
+        {
+          "symbol": "T",
+          "meaning": "total number of diffusion steps (20-200 in the paper)"
+        },
+        {
+          "symbol": "\\beta_t",
+          "meaning": "noise variance scheduled at step t (linear schedule, e.g. 10⁻⁴ to 0.05)"
+        },
+        {
+          "symbol": "I",
+          "meaning": "identity matrix — noise is isotropic across samples"
+        }
+      ]
+    },
+    {
+      "latex": "\\alpha_{t}=1-\\beta_{t},\\quad \\bar{\\alpha}_{t}=\\prod_{s=1}^{t}\\alpha_{s},\\quad q(x_{t}\\mid x_{0})=\\mathcal{N}\\!\\left(\\sqrt{\\bar{\\alpha}_{t}}\\,x_{0},\\ (1-\\bar{\\alpha}_{t})\\,I\\right)",
+      "explanation": "Unrolling the chain: any noised state $x_t$ equals the clean waveform scaled by $\\sqrt{\\bar\\alpha_t}$ plus Gaussian noise of variance $1-\\bar\\alpha_t$ — computable in one shot from $x_0$.",
+      "intuition": "The trick that makes training cheap: sample one step t and one noise vector to build xₜ directly, instead of simulating t noising steps.",
+      "symbols": [
+        {
+          "symbol": "\\alpha_t",
+          "meaning": "signal retention factor at step t"
+        },
+        {
+          "symbol": "\\bar\\alpha_t",
+          "meaning": "cumulative signal retention after t steps; decays from ~1 to ~0"
+        },
+        {
+          "symbol": "\\beta_t",
+          "meaning": "per-step noise variance"
+        },
+        {
+          "symbol": "x_0",
+          "meaning": "clean waveform"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "noised waveform at step t"
+        }
+      ]
+    },
+    {
+      "latex": "p_{\\theta}(x_{0},\\dots,x_{T-1}\\mid x_{T})=\\prod_{t=1}^{T}p_{\\theta}(x_{t-1}\\mid x_{t}),\\qquad p_{\\theta}(x_{t-1}\\mid x_{t})=\\mathcal{N}\\!\\left(\\mu_{\\theta}(x_{t},t),\\ \\sigma_{\\theta}^{2}(x_{t},t)\\,I\\right)",
+      "explanation": "The learned reverse process: a Markov chain of Gaussian transitions that walks from pure noise $x_T$ back toward a clean waveform, with the network supplying each transition's mean.",
+      "intuition": "Generation is a denoising walk: each step asks 'what speech hides under this noise?' and moves a little closer. Step count trades speed for quality.",
+      "symbols": [
+        {
+          "symbol": "p_\\theta",
+          "meaning": "model distribution parameterized by network weights θ"
+        },
+        {
+          "symbol": "\\mu_\\theta(x_t,t)",
+          "meaning": "network-predicted mean of the reverse transition"
+        },
+        {
+          "symbol": "\\sigma_\\theta(x_t,t)",
+          "meaning": "reverse transition std (fixed to $tildeβₜ^{1/2}$, not learned)"
+        },
+        {
+          "symbol": "x_T",
+          "meaning": "pure Gaussian noise the chain starts from"
+        },
+        {
+          "symbol": "T",
+          "meaning": "number of reverse steps taken at inference"
+        }
+      ]
+    },
+    {
+      "latex": "\\mu_{\\theta}(x_{t},t)=\\frac{1}{\\sqrt{\\alpha_{t}}}\\left(x_{t}-\\frac{\\beta_{t}}{\\sqrt{1-\\bar{\\alpha}_{t}}}\\,\\epsilon_{\\theta}(x_{t},t)\\right),\\qquad \\sigma_{\\theta}(x_{t},t)=\\tilde{\\beta}_{t}^{1/2},\\quad \\tilde{\\beta}_{t}=\\frac{1-\\bar{\\alpha}_{t-1}}{1-\\bar{\\alpha}_{t}}\\,\\beta_{t}",
+      "explanation": "Reparameterization of the reverse mean: the network only predicts the noise $\\epsilon_\\theta(x_t,t)$; the mean follows by subtracting the predicted noise from $x_t$ and rescaling by $1/\\sqrt{\\alpha_t}$.",
+      "intuition": "Asking the network 'what noise sits on this signal?' is far easier than 'what does clean speech look like?' — the algebra converts one into the other exactly.",
+      "symbols": [
+        {
+          "symbol": "\\epsilon_\\theta(x_t,t)",
+          "meaning": "network's estimate of the noise added at step t"
+        },
+        {
+          "symbol": "\\mu_\\theta",
+          "meaning": "reverse-transition mean computed from the noise estimate"
+        },
+        {
+          "symbol": "\\tilde\\beta_t",
+          "meaning": "posterior variance of the reverse step (fixed, from the schedule)"
+        },
+        {
+          "symbol": "\\alpha_t,\\ \\bar\\alpha_t",
+          "meaning": "signal-retention factors from the forward schedule"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "current noisy waveform"
+        }
+      ]
+    },
+    {
+      "latex": "-\\mathrm{ELBO}=c+\\sum_{t=1}^{T}\\kappa_{t}\\,\\mathbb{E}\\left\\|\\epsilon-\\epsilon_{\\theta}\\!\\left(\\sqrt{\\bar{\\alpha}_{t}}\\,x_{0}+\\sqrt{1-\\bar{\\alpha}_{t}}\\,\\epsilon,\\ t\\right)\\right\\|_{2}^{2},\\qquad \\kappa_{t}=\\frac{\\beta_{t}}{2\\alpha_{t}(1-\\bar{\\alpha}_{t-1})},\\quad \\kappa_{1}=\\frac{1}{2\\alpha_{1}}",
+      "explanation": "The exact diffusion training objective: a $\\kappa_t$-weighted sum of squared errors between true noise $\\epsilon\\sim\\mathcal{N}(0,I)$ and the prediction on the noised waveform. $c$ is a constant independent of $\\theta$.",
+      "intuition": "Training is regression on noise. The weights κₜ emphasize certain diffusion steps (large κ₁ weights the final, hardest step). DiffWave's twist: throw the weights away — see the next equation.",
+      "symbols": [
+        {
+          "symbol": "\\epsilon",
+          "meaning": "ground-truth noise drawn from 𝒩(0,I)"
+        },
+        {
+          "symbol": "\\epsilon_\\theta",
+          "meaning": "network's noise prediction"
+        },
+        {
+          "symbol": "\\kappa_t",
+          "meaning": "ELBO weight per step (dropped in DiffWave's simple loss)"
+        },
+        {
+          "symbol": "c",
+          "meaning": "constant term, irrelevant to optimization"
+        },
+        {
+          "symbol": "\\bar\\alpha_t",
+          "meaning": "controls the signal/noise mix of the training input"
+        }
+      ]
+    },
+    {
+      "latex": "L=\\mathbb{E}_{t\\sim\\mathrm{Uniform}\\{1,\\dots,T\\}}\\left\\|\\epsilon-\\epsilon_{\\theta}\\!\\left(\\sqrt{\\bar{\\alpha}_{t}}\\,x_{0}+\\sqrt{1-\\bar{\\alpha}_{t}}\\,\\epsilon,\\ t\\right)\\right\\|_{2}^{2}",
+      "explanation": "The 'simple' objective DiffWave actually minimizes: the ELBO's per-step weights removed, with $t$ sampled uniformly. One gradient step per sampled $(x_0,\\epsilon,t)$ triple.",
+      "intuition": "Uniform weighting spreads capacity evenly across noise levels instead of starving easy steps. Empirically it trained better — a rare case where the simpler loss wins.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "training loss (mean squared error on noise)"
+        },
+        {
+          "symbol": "t",
+          "meaning": "diffusion step, uniform over ⦃1,…,T⦄"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "target noise"
+        },
+        {
+          "symbol": "\\epsilon_\\theta",
+          "meaning": "predicted noise"
+        },
+        {
+          "symbol": "x_0",
+          "meaning": "clean waveform used to build the noised input"
+        }
+      ]
+    },
+    {
+      "latex": "r=(k-1)\\sum_{i}d_{i}+1",
+      "explanation": "Receptive field of a stack of dilated convolutions: kernel size $k$ and per-layer dilations $d_i$. For DiffWave's 30-layer kernel-3 model with dilation cycle $[1,\\dots,512]$, $r=6139$.",
+      "intuition": "One denoising pass sees only 0.38 s of audio. But each reverse step widens the view, so T iterations multiply the field — that is how DiffWave stays globally coherent.",
+      "symbols": [
+        {
+          "symbol": "r",
+          "meaning": "receptive field size in samples"
+        },
+        {
+          "symbol": "k",
+          "meaning": "convolution kernel size (3 in DiffWave)"
+        },
+        {
+          "symbol": "d_i",
+          "meaning": "dilation of residual layer i (powers of two per block)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Three generation tasks, one recipe. (1) Neural vocoding on LJSpeech (~24 h, 22.05 kHz, 80-band mel conditioner): DiffWave LARGE (T=200, 128 residual channels, 6.91M params) reaches MOS 4.44±0.07 vs WaveNet 4.43±0.10 (4.57M), WaveGlow 4.33±0.12 (87.88M), WaveFlow 4.40±0.07 (22.25M), ground truth 4.52±0.06; the 2.64M BASE at T=50 gets 4.38±0.08. Fast sampling (T_infer=6) costs 0.01-0.02 MOS and synthesizes 5.6x/3.5x faster than real-time, vs ~500x-slower-than-real-time WaveNet without kernels (Table 1). (2) Unconditional generation on Speech Commands (SC09: 31,158 one-second 16 kHz clips, 2,032 speakers, digits 0-9): DiffWave wins every metric — FID 1.287, IS 5.30, mIS 59.4, MOS 3.39±0.32 — against WaveGAN (FID 1.349, MOS 2.03±0.33) and WaveNet-256 (FID 2.947, MOS 1.43±0.30); test-set real audio scores MOS 3.72±0.28 (Table 2). (3) Class-conditional generation on the same data: a ResNeXT classifier reads 91.2% of DiffWave samples as the intended digit (94.0% for a deeper 48-layer/128-channel variant) with FID-class 1.113/0.932 and MOS 3.50/3.44, while WaveNet-128 manages only 56.2% (Table 3). Extras: zero-shot denoising (noise added at 10% with unseen noise types is removed when the reverse process starts at t=25) and utterance interpolation by averaging latents at t=50.",
+  "limitations": "Sampling is iterative, so DiffWave is slower per sample than one-pass flow models — even at 6 steps it trails WaveFlow's >40x real-time in FP16, and the paper flags inference optimization as future work. Vocoding MOS still sits below ground truth (4.44 vs 4.52) and the unconditional MOS (3.39) is far below real test-set audio (3.72), with wide confidence intervals. Conditioning is limited to mel-spectrograms and class labels — no text-to-speech conditioner is presented, so it complements rather than replaces a TTS acoustic model. The authors also report quality degrades when stacking deeper layers or larger dilation cycles, capping how far the backbone can scale.",
+  "impact": "DiffWave established denoising diffusion probabilistic models as a first-class paradigm for audio, alongside autoregressive and flow-based generation. It directly seeded the WaveGrad/Grad-TTS line and, more recently, diffusion-based TTS vocoders, singers, and speech-enhancement systems (the Effuse family cites it as the waveform-diffusion precursor). Its three durable contributions are conceptual: one denoising objective serving vocoding, unconditional and conditional tasks; the 'simple loss' (uniform-t, unweighted) that made diffusion training trivially stable; and fast sampling by collapsing the chain, which every later diffusion-audio system inherited. The zero-shot denoising experiment previewed the universal-audio-diffusion systems of the 2020s.",
+  "reading_guide": "Read Sections 3-4 for the forward/reverse chain and the simple loss (Eqs 1-7), then Figure 2 and Appendix C for the network and conditioning. Table 1 is the vocoder headline (MOS parity with WaveNet at 6 sampling steps); Table 2 is the unconditional win; Table 3 the class-conditional one. The receptive-field argument (Section 4, Figure 4) explains why iterating denoising beats a single wide convolution pass — the paper's most underappreciated idea.",
+  "discussion_questions": [
+    "The paper drops the ELBO'$s \\kappa_t$ weights and trains with a uniform-t unweighted L2 loss instead. What does that reweighting actually change about which diffusion steps the network focuses on, and why might the 'wrong' weighting work better?",
+    "DiffWave's receptive field per pass (r=6139) is far shorter than a 16,000-sample utterance, yet iterating T times stretches it to T*r. How does repeated denoising create global structure that a single wide convolution cannot?",
+    "Fast sampling collapses T=200 training steps into 6 inference steps because denoising 'happens' near t=0. Where is the quality/speed frontier for other diffusion audio models, and does the paper's observation generalize beyond speech?",
+    "Vocoding MOS matches WaveNet but synthesis is still slower than WaveFlow. Is the diffusion objective worth the iteration cost, or would distillation erase the remaining gap?"
+  ],
+  "glossary": [
+    {
+      "term": "Diffusion probabilistic model",
+      "explanation": "A generative model trained by gradually noising data with Gaussian noise (forward process) and learning to reverse that noise step by step (reverse process)."
+    },
+    {
+      "term": "Forward / noise schedule",
+      "explanation": "The fixed variances $\\beta_t$ that control how much noise is added at each step t; DiffWave uses a linear schedule, e.g. $\\beta_t$ in [1e-4, 0.05] for T<=50."
+    },
+    {
+      "term": "Reverse process",
+      "explanation": "The learned Markov chain $p_\\theta(x_{t-1}\\mid x_t)$ that walks from pure noise back to a clean waveform, one denoising step at a time."
+    },
+    {
+      "term": "Noise prediction (epsilon-prediction)",
+      "explanation": "Parameterizing the reverse mean through a network that estimates the Gaussian noise added at step t; the standard trick behind 'simple' diffusion training."
+    },
+    {
+      "term": "ELBO",
+      "explanation": "Evidence lower bound: the training objective diffusion models derive from variational inference; DiffWave starts from its kappa-weighted form, then simplifies it."
+    },
+    {
+      "term": "Dilated convolution",
+      "explanation": "A convolution with gaps between kernel taps (dilation $d_i$ skips $d_i-1$ inputs), letting stacked layers cover long contexts cheaply."
+    },
+    {
+      "term": "Receptive field",
+      "explanation": "The span of input samples that influences one output sample; DiffWave stretches it from r to up to T*r by iterating the denoiser."
+    },
+    {
+      "term": "Vocoder",
+      "explanation": "A model that converts a mel-spectrogram (lossy acoustic summary) back into a raw time-domain waveform."
+    },
+    {
+      "term": "FID / IS / mIS",
+      "explanation": "Distributional audio-quality metrics: Frechet Inception Distance (lower better), Inception Score and modified IS (higher better) computed from a waveform classifier."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2009.09761",
+    "https://ar5iv.labs.arxiv.org/html/2009.09761"
+  ],
+  "verified": true,
+  "one_liner": "Recasts speech synthesis as iterative denoising: one network removes Gaussian noise from random noise to produce waveforms, covering vocoding, unconditional, and class-conditional audio.",
+  "keywords": [
+    {
+      "term": "diffusion probabilistic model",
+      "meaning": "Generative model that learns to reverse gradual Gaussian noising of data.",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "epsilon-prediction",
+      "meaning": "Network predicts the added noise; training becomes simple regression.",
+      "foundation": "maximum-likelihood"
+    },
+    {
+      "term": "simple loss",
+      "meaning": "Drop ELBO step weights; uniform-t unweighted L2 trains better."
+    },
+    {
+      "term": "dilated convolution",
+      "meaning": "Convolution with gaps between taps; stacks cover long contexts cheaply.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "mel conditioner",
+      "meaning": "Local conditioning: upscaled mel-spectrogram added as bias per layer.",
+      "foundation": "spectrogram"
+    },
+    {
+      "term": "receptive field",
+      "meaning": "Input span seen by one output; diffusion iterations stretch it far beyond a pass.",
+      "foundation": "residual-connection"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "wavenet-arxiv2016",
+    "glow-tts-neurips2020"
+  ],
+  "read_next": [
+    "effuse-interspeech2024",
+    "hifigan-neurips2020",
+    "vits-icml2021"
+  ],
+  "diagram": {
+    "mermaid": "graph LR\n  N[\"x_T: pure Gaussian noise\"] --> D[\"Denoiser epsilon_theta(x_t, t)\"]\n  C[\"Mel spectrogram or class label\"] -->|\"added as bias\"| D\n  D --> R[\"Sample x_{t-1} ~ N(mu_theta, sigma_theta)\"]\n  R -->|\"t = T, T-1, ..., 1\"| N\n  R --> O[\"Speech waveform x_0\"]",
+    "caption": "Generation is a loop: the denoiser predicts the noise sitting on the current signal, the sampler steps toward clean audio, and conditioning is injected at every step."
+  },
+  "animation": {
+    "src": "assets/anim/diffwave-iclr2021.js",
+    "caption": "Six scenes: the forward noising chain, the simple-loss training step, the denoiser with its conditioners, the receptive-field argument, fast sampling collapsing 200 steps to 6, and the headline results (MOS parity with WaveNet, unconditional and conditional wins)."
+  },
+  "idea_in_5": "Speech synthesis is recast as iterative denoising: train a network to predict the Gaussian noise hiding inside a noised waveform. At sampling time, start from pure noise and remove it step by step until speech remains. One architecture covers vocoding, unconditional, and class-conditional generation, with conditioning added as bias. Dropping the ELBO's step weights for a simple unweighted loss trains better. Fast sampling collapses 200 training steps into 6 inference steps, nearly matching WaveNet's MOS.",
+  "analogy": "Like restoring a foggy photo: you never see the whole image at once, you just ask 'what's obscured here?' and sharpen a little more each pass. DiffWave learns that question — 'what noise is on this signal?' — and answers it until speech emerges from static.",
+  "toy_example": "Take $T=3$ with $\\beta = [0.2, 0.4, 0.6]$, so $\\alpha = [0.8, 0.6, 0.4]$ and $\\bar\\alpha = [0.8, 0.48, 0.192]$. Training: pick $t=2$ uniformly, draw noise $\\epsilon = [0.5, -0.3, 0.2, 0.1]$, and build the input $x_t = \\sqrt{\\bar\\alpha_t}\\,x_0 + \\sqrt{1-\\bar\\alpha_t}\\,\\epsilon$ from a clean waveform $x_0$. The network predicts $\\hat\\epsilon$; the loss is $\\|\\epsilon - \\hat\\epsilon\\|^2$. Sampling: start from $x_3 \\sim \\mathcal{N}(0, I)$; each step predicts noise, computes $\\mu_\\theta = \\frac{1}{\\sqrt{\\alpha_t}}\\big(x_t - \\frac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\hat\\epsilon\\big)$, and draws $x_{t-1} \\sim \\mathcal{N}(\\mu_\\theta, \\tilde\\beta_t I)$. After 3 steps you get a waveform resembling $x_0$ — the real model uses 16,000 samples per utterance and just 6 steps.",
+  "walkthrough": [
+    {
+      "title": "Choose the conditioner",
+      "what": "Vocoding: compute the 80-band mel-spectrogram of the target audio. Conditional: embed the digit label. Unconditional: nothing.",
+      "why": "The same denoiser is steered by additive biases; the task is set by what you feed it."
+    },
+    {
+      "title": "Noise one training sample",
+      "what": "Sample t uniformly from 1..T and noise from the standard Gaussian; build the noised waveform in closed form.",
+      "why": "One forward pass covers any noise level — no chain simulation is needed during training."
+    },
+    {
+      "title": "Predict the noise",
+      "what": "Run the denoiser on the noised waveform and step t; conditioning bias enters every dilated convolution, step embedding every layer.",
+      "why": "Predicting the residual noise is far easier than predicting the waveform itself."
+    },
+    {
+      "title": "Regress with the simple loss",
+      "what": "Minimize unweighted L2 between true and predicted noise; t uniform, no kappa weights, no discriminator.",
+      "why": "Dropping the ELBO weights trained better and kept optimization stable."
+    },
+    {
+      "title": "Start from pure noise",
+      "what": "At inference, draw the initial state from the standard Gaussian; the beta schedule keeps the noised end-state close to this prior.",
+      "why": "Starting from the prior is what makes generation from nothing possible."
+    },
+    {
+      "title": "Denoise iteratively",
+      "what": "For t from T down to 1: compute the reverse mean from the predicted noise, sample the next state with small Gaussian noise.",
+      "why": "Each step sharpens the signal a bit; the receptive field grows by r per iteration."
+    },
+    {
+      "title": "Collapse the chain",
+      "what": "Skip most steps: train with T=200 but sample with only 6 inference steps, reusing the same weights.",
+      "why": "Effective denoising happens near t=0, so 6 steps keep nearly all quality at 5.6x real-time."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# DiffWave: training + sampling (condensed from Algorithms 1-2)\n\n# Step 1: choose the conditioner\nmel = mel_spectrogram(x0, bands=80)        # vocoding task\ncond = upsample_256x(mel)                  # local conditioner\n# class-conditional: cond = label_embedding(y); unconditional: cond = 0\n\n# Step 2: noise one training sample\nt = uniform_int(1, T)\neps = normal(0, 1, shape=x0.shape)\nxt = sqrt(alpha_bar[t]) * x0 + sqrt(1 - alpha_bar[t]) * eps\n\n# Step 3: predict the noise\neps_hat = epsilon_theta(xt, t, cond)       # dilated residual net + t embedding\n\n# Step 4: simple unweighted loss\nloss = mean_square(eps, eps_hat)           # no kappa_t weights\noptimizer.step(loss)\n\n# Step 5: start sampling from pure noise\nx = normal(0, 1, shape=(L,))               # x_T\n\n# Step 6: denoise iteratively (t = T ... 1)\nfor t in range(T, 0, -1):\n    eps_hat = epsilon_theta(x, t, cond)\n    mu = (x - beta[t] / sqrt(1 - alpha_bar[t]) * eps_hat) / sqrt(alpha[t])\n    x = mu + sqrt(beta_tilde[t]) * normal(0, 1, shape=(L,))\n\n# Step 7: fast sampling — run Step 6's loop with only 6 of the T steps\n# (denoising concentrates near t=0; T_infer=6 keeps MOS ~4.42)\nreturn x                                   # speech waveform",
+    "caption": "Algorithms 1 and 2 condensed: one block per walkthrough step. The loop in Step 6 is the entire inference cost; Step 7 shows why six iterations suffice."
+  },
+  "results_tables": [
+    {
+      "caption": "Neural vocoding on LJSpeech (~24 h, 22.05 kHz): model size and 5-scale MOS with 95% CIs. DiffWave LARGE matches WaveNet at a third of the sampling cost; fast sampling keeps MOS within 0.02.",
+      "columns": [
+        "Model",
+        "T",
+        "T_infer",
+        "Res. channels",
+        "#params",
+        "MOS"
+      ],
+      "rows": [
+        [
+          "WaveNet",
+          "—",
+          "—",
+          "128",
+          "4.57M",
+          "4.43±0.10"
+        ],
+        [
+          "ClariNet",
+          "—",
+          "—",
+          "64",
+          "2.17M",
+          "4.27±0.09"
+        ],
+        [
+          "WaveGlow",
+          "—",
+          "—",
+          "256",
+          "87.88M",
+          "4.33±0.12"
+        ],
+        [
+          "WaveFlow",
+          "—",
+          "—",
+          "64",
+          "5.91M",
+          "4.30±0.11"
+        ],
+        [
+          "WaveFlow",
+          "—",
+          "—",
+          "128",
+          "22.25M",
+          "4.40±0.07"
+        ],
+        [
+          "DiffWave BASE",
+          "20",
+          "20",
+          "64",
+          "2.64M",
+          "4.31±0.09"
+        ],
+        [
+          "DiffWave BASE",
+          "40",
+          "40",
+          "64",
+          "2.64M",
+          "4.35±0.10"
+        ],
+        [
+          "DiffWave BASE",
+          "50",
+          "50",
+          "64",
+          "2.64M",
+          "4.38±0.08"
+        ],
+        [
+          "DiffWave LARGE",
+          "200",
+          "200",
+          "128",
+          "6.91M",
+          "4.44±0.07"
+        ],
+        [
+          "DiffWave BASE (Fast)",
+          "50",
+          "6",
+          "64",
+          "2.64M",
+          "4.37±0.07"
+        ],
+        [
+          "DiffWave LARGE (Fast)",
+          "200",
+          "6",
+          "128",
+          "6.91M",
+          "4.42±0.09"
+        ],
+        [
+          "Ground truth",
+          "—",
+          "—",
+          "—",
+          "—",
+          "4.52±0.06"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Unconditional generation on Speech Commands (SC09, 16 kHz, 1-s clips, 1,000 samples per model): DiffWave wins every automatic metric and human MOS against WaveNet and WaveGAN.",
+      "columns": [
+        "Model",
+        "FID ↓",
+        "IS ↑",
+        "mIS ↑",
+        "AM ↓",
+        "NDB ↓",
+        "MOS ↑"
+      ],
+      "rows": [
+        [
+          "WaveNet-128",
+          "3.279",
+          "2.54",
+          "7.6",
+          "1.368",
+          "0.86",
+          "1.34±0.29"
+        ],
+        [
+          "WaveNet-256",
+          "2.947",
+          "2.84",
+          "10.0",
+          "1.260",
+          "0.86",
+          "1.43±0.30"
+        ],
+        [
+          "WaveGAN",
+          "1.349",
+          "4.53",
+          "36.6",
+          "0.796",
+          "0.78",
+          "2.03±0.33"
+        ],
+        [
+          "DiffWave",
+          "1.287",
+          "5.30",
+          "59.4",
+          "0.636",
+          "0.74",
+          "3.39±0.32"
+        ],
+        [
+          "Trainset (real)",
+          "0.000",
+          "8.48",
+          "281.4",
+          "0.164",
+          "0.00",
+          "—"
+        ],
+        [
+          "Testset (real)",
+          "0.011",
+          "8.47",
+          "275.2",
+          "0.166",
+          "0.10",
+          "3.72±0.28"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Class-conditional generation on SC09: a ResNeXT classifier reads generated digits back. DiffWave is dramatically more controllable than WaveNet; the deeper 48-layer/128-channel variant is best.",
+      "columns": [
+        "Model",
+        "Acc ↑",
+        "FID-class ↓",
+        "IS ↑",
+        "mIS ↑",
+        "MOS ↑"
+      ],
+      "rows": [
+        [
+          "WaveNet-128",
+          "56.20%",
+          "7.876±2.469",
+          "3.29",
+          "15.8",
+          "1.46±0.30"
+        ],
+        [
+          "WaveNet-256",
+          "60.70%",
+          "6.954±2.114",
+          "3.46",
+          "18.9",
+          "1.58±0.36"
+        ],
+        [
+          "DiffWave",
+          "91.20%",
+          "1.113±0.569",
+          "6.63",
+          "117.4",
+          "3.50±0.31"
+        ],
+        [
+          "DiffWave deep&thin (48 layers, 128 ch)",
+          "94.00%",
+          "0.932±0.450",
+          "6.92",
+          "133.8",
+          "3.44±0.36"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MOS",
+      "meaning": "Mean Opinion Score, 1-5 human rating of audio quality; higher is better",
+      "better": "higher",
+      "context": "Vocoding: DiffWave LARGE 4.44±0.07 vs WaveNet 4.43±0.10 (Table 1). Unconditional: 3.39 vs 2.03 WaveGAN (Table 2)."
+    },
+    {
+      "name": "FID",
+      "meaning": "Frechet Inception Distance between generated and real audio embeddings; lower is better",
+      "better": "lower",
+      "context": "Unconditional: DiffWave 1.287 vs WaveGAN 1.349 and WaveNet-256 2.947 (Table 2); class-conditional FID-class 1.113/0.932 vs 7.876 (Table 3)."
+    },
+    {
+      "name": "IS / mIS",
+      "meaning": "Inception Score (and modified IS) from a waveform classifier: sample quality and diversity; higher is better",
+      "better": "higher",
+      "context": "Unconditional: DiffWave IS 5.30 / mIS 59.4 vs WaveGAN 4.53 / 36.6 and WaveNet-256 2.84 / 10.0 (Table 2)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Diffusion matches a strong WaveNet vocoder in quality while synthesizing orders of magnitude faster.",
+      "evidence": "MOS 4.44±0.07 (LARGE) vs WaveNet 4.43±0.10; fast sampling from 6 steps runs 5.6x/3.5x real-time, while an unoptimized WaveNet is ~500x slower than real-time.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "One recipe beats both GAN and autoregressive baselines on unconditional audio.",
+      "evidence": "DiffWave wins all six metrics: FID 1.287, IS 5.30, mIS 59.4, AM 0.636, NDB 0.74, MOS 3.39±0.32 vs WaveGAN (1.349 / 4.53 / 36.6 / 0.796 / 0.78 / 2.03) and WaveNet-256 (2.947 / 2.84 / 10.0 / 1.260 / 0.86 / 1.43).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Class conditioning is far more effective than WaveNet's.",
+      "evidence": "Classifier accuracy 91.2% (94.0% deep&thin) vs 56.2%/60.7% for WaveNet-128/256, with FID-class 1.113/0.932 vs 7.876/6.954.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Diffusion turns waveform generation into iterative denoising: one network, one simple loss, three tasks.",
+    "The network predicts noise, not speech; uniform-t unweighted L2 beats the ELBO weights.",
+    "Denoising concentrates near $t=0$: 6 sampling steps replace 200 at almost no cost."
+  ],
+  "self_check": [
+    {
+      "q": "Why can DiffWave train by noising a sample at one random step t instead of simulating the whole chain?",
+      "a": "The forward process is Gaussian with a closed form: the noised state equals $\\sqrt{\\bar\\alpha_t}\\,x_0 + \\sqrt{1-\\bar\\alpha_t}\\,\\epsilon$ computed directly from the clean waveform, so each $(x_0, \\epsilon, t)$ triple is a cheap training example."
+    },
+    {
+      "q": "What does the denoiser output, and how does it become a waveform?",
+      "a": "It outputs predicted noise $\\epsilon_\\theta(x_t, t)$. The reverse mean $\\mu_\\theta = \\frac{1}{\\sqrt{\\alpha_t}}(x_t - \\frac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\epsilon_\\theta)$ subtracts that noise, and a small Gaussian draw $x_{t-1} \\sim \\mathcal{N}(\\mu_\\theta, \\tilde\\beta_t I)$ completes one step toward clean audio."
+    },
+    {
+      "q": "Why does iterating the denoiser matter for unconditional generation?",
+      "a": "One pass has receptive field $r=6139$ (0.38 s at 16 kHz), shorter than a 1-s utterance; $T$ iterations stretch the effective field up to $T\\times r$, supplying the global coherence a single wide convolution lacks."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Diffusion probabilistic models",
+      "one_line": "Generate by learning to reverse a fixed Gaussian noising process.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Mel-spectrograms",
+      "one_line": "Log-frequency summary of audio that vocoders expand back into waveforms.",
+      "learn": "spectrogram"
+    },
+    {
+      "concept": "Dilated convolution",
+      "one_line": "Convolution with gaps between taps for cheap long-range coverage.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Residual connections",
+      "one_line": "Skip connections that let deep stacks train stably.",
+      "learn": "residual-connection"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/diffwave-iclr2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: the forward chain adds Gaussian noise until the waveform is pure static. Right: the learned reverse chain turns that static back into speech — the whole method in one picture.",
+      "caption": "Figure 1: The diffusion and reverse process in diffusion probabilistic models. The reverse process gradually converts the white noise signal into speech waveform through a Markov chain p_θ(xₜ₋₁∣ xₜ)."
+    },
+    {
+      "file": "assets/figs/diffwave-iclr2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "WaveNet-style stack of dilated residual blocks, bidirectional (not causal). The sinusoidal t-embedding enters every layer through FC layers; mel or label conditioning is added as a bias before the gated-tanh.",
+      "caption": "Figure 2: The network architecture of DiffWave in modeling ϵθ : $ℝ^{L}$ × ℕ → $ℝ^{L}$."
+    },
+    {
+      "file": "assets/figs/diffwave-iclr2021/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The same denoiser with tensor shapes: L-sample waveform in and out, C residual channels, and per-layer 1x1 convolutions mapping the conditioner to 2C bias channels.",
+      "caption": "Figure 3: The network architecture of DiffWave in modeling ϵθ(x_t, t), including tensor shapes at each stage and activation functions. B is the batch size, C is the number of residual/skip channels of the network, and L is data dimension."
+    },
+    {
+      "file": "assets/figs/diffwave-iclr2021/fig4.png",
+      "label": "Figure 4",
+      "section": "story",
+      "what_to_see": "Each output unit sees only r=6139 samples (0.38 s at 16 kHz), but unconditional generation needs coverage of the whole 1-s utterance — the gap the T denoising iterations close.",
+      "caption": "Figure 4: The Receptive fields of the output units within DiffWave network."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/diffwave-iclr2021/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      { "caption": "The whole method in one picture: a forward chain that destroys a waveform with Gaussian noise, and a learned reverse chain that rebuilds speech from pure noise, one denoising step at a time.", "focus": [] },
+      { "caption": "The data end. A clean waveform $x_0$ is repeatedly corrupted: each step $q(x_t|x_{t-1})$ adds Gaussian noise, so the speech on the left gradually turns into the wiggly signal above.", "focus": [[0.0, 0.0, 0.48, 1.0]] },
+      { "caption": "Two directions of the same chain. The diffusion process pushes data into noise step by step; the reverse process, parameterized by $p_\\theta$, walks back from noise toward speech.", "focus": [[0.42, 0.0, 0.70, 1.0]] },
+      { "caption": "The noise end. After enough steps the waveform is pure static, $x_T$; generation starts by sampling from it as $p_{\\text{latent}}(x_T)$, a plain Gaussian prior.", "focus": [[0.64, 0.0, 1.0, 1.0]] },
+      { "caption": "Reconstruction happens below: the learned chain $p_\\theta(x_{t-1}|x_t)$ peels off one noise layer per step, so the right-hand static becomes the speech-like waveform at the bottom left.", "focus": [[0.0, 0.62, 0.48, 1.0], [0.64, 0.72, 1.0, 1.0]] }
+    ]
+  }
+}

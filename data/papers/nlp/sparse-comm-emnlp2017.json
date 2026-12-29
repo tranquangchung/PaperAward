@@ -1,0 +1,476 @@
+{
+  "id": "sparse-comm-emnlp2017",
+  "title": "Sparse Communication for Distributed Gradient Descent",
+  "authors": [
+    "Alham Fikri Aji",
+    "Kenneth Heafield"
+  ],
+  "year": 2017,
+  "conference": "EMNLP",
+  "venue": "EMNLP 2017",
+  "domain": "nlp",
+  "award": null,
+  "difficulty": 2,
+  "arxiv_id": "1704.05021",
+  "pdf_url": "https://arxiv.org/pdf/1704.05021",
+  "code_url": null,
+  "sources": [
+    "https://aclanthology.org/D17-1045/",
+    "https://doi.org/10.18653/v1/D17-1045",
+    "https://arxiv.org/abs/1704.05021"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 6,
+    "full": 20
+  },
+  "tldr": "Gradient updates are heavily skewed: drop the 99% smallest entries, carry them as local residuals, and exchange sparse deltas. MNIST speeds up 49%, NMT 22%, with unchanged BLEU; 1-bit quantization hurts NMT, 2-bit suffices.",
+  "one_liner": "Data-parallel SGD gets up to 49% faster by exchanging only the largest 1% of gradient values, with error feedback for the rest.",
+  "analogy": "A manager who reads only the top 1% of expense reports: tiny entries never change decisions, and instead of shredding them, she folds each one into next month's report so nothing is lost.",
+  "problem": "Data-parallel SGD trains faster with more machines, but the network becomes the bottleneck: every worker must exchange dense floating-point gradients and parameters after each mini-batch. On the paper's 4-GPU box communication already eats 13% of training time at batch 80 and 41% on MNIST, so the more GPUs added, the more time is spent talking instead of computing. Prior compression tricks - 1-bit SGD and threshold-based dropping - had only been validated on speech recognition and toy MNIST systems, where every parameter is exercised every mini-batch.",
+  "why_it_matters": "This is the canonical reference for Top-k gradient sparsification with error feedback in data-parallel training: a two-line algorithm (keep the largest R% by absolute value, remember the rest as residuals) that made messages ~50x smaller and training up to 49% faster with unchanged accuracy. It also delivered a durable methodological warning: MNIST tolerated every compression configuration, while NMT broke under 1-bit quantization - compression results must be validated on hard tasks, not toys. The residual trick and the skewness observation underpin much of the later distributed-training compression literature.",
+  "tags": [
+    "distributed-training",
+    "gradient-compression",
+    "sgd",
+    "sparsity",
+    "communication-efficiency",
+    "machine-translation"
+  ],
+  "idea_in_5": "Gradient updates are positively skewed: most entries sit near zero, a few are large. Before each exchange, add stored residuals to the gradient, keep the largest entries by absolute value, and remember the dropped ones locally. One global threshold suffices with layer normalization, estimated from a 0.1% sample. Dropping 99% shrinks messages ~50x, speeding MNIST 49% and NMT 22% at unchanged BLEU. Stacking 1-bit quantization on top helps MNIST but slows NMT convergence; 2-bit is enough.",
+  "method": "The setting is distributed SGD with parameter sharding (Dean et al., 2012; Figure 1): the model's parameters are split into N shards, each worker is simultaneously a client and a server, and each server is responsible for exactly $1/N$ of the parameters. Every worker keeps a full replica of the model, computes gradients on its own data shard, splits those gradients into N pieces, pushes each piece to the owning server, and pulls updated parameter deltas back. Because each node converses about only $1/N$ of the parameters, per-node bandwidth is constant as the cluster grows. The paper runs all experiments with asynchronous SGD, though the method applies to synchronous SGD as well; for pulls, the server stores the last copy each client pulled and sends deltas from it (one copy for synchronous, one per client for asynchronous, with constant server memory). The core algorithm is Gradient Dropping (Algorithm 1). At every transmission: first add the stored residuals to the freshly computed gradient, $\\nabla \\mathrel{+}= r$, so small updates accumulate instead of vanishing; then select a threshold $\\tau_R$ such that exactly $R\\%$ of the absolute gradient values $|\\nabla_i|$ fall below it; keep only the entries with $|\\nabla_i| > \\tau_R$; and store the dropped values as the new residual, $r \\leftarrow \\nabla - \\mathrm{dropped}$. The surviving entries plus their coordinates are encoded compactly (coordinate-value encoding), shrinking messages roughly 50x at a 99% drop rate. Exact selection over all gradients is expensive (the selection problem; Alabi et al., 2012), so the threshold is approximated by sampling 0.1% of the gradient and running selection on the sample. A subtlety: different parts of a network hold parameters at different scales, so a single global absolute-value threshold can be wrong for small-scale matrices. The authors find that layer normalization (Lei Ba et al., 2016) equalizes scales enough for a global threshold to work on NMT; without layer normalization, the global threshold degrades convergence on the translation task, while MNIST is insensitive. Locally thresholded pulling was not implemented due to complicated interaction with sharding, so only locally thresholded pushing is evaluated. Two tasks probe the method. MNIST: a fully connected network with three 4069-neuron hidden layers, AdaGrad at initial learning rate 0.005, mini-batch 40, trained for 20 epochs - identical to Dryden et al. (2016), whose fixed 98.4% drop rate this paper improves on by showing 99% works just as well (a further 1.5x+ bandwidth reduction relative to 98.4%). NMT: the first-place WMT 2016 system of Sennrich et al. (2016), an attentional encoder-decoder LSTM with 119M parameters, default batch 80, checkpoints saved and validated every 10,000 steps, final model the average of the 4 highest-validation-BLEU checkpoints, decoded with AmuNMT at beam size 12; hardware is 4 NVIDIA Pascal Titan Xs on PCIe 3.0 x16 (15.75 GB/s theoretical). NMT is the harder test because its parameters are dominated by three large embedding matrices - source input, target input, target output - of which only a small fraction of vocabulary words appear in any mini-batch, producing far more skewed gradients than MNIST's 3-layer network, where every parameter is exercised every batch. Results: dropping 99% of gradients has little impact on convergence or BLEU, while 99.9% still learns but with worse BLEU; speedups track the communication share - NMT at batch 80 spends 13% of time communicating and gains 11%, NMT at batch 32 spends 17% and gains 22% on average, MNIST spends 41% and gains 49% (computation also got faster by reducing multitasking). Finally, 1-bit quantization applied after 99% dropping (with layer normalization and a global threshold) in three flavors - map to the threshold, column-wise average, global average - works on MNIST but slows NMT convergence, contradicting earlier speech/MNIST reports; the authors attribute this to stronger skew in NMT's top-1% gradients and conclude 2-bit quantization is sufficient.",
+  "walkthrough": [
+    {
+      "title": "Set up sharded distributed SGD",
+      "what": "Split parameters into N shards; every worker keeps a full model replica, computes gradients on its data shard, pushes each gradient piece to the owning server, pulls deltas back.",
+      "why": "Per-node bandwidth stays constant as the cluster grows (Figure 1)."
+    },
+    {
+      "title": "Add residuals to fresh gradients",
+      "what": "Before sparsifying, add the locally stored residuals from previous dropped values to the newly computed gradient.",
+      "why": "Small gradients accumulate over time; zeroing them outright damages convergence."
+    },
+    {
+      "title": "Drop the smallest 99%",
+      "what": "Find the absolute-value threshold below which 99% of entries fall; keep only larger entries, estimated from a 0.1% sample of the gradient.",
+      "why": "Exact selection is expensive; sampling makes the threshold cheap to compute."
+    },
+    {
+      "title": "Exchange sparse deltas",
+      "what": "Send surviving values with coordinates (coordinate-value encoding, ~50x smaller); remember dropped values as the new residual for the next round.",
+      "why": "This is the whole compression trick, applied to pushes and pulls alike."
+    },
+    {
+      "title": "Normalize scales globally",
+      "what": "Use layer normalization plus one global threshold; without layer normalization, NMT convergence degrades because parameter scales differ across the network.",
+      "why": "One absolute threshold is only fair when all matrices live on comparable scales."
+    },
+    {
+      "title": "Quantize only as far as NMT tolerates",
+      "what": "Optionally stack quantization on the survivors: all 1-bit flavors work on MNIST but slow NMT convergence; 2-bit quantization is sufficient.",
+      "why": "NMT's top-1% gradients are more skewed than MNIST's - toys lie about compression."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: worker computes gradient on its data shard\ngrad = compute_grad(model_replica, data_shard)\n\n# Step 2: fold in residuals from previous rounds\ngrad += residuals          # small updates accumulate, never vanish\n\n# Step 3: pick threshold keeping top (100-R)% by absolute value\nsample = random_sample(grad, frac=0.001)      # 0.1% sample\nthreshold = quantile(abs(sample), 1 - R)      # R = 99\n\n# Step 4: keep the large entries, remember the rest\ndropped  = {i: grad[i] for i in indices if abs(grad[i]) > threshold}\nresiduals = grad - dropped\n\n# Step 5: push sparse deltas (coordinate + value) to shard servers\nsend_sparse(dropped)       # ~50x smaller than dense float updates\n\n# Step 6: pull updated parameter deltas; repeat\npull_deltas_from_servers() # async SGD: server stores last pulled copy",
+    "caption": "Algorithm 1 (Gradient Dropping) inside the distributed SGD loop: accumulate residuals, keep the top 1%, send coordinates and values."
+  },
+  "key_equations": [
+    {
+      "latex": "\\gamma = \\frac{E\\big[(X - \\mu)^3\\big]}{\\sigma^3} > 0",
+      "explanation": "Gradient updates have a positive skewness coefficient: most entries are tiny, a handful are large - the statistical fact the whole method exploits.",
+      "intuition": "A right-skewed distribution means most values hug zero, so dropping the tiny tail loses almost no signal.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "a random gradient entry across the network"
+        },
+        {
+          "symbol": "\\mu, \\sigma",
+          "meaning": "mean and standard deviation of gradient entries"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "skewness coefficient; positive means a heavy right tail of large updates"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{dropped}[i] = \\nabla[i] \\quad \\text{for all } i : |\\nabla[i]| > \\tau_R, \\qquad \\Pr\\big(|\\nabla_i| < \\tau_R\\big) = R\\%",
+      "explanation": "The threshold $\\tau_R$ is defined so that exactly the smallest $R\\%$ of absolute gradient values fall below it and are dropped; everything larger is transmitted (Algorithm 1).",
+      "intuition": "One absolute-value cutoff per exchange: keep the movers, silence the noise.",
+      "symbols": [
+        {
+          "symbol": "\\nabla",
+          "meaning": "the current gradient (after adding stored residuals)"
+        },
+        {
+          "symbol": "\\tau_R",
+          "meaning": "absolute-value threshold keeping the top $(100-R)\\%$"
+        },
+        {
+          "symbol": "R",
+          "meaning": "drop ratio, e.g., 99 - keep only the largest 1% of entries"
+        },
+        {
+          "symbol": "|\\nabla[i]|",
+          "meaning": "absolute value of the $i$-th gradient entry"
+        }
+      ]
+    },
+    {
+      "latex": "r_{t+1} = (\\nabla_t + r_t) - \\mathrm{dropped}_t",
+      "explanation": "Error feedback: whatever was dropped this round becomes the residual, which is added back to the next round's gradient before dropping again, so no update is ever truly lost.",
+      "intuition": "Dropped values queue up locally until they matter enough to cross the threshold - compression without forgetting.",
+      "symbols": [
+        {
+          "symbol": "r_t",
+          "meaning": "residual carried locally after round $t$"
+        },
+        {
+          "symbol": "\\nabla_t",
+          "meaning": "freshly computed gradient in round $t$"
+        },
+        {
+          "symbol": "\\mathrm{dropped}_t",
+          "meaning": "entries transmitted in round $t$ (the kept ones)"
+        }
+      ]
+    },
+    {
+      "latex": "q(\\nabla_i) = \\mathrm{sign}(\\nabla_i) \\cdot c",
+      "explanation": "Optional 1-bit quantization after dropping: each surviving value's sign is kept and its magnitude replaced by a shared center $c$ - the dropping threshold (Strom-style min), the column average, or the global average.",
+      "intuition": "Shrink each message to one bit per value; on NMT this costs convergence, which is why the paper stops at 2-bit.",
+      "symbols": [
+        {
+          "symbol": "\\nabla_i",
+          "meaning": "a surviving (un-dropped) gradient value"
+        },
+        {
+          "symbol": "c",
+          "meaning": "quantization center: threshold, column-wise average, or global average"
+        },
+        {
+          "symbol": "\\mathrm{sign}",
+          "meaning": "the sign function, the only magnitude information kept at 1 bit"
+        }
+      ]
+    }
+  ],
+  "experiments": "Two very different workloads: MNIST (fully connected, three 4069-neuron hidden layers, AdaGrad lr 0.005, batch 40, 20 epochs - identical to Dryden et al. 2016) and a real WMT'16 NMT system (Sennrich et al. 2016 first-place system: attentional encoder-decoder LSTM, 119M parameters, 4x Pascal Titan X, batch 80 or 32, async SGD, save/validate every 10000 steps, final model = average of the 4 highest validation-BLEU checkpoints, decoded with AmuNMT beam 12). Table 1 measures throughput: dropping 99% of gradient values raises NMT speed from 13100 to 14740 words/sec and MNIST from 2489 to 3726 images/sec (+50%); 99.9% gives only marginally more. Table 2 measures quality: NMT batch 80 goes from 34.51 to 34.40 BLEU at 99% dropping (2.6 -> 2.7 hours), batch 32 from 34.16 to 34.08 BLEU but 4.2 -> 3.2 hours (23% faster). Figure 3 shows dropping ratios up to 99% are visually indistinguishable in validation BLEU; 99.9% still learns but is worse. Section 5.3 quantifies where speed comes from: communication consumed 13% of NMT batch-80 time and 41% of MNIST time; after sparsification the savings are 11%, 22% (batch 32) and 49% respectively. Section 5.4 stacks quantization after 99% dropping: all three 1-bit center choices work on MNIST but slow NMT convergence (unlike earlier speech results); 2-bit quantization suffices.",
+  "results_tables": [
+    {
+      "caption": "Table 1: training throughput with gradient dropping (words/sec for NMT, images/sec for MNIST)",
+      "columns": [
+        "Drop ratio",
+        "NMT (words/sec)",
+        "MNIST (images/sec)"
+      ],
+      "rows": [
+        [
+          "0%",
+          "13100",
+          "2489"
+        ],
+        [
+          "90%",
+          "14443",
+          "3174"
+        ],
+        [
+          "99%",
+          "14740",
+          "3726"
+        ],
+        [
+          "99.9%",
+          "14786",
+          "3921"
+        ]
+      ],
+      "source": "Table 1, paper section 5"
+    },
+    {
+      "caption": "Table 2: NMT final BLEU and training time with 99% gradient dropping",
+      "columns": [
+        "Configuration",
+        "BLEU",
+        "Time (hours)"
+      ],
+      "rows": [
+        [
+          "batch 80 baseline",
+          "34.51",
+          "2.6"
+        ],
+        [
+          "batch 80 + 99% grad-drop",
+          "34.40",
+          "2.7"
+        ],
+        [
+          "batch 32 baseline",
+          "34.16",
+          "4.2"
+        ],
+        [
+          "batch 32 + 99% grad-drop",
+          "34.08",
+          "3.2"
+        ]
+      ],
+      "source": "Table 2, paper section 5"
+    },
+    {
+      "caption": "Communication share of training time and speedup after sparsification (section 5.3)",
+      "columns": [
+        "Task",
+        "Comm share (baseline)",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "NMT batch 80",
+          "13%",
+          "11%"
+        ],
+        [
+          "NMT batch 32",
+          "17%",
+          "22%"
+        ],
+        [
+          "MNIST",
+          "41%",
+          "49%"
+        ]
+      ],
+      "source": "Section 5.3"
+    },
+    {
+      "caption": "MNIST final accuracy: baseline vs 99% gradient dropping (Figure 6)",
+      "columns": [
+        "System",
+        "Final test accuracy"
+      ],
+      "rows": [
+        [
+          "Baseline (0% drop)",
+          "99.28%"
+        ],
+        [
+          "99% gradient dropping",
+          "99.42%"
+        ]
+      ],
+      "source": "Figure 6, paper section 5.1"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Dropping 99% of gradient values is nearly free on real NMT: 34.40 vs 34.51 BLEU.",
+      "evidence": "Table 2; Figure 3 curves overlap; MNIST accuracy even improves (99.28 -> 99.42%).",
+      "source": "Tables 1-2, Figures 3 and 6"
+    },
+    {
+      "claim": "Speedup tracks communication share: 11% when communication is 13% of time, 49% when it is 41%.",
+      "evidence": "Section 5.3 measurements across NMT batch 80/32 and MNIST; NMT messages ~50x smaller.",
+      "source": "Section 5.3"
+    },
+    {
+      "claim": "1-bit quantization breaks NMT convergence though it works on MNIST and speech - 2-bit suffices.",
+      "evidence": "Section 5.4: all three 1-bit centers slow NMT; NMT's top-1% gradients are more skewed.",
+      "source": "Section 5.4, Figure 8"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BLEU",
+      "meaning": "n-gram overlap of translated output with references; the NMT quality gate.",
+      "better": "higher",
+      "context": "34.40 vs 34.51 baseline at 99% dropping - within noise."
+    },
+    {
+      "name": "Throughput",
+      "meaning": "words/sec (NMT) or images/sec (MNIST) processed during training.",
+      "better": "higher",
+      "context": "NMT 13100 -> 14740 words/sec at 99% drop; MNIST +50%."
+    }
+  ],
+  "remember": [
+    "Drop the smallest 99% of gradient values; send only coordinate-value pairs.",
+    "Error feedback: dropped values become residuals, added back next round.",
+    "99% dropping is nearly lossless; 1-bit quantization breaks NMT - use 2-bit."
+  ],
+  "self_check": [
+    {
+      "q": "Why keep residuals instead of discarding small gradients outright?",
+      "a": "Small values accumulate over rounds; the residual carries them forward until they grow past the threshold, so no information is truly lost."
+    },
+    {
+      "q": "Why does layer normalization matter for this method?",
+      "a": "One global absolute threshold across all parameters is only fair if matrices share scales; without layer normalization NMT convergence degrades."
+    },
+    {
+      "q": "Where does the 49% MNIST speedup come from?",
+      "a": "Communication was 41% of training time; sparse messages (~50x smaller) shrink that share, so workers compute instead of wait."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "gradient dropping",
+      "meaning": "sending only gradient entries above an absolute-value threshold, dropping the rest."
+    },
+    {
+      "term": "residual accumulation",
+      "meaning": "error feedback: dropped values are stored locally and added to future gradients."
+    },
+    {
+      "term": "parameter sharding",
+      "meaning": "splitting model parameters across servers; each worker pushes/pulls only relevant pieces.",
+      "foundation": "distributed-training"
+    },
+    {
+      "term": "skewness",
+      "meaning": "gradient distributions are right-skewed: most entries near zero, few large."
+    },
+    {
+      "term": "coordinate-value encoding",
+      "meaning": "sparse format transmitting (index, value) pairs; ~50x smaller than dense vectors."
+    },
+    {
+      "term": "1-bit quantization",
+      "meaning": "replacing each surviving value's magnitude with a shared center; works on MNIST, not NMT.",
+      "foundation": "quantization"
+    }
+  ],
+  "prerequisites": "Comfortable with SGD, distributed/parameter-server training, and basic NMT architecture. Helpful: reading Algorithm 1-style pseudocode and thinking in terms of bandwidth vs computation tradeoffs.",
+  "prerequisites_v2": [
+    {
+      "concept": "Embeddings",
+      "one_line": "Learned lookup tables; in NMT the three big embedding matrices dominate parameters and skew gradients.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "Stochastic gradient descent",
+      "one_line": "Train by pushing parameters along per-batch gradients; distributed SGD parallelizes this across machines.",
+      "learn": null
+    },
+    {
+      "concept": "Layer normalization",
+      "one_line": "Per-example normalization that puts all matrices on comparable scales, making one global threshold fair.",
+      "learn": null
+    }
+  ],
+  "toy_example": "Picture a 1000-parameter gradient where 990 entries are smaller than 0.001 in magnitude (embedding rows for words absent from this mini-batch) and 10 are large. Instead of sending 1000 floats, the worker sends 10 (coordinate, value) pairs. The 990 dropped values are not deleted: they are stored as residuals, and the next round's gradient adds them back - so a word that stays absent for many rounds still accumulates a large enough update to cross the threshold eventually.",
+  "limitations": "Validated on a single 4-GPU machine with fast PCIe 3.0 links (15.75 GB/s); over slow networks or across datacenters the savings could be larger, but also latency-sensitive. 99.9% dropping still degrades BLEU. Locally thresholded pulling was not implemented due to interaction with sharding - only pushing is sparsified. The MNIST early-batch accuracy gain under dropping is a caution against reading it as regularization; the same effect was not seen for NMT. 1-bit quantization fails on NMT, and skew varies by task - conclusions from toy tasks may not transfer.",
+  "impact": "Established sparsification with error feedback as a practical trick for large-model training, and was an early, careful demonstration that toy-task (MNIST/speech) results do not always transfer to real NMT systems. Directly influenced later communication-compression work in distributed training and federated learning, where dropping small updates plus residual feedback is a standard baseline.",
+  "reading_guide": "Read Algorithm 1 first - it is the whole method in 8 lines. Then Figure 1 for the sharded architecture, Table 2 for the quality/speed tradeoff, and section 5.4 for the honest negative result on 1-bit quantization.",
+  "discussion_questions": [
+    "Why does error feedback make aggressive dropping safe, and what happens to convergence guarantees when residuals are dropped across server restarts?",
+    "Would a per-matrix threshold instead of one global threshold (with layer normalization) change the 99% result for the embedding matrices specifically?",
+    "How would this interact with gradient accumulation over many mini-batches before communication?",
+    "The MNIST accuracy improved with dropping - when does dropping act like useful regularization vs an artifact?",
+    "Could skewness be measured online to adapt the drop ratio per round instead of fixing it at 99%?"
+  ],
+  "glossary": [
+    {
+      "term": "Parameter sharding",
+      "explanation": "Splitting parameters into N pieces, each owned by one server; every worker is a client of all shards and a server for one."
+    },
+    {
+      "term": "Gradient dropping",
+      "explanation": "Transmitting only gradient entries whose absolute value exceeds a threshold; the rest are discarded from the message."
+    },
+    {
+      "term": "Residual / error feedback",
+      "explanation": "Locally stored sum of dropped values, added to the next gradient so nothing is permanently lost."
+    },
+    {
+      "term": "Skewness",
+      "explanation": "Asymmetry of a distribution; gradients are right-skewed - a few large values, many tiny ones."
+    },
+    {
+      "term": "Coordinate-value encoding",
+      "explanation": "Sparse transmission format: send (index, value) pairs instead of a full vector."
+    },
+    {
+      "term": "Convergence rate",
+      "explanation": "How fast training loss/BLEU improves per step or per second of wall-clock time."
+    },
+    {
+      "term": "Quantization",
+      "explanation": "Reducing the bits used to represent each transmitted value, e.g., to 1 or 2 bits."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/sparse-comm-emnlp2017/fig1-sharded-sgd.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Each node is both client and server: clients hold full model replicas and push gradient pieces; each server owns one 1/N parameter shard and stores the last pulled copy per client.",
+      "caption": "Figure 1: Distributed SGD architecture with parameter sharding."
+    },
+    {
+      "file": "assets/figs/sparse-comm-emnlp2017/fig3-nmt-drop-ratios.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Validation BLEU curves for different dropping ratios overlap almost exactly up to 99%; the 99.9% curve still learns but ends noticeably worse.",
+      "caption": "Figure 3: NMT: Training loss and validation BLEU for different dropping ratios."
+    },
+    {
+      "file": "assets/figs/sparse-comm-emnlp2017/fig8-quantization.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Training loss for three 1-bit center choices (threshold, column average, global average) versus 2-bit and the dense baseline; 2-bit tracks the baseline, 1-bit lags.",
+      "caption": "Figure 8: Training loss for different quantization methods."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/sparse-comm-emnlp2017/fig1-sharded-sgd.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Two nodes, each with a full model replica and its own data shard; between them, workers pass around parameter shards.",
+        "focus": []
+      },
+      {
+        "caption": "Each node computes gradients from its data shard and applies them to its complete model replica — every parameter lives in every replica.",
+        "focus": [[0.284, 0.482, 0.507, 0.753], [0.32, 0.80, 0.48, 0.97]]
+      },
+      {
+        "caption": "The parameter shard M travels down to the worker; the update $\\Delta M$ for only these pieces travels back up.",
+        "focus": [[0.285, 0.129, 0.508, 0.258], [0.355, 0.275, 0.49, 0.46]]
+      },
+      {
+        "caption": "Workers exchange only sparse deltas — the largest 1% of gradient values — with every other worker, skipping the tiny ones.",
+        "focus": [[0.52, 0.22, 0.74, 0.54]]
+      },
+      {
+        "caption": "Each node folds the received sparse updates into its replica, keeping all replicas in sync without dense gradient traffic.",
+        "focus": [[0.735, 0.129, 0.968, 0.258], [0.735, 0.482, 0.97, 0.753]]
+      },
+      {
+        "caption": "Exchanging sparse deltas speeds training 49% on MNIST and 22% on NMT with unchanged BLEU.",
+        "focus": []
+      }
+    ]
+  },
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[\"Worker: compute gradient on data shard\"] --> B[\"Add stored residuals r_t\"]\n    B --> C[\"Threshold from 0.1% sample: keep top (100-R)% by |grad|\"]\n    C --> D[\"Send sparse coordinate-value deltas (~50x smaller)\"]\n    D --> E[\"Server owning that shard updates 1/N of parameters\"]\n    E --> F[\"Worker pulls parameter deltas, stores new residual\"]\n    F --> A\n    C --> G[\"99% drop: same BLEU, up to 49% faster\"]",
+    "caption": "The gradient-dropping loop: residuals accumulate, only the top 1% travels, and the cycle repeats every round."
+  },
+  "animation": {
+    "src": "assets/anim/sparse-comm-emnlp2017.js",
+    "caption": "Six scenes: the communication bottleneck, skewed gradients, the Algorithm 1 loop, sharded SGD, the speed results, and the headline tradeoffs."
+  },
+  "read_first": [
+    "1bitsgd-interspeech2014",
+    "seq2seq-nips2014"
+  ],
+  "read_next": [
+    "layernorm-arxiv2016",
+    "fedadam-iclr2021"
+  ]
+}

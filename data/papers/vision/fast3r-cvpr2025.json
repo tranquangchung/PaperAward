@@ -1,0 +1,784 @@
+{
+  "id": "fast3r-cvpr2025",
+  "title": "Fast3R: Towards 3D Reconstruction of 1000+ Images in One Forward Pass",
+  "authors": [
+    "Jianing Yang",
+    "Alexander Sax",
+    "Kevin J. Liang",
+    "Mikael Henaff",
+    "Hao Tang",
+    "Ang Cao",
+    "Joyce Chai",
+    "Franziska Meier",
+    "Matt Feiszli"
+  ],
+  "year": 2025,
+  "conference": "CVPR",
+  "venue": "CVPR 2025",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "3d-reconstruction",
+    "multi-view",
+    "transformer",
+    "feed-forward",
+    "camera-pose"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2501.13928",
+  "pdf_url": "https://arxiv.org/pdf/2501.13928v2",
+  "code_url": "https://github.com/facebookresearch/fast3r",
+  "tldr": "Fast3R replaces DUSt3R's pairwise-plus-global-alignment pipeline with one ViT forward pass over all $N$ images, predicting local and global pointmaps plus confidences simultaneously for up to 1500 views at 251 FPS with competitive accuracy.",
+  "why_it_matters": "DUSt3R showed that a network can regress 3D pointmaps directly from images, but its pairwise design forces $O(N^2)$ pair inference and a costly global alignment stage that runs out of memory past a few dozen views. Fast3R removes that bottleneck: a single all-to-all-attention transformer ingests every image at once, so reconstruction cost scales with views and rides the same scaling and systems machinery (FlashAttention, ZeRO, tensor parallelism) that made LLMs scale. The result is 3D reconstruction at 251 FPS - roughly 320x faster than DUSt3R - handling 1500 images in one pass on a single machine, which opens feed-forward reconstruction to video-rate and large-scene applications.",
+  "prerequisites": "Familiarity with transformers and self-attention, vision transformers (ViT, DPT dense prediction heads), and the DUSt3R pointmap regression setup helps; basic multi-view geometry (camera poses, point clouds, PnP) is useful but explained in the paper.",
+  "problem": "Multi-view 3D reconstruction with feed-forward networks is bottlenecked by pairwise processing. DUSt3R predicts pointmaps for image pairs and then stitches them with an iterative global alignment: inference grows quadratically in the number of views, alignment is slow and error-prone, and memory runs out around 32-48 views on a single GPU. Traditional SfM/MVS pipelines avoid this but require extensive engineering (feature matching, triangulation, bundle adjustment) and do not benefit from transformer scaling. Fast3R asks: can one forward pass over all $N$ images predict every pointmap and confidence map simultaneously, with no alignment stage at all?",
+  "method": "Fast3R generalizes DUSt3R from image pairs to unordered sets of $N$ images. The model maps a set of RGB images $\\mathcal{I}$ to four outputs predicted simultaneously in one forward pass: local pointmaps $X^L$ with confidences $\\Sigma^L$ in each viewing camera's frame, and global pointmaps $X^G$ with confidences $\\Sigma^G$ in the first camera's frame. The first image $I_1$ acts as the anchor that defines the global coordinate frame, and no assumption is made about the ordering of the input images.\n\nThe meta-architecture has three components, inspired by DUSt3R. First, an image encoder $F$ - a CroCo ViT-Large with 16x16 patches, 24 layers, 16 heads, embedding dimension 1024 and MLP ratio 4.0, initialized from DUSt3R's pretrained weights (DINOv2 works similarly) - encodes each image independently into patch tokens $H_i = F(I_i)$. Second, a fusion transformer, a 24-layer ViT-Large initialized from scratch, takes the concatenated patch tokens of all views and performs all-to-all self-attention, giving every token full context from every other view. This is where most of the computation happens. Third, two separate DPT decoding heads map the fused tokens to pointmaps: a global head (initialized from DUSt3R) and a local head (trained from scratch), each upsampling 1024 tokens to dense $512 \\times 512$ pointmaps and confidence maps.\n\nA key trick makes the model generalize beyond its training view count. Tokens from different images are distinguished by one-dimensional image-index positional embeddings built from spherical harmonic frequencies, which also identify the anchor image $I_1$. Embedding raw indices $\\{1, \\ldots, N_{test}\\}$ at test time when training only used $N$ views fails badly - the same out-of-distribution problem LLMs face with long contexts. Fast3R borrows position interpolation from LLMs: during training it draws $N$ indices uniformly at random from a larger pool of $N' = 1000$ possible indices, which looks to the transformer like masking out images. Trained with only $N = 20$ views per sample, the model handles $N = 1000$ at inference and performs comparably even at 6x the training view count.\n\nTraining uses a confidence-weighted generalization of DUSt3R's pointmap loss. The total loss $L_{total} = L_{X^G} + L_{X^L}$ sums the losses of the global and local pointmaps. Each term is a normalized 3D pointwise regression loss: predictions and targets are independently rescaled by their mean Euclidean distance to the origin before an L2 comparison, which makes the loss scale-invariant. A predicted confidence $\\hat{\\Sigma}$ weights the regression term, with $\\alpha \\log(\\hat{\\Sigma}_+)$ pushing the model to be confident where it is right; $\\hat{\\Sigma}_+ = 1 + \\exp(\\hat{\\Sigma})$ keeps confidences positive. The confidence weighting is what lets the model tolerate the systematic label noise of real laser scans - glass, thin structures, and registration misalignments.\n\nTraining data mixes six real-world scan datasets - CO3D, ScanNet++, ARKitScenes, Habitat, BlendedMVS, and MegaDepth, a subset of DUSt3R's nine. Models train on 512-pixel-longest-side images with AdamW for 174K steps, learning rate $10^{-4}$ with cosine annealing, and no staged training - unlike DUSt3R. Each sample is a tuple of $N = 20$ views, batch size 128, for 6.13 days on 128 Nvidia A100-80GB GPUs. Efficiency comes from FlashAttention and DeepSpeed ZeRO stage 2, which shards optimizer states, moment estimates, and gradients across machines; a naive implementation OOMs even at batch size 1 once $N > 16$, while ZeRO-2 permits up to $N = 28$ views per sample at batch size one per GPU.\n\nAt inference the memory bottleneck moves to the DPT heads: with 320 views on one A100, over 60% of VRAM is DPT-head activations, largely because each head upsamples 1024 tokens to a $512 \\times 512$ map. Fast3R applies simple tensor parallelism: the shared model sits on GPU 0 and the DPT heads are copied to the $K-1$ other GPUs, so dense decoding is spread across devices. Camera poses are recovered without any optimization: focal length is guessed from image resolution, RANSAC-PnP against the global pointmap scores each guess by its outlier count using only the top 15% confidence points, and the best guess yields intrinsics and extrinsics - a few seconds on CPUs even for hundreds of views. For 3D reconstruction, local pointmaps are aligned into the global frame with ICP; optional bundle adjustment via Gaussian splatting can further polish poses. Fine-tuning the same architecture and objective on video data yields a 4D reconstruction model that generalizes to dynamic DAVIS scenes.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{Fast3R}:\\ \\mathcal{I} \\rightarrow (\\hat{X}^L, \\hat{\\Sigma}^L, \\hat{X}^G, \\hat{\\Sigma}^G)",
+      "explanation": "The whole task in one line: a set of N unordered RGB images is mapped by a single forward pass to four dense outputs. The local pointmaps $X^{L}$ and confidences $Sigma^{L}$ are expressed in each viewing camera's own coordinate frame, while the global pointmaps $X^{G}$ and confidences $Sigma^{G}$ are expressed in the coordinate frame of the first image, which serves as the anchor of the shared reference frame. Nothing is predicted sequentially and no alignment stage runs afterwards.",
+      "intuition": "One pass, four maps: per-view geometry plus one scene-wide geometry anchored at the first camera, each with a learned confidence.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{I}",
+          "meaning": "the input set of N RGB images; order does not matter"
+        },
+        {
+          "symbol": "\\hat{X}^L",
+          "meaning": "predicted local pointmap, in each viewing camera's frame"
+        },
+        {
+          "symbol": "\\hat{\\Sigma}^L",
+          "meaning": "predicted confidence map for the local pointmap"
+        },
+        {
+          "symbol": "\\hat{X}^G",
+          "meaning": "predicted global pointmap, in the first camera's frame"
+        },
+        {
+          "symbol": "\\hat{\\Sigma}^G",
+          "meaning": "predicted confidence map for the global pointmap"
+        }
+      ]
+    },
+    {
+      "latex": "L_{\\mathrm{total}} = L_{X^G} + L_{X^L}",
+      "explanation": "Equation 1: the training objective simply adds the pointmap loss of the global head and the pointmap loss of the local head. Both terms are confidence-weighted normalized regression losses (Equation 3 below), so the two heads are supervised by the same recipe on the same data, and neither head needs a separate auxiliary objective.",
+      "intuition": "Two heads, two pointmap losses, one sum - the global frame and the per-view frames are learned jointly.",
+      "symbols": [
+        {
+          "symbol": "L_{\\mathrm{total}}",
+          "meaning": "total training loss"
+        },
+        {
+          "symbol": "L_{X^G}",
+          "meaning": "confidence-weighted loss on the global pointmap"
+        },
+        {
+          "symbol": "L_{X^L}",
+          "meaning": "confidence-weighted loss on the local pointmap"
+        }
+      ]
+    },
+    {
+      "latex": "\\ell_{\\mathrm{regr}}(\\hat{X}, X) = \\left\\| \\frac{1}{\\hat{z}} \\hat{X} - \\frac{1}{z} X \\right\\|_2^2, \\quad z = \\frac{1}{|X|} \\sum_{x \\in X} \\|x\\|_2",
+      "explanation": "Equation 2: the normalized 3D pointwise regression loss. Predicted points and target points are each divided by their own mean Euclidean distance to the origin (z for the target, z-hat for the prediction) before the squared L2 comparison. Because both sides are rescaled independently, the loss is invariant to the overall scale of the scene - important when scenes range from a small object to a whole room.",
+      "intuition": "Normalize both point clouds by their mean distance to the origin, then compare - scale-invariant regression.",
+      "symbols": [
+        {
+          "symbol": "\\ell_{\\mathrm{regr}}",
+          "meaning": "normalized pointwise regression loss"
+        },
+        {
+          "symbol": "\\hat{X}",
+          "meaning": "predicted 3D pointmap (a set of 3D points)"
+        },
+        {
+          "symbol": "X",
+          "meaning": "ground-truth target pointmap"
+        },
+        {
+          "symbol": "\\hat{z}",
+          "meaning": "mean Euclidean distance to the origin of the predicted points"
+        },
+        {
+          "symbol": "z",
+          "meaning": "mean Euclidean distance to the origin of the target points"
+        },
+        {
+          "symbol": "|X|",
+          "meaning": "number of points in the pointmap"
+        },
+        {
+          "symbol": "x",
+          "meaning": "a single 3D target point over which the mean is taken"
+        }
+      ]
+    },
+    {
+      "latex": "L_X(\\hat{\\Sigma}, \\hat{X}, X) = \\frac{1}{|X|} \\sum_{x \\in X} \\hat{\\Sigma}_+ \\cdot \\ell_{\\mathrm{regr}}(\\hat{X}, X) + \\alpha \\log(\\hat{\\Sigma}_+), \\quad \\hat{\\Sigma}_+ = 1 + \\exp(\\hat{\\Sigma})",
+      "explanation": "Equation 3: the confidence-adjusted pointmap loss used for both heads. The regression error is weighted by the predicted confidence Sigma-hat-plus, and the alpha log term penalizes the model for being unconfident, so the network learns to down-weight regions where the laser-scan labels are systematically wrong (glass, thin structures, registration errors) instead of chasing them. The exponential-plus-one keeps confidences strictly positive, as the log term requires.",
+      "intuition": "Let the network weight its own errors: confident pixels count fully, noisy ones fade, and a log barrier keeps confidences up.",
+      "symbols": [
+        {
+          "symbol": "L_X",
+          "meaning": "pointmap loss for one head (global or local)"
+        },
+        {
+          "symbol": "\\hat{\\Sigma}",
+          "meaning": "raw predicted confidence map (unbounded)"
+        },
+        {
+          "symbol": "\\hat{\\Sigma}_+",
+          "meaning": "positive confidence, defined as 1 + exp(Sigma-hat)"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "weight of the log-confidence barrier term"
+        },
+        {
+          "symbol": "\\ell_{\\mathrm{regr}}",
+          "meaning": "normalized regression loss from Equation 2"
+        },
+        {
+          "symbol": "|X|",
+          "meaning": "number of points, used to average the loss"
+        }
+      ]
+    },
+    {
+      "latex": "H_i = F(I_i), \\quad i \\in \\{1, \\ldots, N\\}",
+      "explanation": "Equation 4: the image-encoding step. The CroCo ViT-Large feature extractor F processes each image independently into a sequence of patch tokens H_i - with 16x16 patches, a 512x384 image yields hundreds of tokens per view. Because encoding is per-image, it parallelizes trivially across views; all cross-view interaction is deferred to the fusion transformer, which attends over the concatenated tokens of every image.",
+      "intuition": "Encode each view alone into tokens, cheaply and in parallel; all multi-view reasoning happens later in one big attention.",
+      "symbols": [
+        {
+          "symbol": "H_i",
+          "meaning": "patch-token features of image i, of size (HW/$P^{2}$) x 1024"
+        },
+        {
+          "symbol": "F",
+          "meaning": "the image encoder: CroCo ViT-Large initialized from DUSt3R weights"
+        },
+        {
+          "symbol": "I_i",
+          "meaning": "the i-th input RGB image"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of input images (up to 1500 at inference)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Experiments cover camera pose estimation, 3D reconstruction, and scalability. Pose: on CO3Dv2 (41 object categories, 10 sampled views per trajectory) Fast3R reports RRA@15 of 96.2 - matching DUSt3R - with RTA@15 of 81.6 and CO3D mAA(30) of 75.0, plus mAA(30) of 72.7 on RealEstate10K, at 251.1 FPS: 320x faster than DUSt3R (0.78 FPS) and 1000x faster than MASt3R (0.23 FPS). A variant trained without BlendedMVS and MegaDepth reaches 99.7 RRA@15 and 97.4 RRA@5, showing the outdoor data mainly buys generalization. Scalability (Table 2, single A100, 512x384 views): Fast3R reconstructs 2 views in 0.065 s using 3.84 GiB, 320 views in 15.9 s, 1000 views in 137.6 s / 63.0 GiB, and 1500 views in 308.9 s / 78.6 GiB, while DUSt3R runs out of memory past 32 views (its $N^{2}$ pairwise global alignment alone OOMs at 48). Reconstruction: on 7-Scenes and NRGBD video trajectories Fast3R reaches median-distance Acc/Comp of 1.58/0.93 and 3.40/1.01 (x100 scale), close to DUSt3R (1.23/0.91, 2.51/1.03) at 251 FPS; on DTU object-centric data it scores Acc 1.706 / Comp 0.857 (all/5 views), with the best completeness of all compared methods. Ablations: the local head aligned via ICP beats raw global pointmaps on 7-Scenes accuracy (2.84 vs 4.81) because it only has to learn 2D-to-3D geometry, anchor-invariant; index-embedding sampling during training is what allows 6x-more-views inference without loss spikes; optional Gaussian-splatting bundle adjustment further improves poses.",
+  "limitations": "The authors are candid that data accuracy and quantity are the current limiting factors for scaling: pointmap labels come from real laser scans that systematically miss glass and thin structures and carry registration errors, and synthetic data is the proposed remedy: they finetune on simulated PointOdyssey and TartanAir data, then generalize to unseen dynamic scenes in DAVIS. Inference memory is dominated by the DPT heads - over 60% of VRAM at 320 views on one A100 - so very large batches still need tensor parallelism across GPUs. Accuracy on relative translation and scene-scale reconstruction is competitive rather than best: DUSt3R still leads RTA@15 (86.8 vs 81.6) and 7-Scenes/NRGBD accuracy, and Fast3R relies on ICP plus optional bundle adjustment to produce its final reconstruction. Pose estimation is indirect: focal length is guessed from resolution and scored by RANSAC-PnP outlier counts rather than regressed end-to-end.",
+  "impact": "Fast3R established that feed-forward multi-view reconstruction does not need pairwise processing or an alignment stage: one all-to-all-attention transformer over unordered images matches pairwise SOTA pose accuracy while running 320x faster. By casting reconstruction as a plain transformer scaling problem, it inherits FlashAttention, ZeRO sharding, and tensor parallelism - the same infrastructure that scales LLMs - and demonstrates 1500-image single-pass reconstruction. It became the reference point for the 3D-native-foundation-model wave (Spann3R, VGGT, and subsequent DUSt3R-line work compare against it), and its index-embedding position-interpolation trick is now a standard recipe for feeding variable numbers of images to a transformer. The optional Gaussian-splatting bundle adjustment also links feed-forward reconstruction to the dominant 3D representation of the era.",
+  "reading_guide": "Read Section 3 first: 3.1 for the set-to-pointmaps formulation, 3.2 for the three loss equations, and 3.3 for the architecture plus the index-embedding interpolation trick - that is the whole method. Section 4 gives the experiments: Table 1 for CO3D pose and the 320x/1000x speedups, Table 2 for the scaling curves that motivate the paper. Section 5 holds the ablations worth 5 minutes: Figure 8 for index-embedding sampling and Table 5 for local-vs-global heads. Appendix D shows optional bundle adjustment; the 4D results on unseen DAVIS scenes appear in the appendix figures.",
+  "discussion_questions": [
+    "Fast3R trades an explicit alignment stage for all-to-all attention over every token of every view. At what view count does quadratic attention cost overtake the O($N^{2}$) pairwise-inference-plus-alignment cost of DUSt3R, and how would you measure the crossover?",
+    "The index-embedding pool N' = 1000 acts like a masking ratio. What is the right way to choose N' when the deployment view count is known versus open-ended, and what fails if N' equals the training count exactly?",
+    "The local head only learns anchor-invariant 2D-to-3D geometry while the global head must also learn the rigid transformation into the anchor frame. Could a single head with a learned frame-alignment module replace both, and what would that do to the ICP step in the reconstruction pipeline?"
+  ],
+  "glossary": [
+    {
+      "term": "pointmap",
+      "explanation": "a dense per-pixel map from image coordinates to 3D points; DUSt3R's basic prediction target, replacing feature matching plus triangulation"
+    },
+    {
+      "term": "global alignment",
+      "explanation": "DUSt3R's post-processing stage that minimizes inconsistencies across all predicted pairs; quadratic in views and the bottleneck Fast3R removes"
+    },
+    {
+      "term": "fusion transformer",
+      "explanation": "Fast3R's 24-layer ViT-Large that attends over concatenated patch tokens of all views with all-to-all self-attention"
+    },
+    {
+      "term": "anchor view",
+      "explanation": "the first image I_1, whose camera frame defines the global coordinate system; identified purely by its index embedding"
+    },
+    {
+      "term": "index embedding",
+      "explanation": "one-dimensional spherical-harmonic positional encoding of each image's index, telling the transformer which tokens share an image and which image is the anchor"
+    },
+    {
+      "term": "position interpolation",
+      "explanation": "LLM technique adopted here: train on N indices randomly drawn from a pool N' = 1000 so inference beyond the training view count stays in distribution"
+    },
+    {
+      "term": "DPT head",
+      "explanation": "Dense Prediction Transformer decoding head that upsamples transformer tokens into a dense map; Fast3R uses one for local and one for global pointmaps"
+    },
+    {
+      "term": "RRA / RTA",
+      "explanation": "Relative Rotation / Translation Accuracy: fraction of predicted camera pairs whose rotation (translation) error stays under a threshold, e.g. 15 degrees"
+    },
+    {
+      "term": "RANSAC-PnP",
+      "explanation": "robust Perspective-n-Point solve used to score guessed focal lengths by outlier count against the global pointmap, recovering poses without optimization"
+    },
+    {
+      "term": "ICP",
+      "explanation": "Iterative Closest Point: aligns the local pointmap into the global frame during reconstruction; ablations show local-plus-ICP beats raw global pointmaps"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2501.13928",
+    "https://doi.org/10.1109/CVPR52734.2025.02042",
+    "https://fast3r-3d.github.io"
+  ],
+  "verified": true,
+  "one_liner": "One transformer forward pass reconstructs 1000+ unordered images: DUSt3R's pairwise pipeline plus global alignment replaced by all-to-all attention at 251 FPS.",
+  "keywords": [
+    {
+      "term": "multi-view 3D reconstruction",
+      "meaning": "recovering scene geometry and camera poses from many images at once",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "pointmap regression",
+      "meaning": "predicting per-pixel 3D coordinates directly, replacing matching plus triangulation"
+    },
+    {
+      "term": "fusion transformer",
+      "meaning": "all-to-all attention over tokens of every view in one pass",
+      "foundation": "multi-head-attention"
+    },
+    {
+      "term": "position interpolation",
+      "meaning": "train on random index subsets so inference generalizes past training length"
+    },
+    {
+      "term": "index embedding",
+      "meaning": "spherical-harmonic encoding of image order, identifying the anchor camera"
+    },
+    {
+      "term": "relative pose accuracy",
+      "meaning": "RRA/RTA: share of camera pairs under rotation/translation error thresholds"
+    },
+    {
+      "term": "confidence-weighted loss",
+      "meaning": "learned per-pixel weights plus log barrier tame noisy scan labels"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 40
+  },
+  "read_first": [
+    "dust3r-cvpr2024"
+  ],
+  "read_next": [
+    "sfm-revisited-cvpr2016",
+    "3dgs-siggraph2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  I1[\"Image 1 (anchor)\"] --> E[\"CroCo ViT-L encoder (shared)\"]\n  I2[\"Images 2..N\"] --> E\n  E --> P[\"+ index embeddings (SH, pool 1000)\"]\n  P --> F[\"Fusion transformer: 24-layer ViT-L, all-to-all attention over all views\"]\n  F --> G[\"Global DPT head (DUSt3R init)\"]\n  F --> L[\"Local DPT head (from scratch)\"]\n  G --> XG[\"XG, SigmaG (first-camera frame)\"]\n  L --> XL[\"XL, SigmaL (per-view frames)\"]\n  XG --> POSE[\"RANSAC-PnP -> camera poses\"]\n  XL --> ICP[\"ICP align -> reconstruction\"]",
+    "caption": "Fast3R pipeline: each image is encoded independently, tagged with an index embedding, fused by one all-to-all-attention transformer, then decoded by two DPT heads into global and local pointmaps; poses and reconstruction drop out without any alignment stage."
+  },
+  "idea_in_5": "DUSt3R reconstructs from image pairs, then needs a costly global alignment that runs out of memory past about 32 views. Fast3R forwards all $N$ unordered images through one ViT with all-to-all attention. Two DPT heads emit per-view local and first-camera global pointmaps plus confidences in a single pass. Index embeddings with position interpolation stretch 20-view training to 1000+-view inference. The result: 251 FPS, 1500 images per pass, 320x faster than DUSt3R at competitive accuracy.",
+  "analogy": "DUSt3R is a game of telephone: every pair compares notes, and the group collapses once it gets too large. Fast3R is one round-table meeting - everyone hears everything at once and each writes down the same map from their own seat, with the first speaker's seat defining \"north.\"",
+  "toy_example": "Take 4 photos of a mug at 512x384. The encoder cuts each into 16x16 patches: 24x32 = 768 tokens per view, 3072 tokens total. DUSt3R would infer 6 pairs, then align them; Fast3R concatenates the 3072 tokens, adds index embeddings 1,1,1,...,2,2,... and runs one attention pass - every token sees every other token. The two DPT heads then paint 4 local pointmaps (mug shape from each camera) and 4 global pointmaps (whole scene from camera 1). Pose recovery RANSAC-PnPs the global pointmap with the top-15% confidence pixels; ICP merges the locals into one clean cloud.",
+  "walkthrough": [
+    {
+      "title": "Encode each view independently",
+      "what": "CroCo ViT-L turns every image into patch tokens; per-image encoding parallelizes trivially across the $N$ views.",
+      "why": "All cross-view reasoning is deferred to one shared fusion stage."
+    },
+    {
+      "title": "Add image-index embeddings",
+      "what": "One-dimensional spherical-harmonic embeddings mark which tokens share an image; the anchor $I_1$ always gets index $p_1$.",
+      "why": "Breaks permutation symmetry and tells the model which camera defines the global frame."
+    },
+    {
+      "title": "Fuse with all-to-all attention",
+      "what": "A 24-layer ViT-Large attends over concatenated tokens of all views, giving every patch full scene context.",
+      "why": "Replaces DUSt3R's pairwise inference plus global alignment with a single shared computation."
+    },
+    {
+      "title": "Sample indices during training",
+      "what": "Each step draws $N=20$ indices uniformly from a pool of $N'=1000$, like masking out whole images.",
+      "why": "Position interpolation keeps inference past the training view count in-distribution, up to 6x more views."
+    },
+    {
+      "title": "Decode two pointmap heads",
+      "what": "Two DPT heads upsample fused tokens to $512 \\times 512$ local and global pointmaps with confidences.",
+      "why": "Local learns anchor-invariant geometry; global also learns the rigid transform into the anchor frame."
+    },
+    {
+      "title": "Train with confidence-weighted loss",
+      "what": "Sum normalized scale-invariant regression losses for both heads, weighted by predicted confidence plus a log barrier.",
+      "why": "Confidence weighting lets the model ignore systematically noisy laser-scan labels instead of chasing them."
+    },
+    {
+      "title": "Recover poses with RANSAC-PnP",
+      "what": "Guess focal lengths from resolution, score each by RANSAC-PnP outliers against the global pointmap using top-15% confidence points.",
+      "why": "Poses fall out of the pointmaps in seconds on CPU - no optimization loop needed."
+    },
+    {
+      "title": "Reconstruct with ICP alignment",
+      "what": "Align each local pointmap into the global frame with ICP; optionally run Gaussian-splatting bundle adjustment.",
+      "why": "Local-plus-ICP beats raw global pointmaps: 7-Scenes Acc 2.84 vs 4.81."
+    },
+    {
+      "title": "Scale inference across GPUs",
+      "what": "Keep the model on GPU 0 and copy the DPT heads to the other $K-1$ GPUs for large batches.",
+      "why": "DPT activations eat 60%+ of VRAM at 320 views; copying heads enables 1500-view passes."
+    }
+  ],
+  "pseudocode": "# Fast3R: N unordered images -> local + global pointmaps in one forward pass\ninput: images I[1..N] (any order), trained model (encoder F, fusion T, heads G_local/G_global)\n\n# Step 1: encode each view independently with the shared CroCo ViT-L\nfor i in 1..N:  H[i] = F(I[i])              # patch tokens, 1024-dim\n\n# Step 2: tag tokens with 1-D image-index embeddings (SH frequencies, pool N'=1000)\nidx ~ UniformSubset({1..N'}, N)             # training-time sampling = position interpolation\nidx[1] = 1                                  # anchor I1 always keeps index 1\nfor i in 1..N:  H[i] = H[i] + PE(idx[i])\n\n# Step 3: fuse everything with all-to-all self-attention (24-layer ViT-L)\nZ = T( concat(H[1..N]) )                    # every token attends to every token\n\n# Step 4: decode both pointmap families with DPT heads\nXG, SigG = Head_global(Z)                   # first-camera frame (DUSt3R-init)\nXL, SigL = Head_local(Z)                    # per-view frames (from scratch)\n\n# Step 5 (training): confidence-weighted normalized regression loss\nL = Loss(XG, SigG, target_G) + Loss(XL, SigL, target_L)\n#   Loss = mean( Sig+_ * || X/z_hat - X_target/z ||^2 ) + alpha*log(Sig+),  Sig+ = 1+exp(Sig)\n\n# Step 6 (pose): score focal guesses by RANSAC-PnP outlier count\nfor f in focal_guesses(resolution):\n    R, t, inliers = RANSAC_PnP(XG[top-15% confidence], f)\nf* = argmax inliers;  poses = Intrinsics(f*), Extrinsics(R, t)\n\n# Step 7 (reconstruct): align local pointmaps into the global frame\nfor i in 1..N:  XL_aligned[i] = ICP(XL[i], XG, init=pose[i])\ncloud = merge(XL_aligned)                   # optional: Gaussian-splatting BA\n\n# Step 8 (inference scale): tensor-parallel DPT heads\nmodel on GPU 0; copy heads to GPUs 1..K-1   # DPT activations = 60%+ of VRAM\n\n# Step 9: run - one forward pass handles N up to 1500 (trained with N=20)\nreturn XG, SigG, XL, SigL, poses",
+  "results_tables": [
+    {
+      "caption": "Camera pose estimation on CO3Dv2 (10 views/trajectory) and RealEstate10K. RRA/RTA = relative rotation/translation accuracy; mAA(30) = mean average accuracy at 30 degrees. Fast3R matches pairwise SOTA at 320x the speed.",
+      "columns": [
+        "Method",
+        "RRA@15",
+        "RRA@5",
+        "RTA@15",
+        "RTA@5",
+        "mAA(30) CO3D",
+        "mAA(30) RE10K",
+        "FPS"
+      ],
+      "rows": [
+        [
+          "Colmap+SG",
+          "36.1",
+          "24.4",
+          "27.3",
+          "17.2",
+          "25.3",
+          "45.2",
+          "0.056"
+        ],
+        [
+          "DUSt3R",
+          "96.2",
+          "-",
+          "86.8",
+          "-",
+          "76.7",
+          "67.7",
+          "0.78"
+        ],
+        [
+          "MASt3R",
+          "94.6",
+          "93.2",
+          "91.9",
+          "86.2",
+          "81.8",
+          "76.4",
+          "0.23"
+        ],
+        [
+          "Fast3R (no outdoor data)",
+          "99.7",
+          "97.4",
+          "87.1",
+          "76.1",
+          "82.5",
+          "-",
+          "251.1"
+        ],
+        [
+          "Fast3R",
+          "96.2",
+          "90.2",
+          "81.6",
+          "68.2",
+          "75.0",
+          "72.7",
+          "251.1"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Inference scalability on a single A100 (512x384 views). Fast3R scales to 1500 views in one pass; DUSt3R runs out of memory past 32 views because of its pairwise global alignment.",
+      "columns": [
+        "#Views",
+        "Fast3R time (s)",
+        "Fast3R mem (GiB)",
+        "DUSt3R time (s)",
+        "DUSt3R mem (GiB)"
+      ],
+      "rows": [
+        [
+          "2",
+          "0.065",
+          "3.84",
+          "0.092",
+          "3.52"
+        ],
+        [
+          "8",
+          "0.122",
+          "6.33",
+          "8.386",
+          "24.59"
+        ],
+        [
+          "32",
+          "0.509",
+          "13.25",
+          "129.0",
+          "67.61"
+        ],
+        [
+          "48",
+          "0.84",
+          "20.8",
+          "OOM",
+          "OOM"
+        ],
+        [
+          "320",
+          "15.938",
+          "41.90",
+          "OOM",
+          "OOM"
+        ],
+        [
+          "1000",
+          "137.62",
+          "63.01",
+          "OOM",
+          "OOM"
+        ],
+        [
+          "1500",
+          "308.85",
+          "78.59",
+          "OOM",
+          "OOM"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "3D reconstruction on scene datasets: median distance to ground-truth points, scaled 100x. Video trajectories of 500-1500 frames (7-Scenes skip=20, NRGBD skip=40). DUSt3R-evaluated at 224x224 to fit GPU memory.",
+      "columns": [
+        "Method",
+        "FPS",
+        "7-Scenes Acc",
+        "7-Scenes Comp",
+        "NRGBD Acc",
+        "NRGBD Comp"
+      ],
+      "rows": [
+        [
+          "F-Recon",
+          "<0.1",
+          "7.62",
+          "2.31",
+          "20.59",
+          "6.31"
+        ],
+        [
+          "DUSt3R (224px)",
+          "0.78",
+          "1.23",
+          "0.91",
+          "2.51",
+          "1.03"
+        ],
+        [
+          "Spann3R",
+          "65.4",
+          "1.48",
+          "0.85",
+          "3.15",
+          "1.10"
+        ],
+        [
+          "Fast3R",
+          "251.1",
+          "1.58",
+          "0.93",
+          "3.40",
+          "1.01"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Object-centric reconstruction on DTU (49-frame trajectories, skip=5). Median accuracy/completeness. Fast3R achieves the best completeness of all methods.",
+      "columns": [
+        "Method",
+        "Views",
+        "Acc Med.",
+        "Comp Med."
+      ],
+      "rows": [
+        [
+          "DUSt3R",
+          "all/5",
+          "1.159",
+          "0.914"
+        ],
+        [
+          "DUSt3R (224px)",
+          "all/5",
+          "1.297",
+          "1.002"
+        ],
+        [
+          "Spann3R",
+          "all/5",
+          "2.268",
+          "1.295"
+        ],
+        [
+          "Fast3R",
+          "all/5",
+          "1.706",
+          "0.857"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Ablation: reconstructing with local pointmaps aligned to the global frame (via ICP) versus using raw global pointmaps. Lower is better; Fast3R's local head wins on scene-scale accuracy.",
+      "columns": [
+        "Pointmap type",
+        "7S Acc",
+        "7S Comp",
+        "NRGBD Acc",
+        "NRGBD Comp",
+        "DTU Acc",
+        "DTU Comp"
+      ],
+      "rows": [
+        [
+          "local aligned to global",
+          "2.84",
+          "1.37",
+          "4.39",
+          "1.28",
+          "3.91",
+          "1.41"
+        ],
+        [
+          "global",
+          "4.81",
+          "1.64",
+          "4.85",
+          "1.32",
+          "3.88",
+          "1.41"
+        ]
+      ],
+      "source": "Table 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "RRA / RTA",
+      "meaning": "Relative Rotation/Translation Accuracy: fraction of camera pairs whose relative pose error is below a threshold (15 or 5 degrees)",
+      "better": "higher",
+      "context": "CO3Dv2, 10 views per trajectory; Fast3R 96.2 RRA@15 vs DUSt3R 96.2"
+    },
+    {
+      "name": "mAA(30)",
+      "meaning": "mean Average Accuracy at a 30-degree threshold over camera pairs",
+      "better": "higher",
+      "context": "CO3Dv2 and RealEstate10K; Fast3R 75.0 / 72.7"
+    },
+    {
+      "name": "Acc / Comp (median distance)",
+      "meaning": "median distance from predicted to ground-truth points and back, scaled 100x",
+      "better": "lower",
+      "context": "7-Scenes, NRGBD, DTU reconstruction benchmarks"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Fast3R matches DUSt3R on CO3D rotation accuracy at 320x the speed: 251.1 FPS vs 0.78.",
+      "evidence": "Table 1: RRA@15 96.2 = 96.2, FPS 251.1 vs 0.78; 1000x faster than MASt3R (0.23 FPS).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "One A100 reconstructs 1500 views in 309 s / 78.6 GiB while DUSt3R OOMs past 32 views.",
+      "evidence": "Table 2: 1000 views in 137.62 s / 63.01 GiB; DUSt3R OOM at 48+ views from pairwise alignment.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Local-head pointmaps aligned by ICP beat raw global pointmaps on scene reconstruction.",
+      "evidence": "Table 5: 7-Scenes Acc 2.84 vs 4.81; local head learns anchor-invariant 2D-to-3D geometry only.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "One ViT forward pass replaces the whole SfM pipeline for up to 1500 images.",
+    "Index embeddings with position interpolation stretch 20-view training to 1000+ views.",
+    "Two DPT heads emit per-view local and first-camera global pointmaps plus confidences."
+  ],
+  "self_check": [
+    {
+      "q": "Why does DUSt3R not scale past ~32 views while Fast3R reaches 1500?",
+      "a": "DUSt3R infers all N(N-1)/2 pairs and runs an $N^{2}$-pairwise global alignment whose memory explodes; Fast3R does one all-to-all-attention pass with no alignment stage, and tensor-parallel DPT heads fix its memory bottleneck."
+    },
+    {
+      "q": "What do the image-index embeddings do, and why sample them from a pool of 1000 during training?",
+      "a": "They tell the transformer which tokens share an image and which image is the anchor defining the global frame. Sampling N indices from a pool N'=1000 (position interpolation) makes unseen view counts at inference look like masking, so a model trained with 20 views handles 1000+."
+    },
+    {
+      "q": "How does the confidence-weighted loss help when labels come from noisy laser scans?",
+      "a": "Each pixel's regression error is weighted by predicted confidence Sigma+ = 1+exp(Sigma), with alpha*log(Sigma+) pushing confidence up. The network can down-weight regions where scans systematically fail (glass, thin structures, misregistration) instead of being dragged by them."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer",
+      "one_line": "Attention-based sequence model that Fast3R uses for both encoding and fusion.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Self-attention",
+      "one_line": "All-to-all token interaction; Fast3R's fusion stage attends over every view's tokens.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Positional embeddings",
+      "one_line": "Tokens need order/index information; Fast3R adds spherical-harmonic image-index embeddings.",
+      "learn": "embeddings"
+    },
+    {
+      "concept": "Fine-tuning",
+      "one_line": "Fast3R is fine-tuned on video data to become a 4D reconstruction model.",
+      "learn": "fine-tuning"
+    },
+    {
+      "concept": "MLP",
+      "one_line": "Transformer blocks alternate attention with MLPs (ratio 4.0 in the ViT-L).",
+      "learn": "mlp"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: pile of 1000+ unordered photos; one forward pass through Fast3R yields scene reconstruction and camera poses; right bar chart: 251.1 FPS vs 65.49 Spann3R and 0.78 DUSt3R.",
+      "caption": "Figure 1. Fast3R is a method towards 3D reconstructing 1000+ unordered, unposed images in a single forward pass."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Pipeline: per-view ViT encoders tokenize each image, a shared-weight Fusion Transformer mixes tokens across views, global and local heads decode pointmaps and confidence; right shows RGB, per-view and confidence pointmaps.",
+      "caption": "Figure 2. Model architecture of Fast3R. Built upon a novel Transformer-based architecture which supports bidirectional information flow, Fast3R is able to process dense input views simultaneously."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig3.png",
+      "label": "Figure 3",
+      "section": "story",
+      "what_to_see": "Eight reconstructions of indoor and outdoor scenes (sofa, keyboard, apple, cake, chair, warning sign, couch, teddy, room) with colored camera frustums around each pointmap.",
+      "caption": "Figure 3. Qualitative examples of Fast3R’s output. The text on the yellow sign says “Caution, cleaning in progress” and is legible if zoomed in."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Two line plots, RRA@5 and RTA@5 versus number of views (3-20): Fast3R (blue) stays near 100 and 80 while baselines rise more slowly with more views.",
+      "caption": "Figure 4. Pose accuracy with more views: Fast3R improves with the context from more views. Fast3R saturates the orientation portion of the benchmark, even using 3-5 views."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig9.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Three panels plotting CO3D camera pose mAA@30 and 7-Scenes/NRGBD 3D reconstruction accuracy against model size (Base, Large, Huge): larger fusion transformers improve pose and reconstruction.",
+      "caption": "Figure 9. Model scaling effect. Increasing the size of the Fusion Transformer leads to better camera pose estimation (↑) and 3D reconstruction (↓). All models are trained for 60k steps (equivalent to 60 epochs; the main paper uses 100 epochs)."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig11.png",
+      "label": "Figure 11",
+      "section": "story",
+      "what_to_see": "Two rows of six rendered views of a concrete bench scene from poses far from the reconstruction; colored Gaussian splats cover only fitted regions, gaps elsewhere.",
+      "caption": "Figure 11. Visualization of Gaussians from unseen poses. The frames are ordered temporally along the direction of the arrows. The middle frames show poses very different from those used for reconstruction, as is evidenced by the large areas with no Gausisans. The scene is fit from 7 images from CO3D."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig13.png",
+      "label": "Figure 13",
+      "section": "story",
+      "what_to_see": "Left: Spann3R reconstruction of the Lighthouse scene, partial and blurry. Right: Fast3R covers the full loop with a dense, colorful ring of camera frustums around the building.",
+      "caption": "Figure 13. Large-scale reconstruction: Spann3R vs. Fast3R on the Lighthouse scene from Tanks & Temples dataset."
+    },
+    {
+      "file": "assets/figs/fast3r-cvpr2025/fig16.png",
+      "label": "Figure 16",
+      "section": "story",
+      "what_to_see": "Two dynamic scenes (model train on tracks, person doing cartwheel) reconstructed at first, middle and last frames; colored lines overlay predicted motion tracks on the pointmaps.",
+      "caption": "Figure 16. Qualitative 4D reconstruction results on unseen dynamic scenes in DAVIS. Results are obtained with one forward pass. The tracks are visualized using ground-truth track annotations from TAP-Vid-DAVIS [10]."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/fast3r-cvpr2025.js",
+    "caption": "Six scenes: pairwise pipelines versus one-pass inference, the shared ViT plus fusion-Transformer architecture, index-embedding position interpolation, the confidence-weighted pointmap loss, A100 scaling against DUSt3R, and the headline CO3D and RE10K numbers."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/fast3r-cvpr2025/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Fast3R reconstructs 1000+ unordered, unposed images into a 3D scene with camera poses in a single forward pass - and runs at 251.1 FPS.",
+        "focus": []
+      },
+      {
+        "caption": "The input: 1000+ unordered, unposed images - just photographs of one scene from many viewpoints, with no known camera parameters and no ordering.",
+        "focus": [
+          [
+            0.0,
+            0.03,
+            0.315,
+            0.84
+          ]
+        ]
+      },
+      {
+        "caption": "A single forward pass: the Fast3R transformer processes all the images simultaneously and predicts the scene directly - no pairwise alignment or global optimization.",
+        "focus": [
+          [
+            0.28,
+            0.24,
+            0.55,
+            0.88
+          ]
+        ]
+      },
+      {
+        "caption": "Output 1 - 3D reconstruction: the fused scene point cloud of the room, rendered from a bird's-eye view.",
+        "focus": [
+          [
+            0.52,
+            0.0,
+            0.8,
+            0.48
+          ]
+        ]
+      },
+      {
+        "caption": "Output 2 - camera poses: every input camera's position and orientation, overlaid on the reconstruction as a colored fan of camera frusta.",
+        "focus": [
+          [
+            0.52,
+            0.51,
+            0.8,
+            0.995
+          ]
+        ]
+      },
+      {
+        "caption": "Speed: 3D reconstruction at 251.1 FPS - about 3.8x Spann3R (65.49) and over 300x DUST3R (0.78).",
+        "focus": [
+          [
+            0.755,
+            0.02,
+            0.995,
+            0.82
+          ]
+        ]
+      }
+    ]
+  }
+}

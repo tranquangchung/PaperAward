@@ -1,0 +1,535 @@
+{
+  "id": "summarize-rlhf-neurips2020",
+  "title": "Learning to summarize from human feedback",
+  "authors": [
+    "Nisan Stiennon",
+    "Long Ouyang",
+    "Jeff Wu",
+    "Daniel M. Ziegler",
+    "Ryan Lowe",
+    "Chelsea Voss",
+    "Alec Radford",
+    "Dario Amodei",
+    "Paul Christiano"
+  ],
+  "year": 2020,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2020",
+  "domain": "nlp",
+  "arxiv_id": "2009.01325",
+  "pdf_url": "https://arxiv.org/pdf/2009.01325",
+  "code_url": null,
+  "tldr": "OpenAI trained a summarizer humans prefer over reference summaries: fine-tune on Reddit TL;DR, learn a reward model from 64,832 human comparisons, optimize with PPO under a KL penalty. The 1.3B RLHF model beats the 13B supervised baseline — 61% preference.",
+  "one_liner": "A reward model learned from human preference comparisons turns subjective quality judgments into a scalable training signal that beats supervised learning.",
+  "idea_in_5": "SFT imitates reference summaries, so its quality is capped by the data. Human preferences can judge summaries the model itself invents. This paper learns a reward model $r_\\theta$ from pairwise comparisons. RL then optimizes the policy against it, minus a KL penalty near the reward model's training region. The 1.3B result beats the 13B supervised baseline in human preference.",
+  "analogy": "Supervised training memorizes recipes — you imitate, never exceed the cookbook. RLHF instead hires tasters, learns a sommelier who predicts their preferences, and lets the chef cook freely against that prediction — a leash (the KL penalty) stops the chef chasing the sommelier into corners no taster sampled.",
+  "toy_example": "Take one Reddit post $x$ and two candidate summaries, $y_A$ (concise, slightly vague) and $y_B$ (complete, slightly wordy). Three labelers compare them and two prefer $y_B$, so $i = B$ wins. The reward model scores both and its loss is $-\\log\\sigma(r_\\theta(x,y_B) - r_\\theta(x,y_A))$: training pushes $r_\\theta(x,y_B)$ above $r_\\theta(x,y_A)$. After enough comparisons the scores are calibrated so the reference summary averages 0. During RL, a new summary $y$ earns $R(x,y) = r_\\theta(x,y) - \\beta\\log[\\pi(y|x)/\\pi^{SFT}(y|x)]$ — the reward model's score minus a penalty for drifting far from the supervised policy. With $\\beta = 0.05$, even a summary the reward model loves 2 points above the reference loses reward if its log-ratio drift exceeds 40 nats.",
+  "prerequisites": "Comfortable reading this page:\n\n- **Transformers and decoder-only language models** — what a policy $\\pi_\\phi(y|x)$ is, and what sampling at temperature means.\n- **Supervised fine-tuning** — starting from a pretrained model and training on (input, target) pairs.\n- **Basic RL** — policy, reward, and the idea of optimizing expected return; [PPO](ppo-arxiv2017) is used as a black box here.\n- **KL divergence intuition** — a penalty for two distributions drifting apart.\n\nUseful but optional: [DPO](dpo-neurips2023) (a later method that skips the explicit reward model), [InstructGPT](instructgpt-neurips2022) (which scaled this recipe to general instructions), and Bradley–Terry-style pairwise modeling.",
+  "problem": "Summarization quality is subjective: there is no single \"correct\" summary, and automatic metrics like ROUGE reward n-gram overlap with references rather than actual quality. The paper shows ROUGE-style metrics agree with human judgment only about 57% of the time even on supervised samples, dropping to roughly 50% — coin flip — on RLHF samples, while the learned reward model stays above 62%.\n\nSupervised training on (post, summary) pairs has a harder ceiling: the model can only imitate what labelers wrote, and the best available references come from Reddit users whose summaries vary wildly in quality. Humans, however, find it easy to *compare* two summaries even when they cannot write a perfect one. The question is how to turn cheap pairwise comparisons into a training signal that scales.",
+  "method": "## From references to comparisons\n\nThe pipeline has three stages, repeated in a loop. Stage zero is a **supervised baseline**: a GPT-3-style Transformer decoder is fine-tuned on the TL;DR dataset - human-written \"TL;DR\" summaries of Reddit posts across many subreddits. The raw dump of about 3 million posts is filtered down to 123,169 posts (with a 5% validation holdout), and summaries are kept only when they run 24–48 tokens — long enough to cover the post, short enough to be a summary. Roughly two thirds of the dataset is relationship-advice posts, which the authors flag as a distribution quirk of the source.\n\nStage one is **data collection**. The current policy, the initial supervised policy, the human reference summaries, and outputs of other baseline systems are all used to generate candidate summaries for each post. Human labelers — recruited through Upwork, Scale, and Lionbridge — see a post and two summaries and pick the better one. Comparisons are easier than ratings: labeler–researcher agreement reaches 77% ±2% (vs 73% ±4% researcher–researcher), and averaging the votes of three labelers lifts agreement from 72% to 77%. The released corpus holds 64,832 comparisons.\n\n## The reward model\n\nStage two turns comparisons into a scalar judge. The reward model $r_\\theta$ is the supervised baseline plus a random-initialization linear head that outputs one number; the head's weights start from $\\mathcal{N}(0, 1/(d_{model}+1))$ so training begins with near-zero scores. It is trained with a Bradley–Terry-style pairwise loss:\n\n$$\\text{loss}(r_\\theta) = -\\mathbb{E}_{(x, y_0, y_1, i)\\sim\\mathcal{D}}\\left[\\log\\left(\\sigma\\left(r_\\theta(x, y_i) - r_\\theta(x, y_{1-i})\\right)\\right)\\right]$$\n\nThe model only ever sees *differences* between two scores for the same post, so the scale is arbitrary — the authors normalize afterwards so that reference summaries score 0 on average, making scores readable as \"log-odds of being better than the human reference.\" Training runs one epoch at learning rate 1.5e-5 (1.3B) or 5e-6 (6.7B), batch 64, across 3–10 seeds.\n\n## Reinforcement learning with a leash\n\nStage three optimizes the policy $\\pi_\\phi$ against the frozen reward model with PPO, but the reward is not the raw score. Drifting far from the supervised policy means generating summaries the reward model never saw in training — and extrapolating a neural network is dangerous. So each generated summary $y$ for post $x$ earns:\n\n$$R(x,y) = r_\\theta(x,y) - \\beta \\log\\left[\\frac{\\pi^{RL}_\\phi(y|x)}{\\pi^{SFT}(y|x)}\\right]$$\n\nThe second term is a per-token KL penalty: it subtracts the log-ratio between the RL policy and the supervised baseline, weighted by $\\beta = 0.05$ in the main runs. This doubles as an entropy-style regularizer that keeps the policy inside the data distribution the reward model was trained on. PPO itself uses discount $\\gamma = 1$, GAE $\\lambda = 0.95$, four epochs per rollout batch, and a separate value network initialized from the reward model but kept as separate parameters (sharing them destroyed the policy early in training). Learning rates are 1.5e-5 (1.3B) and 7e-6 (6.7B), batch sizes 512 and 256, over one million episodes.\n## Closing the loop\n\nAfter PPO training, the new policy generates a fresh batch of candidate summaries, which go back to labelers for the next round of comparisons — so the reward model is always trained on data drawn from roughly the policies being optimized, not a stale distribution. The authors repeat this loop, retraining the reward model on cumulative data each round.\n\nEvaluation is also human-in-the-loop. For the headline comparison, labelers see a post and two summaries — one from a model, one the human reference — and pick the better. A second protocol rates summaries on four axes (coverage, accuracy, coherence, overall) with a 7-point Likert scale, which exposes quality failures pairwise comparisons hide. The authors also probe **over-optimization**: they vary $\\beta$ and track, as RL pressure increases, both the reward model's predicted preference and the *true* human preference — the two diverge, and eventually anti-correlate, once the policy exploits corners of the reward model's blind spots. Best-of-N sampling from the supervised baseline at temperature 0.7 (pick the summary with the highest reward-model score) serves as a cheaper RL alternative; it helps, but the PPO models pull further ahead.\n\nEverything is measured on the TL;DR validation posts, and the whole recipe is additionally transferred — with no CNN/DM training data — to CNN/DailyMail news summarization to check it generalizes beyond Reddit.",
+  "why_it_matters": "This is the paper that turned \"align models with human preferences\" from a slogan into a reproducible recipe. Three ideas here became the standard toolkit of the field: (1) a **reward model** distilled from cheap pairwise human comparisons, (2) **PPO against that reward with a KL leash**, and (3) **iterative data collection** so the judge keeps up with the policy. InstructGPT (2022) and ChatGPT applied exactly this loop to instruction-following, and DPO (2023) later re-derived the same objective without an explicit reward model — but only after this paper showed the human-preference signal could beat supervised learning itself. The headline number is the part to remember: a 1.3B model tuned on preferences was preferred by humans 61% of the time over human-written references, while a 13B supervised model — ten times bigger — managed 43%. Scale alone did not buy quality; the preference signal did.",
+  "experiments": "## Head-to-head: RLHF vs supervised vs humans\n\nLabelers compare each model's summary against the human reference on TL;DR validation posts. The 13B supervised baseline wins only 43% of comparisons; the 1.3B RLHF model wins **61%**; the 6.7B RLHF model goes further, and even after controlling for the fact that RLHF summaries are longer, it is still preferred about **65%** of the time. Both RLHF models beat the human references outright.\n\n## Likert quality analysis\n\nOn four 7-point axes (coverage, accuracy, coherence, overall), the 6.7B PPO model earns a perfect 7/7 overall score **45%** of the time, versus **20%** for the 6.7B supervised baseline and **23%** for references. Pairwise wins can hide quality failures; the Likert analysis shows the RLHF model also produces fewer badly-flawed summaries.\n\n## Reward-model sensitivity\n\nHow much can you trust the judge? On CNN/DailyMail data the 1.3B and 6.7B reward models agree with held-out labelers 62.4% and 66.5% of the time — inter-labeler agreement is 66.9%, so the 6.7B RM is essentially as reliable as two humans. On perturbation tests (role-swapped summaries, minimally-edited references) the RMs detect problems 92.9%/97.2% of the time, though unlike humans they are biased toward longer summaries (the 6.7B RM endorses shortening edits only 62.6% of the time vs 76.4% for humans).\n\n## Scaling the reward model\n\nTrained on 8k–64k comparisons with models from 160M to 13B parameters, RM validation accuracy improves ~**1.1%** per doubling of comparison data and ~**1.8%** per doubling of model parameters; the 6.7B RM approaches the accuracy of a single human labeler.\n\n## Over-optimization and transfer\n\nVarying the KL coefficient $\\beta$ shows the classic Goodhart curve: mild RL pressure improves true preference, then predicted and actual preference diverge, and with too little penalty the reward model becomes anti-correlated with humans — the policy games the judge. ROUGE over-optimizes the same way. Finally, the 6.7B model trained only on Reddit nearly matches a T5 fine-tuned on CNN/DM (evaluated by Likert, at about half the summary length), showing the preference signal transfers across domains.",
+  "limitations": "**Cost.** RL fine-tuning the 6.7B model costs on the order of 320 GPU-days — plus the human labeling budget for every comparison round. The authors are explicit that this is a research-scale expense, not a commodity.\n\n**The judge can be gamed.** Push the policy hard enough against a fixed reward model and true human preference falls even as the reward model's score climbs (over-optimization). The KL penalty buys headroom, but every $\\beta$ is a trade-off between stagnation and gaming; there is no free lunch.\n\n**Narrow domain and distribution quirks.** Over half of the training posts come from a single subreddit (r/relationships, 54% of the dataset, with r/relationship_advice adding 7%); summaries are capped at 24–48 tokens. Transfer to CNN/DM works but was only verified by Likert evaluation, and the paper's own length-controlled analysis shows part of the pairwise win comes from longer summaries.\n\n**Reward-model biases leak through.** The RMs are biased toward longer summaries: the 6.7B RM endorses edits that shorten a summary only 62.6% of the time, vs 76.4% for humans; and scaling the judge helps only modestly — doubling RM size buys ~1.8% accuracy — so judge quality is a bottleneck.\n\n**No public code or full model release.** The dataset (64,832 comparisons and evaluation scores) was released, but reproducing the RL results requires substantial infrastructure.",
+  "impact": "Within a year of publication, this recipe powered InstructGPT and then ChatGPT, and it made \"preference learning\" the dominant alignment paradigm of the 2020s. Its descendant DPO (2023) simplified the loop into a single supervised-style objective while keeping the same pairwise-preference data; RLHF variants now train essentially every frontier chat model. The paper also institutionalized two practices: releasing human-comparison datasets (the 64,832 TL;DR comparisons remain a standard benchmark) and treating reward-model over-optimization as a first-class measurement target. The Goodhart-curve result — optimize a proxy too hard and the real objective inverts — is cited whenever anyone ships a learned reward or judge model.",
+  "reading_guide": "Read Section 3 first — it defines the task (TL;DR summarization), the three-stage loop, and both key equations. Section 4.1 and Figure 1 carry the headline result (61% vs 43%); give the Likert analysis (Section 4.1) one paragraph — it is the evidence that RLHF fixes quality failures, not just style. Section 4.3 is the most valuable part for practitioners: the reward-model sensitivity checks and the over-optimization curves teach you what can go wrong when you deploy this recipe. Skip the appendix hyperparameter tables unless you are reproducing. If you have 20 minutes, read the introduction, Section 3.1, Figure 1, and the over-optimization discussion in Section 4.3 — that is the whole argument.",
+  "verified": true,
+  "difficulty": 2,
+  "time_to_read": {
+    "quick": 6,
+    "full": 22
+  },
+  "tags": [
+    "rlhf",
+    "summarization",
+    "reward-models",
+    "ppo",
+    "preference-learning",
+    "alignment",
+    "human-feedback"
+  ],
+  "award": null,
+  "keywords": [
+    {
+      "term": "RLHF",
+      "meaning": "Learn a reward model from human comparisons, then optimize a policy against it.",
+      "foundation": null
+    },
+    {
+      "term": "Reward model",
+      "meaning": "A scalar predictor r_θ(x,y) trained on human comparisons to estimate which summaries humans prefer.",
+      "foundation": null
+    },
+    {
+      "term": "Preference comparisons",
+      "meaning": "Pairwise judgments (which of two is better) — easier and more reliable than absolute scores.",
+      "foundation": null
+    },
+    {
+      "term": "PPO",
+      "meaning": "The clipped policy-gradient algorithm used to optimize the summarization policy.",
+      "foundation": "reinforcement-learning"
+    },
+    {
+      "term": "KL penalty",
+      "meaning": "A reward term -βlog[πᴿᴸ/$π^{S}$FT] that keeps the policy near the supervised starting point.",
+      "foundation": null
+    },
+    {
+      "term": "Supervised fine-tuning",
+      "meaning": "The baseline: fine-tune the pretrained model on human-written reference summaries.",
+      "foundation": "fine-tuning"
+    },
+    {
+      "term": "Over-optimization",
+      "meaning": "Over-pushing against the reward model makes true human preference fall below its prediction.",
+      "foundation": null
+    },
+    {
+      "term": "DPO",
+      "meaning": "Direct preference optimization — a later, reward-model-free alternative to this RLHF recipe.",
+      "foundation": "dpo"
+    }
+  ],
+  "read_first": [
+    "ppo-arxiv2017"
+  ],
+  "read_next": [
+    "dpo-neurips2023",
+    "instructgpt-neurips2022"
+  ],
+  "walkthrough": [
+    {
+      "title": "Filter the TL;DR corpus",
+      "what": "Reduce ~3M Reddit posts to 123,169 (5% held out for validation) and keep only summaries of 24–48 tokens; about two thirds end up being relationship-advice posts.",
+      "why": "A clean, length-controlled dataset gives the supervised baseline and every later comparison a consistent task definition."
+    },
+    {
+      "title": "Fine-tune the supervised baseline",
+      "what": "Train GPT-3-style decoders (1.3B and 6.7B) on the filtered (post, human summary) pairs, one epoch, batch 128.",
+      "why": "This is both the starting policy for RL and the strongest \"imitation-only\" competitor — the bar the preference signal must beat."
+    },
+    {
+      "title": "Sample candidate summaries",
+      "what": "For each validation post, generate summaries from the current RL policy, the initial supervised policy, the human references, and other baseline systems.",
+      "why": "Comparisons must cover the regions of output space the policy actually visits, or the reward model learns to judge summaries nobody produces."
+    },
+    {
+      "title": "Collect pairwise human comparisons",
+      "what": "Labelers on Upwork/Scale/Lionbridge see a post and two summaries and pick the better one; three-labeler majority raises agreement from 72% to 77%; 64,832 comparisons are released.",
+      "why": "Pairwise choices are far more reliable than absolute ratings, and they can judge model-invented summaries that no human would have written."
+    },
+    {
+      "title": "Train the reward model",
+      "what": "Add a scalar linear head (initialized $\\mathcal{N}(0, 1/(d_{model}+1))$) to the supervised baseline and train it with the Bradley–Terry loss for one epoch; then normalize scores so reference summaries average 0.",
+      "why": "A single scalar turns messy human judgments into a cheap, always-available reward that PPO can query millions of times."
+    },
+    {
+      "title": "Optimize the policy with PPO",
+      "what": "Run PPO ($\\gamma = 1$, $\\lambda = 0.95$, 4 epochs per batch, 1M episodes) against reward $R(x,y) = r_\\theta(x,y) - \\beta\\log[\\pi^{RL}_\\phi(y|x)/\\pi^{SFT}(y|x)]$ with $\\beta = 0.05$; the value network is initialized from the RM but kept as separate parameters.",
+      "why": "The KL penalty keeps the policy inside the distribution where the reward model was trained, preventing reward hacking."
+    },
+    {
+      "title": "Evaluate against human references",
+      "what": "Labelers compare model summaries against the human reference: the 1.3B RLHF model wins 61%; the 6.7B PPO model scores a perfect 7/7 overall 45% of the time.",
+      "why": "Human preference is the target metric — automatic scores like ROUGE only agree with it ~57% of the time."
+    },
+    {
+      "title": "Probe over-optimization",
+      "what": "Vary the KL coefficient $\\beta$ and track predicted vs true preference as RL pressure grows; beyond a point the reward model's score rises while actual human preference falls and eventually anti-correlates.",
+      "why": "This Goodhart curve is the central cautionary result of the paper — it defines how much leash any RLHF deployment needs."
+    },
+    {
+      "title": "Iterate the loop",
+      "what": "Feed the new policy's summaries back to labelers, retrain the reward model on the cumulative comparison data, and repeat.",
+      "why": "The judge must keep track of the improving policy, or the comparison data goes stale and the reward model misjudges the current policy's outputs."
+    }
+  ],
+  "pseudocode": "# Step 1: filter the corpus\nD = filter(TLDR_posts, ~3M -> 123_169)          # 5% validation holdout\nD = keep_summaries_between(D, 24, 48)            # tokens\n\n# Step 2: supervised baseline\npi_SFT = finetune(GPT3_decoder, D)               # 1.3B and 6.7B variants\n\n# Step 3: sample candidates per post\nfor x in validation_posts:\n    candidates[x] = sample(pi_current) + sample(pi_SFT) + references[x] + baselines[x]\n\n# Step 4: human pairwise comparisons\nfor (y0, y1) in candidate_pairs:\n    votes = labelers.pick_better(x, y0, y1)      # 3-labeler majority; 64_832 released\n\n# Step 5: train the reward model\nhead.init ~ N(0, 1/(d_model + 1))\nfor epoch in 1:\n    loss = -E[ log sigmoid( r_theta(x, y_i) - r_theta(x, y_{1-i}) ) ]\n    update(r_theta, loss, lr=1.5e-5)             # 5e-6 for 6.7B\nnormalize(r_theta)  # reference summaries score 0 on average\n\n# Step 6: PPO against the KL-penalized reward\nbeta = 0.05\nfor episode in 1_000_000:\n    y ~ pi_RL(. | x)\n    R = r_theta(x, y) - beta * log( pi_RL(y|x) / pi_SFT(y|x) )\n    ppo_update(pi_RL, R, gamma=1, lambda_=0.95, epochs=4)\n    # value network: initialized from r_theta, kept as separate params\n\n# Step 7: human evaluation\npreference(pi_RL_1.3B, references)  -> 61%       # vs 43% for 13B supervised\nlikert7_overall(pi_RL_6.7B)         -> 45%       # vs 20% supervised, 23% refs\n\n# Step 8: probe over-optimization\nfor beta in grid:\n    track( predicted_preference, true_preference )  # diverge, then invert\n\n# Step 9: iterate\ncomparisons += label(candidates_from(pi_current))\nr_theta = retrain(r_theta, comparisons)          # back to Step 3",
+  "key_equations": [
+    {
+      "latex": "\\text{loss}(r_\\theta) = -\\mathbb{E}_{(x, y_0, y_1, i)\\sim\\mathcal{D}}\\left[\\log\\left(\\sigma\\left(r_\\theta(x, y_i) - r_\\theta(x, y_{1-i})\\right)\\right)\\right]",
+      "explanation": "The reward model's training objective, a Bradley–Terry pairwise loss over human comparisons. For each comparison the model scores both summaries and is pushed to give the human-preferred one a higher score; the sigmoid turns the score difference into a probability that $y_i$ is preferred, and the log makes it a standard cross-entropy. The loss only ever sees differences, so the absolute scale of $r_\\theta$ is arbitrary — afterwards the authors normalize so reference summaries average 0.",
+      "intuition": "Like Elo for summaries: each comparison nudges the preferred summary's score up. Calibrated, a score gap Δ means the preferred summary wins with probability σ(Δ).",
+      "symbols": [
+        {
+          "symbol": "r_\\theta",
+          "meaning": "The reward model: supervised baseline plus a scalar linear head, parameters θ; outputs one real number per (post, summary) pair."
+        },
+        {
+          "symbol": "x",
+          "meaning": "The input — a Reddit TL;DR post being summarized."
+        },
+        {
+          "symbol": "y_0, y_1",
+          "meaning": "The two candidate summaries shown to the labeler for this comparison."
+        },
+        {
+          "symbol": "i",
+          "meaning": "The index of the summary the human labeler preferred (i ∈ ⦃0,1⦄)."
+        },
+        {
+          "symbol": "1-i",
+          "meaning": "The index of the losing summary — the pair is symmetric in i."
+        },
+        {
+          "symbol": "\\mathcal{D}",
+          "meaning": "The distribution of human comparison data (post + two summaries + label)."
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "The logistic sigmoid; σ(r_θ(x,yᵢ) − r_θ(x,y₁₋ᵢ)) is the model's predicted probability that the preferred summary wins."
+        },
+        {
+          "symbol": "\\mathbb{E}",
+          "meaning": "Average over the comparison dataset — every labeled pair contributes one loss term."
+        },
+        {
+          "symbol": "\\log",
+          "meaning": "Natural log; -log(predicted probability of the human's choice) is cross-entropy."
+        }
+      ]
+    },
+    {
+      "latex": "R(x,y) = r_\\theta(x,y) - \\beta \\log\\left[\\frac{\\pi^{RL}_\\phi(y|x)}{\\pi^{SFT}(y|x)}\\right]",
+      "explanation": "The per-summary reward used to train the policy with PPO. The first term is the frozen reward model's score; the second subtracts a penalty proportional to how much more likely the RL policy finds $y$ than the supervised baseline did — a per-episode KL divergence between the two policies, weighted by $\\beta$. Because the penalty grows when the policy drifts, the optimizer is pushed toward summaries that are genuinely preferred AND still plausible under the supervised model.",
+      "intuition": "The leash: the reward model is trustworthy only near its training distribution, so the KL penalty makes wandering into its blind spots expensive.",
+      "symbols": [
+        {
+          "symbol": "R(x,y)",
+          "meaning": "The total reward PPO maximizes for summary y of post x."
+        },
+        {
+          "symbol": "x",
+          "meaning": "The input post; the reward is defined per (post, summary) pair."
+        },
+        {
+          "symbol": "y",
+          "meaning": "A candidate summary generated by the current RL policy."
+        },
+        {
+          "symbol": "r_\\theta(x,y)",
+          "meaning": "The frozen reward model's scalar score — the human-preference proxy."
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "KL penalty coefficient; 0.05 in the main runs. Larger β = tighter leash, less improvement but less reward hacking."
+        },
+        {
+          "symbol": "\\pi^{RL}_\\phi(y|x)",
+          "meaning": "The policy being trained (RL-fine-tuned decoder), parameters φ."
+        },
+        {
+          "symbol": "\\pi^{SFT}(y|x)",
+          "meaning": "The fixed supervised baseline policy — the reference distribution for the leash."
+        },
+        {
+          "symbol": "\\log[\\pi^{RL}/\\pi^{SFT}]",
+          "meaning": "Per-token log-ratio; summed over the summary it is the KL divergence D_KL[πᴿᴸ ‖ $π^{S}$FT], also acting as an entropy-style regularizer."
+        }
+      ]
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Headline result: how often humans prefer each system's summaries over the human-written references (TL;DR validation).",
+      "columns": [
+        "System",
+        "Preferred over references",
+        "Note"
+      ],
+      "rows": [
+        [
+          "13B supervised baseline",
+          "43%",
+          "Largest imitation-only model — loses to its smaller RLHF sibling"
+        ],
+        [
+          "1.3B RLHF (PPO)",
+          "61%",
+          "Beats the 13B supervised baseline at 1/10 the size"
+        ],
+        [
+          "6.7B RLHF, length-controlled",
+          "~65%",
+          "Preference holds after controlling for longer summaries (~5% drop)"
+        ]
+      ],
+      "source": "Section 4.1, Figure 1 and Appendix F"
+    },
+    {
+      "caption": "Likert quality analysis: share of summaries rated a perfect 7/7 on overall quality (7-point scale, four axes).",
+      "columns": [
+        "System",
+        "7/7 overall rate"
+      ],
+      "rows": [
+        [
+          "References (human summaries)",
+          "23%"
+        ],
+        [
+          "6.7B supervised baseline",
+          "20%"
+        ],
+        [
+          "6.7B PPO (RLHF)",
+          "45%"
+        ]
+      ],
+      "source": "Section 4.1 (Likert analysis)"
+    },
+    {
+      "caption": "Reward-model scaling: validation accuracy gains from more data vs more parameters (RMs from 160M to 13B trained on 8k–64k comparisons).",
+      "columns": [
+        "Change",
+        "Validation accuracy gain"
+      ],
+      "rows": [
+        [
+          "Doubling comparison data",
+          "~+1.1%"
+        ],
+        [
+          "Doubling model parameters",
+          "~+1.8%"
+        ]
+      ],
+      "source": "Figure 6, Section 4.3"
+    },
+    {
+      "caption": "Reward-model sensitivity checks: how well the RMs match held-out human judgments (1.3B vs 6.7B).",
+      "columns": [
+        "Check",
+        "1.3B RM",
+        "6.7B RM",
+        "Human benchmark"
+      ],
+      "rows": [
+        [
+          "Agreement on CNN/DM comparisons",
+          "62.4%",
+          "66.5%",
+          "66.9% inter-labeler"
+        ],
+        [
+          "Prefers minimal-edit corrections",
+          "79.4%",
+          "82.8%",
+          "84.1% for humans"
+        ],
+        [
+          "Detects role-reversed perturbations",
+          "92.9%",
+          "97.2%",
+          "—"
+        ],
+        [
+          "Prefers improving edits that shorten",
+          "—",
+          "62.6% (biased toward longer)",
+          "76.4% for humans"
+        ]
+      ],
+      "source": "Section 4.3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Preference rate vs references",
+      "meaning": "Share of pairwise comparisons where labelers prefer the model's summary over the human reference.",
+      "better": "higher",
+      "context": "1.3B RLHF hits 61% vs 43% for the 13B supervised baseline; both RLHF models beat references."
+    },
+    {
+      "name": "7/7 overall Likert rate",
+      "meaning": "Share of summaries earning the top score on overall quality (7-point scale).",
+      "better": "higher",
+      "context": "6.7B PPO: 45%, vs 20% supervised and 23% references — fewer quality failures, not just better averages."
+    },
+    {
+      "name": "Predicted vs true preference (over-optimization)",
+      "meaning": "As RL pressure rises, the gap between the reward model's predicted preference and actual human preference.",
+      "better": "smaller gap",
+      "context": "Light optimization improves both; too much pressure makes them diverge and eventually invert — the Goodhart curve."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Preference-tuned models beat human references even when the tuned model is 10× smaller than the supervised baseline.",
+      "evidence": "1.3B RLHF preferred 61% vs 43% for the 13B supervised model; both RLHF sizes beat the references, and the 6.7B model still wins ~65% after length control.",
+      "source": "Section 4.1, Figure 1"
+    },
+    {
+      "claim": "Automatic metrics are not a substitute for the preference signal.",
+      "evidence": "ROUGE agrees with humans only ~57% on supervised samples and ~50% (coin flip) on RLHF samples, while the reward model stays above 62%; log-probability metrics fall to ≤50%.",
+      "source": "Section 4.4"
+    },
+    {
+      "claim": "Over-optimization is real and measurable: pushing a fixed reward model too hard inverts true human preference.",
+      "evidence": "Sweeping the KL coefficient $\\beta$ shows predicted and true preference diverging as pressure grows, until the reward model anti-correlates with humans; ROUGE over-optimizes the same way.",
+      "source": "Section 4.3, Figure 5"
+    }
+  ],
+  "remember": [
+    "A reward model turns cheap pairwise comparisons into a scalable quality signal.",
+    "RLHF's 1.3B model beat the 13B supervised baseline in human preference.",
+    "The KL penalty is the leash that stops the policy gaming its judge."
+  ],
+  "self_check": [
+    {
+      "q": "Why are pairwise comparisons preferred over Likert ratings when building the reward model?",
+      "a": "Humans agree much more often when choosing between two summaries (77% ±2% labeler–researcher agreement) than when assigning absolute scores, and comparisons can judge model-invented summaries no human would write."
+    },
+    {
+      "q": "What exactly does the KL penalty term subtract, and why?",
+      "a": "It subtracts $\\beta\\log[\\pi^{RL}_\\phi(y|x)/\\pi^{SFT}(y|x)]$ — the log-ratio between RL and supervised policy probabilities. It keeps the policy near the distribution the reward model was trained on, because the RM's judgments are untrustworthy outside it (over-optimization)."
+    },
+    {
+      "q": "What happened to true human preference as RL pressure increased past a point?",
+      "a": "It stopped tracking the reward model: predicted and true preference diverged, and with too little KL penalty the reward model became anti-correlated with humans — the policy was gaming the judge."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "RLHF",
+      "explanation": "Reinforcement learning from human feedback — the three-stage recipe of supervised baseline, reward model from comparisons, and PPO optimization against it."
+    },
+    {
+      "term": "Reward model",
+      "explanation": "A scalar function $r_\\theta(x,y)$ trained on human comparisons to predict which summaries humans prefer; frozen once training starts."
+    },
+    {
+      "term": "Bradley–Terry loss",
+      "explanation": "Pairwise-probability loss: $\\sigma$ of the score difference between preferred and dispreferred items, trained with cross-entropy."
+    },
+    {
+      "term": "KL penalty",
+      "explanation": "The $-\\beta\\log[\\pi^{RL}/\\pi^{SFT}]$ reward term that charges the policy for drifting from the supervised baseline."
+    },
+    {
+      "term": "PPO",
+      "explanation": "Proximal Policy Optimization — a clipped policy-gradient RL algorithm; here with $\\gamma=1$, $\\lambda=0.95$, four epochs per batch."
+    },
+    {
+      "term": "Over-optimization",
+      "explanation": "Goodhart's law in ML: optimizing a proxy reward too hard raises the proxy while the true objective falls, eventually inverting."
+    },
+    {
+      "term": "Best-of-N sampling",
+      "explanation": "Cheaper RL alternative: sample N summaries from the supervised model and keep the one with the highest reward-model score."
+    },
+    {
+      "term": "Likert scale",
+      "explanation": "Absolute rating protocol (here 7-point, four axes) used to complement pairwise comparisons in evaluation."
+    }
+  ],
+  "discussion_questions": [
+    "The reward model improves ~1.8% per doubling of parameters but only ~1.1% per doubling of comparison data. If your labeling budget is fixed, when should you spend it on a bigger judge instead of more comparisons?",
+    "Best-of-N sampling captures much of the gain without PPO. What would you need to believe before committing 320 GPU-days to full RL fine-tuning instead?",
+    "Two thirds of the training data is relationship advice. How would you test whether the RLHF gains are domain-specific, and what might change if the corpus were balanced?",
+    "DPO removes the explicit reward model but keeps the pairwise data. What does this paper's over-optimization result imply about DPO-style training, where the policy itself is the judge?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2009.01325",
+    "https://ar5iv.labs.arxiv.org/html/2009.01325"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Decoder language models",
+      "one_line": "Autoregressive transformers that assign a probability $\\pi(y|x)$ to every continuation of a prompt.",
+      "learn": "gpt3-neurips2020"
+    },
+    {
+      "concept": "Supervised fine-tuning",
+      "one_line": "Training a pretrained model on (input, target) pairs — the baseline stage of the recipe.",
+      "learn": "bart-acl2020"
+    },
+    {
+      "concept": "Policy-gradient RL & PPO",
+      "one_line": "Optimizing a policy to maximize expected reward, with clipping to keep updates stable.",
+      "learn": "ppo-arxiv2017"
+    },
+    {
+      "concept": "KL divergence",
+      "one_line": "A distance between probability distributions — here the leash tying the policy to its starting point.",
+      "learn": null
+    },
+    {
+      "concept": "Pairwise preference data",
+      "one_line": "Human \"A is better than B\" judgments — the raw material of the reward model.",
+      "learn": "dpo-neurips2023"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[~3M TL;DR posts] -->|filter, 24-48 token summaries| B[123,169 posts]\n    B --> C[Supervised baseline pi_SFT 1.3B / 6.7B]\n    C --> D[Sample candidates: current policy + pi_SFT + references + baselines]\n    D --> E[Human pairwise comparisons 64,832 released]\n    E --> F[Reward model r_theta: Bradley-Terry loss, refs normalized to 0]\n    F -->|R = r_theta - beta*log pi_RL/pi_SFT| G[PPO policy update beta=0.05, gamma=1, lambda=0.95]\n    G -->|61% preferred vs references| H[Human evaluation]\n    G -->|new policy samples| D\n    H -->|over-optimization probe| F"
+  },
+  "animation": {
+    "src": "assets/anim/summarize-rlhf-neurips2020.js",
+    "caption": "Six scenes: the supervised ceiling, comparison collection, the Bradley–Terry reward model, the KL leash, the PPO loop, and the 61% vs 43% headline bars."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/summarize-rlhf-neurips2020/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The three stages side by side: collect pairwise human judgments, fit the reward model on score differences, then run PPO where the reward closes the loop back into the policy.",
+      "caption": "Figure 2: Diagram of our human feedback, reward model training, and policy training procedure."
+    },
+    {
+      "file": "assets/figs/summarize-rlhf-neurips2020/fig5.png",
+      "label": "Figure 5",
+      "section": "idea",
+      "what_to_see": "Dashed RM prediction climbs to 1.0 while solid true preference peaks around KL 10 and then collapses — the signature of reward hacking.",
+      "caption": "Figure 5: Preference scores versus degree of reward model optimization. Optimizing against the reward model initially improves summaries, but eventually overfits, giving worse summaries. This figure uses an earlier version of our reward model (see rm3 in Appendix C.6). See Appendix H.2 for samples from the KL 250 model."
+    },
+    {
+      "file": "assets/figs/summarize-rlhf-neurips2020/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Reward-model validation accuracy rises with both data size (8k–64k comparisons) and model size (160M–13B), approaching the single-human baseline line.",
+      "caption": "Figure 6: Reward model performance versus data size and model size. Doubling amount of training data leads to a ~1.1% increase in reward model validation accuracy, whereas doubling the model size leads to a ~1.8% increase. The 6.7B model trained on all data begins approaching the accuracy of a single human."
+    },
+    {
+      "file": "assets/figs/summarize-rlhf-neurips2020/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "The headline: human-feedback curves sit far above supervised and pretrain-only curves, all crossing the 0.5 reference line at 6.7B and 12.9B.",
+      "caption": "Figure 1: Fraction of the time humans prefer our models’ summaries over the human-generated reference summaries on the TL;DR dataset. Since quality judgments involve an arbitrary decision about how to trade off summary length vs. coverage within the 24-48 token limit, we also provide length-controlled graphs in Appendix F; length differences explain about a third of the gap between feedback and supervised learning at 6.7B."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/summarize-rlhf-neurips2020/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Three panels: humans compare summary pairs, those comparisons train a reward model, and PPO uses that reward to improve the summarization policy.",
+        "focus": []
+      },
+      {
+        "caption": "The task: for each Reddit post, a policy generates a candidate summary.",
+        "focus": [[0.124, 0.115, 0.269, 0.294], [0.124, 0.368, 0.269, 0.515]]
+      },
+      {
+        "caption": "A human labeler judges which of two summaries is better — these comparisons are the only supervision.",
+        "focus": [[0.124, 0.585, 0.272, 0.663], [0.164, 0.731, 0.23, 0.898], [0.124, 0.919, 0.269, 0.979]]
+      },
+      {
+        "caption": "The reward model reads each post–summary pair and outputs a scalar reward score.",
+        "focus": [[0.436, 0.115, 0.535, 0.294], [0.575, 0.115, 0.68, 0.294], [0.454, 0.386, 0.522, 0.506], [0.593, 0.386, 0.661, 0.506]]
+      },
+      {
+        "caption": "The reward model is trained so the preferred summary scores higher, using the loss $\\log(\\sigma(r_j - r_k))$ from human labels.",
+        "focus": [[0.467, 0.585, 0.503, 0.65], [0.615, 0.585, 0.647, 0.65], [0.477, 0.771, 0.636, 0.833]]
+      },
+      {
+        "caption": "During PPO, the policy generates a summary and the trained reward model scores it; the policy is updated to maximize that reward.",
+        "focus": [[0.88, 0.349, 0.948, 0.47], [0.885, 0.549, 0.95, 0.627], [0.883, 0.699, 0.951, 0.821]]
+      },
+      {
+        "caption": "The key result: this learned reward is a scalable signal — RLHF summaries are preferred over supervised ones 61% of the time.",
+        "focus": [[0.9, 0.885, 0.957, 0.962]]
+      }
+    ]
+  },
+  "article": "### Imitation has a ceiling\n\nAsk a model to summarize a Reddit post and grade it with ROUGE, and you are grading overlap with a reference nobody agrees is good. The paper measures this directly: ROUGE agrees with human judgment about 57% of the time on supervised-model samples, and about 50% — a coin flip — on RL-trained samples. Supervised fine-tuning has a second ceiling: the model can only imitate reference summaries, so it inherits their quirks and their length distribution.\n\nBut humans are good at something else: comparing. Given two summaries, labelers pick the better one with 77% ±2% agreement with the researchers — far above what absolute ratings achieve. That asymmetry is the seed of the whole method.\n\n### A judge built from comparisons\n\nThe recipe starts from a supervised baseline: GPT-3-style decoders (1.3B and 6.7B) fine-tuned on 123,169 filtered TL;DR posts with 24–48 token summaries. Candidates are then sampled from the current policy, the baseline, and the human references, and labelers compare them pairwise — 64,832 comparisons in the released dataset.\n\n[[fig:2]]\n\nThose comparisons train a reward model: the baseline plus one scalar output, fit with\n\n$$\\text{loss}(r_\\theta) = -\\mathbb{E}_{(x, y_0, y_1, i)\\sim\\mathcal{D}}\\left[\\log\\sigma\\left(r_\\theta(x,y_i) - r_\\theta(x,y_{1-i})\\right)\\right]$$\n\nwhere $x$ is the post, $y_0, y_1$ the two summaries, $i$ the preferred one, and $\\sigma$ the sigmoid. Only score *differences* are supervised, so the authors rescale afterwards to make reference summaries average 0 — a score of $+1$ then means \"humans prefer this over the reference about 73% of the time.\"\n\nThe judge itself rewards scale: doubling the comparison data lifts validation accuracy by about 1.1%, doubling the model size by about 1.8%, and the 6.7B judge trained on all data begins approaching the accuracy of a single human.\n\n[[fig:6]]\n\n### A leash for the judge\n\nPPO now optimizes the policy against the frozen judge, but not against its raw score. Each summary earns\n\n$$R(x,y) = r_\\theta(x,y) - \\beta\\log\\left[\\frac{\\pi^{RL}_\\phi(y|x)}{\\pi^{SFT}(y|x)}\\right]$$\n\nwith $\\beta = 0.05$. The second term charges the policy for drifting away from the supervised baseline, because the reward model was trained on supervised-era summaries and its opinion outside that neighborhood is worthless. The paper's most important experiment proves the point: sweep $\\beta$ downward, watch predicted and true preference diverge, and with too little leash the judge *anti-correlates* with humans — the policy has learned to game it.\n\n[[fig:5]]\n\n### What the numbers say\n\n[[fig:1]]\n\nHumans prefer the 1.3B RLHF model's summaries over their own references 61% of the time; the 13B supervised model manages 43%. The 6.7B RLHF model still wins about 65% after controlling for its longer summaries. On Likert quality axes, the 6.7B PPO model scores a perfect 7/7 overall 45% of the time, against 20% supervised and 23% for references. Trained only on Reddit, it nearly matches a T5 fine-tuned on CNN/DailyMail at half the length — the preference signal transfers.\n\n### What it cost\n\nThe leash works, but the price is real: roughly 320 GPU-days for the 6.7B run, plus a labeling budget per iteration, on a corpus two thirds of which is relationship advice. The recipe is expensive — and it became the standard one anyway."
+}

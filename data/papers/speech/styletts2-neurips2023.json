@@ -1,0 +1,808 @@
+{
+ "id": "styletts2-neurips2023",
+ "title": "StyleTTS 2: Towards Human-Level Text-to-Speech through Style Diffusion and Adversarial Training with Large Speech Language Models",
+ "authors": [
+  "Yinghao Aaron Li",
+  "Cong Han",
+  "Vinay S. Raghavan",
+  "Gavin Mischler",
+  "Nima Mesgarani"
+ ],
+ "year": 2023,
+ "conference": "NeurIPS",
+ "venue": "NeurIPS 2023",
+ "domain": "speech",
+ "award": null,
+ "tags": [
+  "tts",
+  "diffusion",
+  "gan",
+  "style",
+  "zero-shot",
+  "speech-language-models"
+ ],
+ "difficulty": 4,
+ "arxiv_id": "2306.07691",
+ "pdf_url": "https://arxiv.org/pdf/2306.07691",
+ "code_url": "https://github.com/yl4579/StyleTTS2",
+ "tldr": "Diffusion samples a fixed-length style vector in three steps; a GAN waveform decoder trains end-to-end against frozen WavLM features, beating human recordings on LJSpeech and matching it on VCTK.",
+ "why_it_matters": "First TTS judged human-level on both single-speaker (LJSpeech) and multispeaker (VCTK) public benchmarks, with a recipe (style diffusion + SLM discriminators + differentiable durations) that small labs can train on four GPUs and 24 hours of audio.",
+ "prerequisites": "- Neural TTS basics: mel-spectrograms, phonemes, vocoders\n- GAN training: generators, discriminators, adversarial and feature-matching losses\n- Score-based / diffusion models and sampler schedules (EDM)\n- Self-supervised speech models: wav2vec 2.0, HuBERT, WavLM\n- Conditional normalization such as AdaIN",
+ "problem": "StyleTTS 1 was state-of-the-art but stuck in a two-stage recipe: acoustic modules trained against mel ground truth, predictors trained afterwards against a frozen decoder, and an external vocoder degrading the waveform on top. Style was a deterministic vector extracted from reference audio, so synthesis was reproducible but narrow, and reference audio was mandatory, ruling out real-time use. Meanwhile diffusion TTS promised diversity but sampled duration-proportional latents and was far slower than GANs, and self-supervised speech models were used as codecs or targets rather than as perceptual judges. StyleTTS 2 asks whether one GAN-trained waveform generator can be pushed to human level by (1) sampling styles from a diffusion model over a tiny fixed-length latent, (2) training everything end-to-end on waveforms, and (3) letting a frozen WavLM decide what real speech sounds like.",
+ "method": "StyleTTS 2 keeps the non-autoregressive style-token architecture of StyleTTS but rebuilds it around three ideas: diffusion over a fixed-length style vector, fully end-to-end waveform training, and adversarial supervision from a frozen speech language model.\n\nArchitecture. The system again splits into acoustic modules (text encoder T, style encoders, decoder G), TTS prediction modules (duration predictor S, prosody predictor P), and training utilities (discriminators, text aligner, pitch extractor). Two upgrades change the flow. First, the single style encoder is split into an acoustic style encoder Ea and a prosodic style encoder Ep: the predictors S and P consume $s_p = E_p(x)$ while the decoder consumes the concatenated style $s = [s_p, s_a]$, which stabilizes training because prosody and acoustic detail were previously fighting inside one encoder. Second, the phoneme representation fed to the predictors comes from a prosodic text encoder B, a phoneme-level BERT pre-trained on Wikipedia articles, while the decoder keeps the acoustic text encoder T, decoupling prosody prediction from acoustic reconstruction.\n\nEnd-to-end waveform training. The mel-projection head is removed and a waveform decoder is appended, offered as a HiFi-GAN variant or a faster iSTFTNet variant, both using snake activations with an AdaIN module after each activation so style can modulate every layer. Training begins by pre-training the acoustic modules with an L1 mel-reconstruction loss Lmel, adversarial losses Ladv and feature-matching loss Lfm against multi-period (MPD) and multi-resolution (MRD) discriminators under LSGAN losses plus a truncated pointwise relativistic term, while transferable monotonic alignment (TMA) learns the phoneme-speech alignment. Joint training then unfreezes everything except the pitch extractor and adds Ldur, Lf0 and Ln; Lmel is recomputed from waveforms rebuilt with the predicted pitch and energy, so the decoder never sees ground-truth prosody. Pre-training is helpful but not required: joint training from scratch also converges, just slower. No external vocoder exists at inference.\n\nStyle diffusion. Speech is modeled as $p(x \\mid t) = \\int p(x \\mid t, s)\\, p(s \\mid t)\\, ds$ over a generalized style latent s: prosody, lexical stress, formant transitions, speaking rate - everything beyond phonetic content. Because s is one fixed-length vector rather than a duration-proportional spectrogram, diffusion stays cheap: the denoiser is a 3-layer transformer V trained with an EDM objective (equations 2-3), $\\sigma$ log-normal ($\\ln \\sigma \\sim \\mathcal{N}(-1.2, 1.2^2)$), with $\\sigma_{data} = 0.2$ estimated from style vectors. Sampling solves the resulting probability-flow ODE with an ancestral DPM-2 solver using $\\sigma_{min} = 0.0001$, $\\sigma_{max} = 3$ and $\\rho = 9$; three steps suffice, equivalent to running a 9-layer transformer, so diversity costs almost nothing at inference (5 steps by default). In the multispeaker case a reference embedding $c = E(x_{ref})$ is injected into V by adaptive layer normalization, letting the model sample a style matching an unseen speaker from a 3-second reference.\n\nSLM discriminator. A frozen 12-layer WavLM (base-plus, pre-trained on 94k hours) is wrapped by a small CNN head C that pools all 13 layers' 768-d features down to 256 channels; $D_{SLM} = C \\circ W$ judges waveforms downsampled to 16 kHz. Freezing keeps the much larger discriminator from overpowering the generator. The minimax loss (equation 5) depends on the text t, not on a paired recording, so out-of-distribution texts can be mixed in with equal probability - the recipe that later proves key to OOD robustness. At the optimum the generator matches real speech in WavLM feature space (equation 6), i.e. perceptual quality is optimized in the space where humans hear quality.\n\nDifferentiable duration modeling. Classical repeat-based upsampling is non-differentiable, blocking gradients from the SLM discriminator to the duration predictor, and attention-based or soft-DTW upsamplers proved unstable under adversarial objectives. The predictor instead outputs $q[k,i]$, the probability that phoneme i lasts at least k frames ($L = 50$, i.e. 1.25 s at the model frame rate), trained with cross-entropy; $d_{pred}[i]$ is the sum over $k$. Each phoneme's alignment is approximated as $a_i = d_i + \\ell_{i-1}$, whose PMF is the convolution of the duration PMF with a Gaussian N centered at the predicted phoneme end with $\\sigma = 1.5$ (measured optimal by MCD and gradient norm); a softmax across phonemes (equations 10-11) yields a differentiable alignment a_pred. Gradients therefore flow through the upsampler into S and, with it, into every upstream module, which is what makes joint SLM training possible.\n\nInference is one forward pass per utterance: sample s from the text-conditioned diffusion, predict durations and prosody, upsample differentiably, and decode the waveform directly.",
+ "key_equations": [
+  {
+   "latex": "s = \\int -\\sigma(\\tau)\\,[\\beta(\\tau)\\sigma(\\tau) + \\dot{\\sigma}(\\tau)]\\, \\nabla_s \\log p_\\tau(s \\mid t)\\, d\\tau + \\int \\sqrt{2\\beta(\\tau)\\sigma(\\tau)}\\, d\\tilde{W}_\\tau",
+   "explanation": "The sampler that produces the style vector: a reverse-time stochastic differential equation combining EDM's probability flow with time-varying Langevin noise, conditioned on the text t.",
+   "intuition": "Walk backwards from Gaussian noise down the noise schedule, each step nudging toward high-density styles while injecting just enough randomness for diversity.",
+   "symbols": [
+    {
+     "symbol": "s",
+     "meaning": "sampled style vector, concatenation [sp, sa] of prosodic and acoustic style"
+    },
+    {
+     "symbol": "t",
+     "meaning": "input phoneme sequence conditioning the style distribution"
+    },
+    {
+     "symbol": "sigma(tau)",
+     "meaning": "noise-level schedule; sigma-dot is its time derivative"
+    },
+    {
+     "symbol": "beta(tau)",
+     "meaning": "stochasticity term controlling how much noise is added"
+    },
+    {
+     "symbol": "\\nabla_{s} \\log p_{\\tau}(s \\mid t)",
+     "meaning": "score function of the style distribution at noise level tau"
+    },
+    {
+     "symbol": "\\tilde{W}_{\\tau}",
+     "meaning": "backward Wiener process supplying the Langevin randomness"
+    }
+   ]
+  },
+  {
+   "latex": "K(s; t, \\sigma) := \\left(\\frac{\\sigma_{data}}{\\sigma^*}\\right)^2 s + \\sigma \\cdot \\frac{\\sigma_{data}}{\\sigma^*} \\cdot V\\left(\\frac{s}{\\sigma^*}; t, \\frac{1}{4}\\ln\\sigma\\right), \\quad \\sigma^* := \\sqrt{\\sigma^2 + \\sigma_{data}^2}",
+   "explanation": "EDM preconditioning of the denoiser: a 3-layer transformer V predicts the clean style from the noisy one at noise level sigma, rescaled so inputs and outputs stay unit-scale.",
+   "intuition": "Normalize by the total noise scale before the network sees it, so one transformer handles every noise level without retraining.",
+   "symbols": [
+    {
+     "symbol": "K",
+     "meaning": "preconditioned denoiser output"
+    },
+    {
+     "symbol": "V",
+     "meaning": "3-layer transformer denoiser conditioned on t and sigma"
+    },
+    {
+     "symbol": "\\sigma_{\\text{data}}",
+     "meaning": "0.2, empirical std of style vectors"
+    },
+    {
+     "symbol": "sigma",
+     "meaning": "current noise level, log-normal: ln σ ∼ 𝒩(-1.2, 1.2²)"
+    },
+    {
+     "symbol": "sigma*",
+     "meaning": "combined noise scale sqrt($sigma^{2}$ + sigma_$data^{2}$)"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L}_{edm} = \\mathbb{E}_{x,t,\\sigma,\\xi \\sim \\mathcal{N}(0,I)}\\left[ \\lambda(\\sigma)\\, \\| K(E(x) + \\sigma\\xi; t, \\sigma) - E(x) \\|_2^2 \\right]",
+   "explanation": "Training objective for the style denoiser: regress the clean style embedding E(x) = [Ea(x), Ep(x)] from its noised version, weighted by $\\lambda(\\sigma) = (\\sigma^* / (\\sigma\\, \\sigma_{data}))^2$.",
+   "intuition": "The same denoising score-matching trick as image EDM, but the target is one style vector instead of an image.",
+   "symbols": [
+    {
+     "symbol": "E(x)",
+     "meaning": "style encoder output [Ea(x), Ep(x)] for real speech x"
+    },
+    {
+     "symbol": "xi",
+     "meaning": "Gaussian noise sample of identity covariance"
+    },
+    {
+     "symbol": "lambda(sigma)",
+     "meaning": "loss weighting (σ⁎ / (σ σ_data))²"
+    },
+    {
+     "symbol": "t",
+     "meaning": "phoneme text conditioning the style"
+    }
+   ]
+  },
+  {
+   "latex": "\\frac{ds}{d\\sigma} = -\\sigma \\nabla_s \\log p_\\sigma(s \\mid t) = \\frac{s - K(s; t, \\sigma)}{\\sigma}, \\quad s(\\sigma(T)) \\sim \\mathcal{N}(0, \\sigma(T)^2 I)",
+   "explanation": "With the preconditioned denoiser the sampler becomes an ODE in sigma; StyleTTS 2 integrates it with the ancestral DPM-2 solver in three steps.",
+   "intuition": "Deterministic flow along the score - fast and diverse because the stochasticity term beta was folded into the schedule.",
+   "symbols": [
+    {
+     "symbol": "sigma",
+     "meaning": "independent variable: noise level running from sigma_max down to sigma_min"
+    },
+    {
+     "symbol": "T",
+     "meaning": "initial (largest) noise level, sigma_max = 3"
+    },
+    {
+     "symbol": "K",
+     "meaning": "preconditioned denoiser standing in for the score"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L}_{slm} = \\min_G \\max_{D_{SLM}} \\left( \\mathbb{E}_x[\\log D_{SLM}(x)] + \\mathbb{E}_t[\\log (1 - D_{SLM}(G(t)))] \\right)",
+   "explanation": "Adversarial loss against the SLM discriminator $D_{SLM} = C \\circ W$ (frozen WavLM + CNN head): the generator G of all inference modules tries to make synthesized waveforms indistinguishable from real ones inside WavLM feature space.",
+   "intuition": "Let a 94k-hour pretrained speech model be the critic; the generator only needs the text, so OOD sentences can join the fight.",
+   "symbols": [
+    {
+     "symbol": "G",
+     "meaning": "all generator components (T, B, G, S, P, V) trained jointly"
+    },
+    {
+     "symbol": "D_{\\mathrm{SLM}}",
+     "meaning": "frozen WavLM W followed by CNN discriminative head C"
+    },
+    {
+     "symbol": "x",
+     "meaning": "human recording, downsampled to 16 kHz"
+    },
+    {
+     "symbol": "G(t)",
+     "meaning": "waveform synthesized from text t"
+    },
+    {
+     "symbol": "t",
+     "meaning": "input text, in-distribution or OOD with equal probability"
+    }
+   ]
+  },
+  {
+   "latex": "D^*_{SLM}(x) = \\frac{P_{W \\circ T}(x)}{P_{W \\circ T}(x) + P_{W \\circ G}(x)}",
+   "explanation": "Optimal-discriminator analysis: at convergence the generator matches true and generated speech in WavLM representation space, i.e. naturalness is optimized where human perception lives.",
+   "intuition": "If the frozen SLM cannot tell real from fake in its own feature space, the speech sounds human to ears that hear the same features.",
+   "symbols": [
+    {
+     "symbol": "D*_SLM",
+     "meaning": "optimal discriminator probability of real speech"
+    },
+    {
+     "symbol": "P_{W of T}",
+     "meaning": "density of real speech in WavLM feature space"
+    },
+    {
+     "symbol": "P_{W of G}",
+     "meaning": "density of generated speech in WavLM feature space"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{N}_{c_i}(n; \\sigma) := \\exp\\left(-\\frac{(n - c_i)^2}{2\\sigma^2}\\right), \\quad c_i := \\ell_i - \\frac{1}{2} d_{pred}[i]",
+   "explanation": "Gaussian kernel used to smear a single phoneme over its predicted frames, centered at the middle of the phoneme's span.",
+   "intuition": "Instead of repeating a frame a hard number of times, spread probability mass smoothly over the frames the phoneme should own.",
+   "symbols": [
+    {
+     "symbol": "n",
+     "meaning": "speech-frame index"
+    },
+    {
+     "symbol": "c_i",
+     "meaning": "center frame of phoneme i's span"
+    },
+    {
+     "symbol": "d_{\\text{pred}}[i]",
+     "meaning": "predicted duration of phoneme i"
+    },
+    {
+     "symbol": "sigma",
+     "meaning": "kernel width, fixed at 1.5 for the differentiable upsampler"
+    }
+   ]
+  },
+  {
+   "latex": "\\ell_i := \\sum_{k=1}^{i} d_{pred}[k]",
+   "explanation": "Cumulative predicted duration: the end position of phoneme i in the speech frame axis.",
+   "intuition": "Where phoneme i stops depends on every phoneme before it, which is exactly why the sum of dependent durations is hard and gets approximated.",
+   "symbols": [
+    {
+     "symbol": "ell_i",
+     "meaning": "end frame position of phoneme i"
+    },
+    {
+     "symbol": "d_{\\text{pred}}[k]",
+     "meaning": "predicted duration of phoneme k, equal to sum_k q[k]"
+    }
+   ]
+  },
+  {
+   "latex": "f_{a_i}[n] = f_{d_i + \\ell_{i-1}}[n] = \\sum_k f_{d_i}[k] \\cdot \\delta_{\\ell_{i-1}}[n - k]",
+   "explanation": "PMF of the aligned frame index $a_i$, approximated as duration $d_i$ plus the constant offset $\\ell_{i-1}$; the non-differentiable delta is replaced by the Gaussian of $\\sigma = 1.5$.",
+   "intuition": "Treat alignment as a random variable so gradients can flow through 'where the phoneme lands'.",
+   "symbols": [
+    {
+     "symbol": "a_i",
+     "meaning": "random index of the speech frame phoneme i aligns with"
+    },
+    {
+     "symbol": "d_i",
+     "meaning": "random duration of phoneme i, in {1, ..., L} with L = 50"
+    },
+    {
+     "symbol": "delta",
+     "meaning": "point mass at ℓᵢ₋₁, swapped for Gaussian N for differentiability"
+    },
+    {
+     "symbol": "L",
+     "meaning": "maximum phoneme duration, 50 frames = 1.25 s"
+    }
+   ]
+  },
+  {
+   "latex": "\\tilde{f}_{a_i}[n] := \\sum_{k=0}^{\\hat{M}} q[n, i] \\cdot \\mathcal{N}_{\\ell_{i-1}}(n - k; \\sigma)",
+   "explanation": "Unnormalized differentiable alignment: the duration predictor's per-frame probability output $q$ convolved with the Gaussian filter, giving soft phoneme-to-frame weights.",
+   "intuition": "Convolve 'how long should this phoneme be' with 'where does it start' to get a smooth occupancy map.",
+   "symbols": [
+    {
+     "symbol": "q[n, i]",
+     "meaning": "probability phoneme i lasts at least n frames (cross-entropy trained)"
+    },
+    {
+     "symbol": "M-hat",
+     "meaning": "ceiling of ell_N, the predicted total speech length"
+    },
+    {
+     "symbol": "N",
+     "meaning": "Gaussian filter centered at ell_(i-1) with sigma = 1.5"
+    }
+   ]
+  },
+  {
+   "latex": "a_{pred}[n, i] := \\frac{e^{\\tilde{f}_{a_i}[n]}}{\\sum_{i=1}^{N} e^{\\tilde{f}_{a_i}[n]}}",
+   "explanation": "Softmax across phonemes turns the unnormalized alignment into the differentiable alignment matrix $a_{pred}$ that multiplies the text representation and replaces repeat-based upsampling.",
+   "intuition": "Each speech frame is a soft blend of phonemes; gradients through this blend train durations against the SLM discriminator.",
+   "symbols": [
+    {
+     "symbol": "a_{\\text{pred}}",
+     "meaning": "differentiable alignment used to upsample phoneme representations"
+    },
+    {
+     "symbol": "N",
+     "meaning": "number of input phonemes"
+    },
+    {
+     "symbol": "f-tilde",
+     "meaning": "unnormalized alignment from the convolution above"
+    }
+   ]
+  }
+ ],
+ "metrics": [
+  {
+   "name": "MOS-N",
+   "meaning": "Mean Opinion Score of naturalness, 1-5 scale by native English listeners",
+   "better": "higher",
+   "context": "Absolute quality; human recordings score 3.81 on LJSpeech, 4.60 on LibriTTS test-clean"
+  },
+  {
+   "name": "CMOS-N",
+   "meaning": "Comparative MOS of naturalness, -6 to +6 paired preference",
+   "better": "toward 0 vs human, higher vs models",
+   "context": "Statistical head-to-head with Wilcoxon p-values"
+  },
+  {
+   "name": "RTF",
+   "meaning": "Real-time factor: GPU time per second of audio",
+   "better": "lower",
+   "context": "0.0185 for StyleTTS 2 vs 0.0599 VITS and 0.1454 ProDiff"
+  }
+ ],
+ "results_tables": [
+  {
+   "caption": "Comparative MOS of naturalness (N) and similarity (S) with Wilcoxon p-values; positive favors StyleTTS 2.",
+   "columns": [
+    "Model",
+    "Dataset",
+    "CMOS-N (p)",
+    "CMOS-S (p)"
+   ],
+   "rows": [
+    [
+     "Ground Truth",
+     "LJSpeech",
+     "+0.28 (p = 0.021)",
+     "-"
+    ],
+    [
+     "NaturalSpeech",
+     "LJSpeech",
+     "+1.07 (p < 1e-6)",
+     "-"
+    ],
+    [
+     "Ground Truth",
+     "VCTK",
+     "-0.02 (p = 0.628)",
+     "+0.30 (p = 0.081)"
+    ],
+    [
+     "VITS",
+     "VCTK",
+     "+0.45 (p = 0.009)",
+     "+0.43 (p = 0.032)"
+    ],
+    [
+     "Vall-E",
+     "LibriSpeech (zero-shot)",
+     "+0.67 (p < 1e-3)",
+     "-0.47 (p < 1e-3)"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "MOS with 95% confidence intervals on LJSpeech, in-distribution (ID) vs out-of-distribution (OOD) texts.",
+   "columns": [
+    "Model",
+    "MOS_ID (CI)",
+    "MOS_OOD (CI)"
+   ],
+   "rows": [
+    [
+     "Ground Truth",
+     "3.81 (+- 0.09)",
+     "3.70 (+- 0.11)"
+    ],
+    [
+     "StyleTTS 2",
+     "3.83 (+- 0.08)",
+     "3.87 (+- 0.08)"
+    ],
+    [
+     "JETS",
+     "3.57 (+- 0.09)",
+     "3.21 (+- 0.12)"
+    ],
+    [
+     "VITS",
+     "3.34 (+- 0.10)",
+     "3.21 (+- 0.11)"
+    ],
+    [
+     "StyleTTS + HifiGAN",
+     "3.35 (+- 0.10)",
+     "3.32 (+- 0.12)"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Zero-shot speaker adaptation on LibriTTS test-clean with 3-second references; MOS with 95% CIs.",
+   "columns": [
+    "Model",
+    "MOS-N (CI)",
+    "MOS-S (CI)"
+   ],
+   "rows": [
+    [
+     "Ground Truth",
+     "4.60 (+- 0.09)",
+     "4.35 (+- 0.10)"
+    ],
+    [
+     "StyleTTS 2",
+     "4.15 (+- 0.11)",
+     "4.03 (+- 0.11)"
+    ],
+    [
+     "YourTTS",
+     "2.35 (+- 0.07)",
+     "2.42 (+- 0.09)"
+    ],
+    [
+     "VITS",
+     "3.69 (+- 0.12)",
+     "3.54 (+- 0.13)"
+    ],
+    [
+     "StyleTTS + HiFi-GAN",
+     "3.91 (+- 0.11)",
+     "4.01 (+- 0.10)"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "Speech diversity from identical text and speed: duration/pitch coefficient of variation and real-time factor.",
+   "columns": [
+    "Model",
+    "CV_dur",
+    "CV_f0",
+    "RTF"
+   ],
+   "rows": [
+    [
+     "StyleTTS 2",
+     "0.0321",
+     "0.6962",
+     "0.0185"
+    ],
+    [
+     "VITS",
+     "0.0214",
+     "0.5976",
+     "0.0599"
+    ],
+    [
+     "FastDiff",
+     "0.0295",
+     "0.6490",
+     "0.0769"
+    ],
+    [
+     "ProDiff",
+     "2e-16",
+     "0.5898",
+     "0.1454"
+    ]
+   ],
+   "source": "Table 4"
+  },
+  {
+   "caption": "Ablation CMOS-N on OOD texts relative to full StyleTTS 2; negative means the ablated model is worse.",
+   "columns": [
+    "Ablation",
+    "CMOS-N"
+   ],
+   "rows": [
+    [
+     "w/o style diffusion",
+     "-0.46"
+    ],
+    [
+     "w/o prosodic style encoder",
+     "-0.35"
+    ],
+    [
+     "w/o SLM adversarial training",
+     "-0.32"
+    ],
+    [
+     "w/o differentiable upsampler",
+     "-0.21"
+    ],
+    [
+     "w/o OOD texts",
+     "-0.15"
+    ]
+   ],
+   "source": "Table 5"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "StyleTTS 2 is judged better than the human recordings themselves on LJSpeech.",
+   "evidence": "CMOS-N +0.28 (p = 0.021) vs Ground Truth and MOS 3.83 vs 3.81; on VCTK it merely matches humans (-0.02, p = 0.628).",
+   "source": "Table 1, Table 2"
+  },
+  {
+   "claim": "Every proposed component contributes measurably on out-of-distribution text.",
+   "evidence": "Ablation CMOS-N: -0.46 without style diffusion, -0.35 without prosodic style encoder, -0.32 without SLM adversarial training, -0.21 without the differentiable upsampler, -0.15 without OOD texts.",
+   "source": "Table 5"
+  },
+  {
+   "claim": "Zero-shot speaker adaptation beats Vall-E on naturalness with ~250x less data.",
+   "evidence": "CMOS-N +0.67 (p < 1e-3) vs Vall-E using 245 h (LibriTTS train-clean-460) vs 60k h; similarity lags (-0.47).",
+   "source": "Table 1, Table 3"
+  }
+ ],
+ "remember": [
+  "Diffuse a two-part style vector, not the mel: three solver steps keep inference fast.",
+  "A frozen 94k-hour WavLM plus a small CNN head is the discriminator that defines human-level.",
+  "Differentiable Gaussian upsampling is what lets GAN gradients train duration prediction."
+ ],
+ "self_check": [
+  {
+   "q": "Why is sampling a style vector with diffusion cheaper than diffusion TTS over mel-spectrograms?",
+   "a": "The latent s is one fixed-length vector regardless of utterance length, so the diffusion runs in constant time (3-5 ODE steps) instead of proportional to the speech duration."
+  },
+  {
+   "q": "What breaks if the upsampler stays repeat-based (non-differentiable)?",
+   "a": "No gradient reaches the duration predictor from the SLM adversarial loss, so joint end-to-end training with the discriminator is impossible and durations are only trained with L1/Ldur in stage two."
+  },
+  {
+   "q": "Why freeze WavLM instead of fine-tuning it as discriminator?",
+   "a": "WavLM has more parameters than StyleTTS 2; a trainable giant discriminator would overpower the generator, so a frozen trunk plus a small CNN head keeps the minimax game balanced."
+  }
+ ],
+ "one_liner": "Style diffusion plus a frozen-WavLM discriminator and differentiable durations push a GAN TTS past human recordings on LJSpeech.",
+ "keywords": [
+  {
+   "term": "style diffusion",
+   "meaning": "Diffusion over a fixed-length style latent sampled conditioned on text",
+   "foundation": null
+  },
+  {
+   "term": "SLM discriminator",
+   "meaning": "Frozen pretrained speech model (WavLM) used as GAN discriminator",
+   "foundation": null
+  },
+  {
+   "term": "differentiable duration modeling",
+   "meaning": "Soft Gaussian alignment so gradients reach duration prediction",
+   "foundation": null
+  },
+  {
+   "term": "AdaIN",
+   "meaning": "Style-conditioned normalization injected after decoder activations",
+   "foundation": "normalization"
+  },
+  {
+   "term": "EDM",
+   "meaning": "Elucidating denoising diffusion with sigma-conditioned preconditioning",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "MPD / MRD",
+   "meaning": "Multi-period and multi-resolution GAN discriminators for waveforms",
+   "foundation": "gan"
+  },
+  {
+   "term": "CMOS",
+   "meaning": "Comparative mean opinion score on a -6 to +6 preference scale",
+   "foundation": "mos"
+  },
+  {
+   "term": "zero-shot TTS",
+   "meaning": "Speaker adaptation from a few seconds of unseen reference audio"
+  }
+ ],
+ "time_to_read": {
+  "quick": 12,
+  "full": 35
+ },
+ "read_first": [
+  "vits-icml2021",
+  "hifigan-neurips2020",
+  "wavlm-jstsp2022"
+ ],
+ "read_next": [
+  "yourtts-icml2022",
+  "vocos-arxiv2023",
+  "vall-e-arxiv2023"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  P[Phonemes] --> TA[Acoustic text encoder T]\n  P --> PB[Prosodic text encoder BERT]\n  REF[Reference audio xref] --> SE[Style encoders Ea, Ep]\n  SE --> SD[Style diffusion denoiser V]\n  SD -->|s = [sp, sa]| DEC[Waveform decoder G, snake + AdaIN]\n  PB --> DP[Duration predictor q k,i]\n  PB --> PP[Prosody predictor]\n  DP -->|differentiable upsample| DEC\n  DEC --> W[Waveform]\n  W --> MD[MPD + MRD discriminators]\n  W --> WV[Frozen WavLM + CNN head]",
+  "caption": "Training and inference scheme: style diffusion feeds the decoder, and both MPD/MRD and the frozen WavLM head judge the waveform."
+ },
+ "animation": {
+  "src": "assets/anim/styletts2-neurips2023.js",
+  "caption": "From phonemes to human-level waveform: style diffusion, differentiable durations, and the WavLM judge."
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig1.png",
+   "label": "Figure 1",
+   "section": "method",
+   "what_to_see": "Top: pre-training/joint training graph with the blue acoustic-module box; bottom: inference path where sampled styles and predicted durations drive the decoder and WavLM.",
+   "caption": "Figure 1: Training and inference scheme of StyleTTS 2 for the single-speaker case. For the multi-speaker case, the acoustic and prosodic style encoders (denoted as E) first take reference audio xref of the target speaker and produce a reference style vector c = E(xref). The style diffusion model then takes c as a reference to sample sp and sa that correspond to the speaker in xref. (a) Acoustic modules pre-training and joint training. To accelerate training, the pre-training first optimize modules inside the blue box; the joint training then follows to optimize all components except the pitch extractor, which is used to provide the ground truth label for pitch curves. The duration predictor is trained with only Ldur. (b) SLM adversarial training and inference. WavLM is pre-trained and not tuned. Unlike (a), the duration predictor is trained E2E with all components using Lslm (eq. 5) via differentiable upsampling. This process is separate from (a) during training as the input texts can be different, but the gradients are accumulated for both processes in each batch to update the parameters."
+  },
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig4.png",
+   "label": "Figure 4",
+   "section": "method",
+   "what_to_see": "Duration probabilities convolve with a Gaussian at each phoneme end, then a softmax turns the grid into soft phoneme-to-frame alignment.",
+   "caption": "Figure 4: Illustration of our proposed differentiable duration upsampler. (a) Probability output from the duration predictor for 5 input tokens with L = 5 . (b) Gaussian filter Nℓi−1 centered at ℓi−1. (c) Unnormalized predicted alignment ˜fai[n] from the convolution operation between (a) and (b). (d) Normalized predicted alignment apred over the phoneme axis."
+  },
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "t-SNE of sampled style vectors: emotions separate for the LJSpeech model and unseen speakers cluster distinctly under the LibriTTS model.",
+   "caption": "Figure 2: t-SNE visualization of style vectors sampled via style diffusion from texts in five emotions, showing that emotions are properly separated for seen and unseen speakers. (a) Clusters of emotion from styles sampled by the LJSpeech model. (b) Distinct clusters of styles sampled from 5 unseen speakers by the LibriTTS model. (c) Loose clusters of emotions from Speaker 1 in (b)."
+  },
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig3.png",
+   "label": "Figure 3",
+   "section": "results",
+   "what_to_see": "F0 and energy distributions per emotion: StyleTTS 2 curves separate and cover the ground-truth range while VITS and JETS collapse.",
+   "caption": "Figure 3: Histograms and kernel density estimation of the mean F0 and energy values of speech, synthesized with texts in five different emotions. The blue color (\"Ground Truth\") denotes the distributions of the ground truth samples in the test set. StyleTTS 2 shows distinct distributions for different emotions and produces samples that cover the entire range of the ground truth distributions."
+  },
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig6.png",
+   "label": "Figure 6",
+   "section": "story",
+   "what_to_see": "(a) MCD falls from near 10 to a minimum ~3.3; (b) Max Grad Norm hovers near 1200, then plunges; both bottom at the star on the red dashed σ = 1.5 line, rising toward 10¹.",
+   "caption": "Figure 6: Effects of σ on MCD and max gradient norm. Our choice of σ = 1.5 is marked with a star symbol. (a) MCD between samples synthesized with differentiable and non-differentiable upsampling over different σ. (b) The maximum norm of gradients from the SLM discriminator to the duration predictor over an epoch of training with different σ."
+  },
+  {
+   "file": "assets/figs/styletts2-neurips2023/fig7.png",
+   "label": "Figure 7",
+   "section": "story",
+   "what_to_see": "Layer-wise input weights to the SLM discriminators: middle layers matter most, and VCTK's pattern diverges from LJSpeech/LibriTTS.",
+   "caption": "Figure 7: Layer-wise input weight magnitude to the SLM discriminators across different datasets. The layer importance shows a divergent pattern for the VCTK model relative to the LJSpeech and LibriTTS models, showcasing the impact of contextual absence on the SLM discriminators."
+  }
+ ],
+ "idea_in_5": "StyleTTS 1 needed reference audio and a two-stage fit. StyleTTS 2 samples a fixed-length style vector from a 3-step diffusion model, so text alone drives prosody. Everything trains end-to-end on waveforms with MPD/MRD and a frozen WavLM judge. Differentiable Gaussian upsampling passes gradients into duration prediction. The result beats human recordings on LJSpeech and matches humans on VCTK.",
+ "analogy": "Think of a director who has heard 94,000 hours of films: actors (the generator) rehearse until the director can no longer tell real from staged, while a stylist (style diffusion) picks a fresh persona for every line without needing a reference clip.",
+ "toy_example": "Take the phonemes \"ah\" and \"goo\" with predicted durations $d = [2, 3]$. Cumulative ends are $\\ell = [2, 5]$. The paper's differentiable upsampler uses a Gaussian with $\\sigma = 1.5$ centered at $\\ell_i - 1$, so the filters sit at frame 1 for the first phoneme and frame 4 for the second. With toy numbers (illustrative, not from the paper), frame 2 is one step from \"ah\"'s center and receives strong mass from \"ah\" plus moderate mass from \"goo\"'s filter; the softmax across phonemes turns that into alignment weights $a_{pred} = [0.82, 0.18]$ at frame 2 and $[0.25, 0.75]$ at frame 5. The decoder therefore sees a smooth blend instead of hard repeats, and a gradient saying \"frame 2 sounds buzzy\" updates both the duration predictor and the decoders at once. Swap in repeat-based upsampling and the same audio carries zero gradient to the duration predictor.",
+ "walkthrough": [
+  {
+   "title": "Encode text twice",
+   "what": "Phonemes go to the acoustic text encoder T and to a phoneme-level BERT prosodic encoder B.",
+   "why": "Decoupling lets prosody predictors use linguistic context without disturbing acoustic reconstruction.",
+   "input": "phoneme sequence t",
+   "output": "h_text and h_bert representations"
+  },
+  {
+   "title": "Pre-train acoustic modules",
+   "what": "Train encoders, aligner, pitch extractor and decoder on reconstruction with Lmel, Ladv, Lfm and TMA for 100/50/30 epochs.",
+   "why": "A well-trained style encoder accelerates everything downstream; joint-from-scratch still converges but slower.",
+   "input": "speech x + phonemes t",
+   "output": "frozen-able acoustic modules"
+  },
+  {
+   "title": "Split the style",
+   "what": "Joint training adds prosodic style encoder Ep; predictors consume $s_p = E_p(x)$, decoder consumes $s = [s_p, s_a]$.",
+   "why": "One encoder for both prosody and acoustics produced diverging gradients; splitting fixes it.",
+   "input": "speech x",
+   "output": "sp, sa style vectors"
+  },
+  {
+   "title": "Sample the style",
+   "what": "Run the EDM denoiser V for 3-5 steps (5 at inference) with DPM-2 to draw $s$ from $p(s \\mid t)$.",
+   "why": "Text-conditioned style sampling replaces reference audio and adds diversity for free.",
+   "input": "phonemes t (+ reference embedding c for multispeaker)",
+   "output": "style vector s"
+  },
+  {
+   "title": "Predict durations and prosody",
+   "what": "Duration predictor outputs $q[k,i]$; cross-entropy trains it so $d_{pred} = \\sum_k q[k,i]$ matches ground truth.",
+   "why": "Per-frame probability output is the differentiable form of a duration.",
+   "input": "h_bert, s",
+   "output": "q, d_pred, pitch p-hat, energy n-hat"
+  },
+  {
+   "title": "Differentiable upsample",
+   "what": "Convolve $q$ with Gaussians ($\\sigma = 1.5$) at each phoneme end, softmax across phonemes to get $a_{pred}$.",
+   "why": "Gradients now flow through alignment into durations and all upstream modules.",
+   "input": "$q$, $\\ell_{i-1}$",
+   "output": "alignment a_pred"
+  },
+  {
+   "title": "Decode the waveform",
+   "what": "Decoder G (HiFi-GAN or iSTFTNet, snake + AdaIN) turns aligned representations, s and prosody into a waveform.",
+   "why": "End-to-end waveform training removes the external vocoder that degraded quality.",
+   "input": "h_text x a_pred, s, p-hat, n-hat",
+   "output": "synthesized waveform"
+  },
+  {
+   "title": "Adversarial judging",
+   "what": "MPD + MRD and the frozen WavLM + CNN head score real vs generated; gradients accumulate for both training processes per batch.",
+   "why": "The SLM defines naturalness in perceptual space and enables OOD-text training.",
+   "input": "real and synthesized 3-6 s waveforms",
+   "output": "Lslm, Ladv updates for all modules"
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "caption": "Joint training step: diffusion-sampled style, differentiable durations, SLM adversarial loss.",
+  "code": "# Step 1: encode text with both text encoders\nh_text = T(phonemes); h_bert = B(phonemes)\n# Step 2 (pre-training only): reconstruct speech with Lmel, Ladv, Lfm, TMA\n# Step 3: sample style s = [sp, sa] from p(s|t) with 3-5 EDM steps\ns = diffusion_sample(V, phonemes, steps=5)\n# Step 4: predict durations as per-frame probabilities and sum them\nq = duration_predictor(h_bert, s)          # q[k, i]\nd_pred = q.sum(dim=0)                      # ell_i via cumsum\n# Step 5: differentiable upsampling: Gaussian conv + softmax\nf = conv_with_gaussians(q, ell_prev, sigma=1.5)\na_pred = softmax(f, dim=phonemes)\n# Step 6: decode waveform end-to-end\nwave = G(h_text * a_pred, s, pitch_pred, energy_pred)\n# Step 7: SLM adversarial loss on frozen WavLM + CNN head\nloss_slm = -log(D_slm(wave)).mean()        # generator side\n# Step 8: joint update of all modules (gradients accumulate with pre-training losses)\n(loss_mel + loss_adv + loss_fm + loss_dur + loss_slm).backward()"
+ },
+ "must_read": {
+  "reason": "The reference recipe for human-level GAN TTS: style diffusion + SLM discriminators + differentiable durations.",
+  "citations": 374,
+  "citations_source": "https://www.semanticscholar.org/paper/a5d26eb03dd52a3d588d5a8057091928b56538f9",
+  "checked": "2026-12-24"
+ },
+ "experiments": "Three datasets: LJSpeech (13,100 clips, ~24 h; 12,500/100/500 split), VCTK (~44,000 clips, 109 speakers; 43,470/100/500), and LibriTTS train-clean-460 (~245 h, 1,151 speakers; 98/1/1) for zero-shot adaptation with 3-second references. All audio resampled to 24 kHz. iSTFTNet decoder for LJSpeech, HiFi-GAN for VCTK/LibriTTS. Acoustic pre-training 100/50/30 epochs then joint training 60/40/25 epochs; AdamW ($\\beta_1 = 0$, $\\beta_2 = 0.99$, weight decay $10^{-4}$, lr $10^{-4}$), batch 16, max 3 s segments, SLM training on 3-6 s samples, diffusion steps 3-5 in training and 5 at inference; four NVIDIA A40 GPUs. Listening tests: 80 test texts plus 40 OOD Librivox utterances, 5-10 native-English raters, 1-5 MOS and -6 to +6 CMOS with Wilcoxon tests.",
+ "limitations": "Zero-shot similarity to the target speaker trails Vall-E (CMOS-S -0.47) and StyleTTS-to-StyleTTS-2 similarity gains are not statistically significant; the LibriTTS model stays below the LJSpeech model because disentangling text from speaker in zero-shot is harder (visible as emotion-cluster overlap in t-SNE); style diffusion can overlap emotions for unseen speakers; human ratings come from Amazon Mechanical Turk rather than lab-controlled listeners.",
+ "impact": "Set the first human-level TTS benchmark on public single- and multispeaker data and popularized two transfers that now recur across speech generation: frozen self-supervised speech models as discriminators, and diffusion over compact style latents instead of spectrograms. Its differentiable duration upsampler is a drop-in trick for any GAN TTS with length regression.",
+ "reading_guide": "Read Section 3.1 once for the StyleTTS 1 baseline, then focus on 3.2.1 (end-to-end training), 3.2.3 (SLM discriminators) and 3.2.4 (differentiable durations) - the three contributions. Tables 1-2 carry the human-level claim; Table 5 explains why each piece exists. Appendix C.2 justifies $\\sigma = 1.5$ via Figure 6.",
+ "discussion_questions": [
+  "Does matching WavLM feature space really equal human perception, or is the SLM discriminator just a proxy that could be gamed?",
+  "Would a larger or unfrozen SLM discriminator help, and what breaks in the minimax game if you do?",
+  "Style diffusion overlaps emotions for unseen speakers - what regularization would disentangle speaker from style?",
+  "Can the differentiable upsampler replace attention in diffusion-TTS models as cleanly as it does in GANs?"
+ ],
+ "glossary": [
+  {
+   "term": "style vector",
+   "explanation": "Fixed-length latent $s = [s_p, s_a]$ summarizing everything in speech beyond phonetic content"
+  },
+  {
+   "term": "SLM",
+   "explanation": "Speech language model: self-supervised pretrained audio model such as WavLM"
+  },
+  {
+   "term": "EDM",
+   "explanation": "Elucidating Diffusion Model framework with noise-level-conditioned denoiser and sigma schedules"
+  },
+  {
+   "term": "DPM-2 solver",
+   "explanation": "Second-order multistep ODE integrator used to sample the style in few steps"
+  },
+  {
+   "term": "AdaIN",
+   "explanation": "Adaptive instance normalization: style vector rescales and shifts normalized activations"
+  },
+  {
+   "term": "snake activation",
+   "explanation": "Periodic activation x + $sin^{2}$(ax)/a proven effective for waveform generators"
+  },
+  {
+   "term": "LSGAN",
+   "explanation": "Least-squares GAN loss; combined here with a truncated pointwise relativistic term"
+  },
+  {
+   "term": "TMA",
+   "explanation": "Transferable monotonic alignment: learns phoneme-speech alignment used by all modules"
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2306.07691",
+  "https://arxiv.org/pdf/2306.07691v2",
+  "https://github.com/yl4579/StyleTTS2",
+  "https://styletts2.github.io/",
+  "https://papers.nips.cc/paper_files/paper/2023/hash/3eaad2a0b62b5ed7a2e66c2188bb1449-Abstract-Conference.html"
+ ],
+ "verified": true,
+ "figure_anim": {
+  "figure": "assets/figs/styletts2-neurips2023/fig4.png",
+  "source": "Illustration of our proposed differentiable duration upsampler. (a) Probability output from the duration predictor for 5 input tokens with L = 5 . (b) Gaussian filter Nℓi−1 centered at ℓi−1. (c) Unnormalized predicted alignment ˜fai[n] from the convolution operation between (a) and (b). (d) Normalized predicted alignment apred over the phoneme axis.",
+  "steps": [
+   {
+    "caption": "StyleTTS 2 replaces hard duration rounding with a differentiable upsampler: the diagram follows probability, convolution and normalization from raw predictions to the final alignment grid.",
+    "focus": null
+   },
+   {
+    "caption": "Panel (a): the duration predictor outputs a probability for each of 5 tokens over candidate frames; the side table turns the rows into boundaries $\\ell_i$, reaching a predicted total of 8.52 frames.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.31,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Panel (b): at each boundary a Gaussian kernel of width $M = 9$, centered at $\\ell_{i-1}$, acts as the filter that smears each spike into a soft hump of probability mass.",
+    "focus": [
+     [
+      0.29,
+      0.0,
+      0.52,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Panel (c): convolving (a) with (b) yields the unnormalized alignment $\\tilde{f}_i[n]$; darker circles mark larger mass, and the diagonal band marches one token down per boundary.",
+    "focus": [
+     [
+      0.51,
+      0.0,
+      0.73,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Panel (d): a softmax normalizes the grid over the phoneme axis, giving the predicted alignment $a_{pred}$; every frame now carries a proper probability and the band stays sharp.",
+    "focus": [
+     [
+      0.73,
+      0.0,
+      0.98,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Because every stage is differentiable, gradients flow through the alignment itself, letting the model learn timing that matches natural speech instead of rounding fixed durations.",
+    "focus": null
+   }
+  ]
+ }
+}

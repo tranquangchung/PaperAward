@@ -1,0 +1,100 @@
+{
+  "id": "kv-cache",
+  "title": "KV cache",
+  "group": "Efficiency",
+  "one_liner": "Store each layer's past keys and values once, so every new token reads them instead of recomputing the prefix.",
+  "keywords": [
+    { "term": "kv cache", "meaning": "per-layer tensors of past keys and values, reused instead of recomputed" },
+    { "term": "prefill", "meaning": "one parallel pass over the whole prompt that fills the cache" },
+    { "term": "decode", "meaning": "step that generates one token by reading the cache" },
+    { "term": "grouped-query attention (GQA)", "meaning": "query heads share fewer key/value heads to shrink the cache" },
+    { "term": "multi-query attention (MQA)", "meaning": "single shared key/value head; smallest cache, slight quality cost" }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  P[prompt tokens] -->|prefill once| K[(K, V cache)]\n  T[new token] --> A[attention: 1 query vs s keys]\n  K --> A\n  A --> L[logits, sample]\n  L -->|append k_t, v_t| K",
+    "caption": "Prefill fills the cache once; every decode step appends one slot and reads the whole cache."
+  },
+  "key_idea": "Generation is autoregressive: token t depends on all earlier tokens. Recomputing their keys and values every step wastes work quadratic in length. The KV cache stores each layer's K and V once; a new token's query attends over the cached tensors plus itself, making each decode step linear in context. The price is memory: the cache grows with layers, heads, head dimension and context, which is why GQA, MQA and paging tricks exist.",
+  "toy_example": "(toy numbers) **Toy numbers** (L = 32 layers, 32 heads, $d_{head} = 128$, fp16, batch 1, context $s = 2048$).\n\nMHA cache: $2 \\cdot 32 \\cdot 32 \\cdot 128 \\cdot 2048 \\cdot 1 \\cdot 2 = 1{,}073{,}741{,}824$ bytes = 1 GiB per sequence. GQA with 8 kv heads: 256 MiB. MQA: 32 MiB.\n\nDecoding 4 tokens: naive total work $1 + 4 + 9 + 16 = 30$ units vs cached $1 + 2 + 3 + 4 = 10$. At $t = 4$ the per-step factor is already $4\\times$, and at $s = 2048$ one decode step saves a factor $s = 2048$.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: prefill — run the whole prompt once, store its K and V\nK, V = prefill(prompt, cache=True)\n# Step 2: decode one token per step, reading the cache\nfor t in range(max_new_tokens):\n    # Step 3: the new query attends to cached K, V plus itself\n    k_t, v_t, logits = model_step(next_token, K=K, V=V)\n    # Step 4: append the new slot, then sample\n    K.append(k_t); V.append(v_t)\n    next_token = sample(logits)",
+    "caption": "Prefill fills the cache; each decode step reads it, appends one K/V slot and samples."
+  },
+  "key_equations": [
+    {
+      "latex": "M = 2\\, L\\, n_{kv}\\, d_{head}\\, s\\, b\\, \\beta",
+      "intuition": "Each layer stores K and V for every head and token; doubling any factor doubles the memory you must keep resident during decoding.",
+      "symbols": [
+        { "symbol": "M", "meaning": "cache size in bytes" },
+        { "symbol": "L", "meaning": "number of transformer layers" },
+        { "symbol": "n_{kv}", "meaning": "number of key/value heads" },
+        { "symbol": "d_{head}", "meaning": "dimension of each head" },
+        { "symbol": "s", "meaning": "sequence length stored" },
+        { "symbol": "b", "meaning": "batch size (number of sequences)" },
+        { "symbol": "\\beta", "meaning": "bytes per element, e.g. 2 for fp16" }
+      ]
+    },
+    {
+      "latex": "W_{\\text{naive}}(n) = \\sum_{t=1}^{n} t^2 d = O(n^3 d)",
+      "intuition": "Without a cache, step t redoes the full t-by-t attention matrix, so total work grows cubically in the number of tokens.",
+      "symbols": [
+        { "symbol": "W_{\\text{naive}}", "meaning": "total attention work without caching" },
+        { "symbol": "n", "meaning": "number of generated tokens" },
+        { "symbol": "t", "meaning": "decode step index" },
+        { "symbol": "d", "meaning": "hidden dimension per head product" }
+      ]
+    },
+    {
+      "latex": "W_{\\text{cache}}(n) = \\sum_{t=1}^{n} t\\, d = O(n^2 d)",
+      "intuition": "Cached K and V cut each step to one query against t keys: per-step work is linear in context and the total quadratic.",
+      "symbols": [
+        { "symbol": "W_{\\text{cache}}", "meaning": "total attention work with the KV cache" },
+        { "symbol": "n", "meaning": "number of generated tokens" },
+        { "symbol": "t", "meaning": "decode step index, equal to keys attended" },
+        { "symbol": "d", "meaning": "hidden dimension per head product" }
+      ]
+    },
+    {
+      "latex": "M_{\\text{GQA}} = M_{\\text{MHA}} \\cdot \\frac{n_{kv}}{n_q}",
+      "intuition": "Grouped-query attention shares n_kv key/value heads among groups of query heads, shrinking the cache by exactly the head ratio.",
+      "symbols": [
+        { "symbol": "M_{\\text{GQA}}", "meaning": "cache size with grouped-query attention" },
+        { "symbol": "M_{\\text{MHA}}", "meaning": "cache size with one kv head per query head" },
+        { "symbol": "n_{kv}", "meaning": "number of shared key/value heads" },
+        { "symbol": "n_q", "meaning": "number of query heads" }
+      ]
+    },
+    {
+      "latex": "M_{\\text{MQA}} = 2\\, L\\, d_{head}\\, s\\, b\\, \\beta",
+      "intuition": "Multi-query attention keeps a single shared key/value head, the smallest possible cache, at the cost of some quality.",
+      "symbols": [
+        { "symbol": "M_{\\text{MQA}}", "meaning": "cache size with one shared key/value head" },
+        { "symbol": "L", "meaning": "number of transformer layers" },
+        { "symbol": "d_{head}", "meaning": "dimension of each head" },
+        { "symbol": "s", "meaning": "sequence length stored" },
+        { "symbol": "b", "meaning": "batch size" },
+        { "symbol": "\\beta", "meaning": "bytes per element" }
+      ]
+    }
+  ],
+  "remember": [
+    "Cache trades recomputation for memory: work drops, reads stay linear.",
+    "Cache bytes scale with layers, kv heads, head dim and context.",
+    "GQA and MQA shrink the cache by sharing key/value heads."
+  ],
+  "pitfalls": [
+    "Long contexts and big batches make the cache the dominant memory cost.",
+    "Decode is memory-bandwidth-bound: reading the cache, not arithmetic, sets latency.",
+    "Evicting or windowing cache slots trades a little quality for memory."
+  ],
+  "origin": {
+    "paper": "Shazeer, 2019 — Fast Transformer Decoding: One Write-Head is All You Need (MQA made the cache's bandwidth cost explicit; the cache itself follows from Vaswani et al., 2017)",
+    "url": "https://arxiv.org/abs/1911.02150"
+  },
+  "learn_more": [
+    { "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Checkpoints (Ainslie et al., 2023)", "url": "https://arxiv.org/abs/2305.13245", "type": "article" },
+    { "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention (Kwon et al., 2023)", "url": "https://arxiv.org/abs/2309.06180", "type": "article" }
+  ],
+  "animation": { "src": "assets/anim/f-kv-cache.js", "caption": "Four scenes: recomputing the prefix vs reading the cache, the K/V slot grid filling during prefill and decode, the MHA/GQA/MQA memory bill, and the two-phase prefill-then-decode pipeline." }
+}

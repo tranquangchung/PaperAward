@@ -1,0 +1,911 @@
+{
+  "id": "yolov10-neurips2024",
+  "title": "YOLOv10: Real-Time End-to-End Object Detection",
+  "authors": [
+    "Ao Wang",
+    "Hui Chen",
+    "Lihao Liu",
+    "Kai Chen",
+    "Zijia Lin",
+    "Jungong Han",
+    "Guiguang Ding"
+  ],
+  "year": 2024,
+  "venue": "NeurIPS 2024",
+  "conference": "NeurIPS",
+  "domain": "vision",
+  "difficulty": 3,
+  "arxiv_id": "2405.14458",
+  "code_url": "https://github.com/THU-MIG/yolov10",
+  "pdf_url": "https://arxiv.org/pdf/2405.14458",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "object detection",
+    "real-time",
+    "YOLO",
+    "NMS-free",
+    "model efficiency",
+    "end-to-end"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "tldr": "YOLOv10 removes NMS with consistent dual label assignments — a one-to-many training head, discarded at inference — and rethinks YOLOv8's design with lightweight heads, rank-guided compact blocks and partial self-attention, setting new COCO latency-accuracy trade-offs.",
+  "one_liner": "Train YOLO with both one-to-many and one-to-one heads, then slim the network to deploy real-time NMS-free detection.",
+  "why_it_matters": "Real-time detectors that use non-maximum suppression (NMS) pay for it twice: once in the network and once in post-processing, whose latency varies with the input. The paper removes NMS with consistent dual label assignments (Section 3). Its YOLOv10-L and X outperform YOLOv8-L and X by 0.3 and 0.5 AP with 1.8x and 2.3x fewer parameters (Section 4), and YOLOv10-S is 1.8x faster than RT-DETR-R18 at similar AP (Table 1).",
+  "prerequisites": "Comfort with one-stage object detection (anchor points, classification + regression heads), non-maximum suppression, and convolution basics (depthwise vs. pointwise, FLOPs vs. parameters). Helpful but optional: DETR-style bipartite matching and self-attention. Our foundations pages object-detection, iou-map, convolution and multi-head-attention cover these.",
+  "problem": "Real-time YOLO detectors are not truly end-to-end: after the forward pass they still run NMS, an input-dependent post-process that inflates and destabilizes latency. The obvious fix — training one-to-one (NMS-free) — leaves a large accuracy gap versus one-to-many training, because the sparse supervision starves the shared backbone. Meanwhile YOLOv8-style architectures spend most compute on parts that contribute little: classification heads heavier than regression heads, uniform blocks in stages whose features are highly redundant. The question is how to get NMS-free inference without paying accuracy, and how to reshape the architecture so each component's cost matches its contribution.",
+  "idea_in_5": "YOLOv10 trains two heads at once: a rich one-to-many head deleted before deployment, and a one-to-one head emitting the final detections. Both share one matching metric, so their label assignments — and supervision — stay consistent. It then shrinks provably redundant parts: lighter classification heads, decoupled downsampling, rank-guided compact blocks. Cheap boosters — large-kernel convolutions and partial self-attention — go only where ablations show they pay. The result: the first end-to-end YOLO family, NMS-free at six scales.",
+  "analogy": "Two students share an exam. The generous professor (one-to-many head) grades every answer with rich feedback but eats all the time; the strict one (one-to-one) marks a single answer per question — fast, but shallow. YOLOv10 lets the generous one teach in training, then swaps in the fast grader.",
+  "sources": [
+    "https://arxiv.org/abs/2405.14458",
+    "https://proceedings.neurips.cc/paper_files/paper/2024/hash/c34ddd05eb089991f06f3c5dc36836e0-Abstract-Conference.html",
+    "https://github.com/THU-MIG/yolov10"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    IMG[Input image] --> BB[Backbone + PAN neck]\n    BB --> O2M[One-to-many head<br/>regression + classification]\n    BB --> O2O[One-to-one head<br/>regression + classification]\n    O2M --> MET[Matching metric<br/>m = s * p^alpha * IoU^beta]\n    O2O --> MET\n    MET --> AL[Label assignments<br/>r = 1 keeps them consistent]\n    AL --> LOSS[Task-aligned losses<br/>both heads trained jointly]\n    LOSS --> TR[Trained YOLOv10]\n    TR --> DROP[Discard o2m head]\n    DROP --> END[End-to-end detections<br/>no NMS, TensorRT FP16]"
+  },
+  "toy_example": "Illustrative (two made-up predictions with invented IoU and score values; the matching formula is the paper's). Two anchor predictions compete for one ground-truth box whose best IoU is $u^{*}=0.9$: prediction A has $p=0.9$, IoU $0.7$; prediction B has $p=0.6$, IoU $0.75$. Under the one-to-many metric $\\alpha=0.5, \\beta=6$: $m(A)=0.9^{0.5}\\cdot 0.7^{6}=0.1116$ and $m(B)=0.6^{0.5}\\cdot 0.75^{6}=0.1379$, so B is the best positive. An inconsistent one-to-one metric with $\\beta_{\\mathrm{o2o}}=2$ re-ranks them: $m(A)=0.4649 > m(B)=0.4357$, so the heads now disagree — A wins for o2o, B for o2m. With the consistent metric ($r=1$), o2o also picks B. Supervision gap (Eq. 2): o2m targets are $t_{A}=0.9\\cdot 0.1116/0.1379=0.7286$, $t_{B}=0.9$. When o2o picks A the gap is $0.9-0.7286+0.9=1.0714$; picking B matches o2m's best and the gap drops to $0.7286$ — a 32% reduction.",
+  "method": "YOLOv10 attacks the two largest inefficiencies of modern YOLO detectors: the NMS post-processing stage and the architectural waste inside the network. Its answer has two halves — a training-time redesign and an inference-time redesign — unified by a measurement habit: every design decision is justified by an ablation table.\n\nConsistent dual assignments for NMS-free training. NMS-free detectors assign each ground-truth instance to exactly one prediction (one-to-one, o2o), which matches how DETR-style models train but supervises the backbone far more weakly than the one-to-many (o2m) assignment YOLOv8 uses, where every anchor point inside an instance becomes a positive. YOLOv10 keeps both. A dual-head detector shares one backbone and neck but grows two heads: the o2m head carries the usual rich classification and regression targets and is simply deleted before deployment; the o2o head emits the final detections. For o2o matching, top-one selection over the matching scores reaches the same accuracy as full Hungarian matching with less training overhead. Both branches score candidate (prediction, instance) pairs with one shared metric, the matching metric $m(\\alpha,\\beta) = s \\cdot p^{\\alpha} \\cdot \\mathrm{IoU}(\\hat{b}, b)^{\\beta}$, where $p$ is the classification score, $\\hat{b}$ and $b$ the predicted and ground-truth boxes, $s$ a spatial prior marking whether the anchor point lies inside the instance, and $\\alpha, \\beta$ balance classification against localization. The subtlety is consistency: YOLOv8's o2m head uses $\\alpha_{\\mathrm{o2m}}=0.5, \\beta_{\\mathrm{o2m}}=6$, and if the o2o head picked different exponents its top-1 pick would frequently disagree with the o2m head's best positive, so the two heads would pull the shared backbone in different directions. The authors derive the supervision gap between the heads as the 1-Wasserstein distance of their classification targets and show it shrinks when the o2o metric is a power $m_{\\mathrm{o2o}} = m_{\\mathrm{o2m}}^{r}$ of the o2m metric — i.e. $\\alpha_{\\mathrm{o2o}} = r\\,\\alpha_{\\mathrm{o2m}}$ and $\\beta_{\\mathrm{o2o}} = r\\,\\beta_{\\mathrm{o2m}}$. They set $r=1$: identical metrics, provably aligned supervision, and no extra hyperparameter tuning. After training, the fraction of o2o picks landing in the o2m top-1/top-5/top-10 rises sharply (Figure 2b), confirming the alignment. Ablations: o2m-only 44.9 AP at 7.07 ms, o2o-only 43.4 AP at 2.44 ms, dual 44.3 AP at 2.44 ms on YOLOv8-S; sweeping inconsistent metrics drops to 42.7 AP.\n\nEfficiency-driven model design. Three changes cut the network where measurement shows fat. First, a lightweight classification head: in YOLOv8-S the classification head costs 2.5x the FLOPs and 2.4x the parameters of the regression head, yet ablating classification errors barely moves AP (44.3 to 44.2) while abating regression costs 4.6 AP — regression is the bottleneck, so classification gets two 3x3 depthwise convolutions plus a 1x1 convolution. Second, spatial-channel decoupled downsampling: instead of a 3x3 stride-2 standard convolution doing spatial reduction and channel growth at once ($O(\\frac{9}{2}HWC^{2})$ FLOPs, $O(18C^{2})$ parameters), a pointwise convolution first expands channels, then a depthwise convolution downsamples — $O(2HWC^{2} + \\frac{9}{2}HWC)$ FLOPs and $O(2C^{2}+18C)$ parameters, worth +0.7 AP at equal latency. Third, rank-guided block design: the intrinsic (numerical) rank of each stage's features — the count of singular values above $\\lambda_{\\max}/2$, normalized by output channels — reveals that deep stages and large models are heavily redundant (Figure 3a). The compact inverted block (CIB) chains cheap 3x3 depthwise and pointwise convolutions; a greedy procedure sorts stages by ascending intrinsic rank and replaces the most redundant bottleneck blocks with CIBs while AP does not drop (stages 8 and 4 for YOLOv10-S; 43.7 to 44.5 AP).\n\nAccuracy-driven model design. Two cheap upgrades recover accuracy. Large-kernel convolution: the second depthwise convolution in deep-stage CIBs grows from 3x3 to 7x7, with structural reparameterization adding a 3x3 training branch that folds away at inference; it helps only small models (N, S) since big models already have wide receptive fields. Partial self-attention (PSA): after a 1x1 convolution the features split in half by channels; only one half passes through $N_{\\mathrm{psa}}$ transformer blocks (multi-head self-attention plus FFN, with query/key dimensions half of value's and BatchNorm instead of LayerNorm), then halves are concatenated and fused — global context for +1.4 AP at +0.15 ms, placed only after Stage 4 where resolution is lowest. Training follows YOLOv8 conventions (SGD, 500 epochs, mosaic/Mixup/copy-paste), latency is measured on T4 GPUs with TensorRT FP16, and models ship in six scales N/S/M/B/L/X with a new B scale between M and L.",
+  "keywords": [
+    {
+      "term": "one-to-many assignment",
+      "meaning": "Every anchor inside an instance is a positive; rich supervision, needs NMS at inference.",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "one-to-one assignment",
+      "meaning": "Each instance matches exactly one prediction; enables NMS-free end-to-end inference.",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "matching metric",
+      "meaning": "Score combining class confidence, spatial prior and IoU that drives label assignments.",
+      "foundation": "iou-map"
+    },
+    {
+      "term": "supervision gap",
+      "meaning": "1-Wasserstein distance between the two heads' classification targets; minimized by consistent metrics.",
+      "foundation": "object-detection"
+    },
+    {
+      "term": "compact inverted block",
+      "meaning": "CIB: depthwise spatial mixing plus pointwise channel mixing; cheap replacement for bottlenecks.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "intrinsic rank",
+      "meaning": "Numerical rank of stage features; low rank marks redundancy worth compressing.",
+      "foundation": "svd-low-rank"
+    },
+    {
+      "term": "partial self-attention",
+      "meaning": "PSA: only half the channels pass through attention blocks, adding global context cheaply.",
+      "foundation": "multi-head-attention"
+    },
+    {
+      "term": "structural reparameterization",
+      "meaning": "Train extra branches, fold them into one kernel at inference; free optimization help.",
+      "foundation": "convolution"
+    }
+  ],
+  "experiments": "All results are COCO val2017 AP with official pre-trained models; GPU latency is end-to-end (forward + post-processing) on T4 with TensorRT FP16 at batch size 1, no knowledge distillation or PGI for fair comparison. Table 1 compares six scales N/S/M/B/L/X against YOLOv6/v7/v8/v9, PP-YOLOE, RTMDet, YOLO-MS, Gold-YOLO and RT-DETR. Table 2 is the four-stage ablation cascade on YOLOv8-S/M: baseline, NMS-free dual assignments, efficiency-driven redesign, accuracy-driven additions. Tables 3-4 isolate dual assignments and sweep matching-metric exponents; Tables 5-9 break down each efficiency component (classification head, decoupled downsampling, CIB, rank-guided allocation); Tables 10-13 isolate large-kernel convolution and PSA; Table 17 gives per-size breakdowns (small/medium/large); Figure 5 repeats the trade-off comparison on CPU with OpenVINO.",
+  "limitations": "NMS-free training trails one-to-many training with NMS: 46.3 against 46.8 AP for YOLOv10-S and 1.0 AP for YOLOv10-N (Section 4). The paper gives no further explanation of this gap beyond the scale trend in its experiments. The efficiency and accuracy claims are measured on the paper's own setups, and the table comparisons use the official pre-trained models (Table 1).",
+  "impact": "The paper's results are Table 1 (COCO against YOLOv8, YOLOv9, RT-DETR and others), Table 2 (the design cascade), Table 3 (dual assignments), Table 4 (matching-metric sweep), Table 5 (efficiency components) and Tables 8-13 (accuracy-driven components). Later detector systems are outside this paper's scope and are not claimed here.",
+  "reading_guide": "First-time readers should follow the pipeline order: Figure 2(a) and §3.1 explain the dual-head training with the matching metric (Equation 1) and supervision gap (Equation 2) — the paper's core contribution; skip the appendix proofs initially. Then walk §3.2's five design components in order, cross-referencing Figure 3 (ranks, CIB, PSA) and Tables 5-13 which justify each one numerically. Readers who only need the recipe should read Table 1, Table 2 (the ablation cascade), and Table 4 (the metric exponents that matter).",
+  "discussion_questions": [
+    "Why does top-one selection over matching scores reach DETR-like accuracy without full Hungarian matching, and what would break if scores were poorly calibrated?",
+    "The supervision gap is minimized at $r=1$. Under what conditions would a different $r$ help — e.g., if the o2m metric were re-tuned?",
+    "Intrinsic rank says deep stages are redundant, yet PSA is inserted after Stage 4. How do these two decisions compose without contradicting?",
+    "NMS-free training loses ~0.5 AP to NMS training. Where else in modern detectors does post-processing suppression carry accuracy that end-to-end training has not yet recovered?",
+    "Decoupled downsampling trades one fused convolution for two cheap ones. Would fusing them via structural reparameterization recover the last of the accuracy?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Attach a second head",
+      "what": "Copy YOLOv8's shared backbone and neck, then add a one-to-one head beside the existing one-to-many head, each with regression and classification branches.",
+      "why": "Two supervisions from one backbone; only the fast head ships."
+    },
+    {
+      "title": "Share one matching metric",
+      "what": "Score every prediction-instance pair with $m(\\alpha,\\beta) = s\\, p^{\\alpha}\\, \\mathrm{IoU}^{\\beta}$ using identical exponents $\\alpha_{\\mathrm{o2o}} = \\alpha_{\\mathrm{o2m}}$, $\\beta_{\\mathrm{o2o}} = \\beta_{\\mathrm{o2m}}$ ($r=1$).",
+      "why": "Consistent metrics make both heads' assignments agree."
+    },
+    {
+      "title": "Train jointly, supervise via targets",
+      "what": "Optimize both heads with task-aligned losses; o2m positives get targets $u^{*} m_j / m^{*} \\le u^{*}$, the o2o top-1 gets $u^{*}$.",
+      "why": "Aligns classification targets, shrinking the Eq. 2 gap."
+    },
+    {
+      "title": "Slim the classification head",
+      "what": "Replace the shared heavyweight head architecture with two 3x3 depthwise convolutions plus a 1x1 convolution for classification only.",
+      "why": "Ablation showed classification errors barely hurt; regression is the bottleneck."
+    },
+    {
+      "title": "Decouple downsampling",
+      "what": "Swap 3x3 stride-2 standard convolutions for a channel-expanding pointwise convolution followed by a depthwise spatial downsample.",
+      "why": "FLOPs drop from $O(\\frac{9}{2}HWC^{2})$ to $O(2HWC^{2} + \\frac{9}{2}HWC)$ with +0.7 AP."
+    },
+    {
+      "title": "Measure stage redundancy",
+      "what": "Compute each stage's intrinsic rank (singular values above $\\lambda_{\\max}/2$, normalized by channels) on a trained YOLOv8.",
+      "why": "Low-rank stages are provably redundant and safe to compress."
+    },
+    {
+      "title": "Swap in CIB blocks greedily",
+      "what": "Sort stages by ascending rank; replace bottleneck blocks with compact inverted blocks one stage at a time, stopping when AP drops.",
+      "why": "Adaptive compression per scale; stages 8 and 4 for YOLOv10-S."
+    },
+    {
+      "title": "Add cheap accuracy boosters",
+      "what": "Grow the second deep-stage CIB convolution to 7x7 with a reparameterization branch (small scales only), and insert PSA after Stage 4: half channels through MHSA+FFN.",
+      "why": "+0.4 AP and +1.4 AP for 0.03 ms and 0.15 ms respectively."
+    },
+    {
+      "title": "Deploy without NMS",
+      "what": "Delete the o2m head, export the o2o detector to TensorRT FP16, and run end-to-end on T4.",
+      "why": "Deterministic latency; e.g. YOLOv10-S at 2.49 ms for 46.3 AP."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# YOLOv10: consistent dual assignments + holistic redesign\ndef train_yolov10(image, gt):\n    feats = backbone_neck(image)                    # shared by both heads\n    # Step 1: dual heads - one-to-many (train only) + one-to-one (deploy)\n    o2m_preds = one_to_many_head(feats, gt)         # every anchor in instance = positive\n    o2o_preds = one_to_one_head(feats, gt)          # top-one selection per instance\n\n    # Step 2: one shared matching metric for both branches, r = 1\n    m_o2m = match_metric(o2m_preds, gt, alpha=0.5, beta=6.0)   # s * p^alpha * IoU^beta\n    m_o2o = match_metric(o2o_preds, gt, alpha=0.5, beta=6.0)   # consistent => aligned picks\n\n    # Step 3: task-aligned targets; o2o top-1 gets u*, o2m positives get u* * m/m*\n    loss = task_aligned_loss(o2m_preds, m_o2m) + task_aligned_loss(o2o_preds, m_o2o)\n    loss.backward(); optimizer.step()               # joint optimization shrinks Eq.2 gap\n    return model\n\ndef redesign_and_deploy(model):\n    # Step 4: lightweight classification head (2x 3x3 DW conv + 1x1 conv)\n    model.cls_head = depthwise_light_head()\n\n    # Step 5: decouple downsampling: PW channel expand, then DW spatial downsample\n    for block in model.blocks:\n        if block.needs_downsample:\n            block.conv3x3_s2 = pointwise_expand() >> depthwise_downsample()\n\n    # Step 6: measure intrinsic rank of every stage (singular values > lambda_max/2)\n    ranks = {stage: numerical_rank(model, stage) for stage in model.stages}\n\n    # Step 7: greedily swap bottleneck blocks for CIB, most-redundant stages first\n    for stage in sorted(ranks, key=ranks.get):\n        candidate = replace_with_CIB(model, stage)\n        if ap(candidate) < ap(model) - eps: break   # stop at first degradation\n        model = candidate                           # YOLOv10-S: stages 8 and 4\n\n    # Step 8: accuracy boosters where ablations pay off\n    if model.scale in (\"N\", \"S\"):\n        widen_deep_CIB_kernels(model, k=7, reparam_branch=True)\n    model.insert_PSA(after_stage=4, n_psa=1)         # half channels through MHSA+FFN\n\n    # Step 9: NMS-free export - discard one-to-many head, TensorRT FP16\n    model.drop_one_to_many_head()\n    return export_tensorrt(model, precision=\"fp16\")  # end-to-end, no post-processing\n"
+  },
+  "key_equations": [
+    {
+      "latex": "m(\\alpha,\\beta) = s \\cdot p^{\\alpha} \\cdot \\mathrm{IoU}(\\hat{b}, b)^{\\beta}",
+      "intuition": "One score per candidate pair blends confidence and box quality; exponents tune which task dominates assignments.",
+      "explanation": "The matching metric ranks candidate (prediction, instance) pairs during label assignment for both heads. $p$ is the predicted classification score, $\\hat{b}$ and $b$ the predicted and ground-truth boxes, $\\mathrm{IoU}(\\hat{b}, b)$ their overlap, and $s$ a spatial prior that flags whether the anchor point falls inside the instance. Raising $p$ or IoU to $\\alpha$ and $\\beta$ controls the trade-off between classification-driven and regression-driven positives; YOLOv8-style defaults are $\\alpha=0.5$, $\\beta=6$, making localization quality dominate.",
+      "symbols": [
+        {
+          "symbol": "m(\\alpha,\\beta)",
+          "meaning": "matching score of a prediction-instance pair"
+        },
+        {
+          "symbol": "s",
+          "meaning": "spatial prior: 1 if anchor point inside instance"
+        },
+        {
+          "symbol": "p",
+          "meaning": "predicted classification score"
+        },
+        {
+          "symbol": "\\hat{b}",
+          "meaning": "predicted bounding box"
+        },
+        {
+          "symbol": "b",
+          "meaning": "ground-truth bounding box"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "exponent weighting classification in matching"
+        },
+        {
+          "symbol": "\\beta",
+          "meaning": "exponent weighting IoU in matching"
+        }
+      ]
+    },
+    {
+      "latex": "\\alpha_{\\mathrm{o2o}} = r \\cdot \\alpha_{\\mathrm{o2m}}, \\quad \\beta_{\\mathrm{o2o}} = r \\cdot \\beta_{\\mathrm{o2m}} \\;\\;\\Longrightarrow\\;\\; m_{\\mathrm{o2o}} = m_{\\mathrm{o2m}}^{\\,r}",
+      "intuition": "Scaling both exponents by the same r keeps one head's ranking a monotone function of the other's; r=1 makes them identical.",
+      "explanation": "Consistency requirement between the two heads' metrics. With $r=1$ the one-to-one head's score equals the one-to-many head's score exactly, so the o2o top-1 pick is always the o2m best positive. Then both heads supervise the shared backbone in the same direction, and the supervision gap reaches its minimum. The paper verifies empirically (Figure 2b) that top-1/5/10 agreement jumps under consistency; no hyperparameter tuning of $\\alpha_{\\mathrm{o2o}}, \\beta_{\\mathrm{o2o}}$ is needed.",
+      "symbols": [
+        {
+          "symbol": "\\alpha_{\\mathrm{o2o}}, \\beta_{\\mathrm{o2o}}",
+          "meaning": "exponents of the one-to-one matching metric"
+        },
+        {
+          "symbol": "\\alpha_{\\mathrm{o2m}}, \\beta_{\\mathrm{o2m}}",
+          "meaning": "exponents of the one-to-many matching metric (0.5, 6)"
+        },
+        {
+          "symbol": "r",
+          "meaning": "consistency ratio; set to 1 by default"
+        },
+        {
+          "symbol": "m_{\\mathrm{o2o}}, m_{\\mathrm{o2m}}",
+          "meaning": "matching scores of each head"
+        }
+      ]
+    },
+    {
+      "latex": "A = t_{\\mathrm{o2o},i} - \\mathbb{I}(i \\in \\Omega)\\, t_{\\mathrm{o2m},i} + \\sum_{k \\in \\Omega \\setminus \\{i\\}} t_{\\mathrm{o2m},k}",
+      "intuition": "Total classification-target mass the two heads disagree on; minimized exactly when o2o's pick is o2m's best positive.",
+      "explanation": "The supervision gap between heads, derived as the 1-Wasserstein distance of their classification targets. For an instance, $\\Omega$ is the set of o2m positive samples and $i$ is the prediction the o2o head selects as top-1 (target $u^{*}$). The gap $A$ counts the o2m targets that o2o does not reproduce: it shrinks as $t_{\\mathrm{o2m},i}$ grows, i.e. as the o2o pick ranks higher inside $\\Omega$, and vanishes to its floor when $i$ is o2m's best positive — which the consistent metric guarantees.",
+      "symbols": [
+        {
+          "symbol": "A",
+          "meaning": "supervision gap between the two heads"
+        },
+        {
+          "symbol": "\\Omega",
+          "meaning": "set of one-to-many positive samples for an instance"
+        },
+        {
+          "symbol": "i",
+          "meaning": "prediction selected by the one-to-one head"
+        },
+        {
+          "symbol": "k",
+          "meaning": "index over remaining o2m positives"
+        },
+        {
+          "symbol": "t_{\\mathrm{o2o},i}",
+          "meaning": "o2o classification target of pick i (equals u⁎)"
+        },
+        {
+          "symbol": "t_{\\mathrm{o2m},i}",
+          "meaning": "o2m classification target of prediction i"
+        },
+        {
+          "symbol": "\\mathbb{I}(\\cdot)",
+          "meaning": "indicator: 1 if i is an o2m positive"
+        }
+      ]
+    },
+    {
+      "latex": "t_{\\mathrm{o2m},j} = u^{*} \\cdot \\frac{m_{\\mathrm{o2m},j}}{m^{*}_{\\mathrm{o2m}}} \\le u^{*}, \\qquad t_{\\mathrm{o2o},i} = u^{*}",
+      "intuition": "o2m spreads scores below the best IoU; o2o concentrates its single score at the best IoU — same scale, different shapes.",
+      "explanation": "The task-aligned classification targets that make the gap computable. $u^{*}$ is the largest IoU between the instance and any prediction. Each o2m positive $j$ receives a soft target proportional to its normalized matching score, never exceeding $u^{*}$; the o2o head, committing to one prediction, receives exactly $u^{*}$. Because both targets share the $u^{*}$ scale, their mismatch is exactly what Equation 2 measures, and alignment becomes a ranking problem rather than a calibration problem.",
+      "symbols": [
+        {
+          "symbol": "t_{\\mathrm{o2m},j}",
+          "meaning": "o2m classification target for positive j"
+        },
+        {
+          "symbol": "t_{\\mathrm{o2o},i}",
+          "meaning": "o2o classification target for its top-1"
+        },
+        {
+          "symbol": "u^{*}",
+          "meaning": "largest IoU of the instance with predictions"
+        },
+        {
+          "symbol": "m_{\\mathrm{o2m},j}",
+          "meaning": "o2m matching score of positive j"
+        },
+        {
+          "symbol": "m^{*}_{\\mathrm{o2m}}",
+          "meaning": "largest o2m matching score for the instance"
+        },
+        {
+          "symbol": "j",
+          "meaning": "index over o2m positives"
+        },
+        {
+          "symbol": "i",
+          "meaning": "o2o top-1 prediction"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{cost}_{\\text{3x3,}s2} = O\\!\\left(\\tfrac{9}{2}HWC^{2}\\right),\\; O(18C^{2}) \\quad\\longrightarrow\\quad \\text{cost}_{\\text{decoupled}} = O\\!\\left(2HWC^{2} + \\tfrac{9}{2}HWC\\right),\\; O(2C^{2}+18C)",
+      "intuition": "Separating channel growth from spatial reduction turns a quadratic-in-C convolution into linear-in-C channel mixing plus cheap depthwise downsampling.",
+      "explanation": "A standard 3x3 stride-2 convolution halves resolution while doubling channels in one dense layer: with input $H \\times W \\times C$, the FLOPs scale as $\\frac{9}{2}HWC^{2}$ and parameters as $18C^{2}$. The decoupled design first applies a pointwise (1x1) convolution to modulate channels, then a depthwise convolution to downsample spatially: FLOPs drop to $2HWC^{2} + \\frac{9}{2}HWC$ (the quadratic term no longer multiplies the full spatial cost) and parameters to $2C^{2}+18C$. For an 80x80, 256-channel feature this is roughly 2.2x fewer FLOPs and 8.7x fewer parameters, and empirically +0.7 AP at equal latency because information survives the downsample.",
+      "symbols": [
+        {
+          "symbol": "H, W",
+          "meaning": "spatial height and width of the feature map"
+        },
+        {
+          "symbol": "C",
+          "meaning": "number of input channels"
+        },
+        {
+          "symbol": "\\frac{9}{2}HWC^{2}",
+          "meaning": "FLOPs of a 3x3 stride-2 dense convolution"
+        },
+        {
+          "symbol": "2HWC^{2} + \\frac{9}{2}HWC",
+          "meaning": "FLOPs of pointwise-expand then depthwise-downsample"
+        },
+        {
+          "symbol": "18C^{2}",
+          "meaning": "parameters of the dense convolution (C to 2C)"
+        },
+        {
+          "symbol": "2C^{2}+18C",
+          "meaning": "parameters of the decoupled pair"
+        }
+      ]
+    },
+    {
+      "latex": "r = \\left| \\left\\{ i : \\sigma_{i} > \\tfrac{\\lambda_{\\max}}{2} \\right\\} \\right|, \\qquad \\text{normalized to } r / C_{o}",
+      "intuition": "Counting singular values above half the largest one measures how many independent feature directions a stage really uses.",
+      "explanation": "The intrinsic (numerical) rank used to guide block replacement. For the output of each stage's last convolution, take the singular values $\\sigma_{i}$; the numerical rank $r$ counts those exceeding the threshold $\\lambda_{\\max}/2$, where $\\lambda_{\\max}$ is the largest singular value and $C_{o}$ the number of output channels. A low $r/C_{o}$ means the stage's features live in a small subspace — redundancy that can absorb the compact inverted block without accuracy loss. Sorting stages by ascending $r/C_{o}$ yields the greedy replacement order (stages 8 and 4 first for YOLOv10-S).",
+      "symbols": [
+        {
+          "symbol": "r",
+          "meaning": "numerical (intrinsic) rank of the features"
+        },
+        {
+          "symbol": "\\sigma_{i}",
+          "meaning": "i-th singular value of the feature matrix"
+        },
+        {
+          "symbol": "\\lambda_{\\max}",
+          "meaning": "largest singular value; threshold is λₘₐₓ/2"
+        },
+        {
+          "symbol": "C_{o}",
+          "meaning": "number of output channels of the stage"
+        },
+        {
+          "symbol": "r/C_{o}",
+          "meaning": "normalized rank used for sorting stages"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "COCO APval",
+      "meaning": "Average precision over IoU 0.5:0.95 on COCO val2017.",
+      "better": "higher",
+      "context": "Standard detection accuracy; YOLOv10-S reaches 46.3 without NMS."
+    },
+    {
+      "name": "End-to-end latency",
+      "meaning": "Full pipeline time per image including any post-processing.",
+      "better": "lower",
+      "context": "T4 GPU, TensorRT FP16, batch 1; NMS-free means latency no longer varies with input."
+    },
+    {
+      "name": "#Params / FLOPs",
+      "meaning": "Model size and compute per 640x640 image.",
+      "better": "lower",
+      "context": "YOLOv10-S: 7.2M params and 21.6 GFLOPs at 46.3 AP."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "State-of-the-art comparison across six scales (official pre-trained models, no distillation/PGI).",
+      "columns": [
+        "Model",
+        "#Param (M)",
+        "FLOPs (G)",
+        "APval (%)",
+        "Latency (ms)"
+      ],
+      "source": "Table 1",
+      "rows": [
+        [
+          "YOLOv10-N",
+          "2.3",
+          "6.7",
+          "38.5",
+          "1.84"
+        ],
+        [
+          "YOLOv10-S",
+          "7.2",
+          "21.6",
+          "46.3",
+          "2.49"
+        ],
+        [
+          "YOLOv10-M",
+          "15.4",
+          "59.1",
+          "51.1",
+          "4.74"
+        ],
+        [
+          "YOLOv10-B",
+          "19.1",
+          "92.0",
+          "52.5",
+          "5.74"
+        ],
+        [
+          "YOLOv10-L",
+          "24.4",
+          "120.3",
+          "53.2",
+          "7.28"
+        ],
+        [
+          "YOLOv10-X",
+          "29.5",
+          "160.4",
+          "54.4",
+          "10.70"
+        ],
+        [
+          "RT-DETR-R18",
+          "20.0",
+          "60.0",
+          "46.5",
+          "4.58"
+        ]
+      ]
+    },
+    {
+      "caption": "Ablation cascade on YOLOv8-S/M: baseline, NMS-free dual assignments, efficiency-driven design, accuracy-driven design.",
+      "columns": [
+        "#",
+        "Stage",
+        "Params (M)",
+        "FLOPs (G)",
+        "APval",
+        "Latency (ms)"
+      ],
+      "source": "Table 2",
+      "rows": [
+        [
+          "1",
+          "YOLOv8-S baseline",
+          "11.2",
+          "28.6",
+          "44.9",
+          "7.07"
+        ],
+        [
+          "2",
+          "+ NMS-free dual assignments",
+          "11.2",
+          "28.6",
+          "44.3",
+          "2.44"
+        ],
+        [
+          "3",
+          "+ efficiency-driven design",
+          "6.2",
+          "20.8",
+          "44.5",
+          "2.31"
+        ],
+        [
+          "4",
+          "+ accuracy-driven design",
+          "7.2",
+          "21.6",
+          "46.3",
+          "2.49"
+        ],
+        [
+          "5",
+          "YOLOv8-M baseline",
+          "25.9",
+          "78.9",
+          "50.6",
+          "9.50"
+        ],
+        [
+          "6",
+          "+ NMS-free dual assignments",
+          "25.9",
+          "78.9",
+          "50.3",
+          "5.22"
+        ],
+        [
+          "7",
+          "+ efficiency-driven design",
+          "14.1",
+          "58.1",
+          "50.4",
+          "4.57"
+        ],
+        [
+          "8",
+          "+ accuracy-driven design",
+          "15.4",
+          "59.1",
+          "51.1",
+          "4.74"
+        ]
+      ]
+    },
+    {
+      "caption": "Dual label assignments beat either branch alone on the AP-latency trade-off.",
+      "columns": [
+        "o2m",
+        "o2o",
+        "AP",
+        "Latency (ms)"
+      ],
+      "source": "Table 3",
+      "rows": [
+        [
+          "yes",
+          "no",
+          "44.9",
+          "7.07"
+        ],
+        [
+          "no",
+          "yes",
+          "43.4",
+          "2.44"
+        ],
+        [
+          "yes",
+          "yes",
+          "44.3",
+          "2.44"
+        ]
+      ]
+    },
+    {
+      "caption": "Matching-metric exponent sweep: consistent pair (αₒ₂ₒ = 0.5, βₒ₂ₒ = 6, matching αₒ₂ₘ, βₒ₂ₘ) is optimal.",
+      "columns": [
+        "αₒ₂ₒ",
+        "βₒ₂ₒ",
+        "APval"
+      ],
+      "source": "Table 4",
+      "rows": [
+        [
+          "0.5",
+          "2.0",
+          "42.7"
+        ],
+        [
+          "0.5",
+          "4.0",
+          "44.2"
+        ],
+        [
+          "0.5",
+          "6.0",
+          "44.3"
+        ],
+        [
+          "0.5",
+          "8.0",
+          "44.0"
+        ],
+        [
+          "1.0",
+          "6.0",
+          "43.9"
+        ],
+        [
+          "1.0",
+          "12.0",
+          "44.3"
+        ]
+      ]
+    },
+    {
+      "caption": "Each efficiency component's cumulative effect (YOLOv10-S / M).",
+      "columns": [
+        "Stage",
+        "#Params (M) S/M",
+        "FLOPs (G) S/M",
+        "AP S/M",
+        "Latency (ms) S/M"
+      ],
+      "source": "Table 5",
+      "rows": [
+        [
+          "baseline",
+          "11.2 / 25.9",
+          "28.6 / 78.9",
+          "44.3 / 50.3",
+          "2.44 / 5.22"
+        ],
+        [
+          "+ lightweight cls head",
+          "9.9 / 23.2",
+          "23.5 / 67.7",
+          "44.2 / 50.2",
+          "2.39 / 5.07"
+        ],
+        [
+          "+ decoupled downsampling",
+          "8.0 / 19.7",
+          "22.2 / 65.0",
+          "44.4 / 50.4",
+          "2.36 / 4.97"
+        ],
+        [
+          "+ CIB blocks",
+          "6.2 / 14.1",
+          "20.8 / 58.1",
+          "44.5 / 50.4",
+          "2.31 / 4.57"
+        ]
+      ]
+    },
+    {
+      "caption": "CIB and rank-guided allocation on YOLOv10-S: best stages with CIB are 8 and 4.",
+      "columns": [
+        "Variant / stages with CIB",
+        "APval",
+        "Latency (ms)"
+      ],
+      "source": "Tables 8, 9",
+      "rows": [
+        [
+          "IRB (baseline block)",
+          "43.7",
+          "2.30"
+        ],
+        [
+          "IRB-DW",
+          "44.2",
+          "2.30"
+        ],
+        [
+          "CIB (ours)",
+          "44.5",
+          "2.31"
+        ],
+        [
+          "no CIB",
+          "44.4",
+          "-"
+        ],
+        [
+          "stages 8",
+          "44.5",
+          "-"
+        ],
+        [
+          "stages 8, 4",
+          "44.5",
+          "-"
+        ],
+        [
+          "stages 8, 4, 7",
+          "44.3",
+          "-"
+        ]
+      ]
+    },
+    {
+      "caption": "Accuracy-driven components: large-kernel size and PSA placement (YOLOv10-S).",
+      "columns": [
+        "Variant",
+        "APval",
+        "Latency (ms)"
+      ],
+      "source": "Tables 10, 11, 13",
+      "rows": [
+        [
+          "baseline (after efficiency design)",
+          "44.5",
+          "2.31"
+        ],
+        [
+          "+ large-kernel 7x7",
+          "44.9",
+          "2.34"
+        ],
+        [
+          "+ PSA (ours)",
+          "46.3",
+          "2.49"
+        ],
+        [
+          "full transformer block instead of PSA",
+          "46.0",
+          "2.54"
+        ],
+        [
+          "large kernel 5 / 7 / 9",
+          "44.7 / 44.9 / 44.9",
+          "2.32 / 2.34 / 2.37"
+        ],
+        [
+          "large kernel w/o reparam branch",
+          "44.8",
+          "2.34"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "YOLOv10-S is 1.8x faster than RT-DETR-R18 at similar AP with 2.8x fewer parameters and FLOPs.",
+      "evidence": "Table 1: 46.3 AP at 2.49 ms (7.2M/21.6G) versus RT-DETR-R18's 46.5 AP at 4.58 ms (20M/60G).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Consistent dual assignments cut latency 4.63 ms while giving up only 0.6 AP versus one-to-many training.",
+      "evidence": "Table 2 rows 1-2: 44.9 AP at 7.07 ms becomes 44.3 AP at 2.44 ms; Table 3 shows dual beats o2o-only by 0.9 AP.",
+      "source": "Tables 2, 3"
+    },
+    {
+      "claim": "The efficiency-driven design cuts YOLOv10-S parameters from 11.2M to 6.2M without losing accuracy.",
+      "evidence": "Table 2 row 3 (efficiency design): 11.2M to 6.2M parameters, AP 44.3 to 44.5, latency 2.44 to 2.31 ms. The 'rank-guided CIB' attribution is not separated out in that row.",
+      "source": "Tables 5, 9"
+    }
+  ],
+  "remember": [
+    "Dual heads: one-to-many trains richly, one-to-one deploys fast; NMS disappears.",
+    "Consistency $r{=}1$: identical metrics align both heads' supervision.",
+    "Compress where intrinsic rank is low; spend accuracy only where ablations pay."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't you just train YOLOv8 one-to-one and skip NMS?",
+      "a": "You can, but sparse supervision starves the shared backbone: o2o-only training drops to 43.4 AP versus 44.9 for one-to-many, and an inconsistent o2o metric drops further to 42.7. Dual assignments recover the gap at zero inference cost."
+    },
+    {
+      "q": "What makes the matching metric 'consistent', and what does consistency buy?",
+      "a": "Identical exponents ($\\alpha_{\\mathrm{o2o}}=\\alpha_{\\mathrm{o2m}}$, $\\beta_{\\mathrm{o2o}}=\\beta_{\\mathrm{o2m}}$, i.e. $r=1$) make the o2o top-1 always the o2m best positive, minimizing the 1-Wasserstein supervision gap (Eq. 2) so both heads optimize the backbone harmoniously."
+    },
+    {
+      "q": "How does YOLOv10 decide which blocks to make cheap?",
+      "a": "It measures each stage's intrinsic rank (singular values above $\\lambda_{\\max}/2$), sorts stages by ascending rank, and greedily swaps the most redundant bottleneck blocks for CIBs — stopping at the first stage whose compression drops AP (stage 7 for YOLOv10-S)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "One-stage object detection",
+      "one_line": "Dense grid of anchor predictions scored and refined in a single forward pass.",
+      "learn": "object-detection"
+    },
+    {
+      "concept": "IoU",
+      "one_line": "Overlap ratio between predicted and ground-truth boxes; the regression quality signal.",
+      "learn": "iou-map"
+    },
+    {
+      "concept": "Depthwise and pointwise convolutions",
+      "one_line": "Spatial-only and channel-only convolutions that make blocks orders of magnitude cheaper.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "SVD and numerical rank",
+      "one_line": "Singular values reveal how many directions features truly use — here, redundancy.",
+      "learn": "svd-low-rank"
+    },
+    {
+      "concept": "Multi-head self-attention",
+      "one_line": "Global context mixing at quadratic cost; PSA routes only half the channels through it.",
+      "learn": "multi-head-attention"
+    },
+    {
+      "concept": "Batch normalization",
+      "one_line": "Feature normalization; BatchNorm replaces LayerNorm in PSA for faster inference.",
+      "learn": "normalization"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/yolov10-neurips2024/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "(a) Shared backbone feeds both heads; the o2m head's assignments feed the o2o head's metric. (b) Consistent metrics push o2o top-1 picks into o2m top-1/top-5 far more often.",
+      "caption": "Figure 2: (a) Consistent dual assignments for NMS-free training. (b) Frequency of one-to-one assignments in Top-1/5/10 of one-to-many results for YOLOv8-S which employs αo2m=0.5 and βo2m=6 by default [21]. For consistency, αo2o=0.5; βo2o=6. For inconsistency, αo2o=0.5; βo2o =2."
+    },
+    {
+      "file": "assets/figs/yolov10-neurips2024/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "(a) Intrinsic rank falls in deep stages and large models — redundancy to exploit. (b) CIB stacks 3x3 DW and 1x1 convs. (c) PSA splits channels; half pass MHSA+FFN.",
+      "caption": "Figure 3: (a) The intrinsic ranks across stages and models in YOLOv8. The stage in the backbone and neck is numbered in the order of model forward process. The numerical rank r is normalized to r/Co for y-axis and its threshold is set to λmax/2, by default, where Co denotes the number of output channels and λmax is the largest singular value. It can be observed that deep stages and large models exhibit lower intrinsic rank values. (b) The compact inverted block (CIB). (c) The partial self-attention module (PSA)."
+    },
+    {
+      "file": "assets/figs/yolov10-neurips2024/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Cosine similarity of anchor features: small models (N) show uniform red blocks (redundant features); large models are blue (condensed), justifying scale-specific compression.",
+      "caption": "Figure 4: The average cosine similarity of each anchor point’s extracted features with all others."
+    },
+    {
+      "file": "assets/figs/yolov10-neurips2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "On CPU (OpenVINO), YOLOv10's curve stays above YOLOv6/v8/v9 and RT-DETR — the end-to-end advantage holds off-GPU.",
+      "caption": "Figure 5: Performance and efficiency comparisons on CPU."
+    },
+    {
+      "file": "assets/figs/yolov10-neurips2024/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Detections under crowds, small objects, low light and motion blur — dense scenes handled without NMS-induced misses.",
+      "caption": "Figure 6: Visualization results under complex and challenging scenarios."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "NMS-free",
+      "explanation": "Detection without non-maximum suppression: the network emits final boxes directly, so latency is fixed instead of input-dependent."
+    },
+    {
+      "term": "One-to-many (o2m) assignment",
+      "explanation": "Label assignment where every anchor point inside a ground-truth instance becomes a positive sample; rich supervision that requires NMS at inference."
+    },
+    {
+      "term": "One-to-one (o2o) assignment",
+      "explanation": "Label assignment where each instance is assigned to exactly one prediction; produces non-duplicated detections directly."
+    },
+    {
+      "term": "Matching metric",
+      "explanation": "The score $s\\cdot p^{\\alpha}\\cdot\\mathrm{IoU}^{\\beta}$ used to rank prediction-instance pairs during assignment; its exponents weight classification vs localization."
+    },
+    {
+      "term": "Supervision gap",
+      "explanation": "The 1-Wasserstein distance between the classification targets of the two heads; measuring how much they disagree, minimized by consistent metrics."
+    },
+    {
+      "term": "Task-aligned loss",
+      "explanation": "Detection loss family (e.g., TOOD, YOLOv8) whose classification targets incorporate localization quality rather than binary labels."
+    },
+    {
+      "term": "Compact inverted block (CIB)",
+      "explanation": "Building block chaining 3x3 depthwise (spatial) and 1x1 pointwise (channel) convolutions; cheap enough to replace bottlenecks in redundant stages."
+    },
+    {
+      "term": "Intrinsic / numerical rank",
+      "explanation": "Number of singular values of a feature matrix exceeding a threshold; low rank means the stage's features are redundant."
+    },
+    {
+      "term": "Partial self-attention (PSA)",
+      "explanation": "Splits channels in half and passes only one half through MHSA+FFN blocks, adding global context at a fraction of attention's cost."
+    },
+    {
+      "term": "Structural reparameterization",
+      "explanation": "Training-time trick: extra parallel branches (e.g., 3x3 alongside 5x5) are algebraically folded into a single kernel for inference."
+    },
+    {
+      "term": "Spatial prior (s)",
+      "explanation": "Binary flag in the matching metric marking whether a prediction's anchor point lies inside the ground-truth instance."
+    }
+  ],
+  "read_first": [
+    "yolo-cvpr2016",
+    "yolov3-arxiv2018"
+  ],
+  "read_next": [
+    "fcos-iccv2019",
+    "dino-detr-iclr2022"
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/yolov10-neurips2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Consistent dual assignments: one shared backbone feeds a one-to-many and a one-to-one head, trained together so the model needs no NMS at inference.",
+        "focus": null
+      },
+      {
+        "caption": "Panel (a): the backbone and PAN extract features shared by both heads — each head has its own regression and classification branches.",
+        "focus": [
+          [
+            0.0,
+            0.0,
+            0.47,
+            0.92
+          ]
+        ]
+      },
+      {
+        "caption": "The heads are coupled through a consistent matching metric $m = s \\cdot p^{\\alpha} \\cdot \\mathrm{IoU}(\\hat{b}, b)^{\\beta}$: o2m assignments score predictions for the o2o head.",
+        "focus": [
+          [
+            0.44,
+            0.0,
+            0.69,
+            0.92
+          ]
+        ]
+      },
+      {
+        "caption": "Panel (b): with the consistent metric, o2o top-1 picks fall inside o2m top-1/top-5 far more often than with the inconsistent one.",
+        "focus": [
+          [
+            0.7,
+            0.0,
+            1.0,
+            1.0
+          ]
+        ]
+      },
+      {
+        "caption": "Takeaway: the rich one-to-many supervision guides the one-to-one head, so at test time a single forward pass yields final boxes — NMS-free real-time detection.",
+        "focus": null
+      }
+    ]
+  }
+}

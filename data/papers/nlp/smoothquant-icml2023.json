@@ -1,0 +1,624 @@
+{
+  "id": "smoothquant-icml2023",
+  "title": "SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models",
+  "authors": [
+    "Guangxuan Xiao",
+    "Ji Lin",
+    "Mickael Seznec",
+    "Hao Wu",
+    "Julien Demouth",
+    "Song Han"
+  ],
+  "year": 2023,
+  "conference": "ICML",
+  "venue": "ICML 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "quantization",
+    "INT8",
+    "LLM inference",
+    "post-training quantization",
+    "efficiency"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2211.10438",
+  "pdf_url": "https://proceedings.mlr.press/v202/xiao23c/xiao23c.pdf",
+  "code_url": "https://github.com/mit-han-lab/smoothquant",
+  "tldr": "LLM activations contain outlier channels that break INT8 quantization. SmoothQuant moves that difficulty onto the weights with an offline, mathematically equivalent rescaling, so all matrix multiplies run in INT8: same accuracy, up to 1.56x faster, half the memory.",
+  "why_it_matters": "Serving a 175B-parameter model in FP16 needs at least 350GB of GPU memory - 8x48GB A6000s or 5x80GB A100s - just for inference. INT8 weights and activations would halve that memory and nearly double matrix-multiply throughput, but activations in large LLMs have outliers that destroy accuracy when quantized naively (71.6% -> 32.3% average accuracy on OPT-175B). The only prior method that preserved accuracy, LLM.int8(), keeps outliers in FP16 and is usually SLOWER than FP16. SmoothQuant fixes this with one offline per-channel rescaling: OPT-175B keeps 66.4-66.8% average accuracy (FP16 66.9% on the same suite), runs on half the GPUs, and MT-NLG 530B finally fits in a single 8-GPU node. It is training-free and hardware-friendly, which made W8A8 a practical default for cheap LLM serving.",
+  "prerequisites": "Comfort with transformer linear layers and matrix multiplication (GEMM), number formats - FP16 floats versus INT8 integers - and the basic idea of quantization: mapping floats onto a small grid of integer levels.",
+  "problem": "Large language models are expensive to serve, and INT8 quantization should halve memory and double GEMM throughput - but it fails on LLMs. Beyond about 6.7B parameters, activations develop systematic outliers: a few channels hold values roughly 100x larger than typical ones. Because the quantization step size is set by the maximum magnitude, those outliers stretch the grid, leaving only 2-3 effective levels for all other channels and huge quantization error. Simulated per-channel activation quantization fixes accuracy (71.4% vs 71.6% FP16 on OPT-175B), but hardware INT8 GEMM kernels can only apply scaling on the outer dimensions (tokens and output channels), not the inner channel dimension - so per-channel activation scaling cannot be used. LLM.int8() works around this by keeping outliers in FP16 (mixed precision), which is hard to run efficiently and is typically slower than FP16. The open challenge: an INT8 scheme for every compute-heavy operation, without accuracy loss and without custom slow kernels.",
+  "method": "SmoothQuant starts from a simple asymmetry: weights are easy to quantize, activations are not. Weight distributions in LLMs are flat and uniform - INT8 or even INT4 weights do not hurt accuracy. Activations, in contrast, contain the outliers. The paper identifies three observations that make the fix possible. First, activations are harder to quantize than weights. Second, outliers make quantization hard because the per-tensor step size is driven by the maximum magnitude: if channel i has maximum magnitude $m_i$ and the whole matrix has maximum m, channel i gets only $2^8 * m_i / m$ effective quantization levels; for non-outlier channels this collapses to 2-3 levels. Third - the key structural insight - outliers persist in FIXED channels: a channel with an outlier has it on every token. The variance across channels within one token is large, but the variance of a given channel across tokens is small. That persistence is what lets an offline, input-independent correction work at all.\n\nThe obvious fix, per-channel activation quantization, is exactly what hardware forbids: INT8 GEMM kernels (e.g. CUTLASS on Tensor Cores) can only fold scaling factors into the outer dimensions of the multiplication - the token dimension T and the output-channel dimension Co - applied after the GEMM finishes. Per-channel scales on the inner dimension Ci would break the kernel's inner loop.\n\nSmoothQuant's trick is a mathematically equivalent transformation. For a linear layer Y = X * W, divide each input channel j of X by a factor $s_j$ and multiply channel j of W by the same factor: Y = (X diag(s)^-1) (diag(s) W) = X_hat * W_hat. Nothing about the output changes - it is the same multiplication re-associated - yet the smoothed activation X_hat now has all channels with similar magnitude, so it is easy to quantize. The factor s is computed offline from calibration data, and because X usually comes from a previous linear or LayerNorm, s can be FUSED into that layer's parameters: zero runtime overhead. For residual-add inputs, an extra scaling is added to the residual branch.\n\nChoosing s is a balancing act. Setting $s_j = \\max(|X_j|)$ makes activations perfectly even but pushes all outliers into the weights, which then quantize badly; $s_j = 1/\\max(|W_j|)$ does the reverse and fails too. So the paper introduces a migration strength $\\alpha: s_j = \\max(|X_j|)^{\\alpha} / \\max(|W_j|)^(1-\\alpha). \\alpha = 0.5$ evenly splits the difficulty between activations and weights and works for all OPT and BLOOM models; GLM-130B, whose activations are harder (about 30% outliers), uses 0.75; LLaMA needs 0.8. The ablation shows a sweet spot around 0.4-0.6: below it activations dominate the error, above it the weights do.\n\nWhere smoothing is applied: all compute-heavy operators - linear layers and the attention batched matrix multiplies (BMM) - use INT8 (W8A8), while cheap element-wise operations (ReLU, Softmax, LayerNorm) stay FP16. Statistics come from 512 random sentences of the Pile pre-training corpus, used once to compute s and the static step sizes; for GLM-130B the top 2% of tokens are clipped when calibrating. The paper ships three efficiency settings: O1 (per-token dynamic activations), O2 (per-tensor dynamic), O3 (per-tensor static - fastest). Implementations use CUTLASS INT8 GEMM kernels in both HuggingFace PyTorch and NVIDIA FasterTransformer. Calibration is cheap: 512 random sentences sampled from the Pile suffice to estimate every channel maximum, and alpha is chosen by a small grid search on the Pile validation subset. Because the whole transformation is exact and performed offline, the only runtime change is replacing FP16 GEMMs with INT8 ones, whose throughput on modern GPUs is roughly twice as high - the source of the latency and memory savings measured in the paper. No gradients, no retraining, and no architecture changes are required: SmoothQuant only re-parameterizes weights that already exist.",
+  "experiments": "Accuracy (Tables 1, 3, 4, 6, 8): naive INT8 and ZeroQuant collapse on OPT-175B (35.5% and 35.8% average vs 66.9% FP16; perplexity 93080 and 84648 vs 10.99). SmoothQuant-O1/O2/O3 keep 66.5-66.8% and perplexity 11.11-11.17. On OPT-175B/BLOOM-176B/GLM-130B, SmoothQuant-O1 matches FP16 (71.2/68.3/73.7 vs 71.6/68.2/73.8); even the fastest O3 loses only 0.8-1.0 points. LLaMA 7B-65B quantize with negligible perplexity change (e.g. 11.51 -> 11.56 on 7B). OPT-IML-30B: 69.12% -> 69.77% LAMBADA. MT-NLG 530B: 73.1% average both before and after INT8. Speed and memory: PyTorch backend up to 1.51x faster and 1.96x less memory (OPT, single A100-80GB); FasterTransformer up to 1.56x on OPT-13B/30B single GPU; OPT-66B runs on 1 GPU instead of 2 and OPT-175B on 4 instead of 8 at similar-or-better latency; decoding up to 1.42x faster with memory 1.52-1.91x smaller; MT-NLG 530B served on 8 GPUs instead of 16 (1095GB -> 570GB at seq 1024, 1707ms -> 1689ms). Ablation (Table 10): coarser and static schemes are fastest (OPT-13B@256: FP16 152.6ms, LLM.int8() 237.1ms, O1 124.5ms, O2 120.5ms, O3 112.1ms); alpha sweet spot 0.4-0.6 (Figure 10).",
+  "limitations": "alpha must be tuned per model family - 0.5 for OPT/BLOOM, 0.75 for GLM-130B, 0.8 for LLaMA - via a small grid search on calibration data. Static step sizes can mismatch real evaluation statistics (BLOOM O3 loses 0.8%). The method assumes outlier channels persist across tokens and inputs; channels that are outliers only on some inputs are not covered. The offline fusion of s into previous layers breaks when the input comes from a residual add, needing an extra scaling. The paper compares against INT8 PTQ baselines only; weight-only methods like GPTQ (a different trade-off) are discussed but not benchmarked, and 4-bit activation quantization remains unsolved.",
+  "impact": "SmoothQuant made W8A8 - INT8 weights AND activations - a reliable, training-free recipe for LLM inference, and the per-channel equivalent rescaling became a standard tool in the quantization toolbox. It cut serving costs dramatically: 175B models on half the GPUs, and the first time a >500B model (MT-NLG 530B) ran inside a single 8-GPU node with no accuracy loss. Because it needs no retraining and uses off-the-shelf INT8 GEMM kernels, it was adopted quickly in production serving stacks, and its 'migrate the difficulty' idea generalizes to later work on outliers, KV-cache quantization and low-bit LLM inference.",
+  "reading_guide": "First pass: read layer 1 (5 min) - the outlier figure and the toy example give the whole idea. Then the walkthrough and the four equations; each takes under a minute. In the paper itself, read Sections 1, 3 and 4 only (about 6 pages); skip related work. Look at Figures 4, 5, 9 and Table 9 - they carry all the evidence this page summarizes. The ablation (alpha, quantization schemes) is worth a second pass if you plan to quantize a real model.",
+  "discussion_questions": [
+    "Why does per-channel activation quantization work in simulation but fail in practice on GPUs? Which dimension of the GEMM forbids it?",
+    "Why is fusing the smoothing factor into the previous layer free at runtime, and when does that fusion break?",
+    "If alpha = 0.5 balances difficulty for OPT and BLOOM, why do GLM-130B and LLaMA prefer 0.75 and 0.8?",
+    "SmoothQuant keeps element-wise ops in FP16. What would break if Softmax or LayerNorm also ran in INT8?",
+    "The calibration uses only 512 Pile sentences. When would static step sizes from calibration hurt, and how does the paper detect it (Table 4, BLOOM O3)?"
+  ],
+  "glossary": [
+    {
+      "term": "quantization",
+      "explanation": "mapping a floating-point number to a small grid of integer levels; here symmetric INT8, so 255 integer levels from -127 to 127"
+    },
+    {
+      "term": "activation outlier",
+      "explanation": "a channel of a layer's input whose magnitudes are ~100x larger than other channels, on essentially every token"
+    },
+    {
+      "term": "W8A8",
+      "explanation": "quantizing both Weights and Activations to INT8, so matrix multiplies run on fast integer kernels"
+    },
+    {
+      "term": "per-tensor quantization",
+      "explanation": "one quantization step size for the whole matrix; fastest but most damaged by outliers"
+    },
+    {
+      "term": "per-token quantization",
+      "explanation": "one step size per token (row) of activations; the standard choice in earlier INT8 LLM work"
+    },
+    {
+      "term": "per-channel quantization",
+      "explanation": "one step size per channel (column) of weights or activations; accurate for activations but unusable inside INT8 GEMM"
+    },
+    {
+      "term": "migration strength alpha",
+      "explanation": "hyperparameter controlling how much quantization difficulty is moved from activations to weights; sweet spot 0.4-0.6, usually 0.5"
+    },
+    {
+      "term": "static quantization",
+      "explanation": "step sizes computed once from calibration data instead of at runtime; removes per-call scaling overhead"
+    },
+    {
+      "term": "PTQ",
+      "explanation": "post-training quantization: quantize a finished model with no retraining, using a small calibration set"
+    },
+    {
+      "term": "INT8 GEMM",
+      "explanation": "integer matrix-multiplication kernel (e.g. CUTLASS on Tensor Cores); ~2x the throughput of FP16, but scaling only on outer dimensions"
+    },
+    {
+      "term": "effective quantization levels",
+      "explanation": "how many integer values a channel actually uses: $2^8 *$ (channel max / matrix max); outliers crush this to 2-3"
+    },
+    {
+      "term": "fused scaling",
+      "explanation": "baking the per-channel factor into the previous layer's parameters offline, so smoothing costs nothing at runtime"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2211.10438",
+    "https://proceedings.mlr.press/v202/xiao23c.html",
+    "https://github.com/mit-han-lab/smoothquant"
+  ],
+  "verified": true,
+  "one_liner": "LLM activations hide giant outlier channels; rescaling activations and weights by the same factor makes plain INT8 work - same accuracy, half the memory, faster.",
+  "keywords": [
+    {
+      "term": "quantization",
+      "meaning": "storing numbers as low-bit integers; here INT8 instead of FP16",
+      "foundation": "quantization"
+    },
+    {
+      "term": "activation outlier",
+      "meaning": "channel with magnitudes ~100x larger than the rest, on every token",
+      "foundation": "quantization"
+    },
+    {
+      "term": "W8A8",
+      "meaning": "INT8 weights AND activations, so GEMMs run on integer kernels",
+      "foundation": "quantization"
+    },
+    {
+      "term": "migration strength alpha",
+      "meaning": "knob splitting quantization difficulty between activations and weights"
+    },
+    {
+      "term": "PTQ",
+      "meaning": "post-training quantization: no retraining, just a small calibration set",
+      "foundation": "quantization"
+    },
+    {
+      "term": "effective levels",
+      "meaning": "integer values a channel really uses; outliers crush it to 2-3"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 20
+  },
+  "read_first": [
+    "gpt3-neurips2020 - why serving a 175B model is a memory problem"
+  ],
+  "read_next": [
+    "vllm-sosp2023 - a serving system that benefits from quantized weights",
+    "qlora-neurips2023 - another INT trick: quantized weights for fine-tuning"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"Activations X: outlier channels ~100x bigger\"] --> B[\"Offline: measure channel maxima on 512 calibration sentences\"]\n  B --> C[\"Divide each X channel by s_j: smooth X_hat\"]\n  B --> D[\"Multiply each W row by s_j: W_hat still flat\"]\n  C --> E[\"Quantize X_hat and W_hat to INT8\"]\n  D --> E\n  E --> F[\"INT8 GEMM - 2x throughput\"]\n  F --> G[\"Rescale by outer-dimension step sizes\"]\n  G --> H[\"Same output Y: 1.56x faster, half the memory\"]",
+    "caption": "Read left to right: the same multiplication, re-associated so both operands are easy to quantize."
+  },
+  "idea_in_5": "LLMs are expensive to serve in FP16. INT8 halves memory and doubles GEMM speed, but activation outliers break it. SmoothQuant rescales activations and weights by the same per-channel factor, so the math is unchanged. Weights absorb the difficulty and quantize fine. All matrix multiplies now run in INT8: accuracy preserved, up to 1.56x faster, half the memory.",
+  "analogy": "A seesaw: instead of pressing one side to its limit, slide the load to the other side until both share the weight equally. It breaks down in one way: the equation is exact - nothing is lost, the 'load' is just a re-scaling of representation, so accuracy is fully preserved.",
+  "toy_example": "A linear layer with 3 input channels (toy numbers). Activation channel maxima: 64 (an outlier), 8, 8. Matching weight-row maxima: 2, 2, 2. Per-tensor INT8 must span 64, so the two normal channels get 256 * 8/64 = 32 levels - passable; a 100x outlier column would leave 2-3. With $\\alpha = 0.5$: $s_j = \\sqrt{\\max(|X_j|)/\\max(|W_j|)}$, so $s = (5.66, 2, 2)$. Divide X by s and multiply W by s: the outlier channel's activation max falls 64 -> 11.3 while its weight max rises 2 -> 11.3; the other channels both become 4. The spread across channels drops from 32x to under 3x, and now the weights are the 'hard' side - which quantizes happily at INT8.",
+  "walkthrough": [
+    {
+      "title": "Measure difficulty offline",
+      "what": "Run 512 calibration sentences from the Pile through the trained model; record each activation channel's max |X_j| and each weight row's max |W_j|.",
+      "input": "trained LLM + 512 sentences",
+      "output": "per-channel maxima for every linear layer",
+      "why": "outliers persist in fixed channels, so one static measurement captures them."
+    },
+    {
+      "title": "Choose migration strength alpha",
+      "what": "Pick how much difficulty moves to the weights: 0.5 for OPT/BLOOM, 0.75 for GLM-130B, 0.8 for LLaMA.",
+      "input": "model family",
+      "output": "one scalar alpha",
+      "why": "both extremes fail - all-difficulty-on-weights or all-on-activations destroy accuracy."
+    },
+    {
+      "title": "Compute smoothing factors s",
+      "what": "$s_j = \\max(|X_j|)^{\\alpha} / \\max(|W_j|)^(1-\\alpha)$ per input channel j of each layer.",
+      "input": "channel maxima + alpha",
+      "output": "vector s of length $C_i$ per layer",
+      "why": "s is the exchange rate between activation difficulty and weight difficulty."
+    },
+    {
+      "title": "Rewrite the layer and fuse s",
+      "what": "Replace Y = X*W with Y = (X diag(s)^-1)(diag(s) W), then fold s into the previous layer's parameters.",
+      "input": "trained weights, s",
+      "output": "re-parameterized weights; smoothed activation X_hat",
+      "why": "the transformation is mathematically exact and offline, so it costs nothing at runtime."
+    },
+    {
+      "title": "Quantize everything compute-heavy",
+      "what": "All linear layers and attention BMMs use INT8 (W8A8); ReLU, Softmax, LayerNorm stay FP16.",
+      "input": "smoothed model",
+      "output": "INT8 model ready for kernels",
+      "why": "GEMMs dominate cost; element-wise ops are cheap enough to leave in FP16."
+    },
+    {
+      "title": "Serve with INT8 GEMM kernels",
+      "what": "Run CUTLASS INT8 GEMMs; apply step-size rescaling only on outer dimensions (tokens, output channels) after the multiply.",
+      "input": "INT8 model + input batch",
+      "output": "same accuracy, up to 1.56x faster, ~half memory",
+      "why": "INT8 kernels are ~2x FP16 throughput, and no inner-dimension scaling is needed."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# offline, once per linear layer, on 512 Pile sentences\nx_max = [max_abs(calib_data[:, j]) for j in range(C_i)]   # Step 1: activation channel maxima\nw_max = [max_abs(W[j, :]) for j in range(C_i)]            # Step 1: weight row maxima\nalpha = 0.5   # 0.75 GLM-130B, 0.8 LLaMA                  # Step 2: migration strength\ns = [x_max[j]**alpha / w_max[j]**(1-alpha) for j in range(C_i)]   # Step 3\nX_hat = X / s            # fused into previous layer offline      # Step 4\nW_hat = W * s[:, None]   # same value as X @ W, re-associated     # Step 4\nfor layer in model:      # W8A8 everywhere it counts              # Step 5\n    if layer.is_linear_or_bmm():\n        layer.quantize_int8(X_hat, W_hat)   # static step sizes, per-tensor\n# runtime: INT8 GEMM, then rescale on outer dims only            # Step 6\nY = int8_gemm(X_hat_q, W_hat_q) * delta_x[:, None] * delta_w[None, :]",
+    "caption": "Offline rescale, fuse, quantize; runtime is a plain INT8 GEMM."
+  },
+  "key_equations": [
+    {
+      "latex": "\\bar{X}_{\\mathrm{INT8}} = \\left\\lceil X_{\\mathrm{FP16}} / \\Delta \\right\\rfloor, \\qquad \\Delta = \\frac{\\max(|X|)}{2^{N-1}-1}",
+      "explanation": "The quantizer every baseline uses: divide the tensor by one step size and round to the nearest integer in [-127, 127].",
+      "intuition": "One step size for the whole tensor - so its size is set by the single largest value anywhere.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "the FP16 tensor being quantized"
+        },
+        {
+          "symbol": "\\bar{X}_{\\mathrm{INT8}}",
+          "meaning": "the quantized integer tensor"
+        },
+        {
+          "symbol": "\\Delta",
+          "meaning": "quantization step size (spacing between integer levels)"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of bits; 8 here, giving $2^{8}$ levels"
+        }
+      ]
+    },
+    {
+      "latex": "Y = \\mathrm{diag}(\\Delta_X^{\\mathrm{FP16}}) \\cdot \\left( \\bar{X}_{\\mathrm{INT8}} \\cdot \\bar{W}_{\\mathrm{INT8}} \\right) \\cdot \\mathrm{diag}(\\Delta_W^{\\mathrm{FP16}})",
+      "explanation": "Where INT8 kernels can put scaling back: only on the outer dimensions - rows of X (tokens) and columns of W (output channels) - applied after the multiply.",
+      "intuition": "Hardware GEMM tolerates rescaling before/after, never inside - which is why inner-channel scales are impossible.",
+      "symbols": [
+        {
+          "symbol": "Y",
+          "meaning": "the layer output, T x C_o"
+        },
+        {
+          "symbol": "\\Delta_X, \\Delta_W",
+          "meaning": "FP16 step sizes of activations and weights"
+        },
+        {
+          "symbol": "\\bar{X}, \\bar{W}",
+          "meaning": "INT8 activation and weight matrices"
+        },
+        {
+          "symbol": "\\mathrm{diag}(\\cdot)",
+          "meaning": "diagonal scaling matrices on outer dimensions only"
+        }
+      ]
+    },
+    {
+      "latex": "Y = \\left( X\\, \\mathrm{diag}(s)^{-1} \\right) \\left( \\mathrm{diag}(s)\\, W \\right) = \\hat{X}\\hat{W}",
+      "explanation": "The core trick: divide each activation channel by $s_j$, multiply each weight row by the same $s_j$. Re-association leaves Y bit-for-bit the same math.",
+      "intuition": "Nothing is computed differently - the difficulty is just moved between the two operands.",
+      "symbols": [
+        {
+          "symbol": "s \\in \\mathbb{R}^{C_i}",
+          "meaning": "per-input-channel smoothing factors"
+        },
+        {
+          "symbol": "\\hat{X}",
+          "meaning": "smoothed activations: all channels similar magnitude"
+        },
+        {
+          "symbol": "\\hat{W}",
+          "meaning": "adjusted weights: still flat and easy to quantize"
+        },
+        {
+          "symbol": "\\mathrm{diag}(s)",
+          "meaning": "diagonal matrix of the smoothing factors"
+        }
+      ]
+    },
+    {
+      "latex": "s_j = \\frac{\\max(|X_j|)^{\\alpha}}{\\max(|W_j|)^{1-\\alpha}}",
+      "explanation": "How to pick s: alpha of the difficulty from activations, 1-alpha from weights. alpha=0.5 balances both sides; the paper's ablation finds a sweet spot at 0.4-0.6.",
+      "intuition": "A dial for 'who suffers more': 1 pushes everything into weights, 0 into activations, 0.5 shares equally.",
+      "symbols": [
+        {
+          "symbol": "s_j",
+          "meaning": "smoothing factor for input channel j"
+        },
+        {
+          "symbol": "\\max(|X_j|)",
+          "meaning": "largest activation magnitude seen in channel j (calibration)"
+        },
+        {
+          "symbol": "\\max(|W_j|)",
+          "meaning": "largest weight magnitude in row j of W"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "migration strength: 0.5 OPT/BLOOM, 0.75 GLM-130B, 0.8 LLaMA"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{effective levels of channel } i = 2^{8} \\cdot \\frac{m_i}{m}",
+      "explanation": "Why outliers hurt: the per-tensor step size is set by the matrix-wide maximum m, so a channel whose max is $m_i$ uses only this many of the 256 levels. Non-outlier channels collapse to 2-3 levels.",
+      "intuition": "Quantization bits are shared: one giant value steals resolution from every normal channel.",
+      "symbols": [
+        {
+          "symbol": "m_i",
+          "meaning": "maximum magnitude of channel i"
+        },
+        {
+          "symbol": "m",
+          "meaning": "maximum magnitude of the whole tensor"
+        },
+        {
+          "symbol": "2^8",
+          "meaning": "256 INT8 levels available in total"
+        }
+      ]
+    },
+    {
+      "latex": "\\max(|\\hat{X}_j|) = \\sqrt{\\max(|X_j|) \\cdot \\max(|W_j|)} = \\max(|\\hat{W}_j|) \\quad (\\alpha = 0.5)",
+      "explanation": "Substituting alpha = 0.5 into the s formula: each activation channel and its weight partner end with the same maximum - the geometric mean of the two original maxima.",
+      "intuition": "Equal split means neither side ends up with a range wider than the geometric mean.",
+      "symbols": [
+        {
+          "symbol": "\\hat{X}_j, \\hat{W}_j",
+          "meaning": "channel j after smoothing: activation and weight"
+        },
+        {
+          "symbol": "\\sqrt{\\cdot}",
+          "meaning": "geometric mean of activation and weight maxima"
+        }
+      ]
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Average zero-shot accuracy (%) across tasks for OPT models at different quantization granularities. Only per-channel weight quantization survives; activation side is what breaks.",
+      "columns": [
+        "Scheme",
+        "OPT-6.7B",
+        "OPT-13B",
+        "OPT-30B",
+        "OPT-66B",
+        "OPT-175B"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "64.9",
+          "65.6",
+          "67.9",
+          "69.5",
+          "71.6"
+        ],
+        [
+          "Per-tensor W8A8",
+          "39.9",
+          "33.0",
+          "32.8",
+          "33.1",
+          "32.3"
+        ],
+        [
+          "Per-token W8A8",
+          "42.5",
+          "33.0",
+          "33.1",
+          "32.9",
+          "31.7"
+        ],
+        [
+          "Per-channel W8A8",
+          "64.8",
+          "65.6",
+          "68.0",
+          "69.4",
+          "71.4"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Zero-shot accuracy and WikiText-2 perplexity for OPT-175B. Naive W8A8 collapses; SmoothQuant-O1/O2/O3 recover FP16 accuracy with plain per-tensor static INT8.",
+      "columns": [
+        "Method",
+        "Avg accuracy (%) up",
+        "WikiText-2 PPL down"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "66.9",
+          "10.99"
+        ],
+        [
+          "W8A8 (naive)",
+          "35.5",
+          "93080"
+        ],
+        [
+          "ZeroQuant",
+          "35.8",
+          "84648"
+        ],
+        [
+          "LLM.int8()",
+          "66.7",
+          "11.10"
+        ],
+        [
+          "Outlier Suppression+",
+          "36.0",
+          "96151"
+        ],
+        [
+          "SmoothQuant-O1",
+          "66.5",
+          "11.11"
+        ],
+        [
+          "SmoothQuant-O2",
+          "66.4",
+          "11.14"
+        ],
+        [
+          "SmoothQuant-O3",
+          "66.8",
+          "11.17"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "MT-NLG-530B serving: INT8 on 8 GPUs matches FP16 accuracy (73.1% avg) while running on half the GPUs with nearly half the memory, at equal or lower latency.",
+      "columns": [
+        "Batch size",
+        "FP16 (16 GPUs) latency / memory",
+        "INT8 (8 GPUs) latency / memory"
+      ],
+      "rows": [
+        [
+          "128",
+          "232ms / 1040GB",
+          "253ms / 527GB"
+        ],
+        [
+          "256",
+          "451ms / 1054GB",
+          "434ms / 533GB"
+        ],
+        [
+          "512",
+          "838ms / 1068GB",
+          "839ms / 545GB"
+        ],
+        [
+          "1024",
+          "1707ms / 1095GB",
+          "1689ms / 570GB"
+        ]
+      ],
+      "source": "Table 9"
+    },
+    {
+      "caption": "Decoding latency (ms) of FasterTransformer-based serving, batch 4. SmoothQuant-O3 (all static INT8) beats both FP16 and dynamic/mixed baselines everywhere; LLM.int8() is slower than FP16.",
+      "columns": [
+        "Method",
+        "OPT-13B @256",
+        "OPT-13B @512",
+        "OPT-30B @256",
+        "OPT-30B @512"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "152.6",
+          "296.3",
+          "343.0",
+          "659.9"
+        ],
+        [
+          "LLM.int8()",
+          "237.1",
+          "371.5",
+          "387.9",
+          "654.9"
+        ],
+        [
+          "SmoothQuant-O1",
+          "124.5",
+          "243.3",
+          "246.7",
+          "490.7"
+        ],
+        [
+          "SmoothQuant-O2",
+          "120.5",
+          "235.1",
+          "240.2",
+          "478.3"
+        ],
+        [
+          "SmoothQuant-O3",
+          "112.1",
+          "223.1",
+          "227.6",
+          "458.4"
+        ]
+      ],
+      "source": "Table 10"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Avg zero-shot accuracy",
+      "meaning": "mean over downstream tasks; the accuracy side of the accuracy-vs-latency Pareto curve",
+      "better": "higher",
+      "context": "OPT-175B: 71.6 FP16 vs 66.4-66.8 SmoothQuant vs 35.5 naive W8A8 (Tables 3-4)."
+    },
+    {
+      "name": "Decoding latency",
+      "meaning": "wall-clock ms per generated batch of tokens on A100 GPUs",
+      "better": "lower",
+      "context": "up to 1.51x vs PyTorch and 1.56x vs FasterTransformer; OPT-30B 422->314ms at batch 1 (Table 7)."
+    },
+    {
+      "name": "Peak GPU memory",
+      "meaning": "total device memory to host the model + KV cache while serving",
+      "better": "lower",
+      "context": "nearly 2x saving: 57->30GB for OPT-30B; 1095->570GB for MT-NLG-530B (Tables 7, 9)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Activation outliers - not model size - are what break INT8 LLMs, and smoothing fixes them without any mixed-precision fallback.",
+      "evidence": "OPT-175B: naive W8A8 71.6 -> 32.3 avg accuracy, while SmoothQuant-O1..O3 keep 66.4-66.8 with plain per-tensor static INT8.",
+      "source": "Tables 3-4, Figure 2"
+    },
+    {
+      "claim": "INT8 serving is up to 1.56x faster with ~half the memory, so big models fit on half the GPUs.",
+      "evidence": "OPT-175B latency 1.19-1.36x on 8 GPUs, memory 1.87x (44->23GB); FasterTransformer up to 1.56x; MT-NLG-530B served on 8 instead of 16 GPUs at equal accuracy.",
+      "source": "Tables 7-9, Figure 9"
+    },
+    {
+      "claim": "Fully static INT8 (SmoothQuant-O3) is the fastest variant - no dynamic reduction kernels needed.",
+      "evidence": "O3 beats O1/O2 across all settings, e.g. OPT-13B @256: 112.1ms vs 124.5/120.5ms, while LLM.int8() at 237.1ms is slower than FP16's 152.6ms.",
+      "source": "Table 10"
+    }
+  ],
+  "remember": [
+    "One per-channel rescaling moves quantization pain from activations to weights.",
+    "alpha = 0.5 splits difficulty evenly; the sweet spot is 0.4-0.6.",
+    "W8A8: 1.56x faster, half the memory, MT-NLG-530B on a single node."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't you just quantize activations with per-channel scales along the input dimension, given that's what makes weights work?",
+      "a": "In the GEMM Y = X*W the input channels are the inner reduction dimension: partial sums from different input channels must share one accumulator, so an inner-dimension scale cannot be applied before or after the multiply. Only the outer dimensions (tokens, output channels) tolerate diagonal rescaling, which is exactly what equation 2 exploits - and why smoothing, which removes the need for inner scales, is the real fix."
+    },
+    {
+      "q": "SmoothQuant changes no math, so why does alpha matter at all if the final result is identical?",
+      "a": "The transformation is exact, but quantization is not: after smoothing, X_hat and W_hat each get quantized to INT8 with their own error. alpha decides which operand carries more dynamic range and therefore more rounding error; pushing all difficulty onto weights (alpha -> 1) or leaving it all in activations (alpha -> 0) both degrade accuracy, with 0.4-0.6 the measured sweet spot."
+    },
+    {
+      "q": "Why does SmoothQuant-O3 with static per-tensor scales beat LLM.int8(), which keeps FP16 fallback for outliers?",
+      "a": "LLM.int8() must detect outlier channels at runtime and run a slow FP16 decomposition path; SmoothQuant removes the outliers beforehand, so every GEMM runs on fast static INT8 CUTLASS kernels with no dynamic reduction - O3 is both more accurate (66.8 vs 66.7 on OPT-175B) and much faster (223.1ms vs 371.5ms for OPT-13B @512)."
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/smoothquant-icml2023/fig4.png",
+      "label": "Figure 4",
+      "section": "idea",
+      "what_to_see": "A few activation channels hit 70+ while the rest stay under 10; after dividing by s, the activation map flattens and the weights stay smooth too.",
+      "caption": "Figure 4: Magnitude of the input activations and weights of a linear layer in OPT-13B before and after SmoothQuant. Observations: (1) there are a few channels in the original activation map whose magnitudes are very large (greater than 70); (2) the variance in one activation channel is small; (3) the original weight distribution is flat and uniform. SmoothQuant migrates the outlier channels from activation to weight. In the end, the outliers in the activation are greatly smoothed while the weight is still pretty smooth and flat."
+    },
+    {
+      "file": "assets/figs/smoothquant-icml2023/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "A worked example with alpha = 0.5: s comes from calibration samples, X is divided by s, W is multiplied by s, and the product X@W is unchanged.",
+      "caption": "Figure 5: Main idea of SmoothQuant when α is 0.5. The smoothing factor s is obtained on calibration samples and the entire transformation is performed offline. At runtime, the activations are smooth without scaling."
+    },
+    {
+      "file": "assets/figs/smoothquant-icml2023/fig6.png",
+      "label": "Figure 6",
+      "section": "method",
+      "what_to_see": "Where each operator sits in a transformer block: linear layers and BMMs go INT8; LayerNorm, Softmax and residual adds stay FP16.",
+      "caption": "Figure 6: SmoothQuant's precision mapping for a Transformer block. All compute-intensive operators like linear layers and batched matmul (BMMs) use INT8 arithmetic."
+    },
+    {
+      "file": "assets/figs/smoothquant-icml2023/fig9.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Bars drop left-to-right: up to 1.56x lower latency and ~2x less memory than FP16; 66B/175B run on half the GPUs.",
+      "caption": "Figure 9: Inference latency (top) and memory usage (bottom) of the FasterTransformer implementation on NVIDIA A100-80GB GPUs. For smaller models, the latency can be significantly reduced with SmoothQuant-O3 by up to 1.56x compared to FP16. For the bigger models (OPT-66B and 175B), we can achieve similar or even faster inference using only half number of GPUs. Memory footprint is almost halved compared to FP16."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/smoothquant-icml2023/fig5.png",
+    "source": "Figure 5 of the paper",
+    "steps": [
+      {
+        "caption": "SmoothQuant's whole idea in one picture: a per-channel rescaling, done offline, moves activation outliers into the weights so INT8 quantization works with identical math.",
+        "focus": []
+      },
+      {
+        "caption": "Original activations $X$ hide giant outliers in a few channels, here $-16$. The per-tensor absolute max is set by that one value, crushing the small channels.",
+        "focus": [[0.04, 0.30, 0.29, 0.82]]
+      },
+      {
+        "caption": "Weights $W$ are flat and uniform by comparison, so they are easy to quantize; the absolute-max column on the right shows their per-channel maxima.",
+        "focus": [[0.29, 0.24, 0.53, 0.83]]
+      },
+      {
+        "caption": "The smoothing factor $s_j = \\sqrt{\\max|X_j| / \\max|W_j|}$ splits the difference: it is computed from calibration samples, before deployment.",
+        "focus": [[0.57, 0.79, 0.87, 0.93]]
+      },
+      {
+        "caption": "Dividing activations by $s$ makes $\\hat{X}$ smooth; the $-16$ outlier shrinks and the absolute-max strip below becomes uniform.",
+        "focus": [[0.56, 0.22, 0.81, 0.82]]
+      },
+      {
+        "caption": "Multiplying weights by $s$ gives $\\hat{W} = \\mathrm{diag}(s)W$, which absorbs the difficulty; since $\\hat{X}\\hat{W} = XW$, the result is unchanged.",
+        "focus": [[0.81, 0.24, 1.0, 0.93]]
+      }
+    ]
+  },
+  "animation": {
+    "src": "assets/anim/smoothquant-icml2023.js",
+    "caption": "Five scenes: the outlier channels that wreck INT8 (~100x, 2-3 effective levels); why inner-dimension scales are impossible in a GEMM; the exact rescale X/s and s*W fused offline; the alpha dial and its sweet spot; and the headline wins (1.56x, ~2x memory, 530B on half the GPUs)."
+  }
+}

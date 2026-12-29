@@ -1,0 +1,748 @@
+{
+  "id": "comet-emnlp2020",
+  "title": "COMET: A Neural Framework for MT Evaluation",
+  "authors": [
+    "Ricardo Rei",
+    "Craig Stewart",
+    "Ana C Farinha",
+    "Alon Lavie"
+  ],
+  "year": 2020,
+  "venue": "EMNLP 2020",
+  "conference": "EMNLP",
+  "domain": "nlp",
+  "difficulty": 2,
+  "arxiv_id": "2009.09025",
+  "code_url": "https://github.com/Unbabel/COMET",
+  "pdf_url": "https://arxiv.org/abs/2009.09025",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "mt-evaluation",
+    "quality-estimation",
+    "xlm-roberta",
+    "wmt",
+    "learned-metrics"
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 20
+  },
+  "tldr": "COMET is a framework that turns a cross-lingual pretrained encoder into MT quality metrics. Three variants trained on different human judgments topped WMT 2019 segment-level correlation.",
+  "one_liner": "Plug a cross-lingual pretrained encoder into MT evaluation: regress human scores or learn a distance space where better translations sit closer to the reference.",
+  "why_it_matters": "At WMT 2019 there were 153 machine translation submissions but only 24 metrics submissions, and the standard n-gram metrics like BLEU and chrF correlate poorly with humans at the segment level, so shared tasks could not reliably tell the top systems apart. COMET showed that one pretrained cross-lingual encoder plus a thin trained head beats every classical metric on segment-level correlation across 18 language pairs, and that the recipe works no matter which kind of human annotation you train on: direct assessments, post-edit effort (HTER), or fine-grained MQM error scores. The framework became the template for the modern learned-metric family (CometKiwi, Comet-22, and the wmt20-mqm metrics) and made segment-level, multilingual quality scoring the default way translation systems are compared.",
+  "prerequisites": "How transformer encoders and BERT-style fine-tuning work (see the attention and BERT pages); what cross-lingual pretrained encoders like XLM-RoBERTa provide; Kendall's tau rank correlation at a basic level; and MT evaluation vocabulary: direct assessment, HTER post-editing, MQM error annotation.",
+  "problem": "Automatic metrics for machine translation are supposed to mimic human judgments cheaply, but the workhorses of the field count n-gram overlap: BLEU compares token n-grams against a reference, chrF does the same at character level. Paraphrases with few overlapping words score badly, and word-order errors can score well. The deeper problem shows up at the top of the leaderboard: segment-level correlation with humans is weak, so when several systems are near each other in overall quality, n-gram metrics rank them almost at random. The WMT 2019 shared task made the gap concrete - 153 translation systems versus only 24 metrics. Early neural attempts like BERTSCORE embed hypothesis and reference with a monolingual or multilingual BERT and correlate embeddings, but they still fall short among the very best systems. COMET asks a cleaner question: if a cross-lingual encoder can align languages, can we train a thin head on human quality annotations - and does the training signal matter as much as the encoder?",
+  "idea_in_5": "COMET seats a pretrained cross-lingual encoder in the judge's chair for MT evaluation. Source, hypothesis, and reference pass through one XLM-RoBERTa and get pooled into sentence vectors. A regressor reads the combined vector to predict human quality scores; a ranking head instead learns distances where better translations sit closer to the reference. The framework accepts any human judgment type: direct assessments, post-edit rates, or MQM error scores. All three COMET models topped segment-level WMT 2019 correlations.",
+  "analogy": "Think of a seasoned translator grading an exam: instead of counting matching words against an answer key like BLEU, they read your answer next to a reference translation, note every meaningful mismatch, and award a score. COMET teaches exactly that reading skill.",
+  "sources": [
+    "https://arxiv.org/abs/2009.09025",
+    "https://github.com/Unbabel/COMET"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TB\n  S[\"source s\"] --> E[\"shared XLM-RoBERTa encoder\"]\n  H[\"hypothesis h\"] --> E\n  R[\"reference r\"] --> E\n  E --> P[\"layer-wise attention pooling, then average pooling\"]\n  P --> X[\"x = [h; r; h x s; h x r; abs(h-s); abs(h-r)]\"]\n  X --> FF[\"feed-forward regressor (MSE loss)\"]\n  FF --> EST[\"score: DA / HTER / MQM\"]\n  P -.-> T[\"triplet margin loss space\"]\n  T --> HM[\"f-hat = 1 / (1 + harmonic mean of d(s,h) and d(r,h))\"]\n  HM --> RANK[\"0-1 quality score\"]"
+  },
+  "toy_example": "Score the German translation of \"The cat sleeps on the couch.\" Two hypotheses: h1 = \"Die Katze schlaeft auf dem Sofa.\" (correct) and h2 = \"Der Hund laeuft im Park.\" (unrelated). All three segments go through the same XLM-R encoder and pooling. For the Estimator, the combined vector contains $h \\odot r$ and $|h - r|$ terms: for h1 the vectors align, so the product term is large and the difference term small, and the regressor outputs a quality near the HTER target of a perfect translation; for h2 the terms flip and the output drops. For the Ranking model, training has pushed h1 close to the reference in embedding space and h2 far away. Suppose at inference $d(r, \\hat{h}) = 0.4$ and $d(s, \\hat{h}) = 0.6$ for h1: the harmonic mean is $f = 2 \\times 0.4 \\times 0.6 / (0.4 + 0.6) = 0.48$, and the final score is $\\hat{f} = 1 / (1 + 0.48) \\approx 0.68$; for h2 both distances are much larger, pushing $\\hat{f}$ toward 0. Higher is better, and the ordering h1 > h2 is exactly what humans would say.",
+  "method": "## One encoder, two heads\n\nCOMET is deliberately minimal: a single pretrained cross-lingual encoder - **XLM-RoBERTa (base)**\n- shared by every input segment, with two interchangeable trained heads on top. The encoder sees\nthe **source**, the **hypothesis** (the machine translation being scored), and the **reference**\ntranslation independently, each producing a sequence of token vectors.\n\n### Layer-wise pooling\n\nInstead of taking only the last encoder layer, COMET pools all $k$ layers for each token $x_j$.\nLet $E_j = [e_j^{(0)}, e_j^{(1)}, \\dots, e_j^{(k)}]$ be that token's vector in every layer. The pooled\ntoken embedding is\n\n$$e_{x_j} = \\mu \\, E_{x_j}^T \\alpha$$\n\nwhere $\\mu$ is a trainable scalar and $\\alpha = \\mathrm{softmax}([\\alpha^{(1)}, \\dots, \\alpha^{(k)}])$\nare trainable layer weights. To stop the model leaning on one layer, **layer dropout** sets\n$\\alpha^{(i)} \\to -\\infty$ (zero weight after the softmax) with probability $p = 0.1$ during\ntraining. Token vectors are then **average-pooled** into one sentence vector per segment - the\nsame recipe sentence-BERT uses.\n\n### The Estimator head (regression)\n\nFollowing RUSE, the three sentence embeddings $h$ (hypothesis), $r$ (reference), $s$ (source) are\ncombined into a single feature vector that highlights *mismatches*:\n\n$$x = [h;\\ r;\\ h \\odot s;\\ h \\odot r;\\ |h - s|;\\ |h - r|]$$\n\nwith $\\odot$ the element-wise product and $|\\cdot|$ the element-wise absolute difference. This\nvector feeds a two-layer feed-forward regressor (hidden sizes 2304 and 1152, Tanh activations,\ndropout 0.1) trained with **mean squared error** against the human quality label. Notably the raw\nsource embedding $s$ is *excluded*: adding it improved segment-level correlation in only 8 of 18\nlanguage pairs and the average gain was a mere $+0.0009$ in Kendall's tau, so the authors dropped\nit, keeping only the source *interaction* terms $h \\odot s$ and $|h - s|$.\n\nTwo Estimators are trained this way, on two different labels:\n\n- **COMET-HTER**: trained on the QT21 corpus (173K tuples, en-de, en-lt, en-cs, de-en), where the\n  label is the Human-mediated Translation Edit Rate - the edit distance between the hypothesis and\n  a professional post-edit, i.e. how much a human had to fix it. Lower edit rate means better\n  translation, so the regression target is the edit-rate score.\n- **COMET-MQM**: trained on a proprietary Unbabel corpus of 12K tuples covering English to 12\n  languages (de, es, es-latam, fr, it, ja, nl, pt, pt-br, ru, sv, tr). Annotators mark errors under\n  an internal typology (Style, Fluency, Accuracy), and the score is\n\n$$\\mathrm{MQM} = 100 - \\frac{I_{\\mathrm{Minor}} + 5 \\times I_{\\mathrm{Major}} + 10 \\times I_{\\mathrm{Crit}}}{\\text{Sentence Length} \\times 100}$$\n\n  with error counts weighted by severity. Scores are divided by 100 and truncated at 0.\n\nTraining the Estimators uses **gradual unfreezing**: the encoder (plus the $\\alpha$ scalars) is\nfrozen for one epoch while the feed-forward trains at learning rate $3 \\times 10^{-5}$; then the\nwhole model fine-tunes with the encoder at the lower rate $1 \\times 10^{-5}$ to avoid catastrophic\nforgetting. Batch size 16, Adam with default hyper-parameters, FP32, all on a single Tesla T4\n(16 GB).\n\n### The Ranking head\n\nCOMET-RANK skips labels and learns a **metric space** instead. Training consumes quadruplets\n$\\chi = (s, h^+, h^-, r)$ where $h^+$ was rated better than $h^-$ by humans, and minimizes the\ntriplet margin loss anchored on *both* source and reference:\n\n$$L(\\chi) = L(s, h^+, h^-) + L(r, h^+, h^-), \\qquad L(u, h^+, h^-) = \\max\\{0,\\ d(u, h^+) - d(u, h^-) + \\epsilon\\}$$\n\nwith $d$ the Euclidean distance and margin $\\epsilon = 1.0$. Since no new parameters sit on top of\nXLM-RoBERTa except the layer scalars, the model is fine-tuned from the start at a single learning\nrate $1 \\times 10^{-5}$.\n\nAt inference the model scores a single hypothesis $\\hat{h}$ against $(s, r)$. The quality score is\nthe **harmonic mean** of the distances to source and reference,\n\n$$f(s, \\hat{h}, r) = \\frac{2 \\, d(r, \\hat{h}) \\, d(s, \\hat{h})}{d(r, \\hat{h}) + d(s, \\hat{h})}$$\n\nmapped to $(0, 1]$ by $\\hat{f} = 1 / (1 + f)$: a hypothesis must be close to *both* anchors, since\na harmonic mean collapses toward 0 if either distance grows.\n\n## What the models train on, and how they are judged\n\n- **WMT DARR** (2017 + 2018): the Distil Aspectual Rater Ratings corpus from WMT shared tasks,\n  15 language pairs, direct-assessment scores from crowd raters; per the shared-task setup,\n  hypothesis pairs whose direct-assessment scores differ by 25 points or less are excluded as\n  unreliable. COMET-RANK is trained on this data.\n- **Evaluation** is the WMT 2019 Metrics shared task test data: segment-level\n  **Kendall's tau**, $\\tau = (\\text{Concordant} - \\text{Discordant}) / (\\text{Concordant} +\n  \\text{Discordant})$, where a concordant pair is one where the metric scores the better\n  hypothesis higher. This is the measure that exposed the gap between the 153 translation\n  submissions and the 24 metric submissions of that shared task, and it is computed per segment\n  rather than per system, which is exactly where n-gram metrics fall apart.\n\nThe whole stack is released as the open-source COMET package, with pretrained checkpoints for\neach model.",
+  "keywords": [
+    {
+      "term": "segment-level correlation",
+      "meaning": "tau between a metric and human judgments per sentence, not per system",
+      "foundation": "llm-evaluation"
+    },
+    {
+      "term": "layer dropout",
+      "meaning": "drop encoder layers from pooling at random so no single layer dominates",
+      "foundation": "regularization-dropout"
+    },
+    {
+      "term": "RUSE features",
+      "meaning": "products and absolute differences of sentence embeddings that expose mismatches",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "triplet margin loss",
+      "meaning": "push better translations closer to the anchors than worse ones by at least epsilon",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "gradual unfreezing",
+      "meaning": "train new heads first, then fine-tune the encoder at a lower rate",
+      "foundation": "fine-tuning"
+    },
+    {
+      "term": "DARR",
+      "meaning": "distil aspectual rater ratings: WMT crowd direct-assessment corpus",
+      "foundation": "transfer-learning"
+    },
+    {
+      "term": "MQM",
+      "meaning": "error-typology annotation with minor/major/critical severities",
+      "foundation": "bleu-rouge"
+    }
+  ],
+  "experiments": "All comparisons use the WMT 2019 Metrics shared task test data (DARR direct assessments) and segment-level Kendall's tau. From-English evaluation (Table 1, 8 pairs) pits the three COMET models against BLEU, chrF, YiSi-1, BERTSCORE and METEOR-style baselines: COMET-RANK posts 0.603 on en-cs (BLEU 0.364, BERTSCORE-xlmr 0.503), 0.427 on en-de (BLEU 0.248), 0.664 on en-fi, 0.611 on en-gu, 0.693 on en-kk, 0.665 on en-lt, 0.580 on en-ru and 0.449 on en-zh, winning 7 of the 8 pairs. Into-English (Table 2, 7 pairs) compares against BLEURT, the other strong learned metric: COMET-RANK gets 0.202 de-en, 0.399 fi-en, 0.341 gu-en, 0.358 kk-en, 0.407 lt-en, 0.180 ru-en and 0.445 zh-en, beating BLEURT (large-512) in 5 of 7 pairs. On the three pairs not involving English (Table 3) COMET-RANK again leads: 0.389 de-cs, 0.444 de-fr, 0.331 fr-de. Two robustness studies complete the story. Figure 3 restricts evaluation to the top 10, 8, 6, and 4 systems per direction: all COMET models hold their advantage while BLEU collapses from about 0.21 to 0.03 tau in the into-English direction, and even the 12K-tuple COMET-MQM stays competitive. Table 4 ablates the source input on WMT18 test data (models trained on WMT17): dropping the source entirely costs 0.051 tau on en-cs but up to 0.155 on de-en and 0.132 on tr-en, showing the source matters mainly for into-English pairs. Training costs a single Tesla T4; code and checkpoints are public.",
+  "limitations": "The MQM Estimator is trained on 12K proprietary tuples from customer-support chat, so its domain and typology do not fully transfer, and its corpus cannot be redistributed. The ranking head's scores are distances in an embedding space tuned on DARR data - a known crowd-annotation corpus - so quality on domains far from news and chat is untested. The encoder is XLM-RoBERTa base, which caps multilingual coverage at its 100 languages and makes per-segment scoring costlier than n-gram metrics by orders of magnitude. The source ablation shows the design decisions (like dropping raw $s$) are empirical and pair-dependent, and segment-level tau is still a coarse proxy for what practitioners care about: which system to ship.",
+  "impact": "COMET became the de-facto standard family of MT metrics. The framework line continued into CometKiwi (referenceless scoring), COMET-22 and the wmt20-mqm Estimators, which won subsequent WMT shared tasks and are used industry-wide for quality estimation and MT system selection. Its central claims - that a cross-lingual pretrained encoder is all the machinery a metric needs, and that the human annotation type can be swapped without changing the architecture - shaped how learned evaluation metrics for translation and generation are built today. The open-source package made state-of-the-art metrics reproducible on one GPU, democratizing what had been a shared-task-only capability.",
+  "reading_guide": "Section 2 is the core: 2.2 explains layer-wise pooling, 2.3 the Estimator feature vector and why the raw source is excluded, 2.4 the ranking loss and harmonic-mean scoring. Section 3 details the three training corpora (QT21, DARR, MQM) - skim the MQM formula carefully. Sections 4.1-4.2 give training and evaluation setup in two pages. Then results: Table 1 (from-English), Table 2 (into-English), Table 3 (non-English pairs), Figure 3 (top-system robustness), Table 4 (source ablation). Appendix Table 5 lists every hyperparameter if you want to retrain.",
+  "discussion_questions": [
+    "COMET-MQM wins or matches the bigger-corpus models on many pairs despite only 12K training tuples - is annotation quality more valuable than annotation quantity for learned metrics, and where does that stop holding?",
+    "The ranking head never sees a scalar score; it only learns relative orderings. Why might a pure distance space correlate better among top systems than a regression trained to predict absolute scores?",
+    "Dropping the raw source embedding barely changed tau on average (+0.0009) but the source still contributes through h x s and |h - s| terms, and Table 4 shows big gains from full source input on into-English pairs - what does that say about how cross-lingual encoders align source and reference?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Encode every segment",
+      "what": "Pass source, hypothesis, and reference through the shared XLM-RoBERTa base encoder independently.",
+      "why": "One multilingual encoder aligns all three languages into a comparable vector space."
+    },
+    {
+      "title": "Pool layers per token",
+      "what": "For each token, weight its embeddings across all encoder layers with trainable softmax weights alpha, with layer dropout zeroing a layer at random with p = 0.1.",
+      "why": "Different layers carry different linguistic information; last-layer-only pooling loses it."
+    },
+    {
+      "title": "Average-pool to sentences",
+      "what": "Mean over token vectors gives one sentence embedding each for s, h, r.",
+      "why": "Quality judgments apply to whole sentences, not tokens."
+    },
+    {
+      "title": "Build the mismatch vector",
+      "what": "Concatenate x = [h; r; h x s; h x r; |h - s|; |h - r|], deliberately omitting raw s.",
+      "why": "Products and differences highlight semantic mismatches; raw s adds almost nothing on average."
+    },
+    {
+      "title": "Estimator: regress the label",
+      "what": "Feed x through a feed-forward network (2304, 1152) trained with MSE on DA, HTER, or MQM labels; encoder unfreezes after one epoch.",
+      "why": "Gradual unfreezing lets the new head adapt before disturbing the pretrained encoder."
+    },
+    {
+      "title": "Ranking: shape the space instead",
+      "what": "Train quadruplets (s, h+, h-, r) with the triplet margin loss anchored on both s and r (epsilon = 1.0), fine-tuning everything from the start at lr 1e-5.",
+      "why": "Relative judgments are cheap and abundant; a distance space where better translations hug the reference ranks top systems finely."
+    },
+    {
+      "title": "Score at inference",
+      "what": "Estimator reads a number off the regressor; Ranking computes harmonic-mean distance f to both anchors and outputs f-hat = 1/(1+f).",
+      "why": "The harmonic mean demands closeness to source AND reference; the sigmoid-like map bounds scores to (0, 1]."
+    },
+    {
+      "title": "Evaluate like WMT",
+      "what": "Correlate scores with human direct assessments per segment via tau = (Concordant - Discordant)/(Concordant + Discordant) on DARR test data.",
+      "why": "Segment-level tau on shared-task data is the field's standard proof that a metric agrees with humans."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# COMET: encode, pool, then regress or rank\ndef comet_score(source, hypothesis, reference, head):\n    # Step 1: encode all three segments with the shared XLM-RoBERTa\n    Es = encoder(source)          # [tokens x layers x dim]\n    Eh = encoder(hypothesis)\n    Er = encoder(reference)\n\n    # Step 2: layer-wise attention pooling with layer dropout (p = 0.1)\n    alpha = softmax(trainable_layer_weights)      # length k\n    if training:\n        alpha = mask_random_layer(alpha, p=0.1)   # alpha(i) -> -inf\n    mixed_s = Es @ alpha                # per-token pooled vectors\n\n    # Step 3: average-pool tokens into one sentence vector per segment\n    s = avg_pool(mixed_s)               # source sentence embedding\n    h = avg_pool(Eh @ alpha)            # hypothesis sentence embedding\n    r = avg_pool(Er @ alpha)            # reference sentence embedding\n\n    if head == \"estimator\":\n        # Step 4: mismatch features; raw s is excluded on purpose\n        x = concat([h, r, h * s, h * r, abs(h - s), abs(h - r)])\n        # Step 5: regressor trained with MSE against DA/HTER/MQM labels;\n        # encoder frozen one epoch (FF lr 3e-5), then full fine-tune (lr 1e-5)\n        return ff_network(x)            # hidden 2304, 1152, Tanh, dropout 0.1\n\n    # Step 6 (ranking, training only): triplet margin loss on quadruplets\n    # L = max(0, d(s,h+) - d(s,h-) + 1.0) + max(0, d(r,h+) - d(r,h-) + 1.0)\n\n    # Step 7 (inference): harmonic-mean distance to both anchors\n    f = 2 * dist(r, h) * dist(s, h) / (dist(r, h) + dist(s, h))\n\n    # Step 8: bound the score to (0, 1]; higher is better\n    return 1.0 / (1.0 + f)"
+  },
+  "key_equations": [
+    {
+      "latex": "e_{x_j} = \\mu \\, E_{x_j}^T \\alpha",
+      "name": "layer-wise attention pooling",
+      "explanation": "Each token gets one embedding by mixing its per-layer vectors with trainable softmax weights; a scalar $\\mu$ rescales the result. Layer dropout sets some $\\alpha^{(i)}$ to $-\\infty$ (probability $p = 0.1$) so no single layer can dominate.",
+      "symbols": [
+        {
+          "symbol": "e_{x_j}",
+          "meaning": "pooled embedding of token $x_j$ fed to average pooling"
+        },
+        {
+          "symbol": "\\mu",
+          "meaning": "trainable scalar weight on the pooled vector"
+        },
+        {
+          "symbol": "E_{x_j}",
+          "meaning": "column of token $x_j$'s embeddings across all $k$ encoder layers"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "softmax of trainable layer weights; entries dropped to $-\\infty$ by layer dropout"
+        }
+      ]
+    },
+    {
+      "latex": "x = [h;\\ r;\\ h \\odot s;\\ h \\odot r;\\ |h - s|;\\ |h - r|]",
+      "name": "Estimator feature vector",
+      "explanation": "The six blocks concatenate the hypothesis and reference embeddings with element-wise products against, and absolute differences from, the source and reference. These interaction terms expose semantic mismatch; the raw source embedding $s$ is deliberately excluded (adding it gained $+0.0009$ tau on average).",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "sentence embedding of the machine-translated hypothesis"
+        },
+        {
+          "symbol": "r",
+          "meaning": "sentence embedding of the human reference translation"
+        },
+        {
+          "symbol": "s",
+          "meaning": "sentence embedding of the source sentence"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "element-wise (Hadamard) product"
+        },
+        {
+          "symbol": "|\\cdot|",
+          "meaning": "element-wise absolute difference"
+        }
+      ]
+    },
+    {
+      "latex": "L(\\chi) = L(s, h^+, h^-) + L(r, h^+, h^-)",
+      "name": "double-anchored triplet loss",
+      "explanation": "The ranking model is trained on quadruplets where $h^+$ was rated better than $h^-$; each half of the loss pulls the better hypothesis toward one anchor relative to the worse one by at least the margin. Both the source and the reference serve as anchors, so the learned space respects meaning (source) and form (reference).",
+      "symbols": [
+        {
+          "symbol": "\\chi",
+          "meaning": "training quadruplet (s, h+, h-, r)"
+        },
+        {
+          "symbol": "h^+",
+          "meaning": "the better-rated hypothesis"
+        },
+        {
+          "symbol": "h^-",
+          "meaning": "the worse-rated hypothesis"
+        },
+        {
+          "symbol": "L(u, h^+, h^-)",
+          "meaning": "half-loss anchored at u: $\\max\\{0, d(u,h^+) - d(u,h^-) + \\epsilon\\}$"
+        },
+        {
+          "symbol": "d(\\cdot,\\cdot)",
+          "meaning": "Euclidean distance in the pooled embedding space"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "margin, set to 1.0"
+        }
+      ]
+    },
+    {
+      "latex": "f(s, \\hat{h}, r) = \\frac{2 \\, d(r, \\hat{h}) \\, d(s, \\hat{h})}{d(r, \\hat{h}) + d(s, \\hat{h})}",
+      "name": "harmonic-mean inference score",
+      "explanation": "At inference the ranking model scores one hypothesis by the harmonic mean of its distances to source and reference. A harmonic mean punishes imbalance: if either distance is large the score collapses toward 0, so a translation must be close to both anchors.",
+      "symbols": [
+        {
+          "symbol": "\\hat{h}",
+          "meaning": "the single hypothesis being scored"
+        },
+        {
+          "symbol": "d(r, \\hat{h})",
+          "meaning": "distance from hypothesis to reference embedding"
+        },
+        {
+          "symbol": "d(s, \\hat{h})",
+          "meaning": "distance from hypothesis to source embedding"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{f}(s, \\hat{h}, r) = \\frac{1}{1 + f(s, \\hat{h}, r)}",
+      "name": "bounded quality score",
+      "explanation": "The harmonic-mean distance is squashed into $(0, 1]$: small distance (good translation) maps near 1, large distance maps toward 0. Higher is always better.",
+      "symbols": [
+        {
+          "symbol": "\\hat{f}",
+          "meaning": "final COMET-RANK quality score in $(0, 1]$"
+        },
+        {
+          "symbol": "f",
+          "meaning": "harmonic-mean distance from the previous equation"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{MQM} = 100 - \\frac{I_{\\mathrm{Minor}} + 5 \\times I_{\\mathrm{Major}} + 10 \\times I_{\\mathrm{Crit}}}{\\text{Sentence Length} \\times 100}",
+      "name": "MQM severity-weighted score",
+      "explanation": "COMET-MQM's regression target: start at 100 and subtract error counts weighted by severity (minor 1, major 5, critical 10), normalized by sentence length. Values are then divided by 100 and truncated at 0.",
+      "symbols": [
+        {
+          "symbol": "I_{\\mathrm{Minor}}",
+          "meaning": "count of minor errors in the hypothesis"
+        },
+        {
+          "symbol": "I_{\\mathrm{Major}}",
+          "meaning": "count of major errors, weighted 5x"
+        },
+        {
+          "symbol": "I_{\\mathrm{Crit}}",
+          "meaning": "count of critical errors, weighted 10x"
+        },
+        {
+          "symbol": "\\text{Sentence Length}",
+          "meaning": "length of the hypothesis, used to normalize"
+        }
+      ]
+    },
+    {
+      "latex": "\\tau = \\frac{\\text{Concordant} - \\text{Discordant}}{\\text{Concordant} + \\text{Discordant}}",
+      "name": "Kendall's tau (WMT formulation)",
+      "explanation": "The evaluation metric: over pairs of hypotheses where humans prefer one, count how often the metric agrees (concordant) versus disagrees (discordant). The difference over the total lies in $[-1, 1]$; the WMT 2019 shared task excludes pairs whose direct-assessment scores differ by 25 points or fewer.",
+      "symbols": [
+        {
+          "symbol": "\\text{Concordant}",
+          "meaning": "pairs where the metric scores the human-better hypothesis higher"
+        },
+        {
+          "symbol": "\\text{Discordant}",
+          "meaning": "pairs where the metric scores the worse hypothesis higher"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Kendall's tau (segment-level)",
+      "meaning": "share of human-preference pairs the metric gets right, per segment, on DARR test data",
+      "better": "higher",
+      "context": "The WMT 2019 shared task measure; COMET-RANK reaches 0.603 en-cs, 0.449 en-zh, 0.445 zh-en."
+    },
+    {
+      "name": "HTER",
+      "meaning": "edit rate between hypothesis and human post-edit; both a training label and a comparison point",
+      "better": "lower",
+      "context": "COMET-HTER regresses it from 173K QT21 tuples; the label measures how much humans must fix."
+    },
+    {
+      "name": "MQM score",
+      "meaning": "severity-weighted error annotation (minor 1, major 5, critical 10) normalized by length",
+      "better": "higher (after 100 minus penalty, /100)",
+      "context": "COMET-MQM's target from 12K tuples; finer-grained than HTER or DA."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1: segment-level Kendall's tau, English as source, WMT19 Metrics DARR corpus. COMET-RANK wins 7 of 8 pairs; BERTSCORE shown with the XLM-R base encoder for fairness.",
+      "columns": [
+        "Metric",
+        "en-cs",
+        "en-de",
+        "en-fi",
+        "en-gu",
+        "en-kk",
+        "en-lt",
+        "en-ru",
+        "en-zh"
+      ],
+      "rows": [
+        [
+          "BLEU",
+          "0.364",
+          "0.248",
+          "0.395",
+          "0.463",
+          "0.363",
+          "0.333",
+          "0.469",
+          "0.235"
+        ],
+        [
+          "YiSi-1",
+          "0.475",
+          "0.351",
+          "0.537",
+          "0.551",
+          "0.546",
+          "0.470",
+          "0.585",
+          "0.355"
+        ],
+        [
+          "BERTSCORE (xlmr)",
+          "0.503",
+          "0.369",
+          "0.553",
+          "0.584",
+          "0.536",
+          "0.514",
+          "0.599",
+          "0.317"
+        ],
+        [
+          "COMET-HTER",
+          "0.524",
+          "0.383",
+          "0.560",
+          "0.552",
+          "0.508",
+          "0.577",
+          "0.539",
+          "0.380"
+        ],
+        [
+          "COMET-MQM",
+          "0.537",
+          "0.398",
+          "0.567",
+          "0.564",
+          "0.534",
+          "0.574",
+          "0.615",
+          "0.378"
+        ],
+        [
+          "COMET-RANK",
+          "0.603",
+          "0.427",
+          "0.664",
+          "0.611",
+          "0.693",
+          "0.665",
+          "0.580",
+          "0.449"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 2: segment-level tau, English as target, WMT19 DARR. COMET-RANK beats BLEURT (large-512) in 5 of 7 pairs despite the ranking head having no feed-forward stack.",
+      "columns": [
+        "Metric",
+        "de-en",
+        "fi-en",
+        "gu-en",
+        "kk-en",
+        "lt-en",
+        "ru-en",
+        "zh-en"
+      ],
+      "rows": [
+        [
+          "BLEU",
+          "0.053",
+          "0.236",
+          "0.194",
+          "0.276",
+          "0.249",
+          "0.177",
+          "0.321"
+        ],
+        [
+          "COMET-HTER",
+          "0.185",
+          "0.333",
+          "0.274",
+          "0.297",
+          "0.364",
+          "0.163",
+          "0.391"
+        ],
+        [
+          "COMET-MQM",
+          "0.207",
+          "0.343",
+          "0.282",
+          "0.339",
+          "0.368",
+          "0.187",
+          "0.422"
+        ],
+        [
+          "BLEURT (base-128)",
+          "0.171",
+          "0.372",
+          "0.302",
+          "0.383",
+          "0.387",
+          "0.218",
+          "0.417"
+        ],
+        [
+          "BLEURT (large-512)",
+          "0.174",
+          "0.374",
+          "0.313",
+          "0.372",
+          "0.388",
+          "0.220",
+          "0.436"
+        ],
+        [
+          "COMET-RANK",
+          "0.202",
+          "0.399",
+          "0.341",
+          "0.358",
+          "0.407",
+          "0.180",
+          "0.445"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 3: tau on language pairs not involving English. Even here COMET-RANK leads all baselines on every pair.",
+      "columns": [
+        "Metric",
+        "de-cs",
+        "de-fr",
+        "fr-de"
+      ],
+      "rows": [
+        [
+          "BLEU",
+          "0.222",
+          "0.226",
+          "0.173"
+        ],
+        [
+          "YiSi-1",
+          "0.376",
+          "0.349",
+          "0.310"
+        ],
+        [
+          "BERTSCORE (xlmr)",
+          "0.386",
+          "0.336",
+          "0.309"
+        ],
+        [
+          "COMET-HTER",
+          "0.358",
+          "0.397",
+          "0.315"
+        ],
+        [
+          "COMET-MQM",
+          "0.386",
+          "0.367",
+          "0.296"
+        ],
+        [
+          "COMET-RANK",
+          "0.389",
+          "0.444",
+          "0.331"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 4: source ablation on WMT18 test data (trained on WMT17, so the reference-only model never sees English). Dropping the source hurts into-English pairs far more (up to +0.155 tau) than from-English ones.",
+      "columns": [
+        "Direction",
+        "reference-only tau",
+        "full model tau",
+        "delta tau"
+      ],
+      "rows": [
+        [
+          "en-cs",
+          "0.660",
+          "0.711",
+          "0.051"
+        ],
+        [
+          "en-de",
+          "0.764",
+          "0.799",
+          "0.035"
+        ],
+        [
+          "en-fi",
+          "0.630",
+          "0.671",
+          "0.041"
+        ],
+        [
+          "en-tr",
+          "0.539",
+          "0.563",
+          "0.024"
+        ],
+        [
+          "cs-en",
+          "0.249",
+          "0.356",
+          "0.107"
+        ],
+        [
+          "de-en",
+          "0.390",
+          "0.542",
+          "0.155"
+        ],
+        [
+          "fi-en",
+          "0.159",
+          "0.278",
+          "0.119"
+        ],
+        [
+          "tr-en",
+          "0.128",
+          "0.260",
+          "0.132"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "COMET-RANK is state of the art on segment-level correlation across 18 language pairs.",
+      "evidence": "Wins 7/8 from-English pairs (e.g. en-cs 0.603 vs BERTSCORE-xlmr 0.503), 5/7 into-English pairs vs BLEURT, and all 3 non-English pairs (0.389, 0.444, 0.331).",
+      "source": "Tables 1, 2, 3"
+    },
+    {
+      "claim": "The advantage survives at the very top of the leaderboard.",
+      "evidence": "Restricted to the top 10/8/6/4 systems, COMET models stay ahead while BLEU collapses (to ~0.03 tau in the X-to-English direction); even the 12K-tuple COMET-MQM is competitive.",
+      "source": "Figure 3"
+    },
+    {
+      "claim": "The source sentence matters mainly for into-English translations.",
+      "evidence": "Removing the source input costs up to 0.155 tau on de-en and 0.132 on tr-en, versus only 0.024-0.051 on from-English pairs.",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "One shared XLM-RoBERTa pools all encoder layers; thin heads regress or rank quality.",
+    "Ranking scores by harmonic mean: a translation must hug source and reference.",
+    "Any human judgment fits: DA, HTER, or MQM - swap the label, keep the machine."
+  ],
+  "self_check": [
+    {
+      "q": "Why does the Estimator's input vector exclude the raw source embedding $s$?",
+      "a": "Adding it boosted segment-level correlation in only 8 of 18 language pairs, averaging just $+0.0009$ tau; the source still contributes through the $h \\odot s$ and $|h - s|$ interaction terms."
+    },
+    {
+      "q": "Why score with a harmonic mean of the two anchor distances rather than their average?",
+      "a": "A harmonic mean punishes imbalance: if the hypothesis is far from either the source or the reference, the score collapses toward 0, so only translations close to both anchors score high."
+    },
+    {
+      "q": "Which head won the WMT 2019 comparison, and what was it trained on?",
+      "a": "COMET-RANK, trained on WMT DARR quadruplets from 2017-2018 with the double-anchored triplet margin loss ($\\epsilon = 1.0$); it beat BLEURT in 5 of 7 into-English pairs and led every from-English pair but ru."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "transformer encoders",
+      "one_line": "stacked self-attention layers producing contextual token vectors",
+      "learn": "transformer"
+    },
+    {
+      "concept": "cross-lingual pretraining",
+      "one_line": "one multilingual encoder whose space aligns many languages",
+      "learn": "transfer-learning"
+    },
+    {
+      "concept": "layer-wise pooling",
+      "one_line": "mix all encoder layers into each token vector before averaging",
+      "learn": "pooling"
+    },
+    {
+      "concept": "dropout",
+      "one_line": "randomly zero units during training to prevent over-reliance",
+      "learn": "regularization-dropout"
+    },
+    {
+      "concept": "triplet / contrastive learning",
+      "one_line": "train embeddings so similar items are close and different items apart by a margin",
+      "learn": "contrastive-learning"
+    },
+    {
+      "concept": "Kendall's tau",
+      "one_line": "rank correlation: agreement between two orderings",
+      "learn": "https://en.wikipedia.org/wiki/Kendall_rank_correlation_coefficient"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/comet-emnlp2020/estimator.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Three inputs at the bottom, one shared encoder, a pooling layer, concatenation, feed-forward, MSE on top - the Estimator's whole pipeline in five boxes.",
+      "caption": "Figure 1: Estimator model architecture. The source, hypothesis and reference are independently encoded using a pretrained cross-lingual encoder. The resulting word embeddings are then passed through a pooling layer to create a sentence embedding for each segment. Finally, the resulting sentence embeddings are combined and concatenated into one single vector that is passed to a feed-forward regressor. The entire model is trained by minimizing the Mean Squared Error (MSE)."
+    },
+    {
+      "file": "assets/figs/comet-emnlp2020/ranking.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Four inputs (better hypothesis, anchors, worse hypothesis) instead of three; no regressor - the loss reshapes the embedding space itself.",
+      "caption": "Figure 2: Translation Ranking model architecture. This architecture receives 4 segments: the source, the reference, a \"better\" hypothesis, and a \"worse\" one. These segments are independently encoded using a pretrained cross-lingual encoder and a pooling layer on top. Finally, using the triplet margin loss (Schroff et al., 2015) we optimize the resulting embedding space to minimize the distance between the \"better\" hypothesis and the \"anchors\" (source and reference)."
+    },
+    {
+      "file": "assets/figs/comet-emnlp2020/topk-x-en.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Into-English panel: tau of every metric when only the top 10, 8, 6, 4 systems are compared - the COMET lines stay flat while BLEU falls off a cliff.",
+      "caption": "Figure 3: Metrics performance over all and the top (10, 8, 6, and 4) MT systems."
+    },
+    {
+      "file": "assets/figs/comet-emnlp2020/topk-en-x.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "From-English panel: same story mirrored; COMET-RANK (teal) leads the pack at every top-k cut.",
+      "caption": "Figure 3: Metrics performance over all and the top (10, 8, 6, and 4) MT systems."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/comet-emnlp2020/estimator.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "The Estimator: COMET's regression model that scores a translation. Three text segments flow up through one shared encoder, and a feed-forward regressor on top predicts a quality score. The whole architecture is five boxes stacked bottom to top.",
+        "focus": []
+      },
+      {
+        "caption": "Three inputs, one shared trunk: the source sentence, the reference translation, and the machine hypothesis being scored. Each segment is encoded independently by the same pretrained cross-lingual encoder, so the model sees language pairs it never trained on.",
+        "focus": [[0.0, 0.82, 1.0, 0.95]]
+      },
+      {
+        "caption": "The blue pretrained encoder (XLM-RoBERTa) turns each segment into contextual word embeddings; a pooling layer above it collapses each sequence into a single sentence vector. Identical layers, applied three times, keep the comparison aligned.",
+        "focus": [[0.05, 0.46, 0.95, 0.84]]
+      },
+      {
+        "caption": "The three sentence embeddings are concatenated into one vector and passed through a feed-forward network — a plain regressor with no attention. All the quality judgment lives in how well this combination predicts human ratings.",
+        "focus": [[0.05, 0.18, 0.95, 0.46]]
+      },
+      {
+        "caption": "Training is simple: minimize the mean squared error between the predicted score and the human direct assessment. A sibling variant, the Ranking model, swaps MSE for a triplet margin loss over four segments instead of three.",
+        "focus": [[0.28, 0.08, 0.72, 0.17]]
+      },
+      {
+        "caption": "This unassuming regressor became the backbone of COMET: the same encoder, pooling, and concatenation recipe powers dozens of translation-metric variants used to evaluate MT systems worldwide.",
+        "focus": []
+      }
+    ]
+  },
+  "glossary": [
+    {
+      "term": "direct assessment (DA)",
+      "explanation": "human raters give an absolute quality score to a segment; the WMT crowd-sourced standard"
+    },
+    {
+      "term": "HTER",
+      "explanation": "Human-mediated Translation Edit Rate: edit distance between a machine translation and its professional post-edit"
+    },
+    {
+      "term": "MQM",
+      "explanation": "Multidimensional Quality Metrics: error annotation by typology and severity (minor, major, critical)"
+    },
+    {
+      "term": "DARR",
+      "explanation": "Distil Aspectual Rater Ratings: WMT shared-task corpus of crowd direct assessments used for training and evaluation"
+    },
+    {
+      "term": "layer dropout",
+      "explanation": "randomly removing encoder layers from the pooling weights during training so no one layer dominates"
+    },
+    {
+      "term": "triplet margin loss",
+      "explanation": "loss demanding a better item sit at least epsilon closer to an anchor than a worse item"
+    },
+    {
+      "term": "segment-level correlation",
+      "explanation": "measuring agreement with humans per sentence, not per whole translation system"
+    }
+  ],
+  "read_first": [
+    "attention-neurips2017",
+    "bert-naacl2019"
+  ],
+  "read_next": [
+    "bleurt-acl2020"
+  ],
+  "animation": {
+    "src": "assets/anim/comet-emnlp2020.js",
+    "caption": "From tokens to a quality score: one shared encoder pools every layer, then either a regressor or a learned distance space turns source, hypothesis and reference into a number humans agree with."
+  }
+}

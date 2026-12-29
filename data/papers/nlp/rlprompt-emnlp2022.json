@@ -1,0 +1,740 @@
+{
+ "id": "rlprompt-emnlp2022",
+ "title": "RLPrompt: Optimizing Discrete Text Prompts with Reinforcement Learning",
+ "authors": [
+  "Mingkai Deng",
+  "Jianyu Wang",
+  "Cheng-Ping Hsieh",
+  "Yihan Wang",
+  "Han Guo",
+  "Tianmin Shu",
+  "Meng Song",
+  "Eric P. Xing",
+  "Zhiting Hu"
+ ],
+ "year": 2022,
+ "conference": "EMNLP",
+ "venue": "EMNLP 2022",
+ "domain": "nlp",
+ "award": null,
+ "tags": [
+  "prompt optimization",
+  "reinforcement learning",
+  "discrete prompts",
+  "few-shot learning",
+  "language models"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2205.12548",
+ "pdf_url": "https://aclanthology.org/2022.emnlp-main.222.pdf",
+ "code_url": "https://github.com/mingkaid/rl-prompt",
+ "tldr": "RLPrompt trains a small policy network to generate discrete text prompts with reinforcement learning, beating soft prompts and manual templates on few-shot classification and style transfer while producing human-readable, transferable prompt strings.",
+ "why_it_matters": "Soft prompts (learned embeddings) work well but are unreadable, locked to one model, and need gradients. Discrete prompts are readable and portable, but the search space $|V|^T$ is combinatorial. RLPrompt shows that a frozen compact LM plus a tiny trained MLP, optimized with on-policy soft Q-learning and carefully shaped rewards, can systematically search that space and find prompts that beat fine-tuning in the few-shot regime - with no gradients through the task model at all.",
+ "prerequisites": "Comfort with autoregressive and masked language models (GPT-2, BERT/RoBERTa), the idea of prompt-based few-shot learning, and basic reinforcement learning (policy, reward, sampling). The paper is self-contained otherwise.",
+ "problem": "Prompting lets a frozen pre-trained LM do a task with only a handful of examples, but the prompt text itself has to come from somewhere. Manual templates are brittle and inconsistent; soft prompts (continuous embeddings) are optimized by gradients but are uninterpretable, cannot move between models, and are useless when you only have API access. Optimizing a real token sequence $z \\in V^T$ means searching an exponentially large discrete space $|V|^T$ - enumeration and paraphrase-based heuristics explore it only locally. RLPrompt asks: can we search discrete prompt space systematically, treating the task LM as a pure black box that only returns a score?",
+ "method": "**From combinatorial search to RL.** RLPROMPT starts from the discrete prompt objective: find the token sequence of length $T$ that maximizes the task LM's performance,\n\n$$\\max_{z \\in V^T} R\\big(y_{\\mathrm{LM}}(z, x)\\big),$$\n\nwhere $V$ is the vocabulary, $T$ the prompt length (2 or 5 tokens for classification, 5 for style transfer), and $R$ a task-specific reward computed by a frozen task LM. Exhaustive search is hopeless ($|V|^T$ is astronomically large), so the paper reformulates prompt construction as sequential decision making: treat each generated token as an action and optimize a policy $\\pi_\\theta$ that emits prompts token by token,\n\n$$\\max_\\theta \\; \\mathbb{E}_{\\hat{z} \\sim \\pi_\\theta}\\; R\\big(y_{\\mathrm{LM}}(\\hat{z}, x)\\big), \\qquad \\hat{z} = (\\hat{z}_1, \\dots, \\hat{z}_T), \\quad \\hat{z}_t \\sim \\pi_\\theta(\\hat{z}_t \\mid \\hat{z}_{<t}).$$\n\nThe crucial property is that $\\theta$ indexes only the policy - the task LM $y_{\\mathrm{LM}}$ is queried like an oracle that returns a scalar, so no gradients flow through it. That is what makes API-only or non-differentiable task models usable.\n\n**Policy architecture.** The policy is deliberately tiny. The authors freeze a compact LM (distilGPT-2, 82M parameters) as the prompt generator and insert a task-specific MLP with one hidden layer of 2048 units on top; because distilGPT-2's hidden size is 768, the MLP adds only 3.1M parameters, about 3.8% of the LM's size. The MLP is the only trained component: it reshapes the frozen LM's next-token distribution toward tokens that historically earned high reward for this task. The same recipe works for both masked LMs (RoBERTa used as classifier) and left-to-right LMs (GPT-2 used for generation), because both expose a distribution the MLP can condition on.\n\n**Training algorithm.** Optimization uses soft Q-learning (SQL), keeping only the on-policy component: sample prompts from the current policy, receive rewards, and update the MLP toward higher-advantage actions. In practice they sample 4 prompts per input with top-50 sampling and all logits biased by $-10$ to encourage exploration, generate outputs with top-10 sampling, and bootstrap each reward 4 times to cut variance. The SQL target learning rate is $10^{-3}$; the MLP is trained with Adam at learning rate $10^{-4}$ (6K steps, 2 inputs per batch) or $5\\times10^{-5}$ (12K steps) for the largest generation experiments - roughly 10 hours on an RTX 3090 with distilGPT-2 up to a day with GPT-2-xl.\n\n**Reward engineering (classification).** For a prompt $z$ and input $x$, let $P_z(c) := P_{\\mathrm{LM}}(c \\mid z, x)$ be the masked-LM probability of label word $c$. Define the margin $\\mathrm{Gap}_z(c) := P_z(c) - \\max_{c' \\neq c} P_z(c')$, positive exactly when the prediction is correct, and $\\mathrm{Correct} := \\mathbb{1}[\\mathrm{Gap}_z(c) > 0]$. The reward is piecewise in the exponent:\n\n$$R(x, c) = \\lambda_1^{\\,1-\\mathrm{Correct}}\\; \\lambda_2^{\\,\\mathrm{Correct}}\\; \\mathrm{Gap}_z(c),$$\n\nwith balancing weights $\\lambda_1 = 180$ and $\\lambda_2 = 200$ tuned on validation. Correct predictions get their (small) positive gap multiplied by the large $\\lambda_2$, sharply separating them from incorrect ones; the reward is averaged over the few-shot training examples.\n\n**Reward engineering (style transfer).** For text style transfer the reward is $R(x, y, s) = \\mathrm{Content}(x, y) + \\mathrm{Style}(y, s)$: content preservation between input $x$ and output $y$ measured by a CLIP-based alignment metric (CTC), plus style accuracy from fine-tuned BERT classifiers. Because reward scales vary wildly across inputs, they normalize with an input-specific z-score,\n\n$$\\text{z-score}(z, x) = \\frac{R_x(z) - \\mathrm{mean}_{z' \\in Z(x)} R_x(z')}{\\mathrm{stdev}_{z' \\in Z(x)} R_x(z')},$$\n\nwhere $Z(x)$ is the set of prompts sampled for input $x$. Without this normalization training collapsed; with it, validation reward improves stably across seeds (the paper's Figure 3).\n\n**Inference.** After training, the authors greedily decode tokens from the policy and discard the MLP entirely. What remains is a plain string - which is why the optimized prompts, though often gibberish, transfer between different LMs (the Figure 4 heatmap shows prompts learned on small models matching or beating those learned on large ones).\n\n**Datasets and protocol.** For classification the paper follows the LPAF/Eval-LM-style protocol of Gao et al. (2021) and Sun et al. (2022): seven datasets - SST-2, Yelp P., MR, CR, SST-5, Yelp, and AG's News - with 16 training and 16 validation examples per class, and RoBERTa-large as the frozen task LM throughout. For style transfer, Yelp negative-to-positive rewriting uses GPT-2 generators of every size from distilGPT-2 (82M) to GPT-2-xl (1.5B) at fixed prompt length $T = 5$; outputs are chosen by sampling 32 candidates and keeping the highest-reward one, the same sample-selection procedure applied to all baselines for fairness. Every headline number averages 3 RL runs times 5 evaluation runs to damp seed and initialization variance, and rewards during classification training are averaged over all few-shot training examples of the batch.",
+ "key_equations": [
+  {
+   "latex": "\\max_{z \\in V^T} R\\big(y_{\\mathrm{LM}}(z, x)\\big)",
+   "explanation": "The goal: pick the length-$T$ token sequence $z$ maximizing the task reward $R$ produced by the frozen LM $y_{\\mathrm{LM}}$ on input $x$. Everything else in the paper is a way to search this space.",
+   "intuition": "The best prompt is the string that makes the frozen LM answer correctly, so this is black-box optimization over $V^T$.",
+   "symbols": [
+    {
+     "symbol": "V",
+     "meaning": "the LM vocabulary; each prompt position draws one token from it"
+    },
+    {
+     "symbol": "T",
+     "meaning": "prompt length in tokens (2 or 5 for classification, 5 for style transfer)"
+    },
+    {
+     "symbol": "y_{\\mathrm{LM}}",
+     "meaning": "the frozen task LM, queried only as a black box"
+    },
+    {
+     "symbol": "R",
+     "meaning": "task-specific reward function computed from the LM output"
+    },
+    {
+     "symbol": "x",
+     "meaning": "the input example being classified or transformed"
+    }
+   ]
+  },
+  {
+   "latex": "\\max_\\theta \\; \\mathbb{E}_{\\hat{z} \\sim \\pi_\\theta} \\, R\\big(y_{\\mathrm{LM}}(\\hat{z}, x)\\big), \\quad \\hat{z}_t \\sim \\pi_\\theta(\\hat{z}_t \\mid \\hat{z}_{<t})",
+   "explanation": "The RL reformulation: instead of scoring every candidate prompt, train a policy $\\pi_\\theta$ that generates prompts token by token, maximizing expected reward. Only $\\theta$ (the task MLP on a frozen distilGPT-2) is optimized.",
+   "intuition": "Turning search into sampling plus policy improvement: the policy learns to propose the prompts that already earned reward, so the search concentrates on promising regions of $V^T$.",
+   "symbols": [
+    {
+     "symbol": "\\pi_\\theta",
+     "meaning": "prompt-generation policy: frozen distilGPT-2 plus a trained task-specific MLP"
+    },
+    {
+     "symbol": "\\theta",
+     "meaning": "the only trained parameters (the MLP, ~3.1M of them)"
+    },
+    {
+     "symbol": "\\hat{z}",
+     "meaning": "a sampled prompt sequence $(\\hat{z}_1, \\dots, \\hat{z}_T)$"
+    },
+    {
+     "symbol": "\\hat{z}_t",
+     "meaning": "the token emitted at step $t$, drawn from the policy conditioned on earlier tokens"
+    },
+    {
+     "symbol": "\\mathbb{E}",
+     "meaning": "expectation over prompts sampled from the current policy"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathrm{Gap}_z(c) := P_z(c) - \\max_{c' \\neq c} P_z(c'), \\qquad \\mathrm{Correct} := \\mathbb{1}\\big[\\mathrm{Gap}_z(c) > 0\\big]",
+   "explanation": "The classification signal. $P_z(c) = P_{\\mathrm{LM}}(c \\mid z, x)$ is the masked-LM probability of label word $c$; the gap is how far the chosen label leads the runner-up. Correct is 1 exactly when the gap is positive.",
+   "intuition": "Raw class probability is a weak learning signal; the margin to the strongest competing class says how decisively the LM gets it right, which is what the reward should track.",
+   "symbols": [
+    {
+     "symbol": "P_z(c)",
+     "meaning": "probability the masked LM assigns to label word $c$ given prompt $z$ and input $x$"
+    },
+    {
+     "symbol": "c",
+     "meaning": "a candidate label word (e.g., \"terrible\" vs \"great\")"
+    },
+    {
+     "symbol": "\\max_{c' \\neq c}",
+     "meaning": "the highest probability among all other label words"
+    },
+    {
+     "symbol": "\\mathbb{1}[\\cdot]",
+     "meaning": "indicator: 1 when the condition holds, 0 otherwise"
+    }
+   ]
+  },
+  {
+   "latex": "R(x, c) = \\lambda_1^{\\,1-\\mathrm{Correct}} \\; \\lambda_2^{\\,\\mathrm{Correct}} \\; \\mathrm{Gap}_z(c)",
+   "explanation": "The piecewise reward. A correct prediction earns $\\lambda_2 \\cdot \\mathrm{Gap}_z(c)$ (with $\\lambda_2 = 200$, the positive gap is magnified); an incorrect one earns $\\lambda_1 \\cdot \\mathrm{Gap}_z(c)$ (with $\\lambda_1 = 180$). Averaged over the few-shot training examples.",
+   "intuition": "Correctness should dominate: multiplying the positive gap by a large weight makes any correct prompt vastly better than any incorrect one, so the policy chases correctness first.",
+   "symbols": [
+    {
+     "symbol": "\\lambda_1, \\lambda_2",
+     "meaning": "balancing weights, 180 and 200, tuned on the validation set"
+    },
+    {
+     "symbol": "\\mathrm{Correct}",
+     "meaning": "1 if the prediction is correct, else 0 (selects which lambda applies)"
+    },
+    {
+     "symbol": "\\mathrm{Gap}_z(c)",
+     "meaning": "margin between chosen and best competing label probability"
+    }
+   ]
+  },
+  {
+   "latex": "\\text{z-score}(z, x) = \\frac{R_x(z) - \\mathrm{mean}_{z' \\in Z(x)} R_x(z')}{\\mathrm{stdev}_{z' \\in Z(x)} R_x(z')}",
+   "explanation": "Input-specific reward normalization used for style transfer, where $R_x(z) = \\mathrm{Content}(x,y) + \\mathrm{Style}(y,s)$. Each sampled prompt is scored relative to the mean and spread of rewards for the same input $x$ over the candidate set $Z(x)$.",
+   "intuition": "Different inputs produce reward scales that differ by orders of magnitude; normalizing per input removes that confound - without it, RL training simply collapsed.",
+   "symbols": [
+    {
+     "symbol": "R_x(z)",
+     "meaning": "raw reward for prompt $z$ on input $x$ (content + style terms)"
+    },
+    {
+     "symbol": "Z(x)",
+     "meaning": "the set of prompts sampled for input $x$ during training"
+    },
+    {
+     "symbol": "\\mathrm{mean}, \\mathrm{stdev}",
+     "meaning": "mean and standard deviation of rewards over $Z(x)$"
+    }
+   ]
+  }
+ ],
+ "experiments": "Two regimes. (1) Few-shot classification on 7 datasets (SST-2, Yelp P., MR, CR, SST-5, Yelp, AG News) with 16 train + 16 validation examples per class and RoBERTa-large as the frozen task LM; RLPrompt beats fine-tuning, manual prompts, instructions, in-context demonstrations, prompt tuning, black-box tuning, GrIPS, and AutoPrompt on average (75.8 with 5-token prompts). (2) Yelp sentiment transfer with GPT-2 generators from distilGPT-2 (82M) to GPT-2-xl (1.5B), scored by Content, Style, Fluency and the joint metric J. Ablations cover z-score normalization (training collapses without it), fluency-constrained prompts (much lower perplexity, much worse task scores), verbalizer choice (learned beats manual for all three), and a 7x7 transfer heatmap showing prompts learned on smaller LMs transfer to larger ones at equal or better accuracy. Human evaluation (5 annotators, 100 outputs) puts RLPrompt near the fine-tuned DiRR baseline with markedly better fluency.",
+ "limitations": "Optimized prompts are usually gibberish (\"Parameters Comparison )=( Compare either\"), so interpretability is limited; the fluency-constrained variant fixes readability but sacrifices task performance. Training is RL and needs care: without z-score normalization it collapsed, and a single run takes 10 hours to a day on one GPU. Rewards require auxiliary trained components (style classifiers, CTC alignment), and the transfer heatmap shows prompts learned on large models degrade sharply on small ones. Only small prompt lengths (2-5 tokens) are explored.",
+ "impact": "A standard reference for discrete (search-based) prompt optimization alongside AutoPrompt and GrIPS, and the canonical demonstration that RL with a black-box reward can beat gradient-based soft prompts in the few-shot regime. Its transfer heatmap is frequently cited as evidence that learned prompts probe shared structure across LMs of different sizes, and the reward-shaping tricks (input-specific z-score, piecewise correctness weighting) recur in later LM-as-optimizer work.",
+ "reading_guide": "Read the abstract, then Section 2 (formulation, policy architecture, SQL, both rewards) - the two reward equations are the heart. In Section 3, Table 2 gives the classification headline, Table 3 the style-transfer results, and the Figure 4 heatmap the transfer story. Section 3.3 (gibberish prompts, transferability) is the most quotable part; Appendix A.2-A.3 has training hyperparameters and the full learned-prompt table.",
+ "discussion_questions": [
+  "Why does multiplying the positive class-gap by a large weight help more than simply rewarding correctness with a constant?",
+  "The learned prompts are gibberish yet transfer across LMs - what does that imply about what prompts actually do inside a frozen LM?",
+  "When would you prefer black-box discrete-prompt search over gradient-based soft prompt tuning in production?",
+  "How does the input-specific z-score interact with reward hacking in style transfer, where Content and Style can trade off?",
+  "Could the policy MLP be replaced by a larger instruction-tuned generator without losing transferability?"
+ ],
+ "glossary": [
+  {
+   "term": "discrete prompt",
+   "explanation": "a prompt made of actual vocabulary tokens (a string), as opposed to soft prompts which are free-floating embedding vectors"
+  },
+  {
+   "term": "soft prompt",
+   "explanation": "learnable continuous vectors prepended to the input embeddings; gradient-optimized but model-specific and uninterpretable"
+  },
+  {
+   "term": "policy network",
+   "explanation": "the model that generates prompt tokens; here a frozen distilGPT-2 plus a small trained MLP"
+  },
+  {
+   "term": "soft Q-learning (SQL)",
+   "explanation": "an RL algorithm with a soft value function; RLPrompt uses its on-policy component to improve the prompt policy"
+  },
+  {
+   "term": "verbalizer",
+   "explanation": "the mapping from class labels to label words the masked LM predicts (e.g., \"great\" vs \"terrible\")"
+  },
+  {
+   "term": "black-box reward",
+   "explanation": "a scalar score obtained by querying a model without gradients, enabling optimization of non-differentiable targets"
+  },
+  {
+   "term": "input-specific z-score",
+   "explanation": "reward normalization that standardizes rewards against other prompts sampled for the same input, stabilizing RL training"
+  },
+  {
+   "term": "text style transfer (TST)",
+   "explanation": "rewriting a sentence to change its style (e.g., negative to positive Yelp review) while preserving content"
+  },
+  {
+   "term": "CTC",
+   "explanation": "CLIP-based text alignment metric used to measure content preservation between input and transferred output"
+  },
+  {
+   "term": "transferability",
+   "explanation": "the property of a discrete prompt string still working when applied to a different LM"
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2205.12548",
+  "https://aclanthology.org/2022.emnlp-main.222/",
+  "https://github.com/mingkaid/rl-prompt"
+ ],
+ "verified": true,
+ "one_liner": "RLPrompt turns discrete prompt search into RL: a frozen distilGPT-2 plus a tiny MLP proposes token prompts that beat soft prompts and transfer across LMs.",
+ "keywords": [
+  {
+   "term": "discrete prompt optimization",
+   "meaning": "searching over real token strings instead of embedding vectors"
+  },
+  {
+   "term": "policy gradient RL",
+   "meaning": "training a generator to propose high-reward prompts",
+   "foundation": "reinforcement-learning"
+  },
+  {
+   "term": "reward shaping",
+   "meaning": "piecewise correctness weights and per-input z-score normalization"
+  },
+  {
+   "term": "few-shot classification",
+   "meaning": "16 examples per class with a frozen RoBERTa-large"
+  },
+  {
+   "term": "prompt transfer",
+   "meaning": "gibberish prompts that keep working on other LMs"
+  },
+  {
+   "term": "style transfer",
+   "meaning": "sentiment flipping measured by content, style, fluency"
+  }
+ ],
+ "time_to_read": {
+  "quick": 15,
+  "full": 45
+ },
+ "read_first": [
+  "bert-naacl2019",
+  "gpt2-openai2019"
+ ],
+ "read_next": [
+  "clipscore-emnlp2021",
+  "prompt-order-acl2021"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  X[input x] --> LM[task LM frozen RoBERTa / GPT-2]\n  Z[prompt z: T tokens] --> LM\n  LM -->|black-box query| R[reward R piecewise or Content+Style z-scored]\n  subgraph POL[policy pi_theta]\n    F[frozen distilGPT-2 82M] --> M[task MLP 2048 hidden 3.1M trained]\n  end\n  M -->|sample tokens z1..zT| Z\n  R -->|on-policy SQL update| M\n  M -->|after training: discard MLP, greedy decode| OUT[readable prompt string, transferable across LMs]",
+  "caption": "RLPrompt loop: the policy (frozen distilGPT-2 + trained MLP) samples a discrete prompt, the frozen task LM returns a shaped reward, and on-policy soft Q-learning updates only the MLP."
+ },
+ "idea_in_5": "Finding the best discrete prompt means searching an astronomically large token space. RLPrompt turns that search into reinforcement learning. A tiny policy - a frozen distilGPT-2 with a small trained MLP - generates prompt tokens one at a time. A frozen task LM acts as a black box and returns a carefully shaped reward. Trained prompts are gibberish strings that nonetheless beat soft prompts and transfer across models.",
+ "analogy": "Like finding a lucky phrase through a maze phone line: you only hear whether the machine answered right (the reward). So you train a small assistant to propose phrases that earned good answers, until it learns a magic string - unreadable, but it works on other machines too.",
+ "toy_example": "Few-shot sentiment: input x = \"what a mess\", verbalizers \"great\" / \"terrible\". The policy proposes z = [\"reviewer\", \"information\"]; RoBERTa-large fills [MASK] after \"x . z [MASK]\" and puts 0.31 on \"terrible\" vs 0.22 on \"great\", so Gap = +0.09 and Correct = 1, giving reward 200 * 0.09 = 18. A competing prompt that misclassifies gets 180 * (negative gap). After 6K SQL steps the policy reliably emits prompts like these, and at inference you simply paste the decoded string in front of any input - no MLP, no gradients, any model.",
+ "walkthrough": [
+  {
+   "title": "Formulate prompt search as RL",
+   "what": "Cast the discrete objective max over z in $V^{T}$ of R(y_LM(z, x)) as expected reward of a token-sampling policy pi_theta.",
+   "why": "The reward comes from a black box, so gradient-based search over embeddings is not the only option."
+  },
+  {
+   "title": "Build the tiny policy",
+   "what": "Freeze distilGPT-2 (82M) as generator and insert a task-specific MLP (1 hidden layer, 2048 units, 3.1M params = 3.8%).",
+   "why": "Only the MLP is trained, keeping optimization cheap and the policy LM frozen."
+  },
+  {
+   "title": "Sample prompts and query the frozen task LM",
+   "what": "Sample 4 prompts per input (top-50 sampling, logits biased by -10), run them through RoBERTa-large or GPT-2, get scalar rewards.",
+   "why": "Exploration plus black-box querying; no gradients flow through the task model."
+  },
+  {
+   "title": "Shape the rewards",
+   "what": "Classification: piecewise lambda-weighted class-gap. Style transfer: Content + Style, then input-specific z-score over prompts sampled for the same input.",
+   "why": "Raw rewards have weak signal and wildly varying scales; shaping is what makes training not collapse."
+  },
+  {
+   "title": "Train with on-policy soft Q-learning",
+   "what": "Update the MLP toward high-advantage actions for 6K-12K steps (Adam lr 1e-4 or 5e-5), ~10h-1day on one RTX 3090.",
+   "why": "SQL steadily shifts the policy toward the prompt region that earns reward."
+  },
+  {
+   "title": "Decode, discard, reuse",
+   "what": "Greedily decode the final prompt string, throw away the MLP, and paste the string into any LM.",
+   "why": "The output is plain text, which is exactly why gibberish prompts transfer across models."
+  }
+ ],
+ "pseudocode": "# Step 1: define objective and policy\nobjective = max over z in V^T of R(y_LM(z, x))   # black-box reward\npolicy pi_theta = frozen distilGPT-2 + task MLP (2048 hidden, 3.1M params)\n# Step 2: sample prompts from the policy\nfor input x in few-shot batch:\n    prompts = sample 4 prompts z1..z4 from pi_theta   # top-50 sampling, logits biased -10\n# Step 3: query frozen task LM\nfor each prompt z:\n    out = y_LM(z, x)                       # masked-LM probs (classification) or generation (TST)\n# Step 4: shape reward\nif classification:\n    Gap_z(c) = P_z(c) - max_{c'!=c} P_z(c');  Correct = 1[Gap_z(c) > 0]\n    R(x, c) = lambda1^(1-Correct) * lambda2^Correct * Gap_z(c)   # lambda1=180, lambda2=200\n    average R over few-shot examples\nelse:  # style transfer\n    R_raw = Content(x, y) + Style(y, s)\n    R = (R_raw - mean over Z(x)) / stdev over Z(x)              # input-specific z-score\n# Step 5: on-policy soft Q-learning update\nupdate MLP theta toward high-advantage sampled tokens   # SQL target lr 1e-3, Adam 1e-4/5e-5, 6K-12K steps\n# Step 6: extract final prompt\nz_final = greedy decode from pi_theta;  discard MLP;  reuse z_final as a plain string on any LM",
+ "results_tables": [
+  {
+   "caption": "Few-shot text classification with RoBERTa-large (16+16 examples per class); RLPrompt rows use 2 or 5 discrete tokens.",
+   "columns": [
+    "Method",
+    "SST-2",
+    "Yelp P.",
+    "MR",
+    "CR",
+    "SST-5",
+    "Yelp",
+    "AG's News",
+    "Avg"
+   ],
+   "rows": [
+    [
+     "Fine-Tuning",
+     "80.6",
+     "88.7",
+     "67.4",
+     "73.3",
+     "40.7",
+     "51.0",
+     "84.9",
+     "69.5"
+    ],
+    [
+     "Manual Prompt",
+     "82.8",
+     "83.0",
+     "80.9",
+     "79.6",
+     "34.9",
+     "42.1",
+     "76.9",
+     "68.6"
+    ],
+    [
+     "Instructions",
+     "89.0",
+     "84.4",
+     "85.2",
+     "80.8",
+     "29.8",
+     "43.0",
+     "58.5",
+     "72.2"
+    ],
+    [
+     "In-Context Demonstration",
+     "85.9",
+     "89.6",
+     "80.6",
+     "85.5",
+     "39.3",
+     "49.4",
+     "74.9",
+     "72.2"
+    ],
+    [
+     "Prompt Tuning",
+     "73.8",
+     "88.6",
+     "74.1",
+     "75.9",
+     "40.2",
+     "49.1",
+     "82.6",
+     "69.2"
+    ],
+    [
+     "BB Tuning Mixed-50soft",
+     "89.1",
+     "93.2",
+     "86.6",
+     "87.4",
+     "38.4",
+     "44.8",
+     "83.5",
+     "74.7"
+    ],
+    [
+     "GrIPS",
+     "87.1",
+     "88.2",
+     "86.1",
+     "80.0",
+     "32.0",
+     "47.2",
+     "65.4",
+     "69.4"
+    ],
+    [
+     "AutoPrompt",
+     "75.0",
+     "79.8",
+     "62.0",
+     "57.5",
+     "27.8",
+     "29.0",
+     "65.7",
+     "56.7"
+    ],
+    [
+     "RLPrompt (2 tokens)",
+     "90.3",
+     "94.1",
+     "86.5",
+     "87.4",
+     "40.1",
+     "45.6",
+     "76.8",
+     "74.4"
+    ],
+    [
+     "RLPrompt (5 tokens)",
+     "92.5",
+     "95.1",
+     "87.1",
+     "89.5",
+     "41.4",
+     "44.8",
+     "80.2",
+     "75.8"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Yelp sentiment transfer: automatic evaluation. J is the joint sentence-level score; GM the geometric mean; parentheses are standard deviations over 3 prompt sets.",
+   "columns": [
+    "Method",
+    "Content",
+    "Style",
+    "Fluency",
+    "J(C,S,F)",
+    "GM(C,S,F)"
+   ],
+   "rows": [
+    [
+     "Style Transformer",
+     "75.2",
+     "96.4",
+     "58.6",
+     "46.1",
+     "75.2"
+    ],
+    [
+     "DiRR (fine-tunes GPT-2 + RL)",
+     "78.8",
+     "97.7",
+     "75.6",
+     "59.6",
+     "83.5"
+    ],
+    [
+     "Null Prompt",
+     "37.4",
+     "94.8",
+     "97.6",
+     "33.6",
+     "70.2"
+    ],
+    [
+     "Manual Prompt",
+     "64.2",
+     "91.5",
+     "93.2",
+     "53.4",
+     "81.8"
+    ],
+    [
+     "RLPrompt distilGPT-2",
+     "57.3",
+     "96.5",
+     "85.3",
+     "46.0",
+     "77.9"
+    ],
+    [
+     "RLPrompt GPT-2-large",
+     "65.1",
+     "94.6",
+     "91.6",
+     "56.5",
+     "82.6"
+    ],
+    [
+     "RLPrompt GPT-2-xl",
+     "72.1",
+     "94.2",
+     "89.5",
+     "61.4",
+     "84.7"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "Prompt transfer on SST-2: accuracy (%) when 2-token prompts learned on one model are applied to another. Rows = training model, columns = test model (averaged over 5 runs).",
+   "columns": [
+    "Trained on",
+    "distil RoBERTa",
+    "RoBERTa base",
+    "RoBERTa large",
+    "distil GPT-2",
+    "GPT-2 small",
+    "GPT-2 med.",
+    "GPT-2 large"
+   ],
+   "rows": [
+    [
+     "distil RoBERTa",
+     "78.5",
+     "79.5",
+     "77.2",
+     "65.5",
+     "59.3",
+     "61.4",
+     "59.8"
+    ],
+    [
+     "RoBERTa base",
+     "71.3",
+     "88.2",
+     "89.9",
+     "67.7",
+     "75.4",
+     "83.2",
+     "87.8"
+    ],
+    [
+     "RoBERTa large",
+     "76.8",
+     "84.6",
+     "90.7",
+     "68.8",
+     "75.9",
+     "80.9",
+     "78.8"
+    ],
+    [
+     "distil GPT-2",
+     "73.1",
+     "77.5",
+     "82.5",
+     "72.2",
+     "75.3",
+     "75.8",
+     "75.4"
+    ],
+    [
+     "GPT-2 small",
+     "79.3",
+     "80.9",
+     "86.7",
+     "66.7",
+     "80.5",
+     "75.1",
+     "83.8"
+    ],
+    [
+     "GPT-2 medium",
+     "74.3",
+     "79.9",
+     "90.5",
+     "72.9",
+     "73.4",
+     "82.1",
+     "85.5"
+    ],
+    [
+     "GPT-2 large",
+     "69.0",
+     "81.0",
+     "87.8",
+     "65.5",
+     "69.6",
+     "82.5",
+     "88.1"
+    ]
+   ],
+   "source": "Figure 4"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Avg few-shot accuracy (7 datasets)",
+   "meaning": "mean classification accuracy across SST-2, Yelp P., MR, CR, SST-5, Yelp, AG News with 16+16 examples per class",
+   "better": "higher",
+   "context": "RLPrompt reaches 75.8 (5-token) vs 74.7 for the strongest gradient baseline and 69.5 for full fine-tuning"
+  },
+  {
+   "name": "J(C, S, F)",
+   "meaning": "joint sentence-level score averaging content preservation, style accuracy, and fluency on Yelp transfer",
+   "better": "higher",
+   "context": "RLPrompt GPT-2-xl gets 61.4, beating Style Transformer (46.1) and manual prompts (53.4), close to fine-tuned DiRR (59.6)"
+  },
+  {
+   "name": "Prompt PPL",
+   "meaning": "perplexity of the learned prompt string under a GPT-2 LM; low PPL means a fluent, readable prompt",
+   "better": "lower",
+   "context": "standard prompts hit 254K PPL (gibberish); the fluency-constrained variant drops to 82 but loses ~15 points of J"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "RL-discovered 5-token prompts beat every gradient and search baseline on average few-shot classification.",
+   "evidence": "75.8 average vs 74.7 BB Tuning Mixed-50soft, 72.2 instructions, 69.5 fine-tuning across 7 datasets",
+   "source": "Table 2"
+  },
+  {
+   "claim": "With a frozen GPT-2-xl, RLPrompt matches costly trained transfer baselines while scoring far higher fluency.",
+   "evidence": "J = 61.4 vs DiRR 59.6 and Style Transformer 46.1, with fluency 89.5 vs 58.6",
+   "source": "Table 3"
+  },
+  {
+   "claim": "Gibberish prompts learned on small LMs transfer to larger ones at similar or better accuracy.",
+   "evidence": "heatmap rows from distil/medium models reach 80+ on large models, while large-to-small drops to ~60",
+   "source": "Figure 4"
+  }
+ ],
+ "remember": [
+  "Prompt search over $V^T$ becomes RL: sample, score, update policy.",
+  "The task LM stays frozen; rewards are black-box scalars, no gradients.",
+  "Reward shaping (z-score, piecewise weights) is what makes training work."
+ ],
+ "self_check": [
+  {
+   "q": "Why can RLPrompt optimize prompts for models you cannot get gradients from?",
+   "a": "The policy is trained on rewards only; the task LM is queried like an oracle, so any black-box scoring function works."
+  },
+  {
+   "q": "What happens to training without input-specific z-score normalization?",
+   "a": "It collapsed: reward scales differ too much across inputs, so the paper normalizes each prompt against other prompts sampled for the same input."
+  },
+  {
+   "q": "Why do discrete prompts transfer across LMs when soft prompts cannot?",
+   "a": "A token string lives in the shared text space every LM understands, while soft prompt embeddings live in one model-specific latent space."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Transformers",
+   "one_line": "The attention architecture behind GPT-2 and RoBERTa, both used here.",
+   "learn": "transformer"
+  },
+  {
+   "concept": "Attention",
+   "one_line": "The attention mechanism both GPT-2 and RoBERTa rely on for context mixing.",
+   "learn": "attention"
+  },
+  {
+   "concept": "Softmax",
+   "one_line": "Turns LM logits into the token/class probabilities the rewards consume.",
+   "learn": "softmax"
+  },
+  {
+   "concept": "Cross-entropy",
+   "one_line": "The loss family behind the policy update and classifier training.",
+   "learn": "cross-entropy"
+  },
+  {
+   "concept": "Embeddings",
+   "one_line": "What soft prompts are - and why RLPrompt refuses to use them.",
+   "learn": "embeddings"
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/rlprompt-emnlp2022/fig1.png",
+   "label": "Figure 1",
+   "section": "method",
+   "what_to_see": "Prompt policy at left: LM, red Task-Specific MLP, LM Head emit tokens. Top right: the prompt feeds a Masked LM, P(\"Tech\") = 0.76, reward 76.0. Bottom right: Left-to-Right LM generates 'Food is delicious', reward 86.3.",
+   "caption": "Figure 1: Overview of RLPROMPT for discrete prompt optimization. All LMs (white boxes) are frozen. We build our policy network by training a task-specific MLP module inserted into a frozen pre-trained LM. The figure above illustrates generation of a prompt (left), example usages in a masked LM for classification and a left-to-right LM for generation (top-right and bottom-right, respectively), and update of the MLP using RL reward signals."
+  },
+  {
+   "file": "assets/figs/rlprompt-emnlp2022/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "SST-2, five tokens, 6000 steps. RLPrompt (orange) starts below 0.6 test accuracy, oscillates noisily, overtakes BB Tuning (blue) around 2500 steps, then hovers between 0.85 and 0.9. Shaded bands mark max/min over 5 trials.",
+   "caption": "Figure 2: Comparison of our method (orange) and Black-Box (BB) Tuning (Sun et al., 2022) (blue) in terms of training efficiency. The solid curves are the mean and the shaded regions are the maximum and minimum test accuracy over 5 trials."
+  },
+  {
+   "file": "assets/figs/rlprompt-emnlp2022/fig4.png",
+   "label": "Figure 4",
+   "section": "results",
+   "what_to_see": "7x7 heatmap, SST-2: rows = prompt-training model, columns = classification model. RoBERTa large self-transfer reads 90.7; distil GPT-2 training reaches 82.5 on RoBERTa large; GPT-2 large row drops to 69.0 and 65.5 on distil columns.",
+   "caption": "Figure 4: Heatmap of sentiment analysis performance with transferred discrete prompts of 2 tokens. The columns represent the models used to learn the prompts, and the rows represent the models we perform classification with. Brighter color represents higher accuracy."
+  }
+ ],
+ "animation": {
+  "src": "assets/anim/rlprompt-emnlp2022.js",
+  "caption": "RLPrompt in six scenes: soft vs discrete prompts, the frozen-LM-plus-MLP policy, reward shaping, on-policy SQL training, few-shot results, and the headline numbers."
+ },
+ "figure_anim": {
+  "figure": "assets/figs/rlprompt-emnlp2022/fig1.png",
+  "source": "Figure 1 of the paper",
+  "steps": [
+   {
+    "caption": "RLPROMPT trains a prompt policy with RL: the policy on the left generates discrete prompts used by two frozen language models on the right, and reward signals close the loop."
+   },
+   {
+    "caption": "The prompt policy: a task-specific MLP inserted into a frozen pre-trained LM turns the LM state into prompt embeddings, read out as tokens like \"reviewer\" and \"information\".",
+    "focus": [
+     [
+      0.165,
+      0.05,
+      0.385,
+      0.7
+     ]
+    ]
+   },
+   {
+    "caption": "For classification, the prompt fills the [MASK] slot of a masked LM; the mask-infilling probabilities (here P(\"Tech\") = 0.76) give the task prediction.",
+    "focus": [
+     [
+      0.48,
+      0.08,
+      0.85,
+      0.44
+     ]
+    ]
+   },
+   {
+    "caption": "For generation, a left-to-right LM continues the prompt to produce tokens (\"Food is delicious\"), the output used for the task reward.",
+    "focus": [
+     [
+      0.48,
+      0.4,
+      0.86,
+      0.71
+     ]
+    ]
+   },
+   {
+    "caption": "Task rewards (76.0 and 86.3 here) flow back along the red arrows to update the task-specific MLP with policy gradients, while the yellow arrows carry the generated prompt to the LMs.",
+    "focus": [
+     [
+      0.4,
+      0.22,
+      0.6,
+      0.62
+     ]
+    ]
+   }
+  ]
+ }
+}

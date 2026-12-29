@@ -1,0 +1,784 @@
+{
+ "id": "diffcse-naacl2022",
+ "title": "DiffCSE: Difference-based Contrastive Learning for Sentence Embeddings",
+ "authors": [
+  "Yung-Sung Chuang",
+  "Rumen Dangovski",
+  "Hongyin Luo",
+  "Yang Zhang",
+  "Shiyu Chang",
+  "Marin Soljačić",
+  "Shang-Wen Li",
+  "Wen-tau Yih",
+  "Yoon Kim",
+  "James Glass"
+ ],
+ "year": 2022,
+ "conference": "NAACL",
+ "venue": "NAACL 2022",
+ "domain": "nlp",
+ "award": null,
+ "tags": [
+  "sentence-embeddings",
+  "contrastive-learning",
+  "unsupervised",
+  "sts",
+  "data-augmentation"
+ ],
+ "difficulty": 2,
+ "arxiv_id": "2204.10298",
+ "pdf_url": "https://arxiv.org/pdf/2204.10298v1",
+ "code_url": "https://github.com/voidism/DiffCSE",
+ "tldr": "Train sentence embeddings with SimCSE-style contrastive learning, but also make the encoder answer a discriminator that spotlights which words a frozen MLM changed - so the vector is sensitive to the difference between two sentences, not merely invariant to noise.",
+ "why_it_matters": "Unsupervised sentence embeddings power retrieval, clustering and RAG, but the dominant recipe (SimCSE) only learns invariance, blurring sentences that differ in one meaningful word. DiffCSE fixes this with a tiny, fully unsupervised change - a frozen generator plus a throwaway discriminator - adding +2.3 Spearman on STS with BERT-base and no labeled data, no extra corpus.",
+ "prerequisites": "Familiarity with BERT-style transformers, cosine similarity, and the idea of contrastive learning (positive vs negative pairs) is enough.",
+ "problem": "Unsupervised sentence-embedding training needs a pair of sentences that 'mean the same thing' without any labels. SimCSE's trick is to feed one sentence through the encoder twice with different dropout masks: the two views share meaning, so pulling them together teaches an embedding that ignores surface noise. But dropout is an *invariant* augmentation - the loss only ever rewards collapsing the two views, and there is no signal telling the model which kinds of surface changes matter. One consequence, shown by the paper's retrieval examples: SimCSE gives 'you can do it, too.' and 'you can use it, too.' nearly the same vector, and ranks a meaning-flipped paraphrase ('this is a big problem.') above the correct match for 'this is not a problem.' The embedding space is smooth where it should be sharp. What is missing is a second training signal that is *sensitive* to small, meaning-changing edits, coexisting with the invariance signal.",
+ "method": "DiffCSE reframes augmentation through equivariant contrastive learning: instead of every augmentation being an invariance the representation must absorb, some transformations T should map to a *detectable* change T' in embedding space, so that f(T(x)) = T'(f(x)). Invariance is just the trivial case where T' does nothing. The paper implements this with two augmentation families that play opposite roles. The first is SimCSE's dropout pair, kept as the invariance signal. The second is a 'harmful' MLM-based word replacement: a frozen generator G (DistilBERT for the BERT encoder, DistilRoBERTa for the RoBERTa encoder, deliberately smaller than the encoder for efficiency) edits the sentence, and a discriminator D must notice exactly what changed.\n\nConcretely, for a sentence x the encoder f first produces a sentence vector h by pooling the [CLS] token with a two-layer MLP plus BatchNorm - a pooler borrowed from computer-vision contrastive methods that the paper's ablation shows matters. Then three things happen per training step. (1) Contrastive part: two dropout views h_i and h_i+ of the same sentence are pulled together against in-batch negatives with an InfoNCE loss at temperature tau = 0.05, identical to SimCSE. (2) Editing part: a random mask m is applied to x, giving x' with 15-50% of tokens (30% for the main STS run) replaced by [MASK]; the frozen generator G fills each masked slot, producing the edited sentence x'' that is nearly identical to x but with a few meaning-shifted words. (3) Detection part: the discriminator D - same architecture as f - sees the edited sentence x'' together with the *original* sentence's embedding h, and for every token position decides ELECTRA-style whether that token is original (1(x''_t = x_t)) or was replaced by G, as a binary cross-entropy loss L_RTD. Crucially, h is the input to this decision: the only way D can catch G's subtle substitutions is if h actually encodes the full meaning of x. The gradient therefore flows through h back into f, pressuring f to keep every meaning-relevant detail - the 'diff operation'.\n\nThe two losses are summed, L = L_contrast + lambda * L_RTD, with a small lambda (0.005) because the contrastive loss is naturally 100-1000x smaller in scale than the ELECTRA loss. G stays frozen (unlike ELECTRA's generator); only f and D are trained; D is thrown away after training. At test time the model is just f: a sentence in, one frozen vector out, used exactly as SimCSE's would be. Training uses 1M English Wikipedia sentences (the same 115 MB SimCSE set), two epochs, batch 64, on a single 2080Ti in 3-6 hours. The design choices are defended by ablations: removing the contrastive loss collapses STS-B by ~30%, while replacing the conditional RTD task with next-sentence conditioning, conditional MLM, or corrective LM does worse, and a generator merely as strong as - not stronger than - the encoder works best.\n\nThree design details repay a second look. First, the asymmetry between training and deployment: generator, discriminator, and even the masking procedure exist only to sculpt f during training, so the shipped model is byte-for-byte as cheap to run as SimCSE - the entire overhead is one extra 3-6 hour training run on a single consumer GPU. Second, the loss-scale argument for the tiny lambda: because InfoNCE on 64 negatives produces gradients orders of magnitude smaller than a per-token binary classification over hundreds of positions, lambda = 0.005 is not a tuned hyperparameter so much as a balance constant; sweeping it upward past 0.01 steadily hurts STS-B (84.56 down to 83.44 at 0.01), and lambda = 0 exactly recovers SimCSE. Third, why a weak generator helps: the discriminator is handed the finished sentence vector h alongside x'', so the detection task is easier than vanilla ELECTRA's; a BERT-large generator makes it too hard (STS-B 82.93) while DistilBERT, close to but slightly below encoder strength, lands the sweet spot at 84.56 - the opposite of ELECTRA's finding that bigger generators are better, and direct evidence that the difficulty of the difference-detection task is the lever, not the generator's raw quality.",
+ "key_equations": [
+  {
+   "latex": "\\mathcal{L}_{\\text{contrast}} = -\\log \\frac{\\exp(\\text{sim}(\\mathbf{h}_i, \\mathbf{h}_i^+)/\\tau)}{\\sum_{j=1}^{N} \\exp(\\text{sim}(\\mathbf{h}_i, \\mathbf{h}_j^+)/\\tau)}",
+   "explanation": "The SimCSE InfoNCE loss kept unchanged: each dropout view h_i is pulled toward its other view h_i+ and pushed away from the N-1 other positives in the batch.",
+   "intuition": "Dropout noise is meaning-preserving, so treating the two views as a positive pair teaches the vector to ignore surface noise - the invariance half of the story.",
+   "symbols": [
+    {
+     "symbol": "\\mathcal{L}_{\\text{contrast}}",
+     "meaning": "contrastive loss term"
+    },
+    {
+     "symbol": "\\mathbf{h}_i",
+     "meaning": "sentence vector of anchor sentence i"
+    },
+    {
+     "symbol": "\\mathbf{h}_i^+",
+     "meaning": "vector of i's other dropout view (positive)"
+    },
+    {
+     "symbol": "\\mathbf{h}_j^+",
+     "meaning": "vectors of other sentences' views (negatives)"
+    },
+    {
+     "symbol": "\\text{sim}(\\cdot,\\cdot)",
+     "meaning": "cosine similarity"
+    },
+    {
+     "symbol": "\\tau",
+     "meaning": "temperature, 0.05"
+    },
+    {
+     "symbol": "N",
+     "meaning": "batch size"
+    }
+   ]
+  },
+  {
+   "latex": "x' = \\mathbf{m} \\cdot x, \\qquad x'' = G(x')",
+   "explanation": "The editing pipeline: a random mask m blanks 15-50% of x's tokens, and the frozen MLM generator G fills each [MASK] slot with its most plausible substitute, producing x'' - a near-copy of x with a few silently swapped words.",
+   "intuition": "G is the 'adversary': its plausible-but-wrong words are exactly the edits a good sentence vector must be able to expose.",
+   "symbols": [
+    {
+     "symbol": "x",
+     "meaning": "original sentence"
+    },
+    {
+     "symbol": "\\mathbf{m}",
+     "meaning": "random binary mask over tokens"
+    },
+    {
+     "symbol": "x'",
+     "meaning": "masked sentence with [MASK] tokens"
+    },
+    {
+     "symbol": "G",
+     "meaning": "frozen generator (DistilBERT / DistilRoBERTa)"
+    },
+    {
+     "symbol": "x''",
+     "meaning": "edited sentence with generated tokens"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L}^{x}_{\\text{RTD}} = \\sum_{t} -\\big[ \\mathbb{1}(x''_t = x_t)\\, \\log D(x'', \\mathbf{h}, t) + \\mathbb{1}(x''_t \\neq x_t)\\, \\log\\big(1 - D(x'', \\mathbf{h}, t)\\big) \\big]",
+   "explanation": "ELECTRA-style replaced-token detection made conditional on the original sentence's embedding h: for every position t, D must say 1 if x''_t equals the original token and 0 if G replaced it.",
+   "intuition": "D only gets h - not x - so it can only win by reading meaning off h; the gradient flowing back through h forces f to keep every meaning-bearing detail.",
+   "symbols": [
+    {
+     "symbol": "\\mathcal{L}^{x}_{\\text{RTD}}",
+     "meaning": "replaced-token-detection loss for sentence x"
+    },
+    {
+     "symbol": "t",
+     "meaning": "token position index"
+    },
+    {
+     "symbol": "x_t",
+     "meaning": "original token at position t"
+    },
+    {
+     "symbol": "x''_t",
+     "meaning": "edited token at position t"
+    },
+    {
+     "symbol": "\\mathbb{1}(\\cdot)",
+     "meaning": "indicator function"
+    },
+    {
+     "symbol": "D(x'', \\mathbf{h}, t)",
+     "meaning": "discriminator probability that token t is original"
+    },
+    {
+     "symbol": "\\mathbf{h}",
+     "meaning": "sentence vector of the original x, input to D"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L} = \\mathcal{L}_{\\text{contrast}} + \\lambda\\, \\mathcal{L}_{\\text{RTD}}, \\qquad \\lambda = 0.005",
+   "explanation": "Total training objective: the invariance loss plus the weighted difference-detection loss. lambda is tiny because the contrastive loss runs 100-1000x smaller in scale.",
+   "intuition": "One term says 'stay the same', the other says 'notice what changed' - lambda is the dial between invariance and sensitivity.",
+   "symbols": [
+    {
+     "symbol": "\\mathcal{L}",
+     "meaning": "total training loss"
+    },
+    {
+     "symbol": "\\lambda",
+     "meaning": "weight on the RTD loss (0.005 best)"
+    },
+    {
+     "symbol": "\\mathcal{L}_{\\text{RTD}}",
+     "meaning": "batch-summed detection loss"
+    }
+   ]
+  },
+  {
+   "latex": "f(T(x)) = T'(f(x))",
+   "explanation": "The equivariance property the whole method instantiates: applying a transformation T to the input should correspond to a predictable transformation T' in embedding space; invariance is the special case where T' does nothing.",
+   "intuition": "SimCSE demands every augmentation commute to 'nothing'; DiffCSE allows the MLM edit to commute to 'a small, detectable nudge'.",
+   "symbols": [
+    {
+     "symbol": "f",
+     "meaning": "sentence encoder"
+    },
+    {
+     "symbol": "T",
+     "meaning": "input-space transformation (augmentation)"
+    },
+    {
+     "symbol": "T'",
+     "meaning": "corresponding transformation in embedding space"
+    },
+    {
+     "symbol": "x",
+     "meaning": "input sentence"
+    }
+   ]
+  }
+ ],
+ "experiments": "Fully unsupervised evaluation. Seven STS tasks (STS 2012-2016, STS-B, SICK-R) measured with Spearman correlation on frozen embeddings, plus seven SentEval transfer tasks (MR, CR, SUBJ, MPQA, SST-2, TREC, MRPC) with logistic regression on frozen embeddings. Encoders: BERT-base and RoBERTa-base initialized from standard checkpoints. Baselines include CMLM (trained on 1TB Common Crawl), CT-BERT, SG-OPT, IS-BERT, whitening/flow post-processing, and SimCSE. Ablations vary the loss terms, the conditioning sentence, the objective family, augmentation type (insert/delete/replace), pooler (BatchNorm), generator size (BERT-large down to BERT-tiny), masking ratio, and lambda. Extra analyses: nearest-neighbor retrieval on the 2758 STS-B test sentences, cosine-similarity distributions, and alignment/uniformity measurements.",
+ "limitations": "The paper's own stated limitation: no supervised NLI variant is explored. Beyond that: gains come with a second model in the training loop (generator + discriminator, though both vanish at inference); the discriminator's view of the representation is somewhat 'squeezed' (DiffCSE's uniformity is worse than SimCSE's - it wins on alignment instead); hyperparameters (lambda, masking ratio) were tuned on the STS-B dev set; and evaluated at BERT/RoBERTa-base scale only.",
+ "impact": "DiffCSE became the standard 'better SimCSE' recipe in the unsupervised sentence-embedding line of work and is widely used as the contrastive baseline in retrieval and embedding-model papers. Conceptually it popularized difference-based (equivariant) contrastive learning for text: augmentations do not all have to be invariances - some can be harmful edits the representation must expose. The recipe is cheap (single GPU, 3-6 hours, 115 MB of data) which made adoption easy.",
+ "reading_guide": "Read Sections 1-3 for the equivariance framing and the three-part objective; Table 1 for the headline STS result; Table 2 for transfer; then Section 5's ablations, which are where the design really earns its keep (especially removing the contrastive loss and the generator-size study). Section 6's retrieval examples are the most convincing intuition for why difference-sensitivity matters.",
+ "discussion_questions": [
+  "SimCSE's dropout pairs and DiffCSE's edit pairs pull in opposite directions (invariance vs sensitivity). Why does adding the second loss improve both STS and transfer rather than trading off?",
+  "The discriminator conditions on h rather than on x. What breaks if you feed it x's raw token embeddings instead?",
+  "Why does a generator slightly weaker than the encoder (DistilBERT) beat a stronger one (BERT-large), unlike ELECTRA where bigger generators help?",
+  "The paper tunes lambda and masking ratio on the STS-B dev set. How much of the reported +2.3 is hyperparameter search versus the method itself?",
+  "DiffCSE improves alignment but not uniformity over vanilla BERT. Is 'squeezing' the representation space a hidden cost, and would a contrastive framework designed for uniformity compose with it?"
+ ],
+ "glossary": [
+  {
+   "term": "Sentence embedding",
+   "explanation": "A single fixed-length vector representing the meaning of a sentence, used for retrieval, clustering, and similarity."
+  },
+  {
+   "term": "SimCSE",
+   "explanation": "Previous state-of-the-art unsupervised method: contrastive learning on two dropout views of the same sentence."
+  },
+  {
+   "term": "Contrastive learning",
+   "explanation": "Training that pulls positive pairs of representations together and pushes negatives apart."
+  },
+  {
+   "term": "Equivariant contrastive learning",
+   "explanation": "Framework where augmentations map to predictable changes in embedding space; invariance is the special case of no change."
+  },
+  {
+   "term": "MLM (masked language modeling)",
+   "explanation": "Pretraining objective of predicting masked tokens; here used to generate plausible word replacements."
+  },
+  {
+   "term": "RTD (replaced token detection)",
+   "explanation": "ELECTRA's binary task of telling original tokens from generator-substituted ones."
+  },
+  {
+   "term": "STS (semantic textual similarity)",
+   "explanation": "Benchmark scoring how well embedding similarity matches human similarity ratings."
+  },
+  {
+   "term": "InfoNCE",
+   "explanation": "Standard contrastive loss: softmax over similarities to the positive versus in-batch negatives."
+  },
+  {
+   "term": "Alignment / Uniformity",
+   "explanation": "Wang & Isola's measures: alignment = distance between pairs' embeddings; uniformity = spread over the hypersphere."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2204.10298",
+  "https://github.com/voidism/DiffCSE",
+  "https://aclanthology.org/2022.naacl-main.268/"
+ ],
+ "verified": true,
+ "one_liner": "SimCSE plus a frozen word-swapping generator and a throwaway detector that forces the embedding to expose the difference.",
+ "keywords": [
+  {
+   "term": "difference-based contrastive learning",
+   "meaning": "contrastive objective that also rewards noticing harmful edits",
+   "foundation": "contrastive-learning"
+  },
+  {
+   "term": "SimCSE",
+   "meaning": "dropout-pair contrastive baseline this paper improves on",
+   "foundation": "contrastive-learning"
+  },
+  {
+   "term": "equivariance",
+   "meaning": "augmentation maps to a predictable change in embedding space",
+   "foundation": null
+  },
+  {
+   "term": "replaced token detection",
+   "meaning": "ELECTRA-style binary task spotting generator-substituted tokens",
+   "foundation": "electra-iclr2020"
+  },
+  {
+   "term": "masked language model",
+   "meaning": "frozen MLM acts as the word-swap adversary here",
+   "foundation": "masked-prediction"
+  },
+  {
+   "term": "sentence embedding",
+   "meaning": "one vector per sentence from [CLS] plus MLP pooler",
+   "foundation": "transformer"
+  },
+  {
+   "term": "STS benchmark",
+   "meaning": "seven tasks scoring embeddings against human similarity ratings",
+   "foundation": null
+  }
+ ],
+ "time_to_read": {
+  "quick": 15,
+  "full": 50
+ },
+ "read_first": [
+  "SimCSE (Gao et al., 2021) - the dropout-pair contrastive method DiffCSE extends; same encoder, data, and losses minus the difference term",
+  "ELECTRA (Clark et al., 2020) - supplies the replaced-token-detection objective and generator/discriminator machinery reused here conditionally"
+ ],
+ "read_next": [
+  "ESimCSE (Zhang et al., 2022) - supervised NLI-pair extension of this line of work",
+  "DiffCSE's own follow-ups and embedding-model literature citing it as the standard unsupervised baseline"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  A[\"sentence x\"] --> B[\"dropout views<br/>h_i, h_i+\"]\n  B --> C[\"InfoNCE loss<br/>(invariance)\"]\n  A --> D[\"random mask x'\"]\n  D --> E[\"frozen generator G<br/>fills [MASK]\"]\n  E --> F[\"edited sentence x''\"]\n  A --> G2[\"encoder f -> h\"]\n  G2 --> C\n  G2 --> H[\"discriminator D<br/>RTD on x'' given h\"]\n  F --> H\n  H --> I[\"L = L_contrast + lambda*L_RTD\"]\n  C --> I\n  I --> J[\"train f only<br/>discard G and D\"]"
+ },
+ "animation": {
+  "src": "assets/anim/diffcse-naacl2022.js",
+  "caption": "Six scenes: the invariance-only blind spot, the equivariance idea, the edit pipeline, the conditional detector, the combined loss, and the headline STS gains."
+ },
+ "idea_in_5": "SimCSE trains sentence vectors by pulling together two dropout views, so the vector learns to ignore surface changes. But nothing says which changes matter, so 'can do it' and 'can use it' collapse together. DiffCSE adds a frozen MLM that swaps in plausible wrong words, and a discriminator that must spot the swaps using only the sentence vector. Gradients then force the vector to keep every meaning-bearing detail. Inference is unchanged: one encoder, one vector, no labels or extra data.",
+ "analogy": "A security guard trained only on 'these two photos are the same scene' learns nothing about forgery. DiffCSE hires a forger (the frozen MLM) to alter photos, then trains the guard to catch edits from memory alone - so the mental picture retains every detail worth keeping.",
+ "walkthrough": [
+  {
+   "title": "Batch of plain sentences",
+   "what": "Take a batch of N sentences from 1M English Wikipedia sentences - no pairs, no labels, 115 MB total.",
+   "why": "Everything downstream is self-supervised from raw text."
+  },
+  {
+   "title": "Two dropout views per sentence",
+   "what": "Run each sentence through encoder f twice with independent dropout masks, giving vectors h_i and h_i+.",
+   "why": "Dropout views share meaning by construction - the invariance signal SimCSE already proved works."
+  },
+  {
+   "title": "Contrastive loss on the views",
+   "what": "Apply InfoNCE at temperature 0.05: pull h_i toward h_i+, push away from all other batch positives.",
+   "why": "This is the 'stay the same' half of the objective, kept identical to SimCSE."
+  },
+  {
+   "title": "Random masking of the sentence",
+   "what": "Apply a random mask m blanking ~30% of x's tokens, producing x' with [MASK] slots.",
+   "why": "Creates the slots where meaning-changing edits will be inserted."
+  },
+  {
+   "title": "Frozen generator fills the masks",
+   "what": "DistilBERT (frozen, never trained) fills every [MASK] with its most plausible token, yielding edited sentence x''.",
+   "why": "G's substitutes are fluent and locally sensible but can silently shift meaning - the perfect adversary."
+  },
+  {
+   "title": "Conditional replaced-token detection",
+   "what": "Discriminator D (same architecture as f) sees x'' and the original vector h, and predicts per position whether each token is original or swapped in.",
+   "why": "D gets only h, not x, so catching G requires h to encode x's full meaning - the 'diff operation'."
+  },
+  {
+   "title": "Train with the combined loss",
+   "what": "Minimize L = L_contrast + 0.005 * L_RTD, updating f and D; G stays frozen; two epochs, batch 64, one 2080Ti, 3-6 hours.",
+   "why": "The tiny lambda balances the far-larger-scale ELECTRA loss against the contrastive one."
+  },
+  {
+   "title": "Throw away everything but the encoder",
+   "what": "Delete D and G; evaluate f alone - frozen vectors on 7 STS tasks and 7 SentEval transfer tasks.",
+   "why": "All extra machinery is training-time only; deployment cost equals SimCSE's exactly."
+  }
+ ],
+ "pseudocode": "# Step 1: load batch of N unlabeled sentences x_1..x_N\n# Step 2: two dropout views per sentence -> h_i, h_i+ via encoder f\n# Step 3: L_contrast = InfoNCE(h_i, h_i+; in-batch negatives, tau=0.05)\n# Step 4: random mask m blanks ~30% of tokens -> x' = m * x\n# Step 5: frozen generator G fills masks -> edited sentence x''\n# Step 6: L_RTD = sum_t BCE( D(x'', h, t), 1[x''_t == x_t] )\n# Step 7: update f and D on L = L_contrast + 0.005 * L_RTD, 2 epochs\n# Step 8: discard D and G; use f's frozen vectors for STS + transfer eval",
+ "toy_example": "x = \"you can do it, too.\" Mask 30% -> x' = \"you can [MASK] it, too.\" Frozen DistilBERT fills the slot with 'use' -> x'' = \"you can use it, too.\" D, shown only x'' and h = f(x), must flag the swap. SimCSE would score x and x'' nearly identically; after DiffCSE training, f keeps the do/use distinction inside h, so at retrieval time 'you can do it, too.' correctly ranks 'yes, you can do it.' first while 'you can use it, too.' slips to second.",
+ "results_tables": [
+  {
+   "source": "Table 1",
+   "title": "STS tasks, Spearman correlation (unsupervised, frozen embeddings)",
+   "columns": [
+    "Model",
+    "STS12",
+    "STS13",
+    "STS14",
+    "STS15",
+    "STS16",
+    "STS-B",
+    "SICK-R",
+    "Avg"
+   ],
+   "rows": [
+    [
+     "CMLM (1TB data)",
+     "58.20",
+     "61.07",
+     "61.67",
+     "73.32",
+     "74.88",
+     "76.60",
+     "64.80",
+     "67.22"
+    ],
+    [
+     "CT-BERT",
+     "61.63",
+     "76.80",
+     "68.47",
+     "77.50",
+     "76.48",
+     "74.31",
+     "69.19",
+     "72.05"
+    ],
+    [
+     "SG-OPT",
+     "66.84",
+     "80.13",
+     "71.23",
+     "81.56",
+     "77.17",
+     "77.23",
+     "68.16",
+     "74.62"
+    ],
+    [
+     "SimCSE-BERT-base",
+     "68.40",
+     "82.41",
+     "74.38",
+     "80.91",
+     "78.56",
+     "76.85",
+     "72.23",
+     "76.25"
+    ],
+    [
+     "SimCSE-BERT-base (repro)",
+     "70.82",
+     "82.24",
+     "73.25",
+     "81.38",
+     "77.06",
+     "77.24",
+     "71.16",
+     "76.16"
+    ],
+    [
+     "DiffCSE-BERT-base",
+     "72.28",
+     "84.43",
+     "76.47",
+     "83.90",
+     "80.54",
+     "80.59",
+     "71.23",
+     "78.49"
+    ],
+    [
+     "SimCSE-RoBERTa-base",
+     "70.16",
+     "81.77",
+     "73.24",
+     "81.36",
+     "80.65",
+     "80.22",
+     "68.56",
+     "76.57"
+    ],
+    [
+     "DiffCSE-RoBERTa-base",
+     "70.05",
+     "83.43",
+     "75.49",
+     "82.81",
+     "82.12",
+     "82.38",
+     "71.19",
+     "78.21"
+    ]
+   ],
+   "takeaway": "DiffCSE-BERT-base reaches 78.49 average vs 76.16 for its own SimCSE reproduction (+2.3), and wins on all 7 tasks against that reproduction; the RoBERTa variant goes 76.57 -> 78.21."
+  },
+  {
+   "source": "Table 2",
+   "title": "SentEval transfer tasks, accuracy (frozen embeddings + logistic regression)",
+   "columns": [
+    "Model",
+    "MR",
+    "CR",
+    "SUBJ",
+    "MPQA",
+    "SST",
+    "TREC",
+    "MRPC",
+    "Avg"
+   ],
+   "rows": [
+    [
+     "SimCSE-BERT-base",
+     "81.18",
+     "86.46",
+     "94.45",
+     "88.88",
+     "85.50",
+     "89.80",
+     "74.43",
+     "85.81"
+    ],
+    [
+     "SimCSE w/ MLM",
+     "82.92",
+     "87.23",
+     "95.71",
+     "88.73",
+     "86.81",
+     "87.01",
+     "78.07",
+     "86.64"
+    ],
+    [
+     "DiffCSE-BERT-base",
+     "82.69",
+     "87.23",
+     "95.23",
+     "89.28",
+     "86.60",
+     "90.40",
+     "76.58",
+     "86.86"
+    ],
+    [
+     "CMLM-BERT-base (1TB)",
+     "83.60",
+     "89.90",
+     "96.20",
+     "89.30",
+     "88.50",
+     "91.00",
+     "69.70",
+     "86.89"
+    ],
+    [
+     "SimCSE-RoBERTa-base",
+     "81.04",
+     "87.74",
+     "93.28",
+     "86.94",
+     "86.60",
+     "84.60",
+     "73.68",
+     "84.84"
+    ],
+    [
+     "DiffCSE-RoBERTa-base",
+     "82.82",
+     "88.61",
+     "94.32",
+     "87.71",
+     "88.63",
+     "90.40",
+     "76.81",
+     "87.04"
+    ]
+   ],
+   "takeaway": "Transfer averages rise 85.81 -> 86.86 (BERT) and 84.84 -> 87.04 (RoBERTa). CMLM matches DiffCSE on BERT but consumed 1TB of Common Crawl versus DiffCSE's 115MB."
+  },
+  {
+   "source": "Table 3",
+   "title": "Ablations on the objective (STS-B dev, Spearman; transfer dev average)",
+   "columns": [
+    "Variant",
+    "STS-B",
+    "Avg transfer"
+   ],
+   "rows": [
+    [
+     "SimCSE (no RTD loss)",
+     "81.47",
+     "83.91"
+    ],
+    [
+     "DiffCSE (full)",
+     "84.56",
+     "85.95"
+    ],
+    [
+     "w/o contrastive loss",
+     "54.48",
+     "83.46"
+    ],
+    [
+     "condition on next sentence",
+     "82.91",
+     "85.83"
+    ],
+    [
+     "conditional MLM, same sentence",
+     "83.08",
+     "84.43"
+    ],
+    [
+     "conditional corrective LM",
+     "79.79",
+     "85.30"
+    ]
+   ],
+   "takeaway": "Both losses are load-bearing: dropping contrastive collapses STS-B by ~30 points, and every alternative conditional objective does worse than the RTD design."
+  },
+  {
+   "source": "Table 10",
+   "title": "Nearest-neighbor retrieval on the 2,758 STS-B test sentences (recall)",
+   "columns": [
+    "Model",
+    "Recall@1",
+    "Recall@5",
+    "Recall@10"
+   ],
+   "rows": [
+    [
+     "SimCSE-BERT-base",
+     "77.84",
+     "92.78",
+     "95.88"
+    ],
+    [
+     "DiffCSE-BERT-base",
+     "78.87",
+     "95.36",
+     "97.42"
+    ]
+   ],
+   "takeaway": "Difference-sensitivity pays off most in retrieval: +2.6 recall@5, with qualitative cases where SimCSE retrieves the opposite-meaning sentence for 'this is not a problem.'"
+  },
+  {
+   "source": "Table 11",
+   "title": "Alignment / uniformity on STS-B test (Wang & Isola; smaller is better)",
+   "columns": [
+    "Model",
+    "Alignment",
+    "Uniformity",
+    "STS avg"
+   ],
+   "rows": [
+    [
+     "Avg. BERT-base",
+     "0.172",
+     "-1.468",
+     "56.70"
+    ],
+    [
+     "SimCSE-BERT-base",
+     "0.177",
+     "-2.313",
+     "76.16"
+    ],
+    [
+     "DiffCSE-BERT-base",
+     "0.097",
+     "-1.438",
+     "78.49"
+    ]
+   ],
+   "takeaway": "SimCSE wins on uniformity, DiffCSE on alignment (0.097 vs 0.177): the two methods shape the space in opposite directions, and DiffCSE's gain comes from tighter pairs."
+  }
+ ],
+ "metrics": [
+  {
+   "name": "STS Spearman correlation",
+   "meaning": "rank correlation between embedding cosine similarity and human similarity ratings across 7 STS tasks",
+   "better": "higher",
+   "context": "headline: 78.49 vs 76.16 SimCSE reproduction on BERT-base"
+  },
+  {
+   "name": "Transfer accuracy",
+   "meaning": "logistic-regression accuracy on 7 SentEval classification tasks using frozen embeddings",
+   "better": "higher",
+   "context": "86.86 avg for DiffCSE-BERT vs 85.81 SimCSE"
+  },
+  {
+   "name": "Recall@k (retrieval)",
+   "meaning": "fraction of the 97 all-5 similarity pairs retrieved within top k by cosine similarity",
+   "better": "higher",
+   "context": "recall@1 78.87 vs 77.84 for SimCSE on STS-B test"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Difference-sensitivity beats pure invariance for unsupervised sentence embeddings",
+   "evidence": "+2.3 STS average (78.49 vs 76.16) and +1.3/+2.2 transfer averages for BERT/RoBERTa (85.56 -> 86.86, 84.84 -> 87.04), all fully unsupervised",
+   "source": "Tables 1-2"
+  },
+  {
+   "claim": "Both loss terms are necessary - the gains are not from the discriminator alone",
+   "evidence": "removing the contrastive loss drops STS-B dev from 84.56 to 54.48; lambda=0 reduces the model to SimCSE at 81.47",
+   "source": "Tables 3, 8"
+  },
+  {
+   "claim": "The design is cheap and robust",
+   "evidence": "115MB Wikipedia, single 2080Ti, 3-6 hours, 2 epochs; DistilBERT generator suffices; masking ratio 15-40% barely moves STS-B",
+   "source": "Appendix A, Tables 6-7"
+  }
+ ],
+ "remember": [
+  "SimCSE learns invariance; DiffCSE adds a frozen MLM edit the vector must expose.",
+  "Discriminator sees only h, so f must keep every meaning-bearing detail in h.",
+  "Generator and detector are training-time scaffolding - deployment is SimCSE-identical."
+ ],
+ "self_check": [
+  {
+   "q": "Why does the discriminator condition on h rather than on the original sentence x?",
+   "a": "Because h is all it may see, D can only detect G's swaps by reading meaning off h; the gradient through h forces f to preserve those details. Feeding x directly would let D bypass h entirely and train nothing useful."
+  },
+  {
+   "q": "What role does lambda = 0.005 play, and what happens at lambda = 0?",
+   "a": "It scales the RTD loss, which runs 100-1000x larger than the contrastive loss, so a tiny weight balances them. At lambda = 0 the objective is exactly SimCSE (STS-B dev 81.47)."
+  },
+  {
+   "q": "Why is a DistilBERT generator better than BERT-large here, unlike in ELECTRA?",
+   "a": "Because D conditions on h, the RTD task is easier than vanilla ELECTRA's; BERT-large makes it too hard for D to solve, weakening the gradient signal. DistilBERT sits at the sweet spot just below encoder strength."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Contrastive learning",
+   "one_line": "pull positives together, push in-batch negatives apart",
+   "learn": "simcse-emnlp2021"
+  },
+  {
+   "concept": "ELECTRA",
+   "one_line": "train a discriminator on replaced-vs-original tokens",
+   "learn": "electra-iclr2020"
+  },
+  {
+   "concept": "Masked language modeling",
+   "one_line": "predict masked tokens from context",
+   "learn": "bert-naacl2019"
+  },
+  {
+   "concept": "Cosine similarity and temperature",
+   "one_line": "normalized dot product scaled by tau in the softmax",
+   "learn": null
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/diffcse-naacl2022/fig1.png",
+   "label": "Figure 1",
+   "section": "idea",
+   "what_to_see": "Left: Sentence Encoder with contrastive-loss formula and green h vector. Bottom: x gets Random Masking into x' with [MASK]; Generator (fixed) outputs x''. Right: Discriminator scores tokens 0/1 under Replaced Token Detection Loss.",
+   "caption": "Figure 1: Illustration of DiffCSE. On the left-hand side is a standard SimCSE model trained with regular contrastive loss on dropout transformations. On the right hand side is a conditional difference prediction model which takes the sentence vector h as input and predict the difference between x and x′′. During testing we discard the discriminator and only use h as the sentence embedding."
+  },
+  {
+   "file": "assets/figs/diffcse-naacl2022/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "Cosine-similarity distributions grouped by human rating (0-1 up to 4-5). SimCSE's bands overlap heavily between adjacent rating groups; DiffCSE's sit higher and tighter, e.g. its 4-5 group concentrates near similarity 1.",
+   "caption": "Figure 2: The distribution of cosine similarities from SimCSE/DiffCSE for STS-B test set. Along the y-axis are 5 groups of data splits based on human ratings. The x-axis is the cosine similarity."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/diffcse-naacl2022/fig1.png",
+  "source": "Figure 1 of the paper",
+  "steps": [
+   {
+    "caption": "DiffCSE in one view: the left branch is standard SimCSE, while the right branch adds a fixed generator that creates an electronic counterpart of the input, and a discriminator learns which tokens were replaced."
+   },
+   {
+    "caption": "Baseline SimCSE: the sentence encoder embeds the original sentence, and the representation of the current token is pulled toward its dropout positive and pushed away from negatives through the contrastive loss shown at the top left.",
+    "focus": [
+     [
+      0.09,
+      0.28,
+      0.4,
+      0.97
+     ]
+    ]
+   },
+   {
+    "caption": "The input sentence is first transformed by random masking: two words are swapped out for mask tokens, giving the middle sentence with holes where the replaced words used to be.",
+    "focus": [
+     [
+      0.4,
+      0.78,
+      1.0,
+      0.99
+     ]
+    ]
+   },
+   {
+    "caption": "A frozen generator, that is a masked language model whose parameters are not updated, fills the holes with plausible replacement words, producing the electronic sentence shown just above it.",
+    "focus": [
+     [
+      0.52,
+      0.55,
+      0.99,
+      0.84
+     ]
+    ]
+   },
+   {
+    "caption": "The hidden states of every token in the original and electronic sentences are fed side by side into the discriminator, the same encoder reused for both streams.",
+    "focus": [
+     [
+      0.55,
+      0.38,
+      0.93,
+      0.57
+     ]
+    ]
+   },
+   {
+    "caption": "Finally a replaced token detection loss trains the discriminator: it must output one for each token that the generator replaced and zero for every token kept from the original sentence, exactly the labels shown above the sequence.",
+    "focus": [
+     [
+      0.51,
+      0.02,
+      0.91,
+      0.44
+     ]
+    ]
+   }
+  ]
+ }
+}

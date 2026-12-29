@@ -1,0 +1,545 @@
+{
+  "id": "powerset-ce-interspeech2023",
+  "title": "Powerset multi-class cross entropy loss for neural speaker diarization",
+  "authors": [
+    "Alexis Plaquet",
+    "Hervé Bredin"
+  ],
+  "year": 2023,
+  "conference": "Interspeech",
+  "venue": "Interspeech 2023",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "speaker diarization",
+    "loss function",
+    "powerset classification",
+    "overlapping speech",
+    "end-to-end segmentation"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2310.13025",
+  "pdf_url": "https://arxiv.org/pdf/2310.13025",
+  "code_url": "https://github.com/FrenchKrab/IS2023-powerset-diarization",
+  "tldr": "Diarization models can predict one of 7 mutually exclusive classes per 5s frame — silence, single speakers, or explicit overlap pairs — instead of independent per-speaker sigmoids. No detection threshold, better error rate on 9 benchmarks, mostly on overlapping speech.",
+  "why_it_matters": "Overlapping speech is where diarization systems fail most, and the multi-label formulation hides it inside a threshold hyperparameter that must be tuned per domain. Making overlap an explicit class fixes both problems at once: the argmax at test time needs no tuning, and the model devotes capacity to the overlap pairs it used to miss. The change is nearly free to adopt — same network, bigger output layer, ordinary cross-entropy — and ships in pyannote.audio.",
+  "prerequisites": "Frame-wise binary classification, softmax and cross-entropy loss, permutation-invariant training (Hungarian matching), and the basic speaker diarization pipeline (segmentation + speaker embeddings + clustering).",
+  "problem": "End-to-end neural diarization (EEND) since 2019 has framed speaker diarization as frame-wise multi-label classification: $K_{max}$ output channels, one per speaker, each squashed by a sigmoid, trained with a permutation-invariant binary cross entropy. That formulation has three weaknesses. First, deciding who is 'active' in a frame requires a detection threshold $\\theta \\in [0,1]$ that must be tuned carefully and is sensitive to domain mismatch. Second, overlapping speech is only encoded implicitly — two independent channels happen to be high at once — so the model rarely learns to detect overlaps, which is where most diarization errors happen. Third, EEND is data-hungry and does not scale to long conversations, which is why recent 'best of both worlds' pipelines (BoBW) run the neural model only on short chunks and stitch windows together with embeddings and unsupervised clustering. Working on 5s chunks allows a tiny speaker upper bound — there is a 99% chance any 5s chunk contains fewer than $K_{max}=3$ speakers across the 9 benchmarking datasets used here — and it is this small bound that the paper exploits.",
+  "method": "The proposal is to switch the frame-wise target from multi-label to powerset multi-class encoding, inspired by Du et al. (EMNLP 2022) but made practical by the small chunk-level speaker bound.\n\n**Multi-label baseline.** The reference segmentation of an audio chunk $X$ is encoded into $K_{max}$-dimensional binary frames $y = \\{y_1, ..., y_T\\}$ with $y^k_t = 1$ if speaker $k$ is active at frame $t$. Any permutation of the $K_{max}$ dimensions is a valid target, so the loss is permutation-invariant: $L(y, \\hat{y}) = \\min_{perm(y)} L_{BCE}(perm(y), \\hat{y})$ with $\\hat{y} = f(X)$. In practice all $K_{max} \\times K_{max}$ pairwise BCE losses are computed and the Hungarian algorithm picks the minimizing permutation. The segmentation model $f$ is the pyannote.audio one: a SincNet convolutional block for frame-wise feature extraction, four bi-directional LSTMs holding most weights, two fully-connected layers, a classification layer with $K_{max}$ outputs, and a final sigmoid. At test time each $\\hat{y}^s_t$ must be compared to a detection threshold $\\theta$ — the sensitive hyperparameter.\n\n**Powerset encoding.** Instead of 3 independent channels, each frame gets exactly one of $K_{powerset} = 7$ mutually exclusive classes: $\\varnothing$ for non-speech, $\\{s_1\\}, \\{s_2\\}, \\{s_3\\}$ for single speakers, and $\\{s_1, s_2\\}, \\{s_1, s_3\\}, \\{s_2, s_3\\}$ for overlap pairs. Three-plus overlaps are ignored because they cover only 1.6% of frames in the compound dataset and 0.73% in DIHARD III. The switch changes exactly three things: output size $K_{max} \\to K_{powerset}$, activation sigmoid $\\to$ softmax, and loss binary cross-entropy $\\to$ regular cross-entropy. The detection threshold disappears, replaced by a parameter-less argmax. A prior powerset attempt (Du et al.) needed $K_{max}=16$ for whole conversations, giving $\\binom{16}{0}+\\binom{16}{1}+\\binom{16}{2}=137$ classes mostly unseen in training; the 5s-chunk pipeline keeps $K_{max}=3$ and lets the clustering stage estimate the global speaker count, so the class count stays tiny.\n\n**Permutation matching in powerset space.** Powerset permutations are trickier than multi-label ones: swapping $s_1$ and $s_2$ must also swap the pair classes $\\{s_1,s_3\\}$ and $\\{s_2,s_3\\}$. The training loop therefore: (1) converts the powerset target to multi-label encoding; (2) binarizes the prediction ($\\arg\\max_k \\hat{y}$) and converts it to multi-label; (3) runs the Hungarian matching in multi-label space; (4) permutes the target and converts it back to powerset encoding; (5) computes the cross-entropy loss in powerset space.\n\n**Pipeline context.** The segmentation model is only the first step of a BoBW pipeline built on pyannote.audio 2.1.1: a sliding 5s window with 500ms step produces local activity; speaker embeddings are extracted only from single-speaker regions (overlaps are discarded) with the pretrained SpeechBrain ECAPA-TDNN; and agglomerative clustering with a maximum centroid-distance threshold $\\delta$ stitches local speakers into global ones. Multi-label models must tune both $\\theta$ and $\\delta$; powerset models tune only $\\delta$.\n\n**Why chunking makes powerset possible.** The prior powerset formulation was designed for whole conversations and paid for it twice: with $K_{max}=16$ speakers the class count explodes to 137, and powerset encoding does not play well with a variable number of speakers because adding one speaker to a pool of $K$ introduces $K+1$ new classes. The BoBW pipeline dissolves both problems. Short chunks give a small, reliable bound on local speakers ($K_{max}=3$ covers 99% of 5s chunks in the 9 benchmarking datasets), so powerset space stays at 7 classes that are all seen frequently in training. And the global speaker count no longer needs to be estimated by the network at all: each conversation is split into chunks, diarized locally, and re-stitched by embeddings and agglomerative clustering, which figures out how many speakers a meeting actually has. Training also becomes cheaper — every conversation now provides many 5s samples instead of one whole-conversation sample, removing the reliance on unrealistic synthetic conversations that full EEND requires.\n\n**Development and tuning.** Two balanced development variants are used: *dev duration* (random 5s chunks, 8 hours, one hour per dataset) drives the learning-rate scheduler and model selection, while *dev files* (25 random files per dataset, 164 files total) drives hyperparameter tuning with pyannote.pipeline. Multi-label models must tune both the detection threshold $\\theta$ and the clustering threshold $\\delta$ there; powerset models tune only $\\delta$, since argmax needs no threshold. Domain-adaptation experiments fine-tune the segmentation model further on one dataset's training split, selecting on that dataset's full development set.\n\n**Training.** Models are trained on a compound multi-domain set — the training splits of AISHELL-4 (96h), AliMeeting (111h), AMI headset mix (81h), AMI-SDM (80h), VoxConverse (15h), REPERE (34h), Ego4D (32h) and MSDWild (60h) — deliberately excluding DIHARD III to measure domain-mismatch robustness. Adam with initial learning rate $10^{-3}$, learning rate halved after 30 epochs without improvement, model selected on local diarization error over a balanced 8-hour development set of random 5s chunks (one hour per dataset).",
+  "key_equations": [
+    {
+      "name": "Permutation-invariant multi-label loss",
+      "latex": "L(y, \\hat{y}) = \\min_{perm(y)} L_{BCE}(perm(y), \\hat{y})",
+      "intuition": "Speaker ordering is arbitrary, so training costs the cheapest permutation of the target — found by the Hungarian algorithm over pairwise binary cross entropies.",
+      "explanation": "The reference segmentation $y$ is a $T \\times K_{max}$ binary matrix whose column order is meaningless; any permutation of speakers describes the same recording. The model output $\\hat{y} = f(X)$ is compared to every valid ordering of $y$ and the smallest binary cross entropy is kept, so the network is never penalized for labeling speakers in a different order. This is what turns unsupervised clustering-like identity assignment into supervised classification. Powerset training reuses this exact matching — but in multi-label space, as a bridge.",
+      "symbols": [
+        {
+          "symbol": "y",
+          "meaning": "reference multi-label target, T × Kₘₐₓ binary frame matrix"
+        },
+        {
+          "symbol": "\\hat{y}",
+          "meaning": "model output f(X), per-speaker activity scores per frame"
+        },
+        {
+          "symbol": "perm(y)",
+          "meaning": "any permutation of the Kₘₐₓ speaker dimensions of y"
+        },
+        {
+          "symbol": "L_{BCE}",
+          "meaning": "binary cross entropy between two encodings"
+        },
+        {
+          "symbol": "X",
+          "meaning": "input audio chunk (5s in this pipeline)"
+        },
+        {
+          "symbol": "K_{max}",
+          "meaning": "upper bound on speakers per chunk (=3 here)"
+        },
+        {
+          "symbol": "f",
+          "meaning": "the segmentation network (SincNet + 4 bi-LSTMs + 2 FC layers)"
+        }
+      ]
+    },
+    {
+      "name": "Powerset class count",
+      "latex": "K_{powerset} = \\binom{K}{0} + \\binom{K}{1} + \\binom{K}{2}",
+      "intuition": "Classes are silence, single speakers, and speaker pairs, so the output size grows quadratically with the speaker bound — tiny for K=3 (7), prohibitive for K=16 (137).",
+      "explanation": "Powerset encoding assigns one dedicated class per subset of speakers of size at most two. The three binomial terms count the empty set, the singletons, and the pairs. With the chunk-level bound $K_{max}=3$ this gives $\\binom{3}{0}+\\binom{3}{1}+\\binom{3}{2} = 1+3+3 = 7$ classes. The earlier whole-conversation powerset approach needed $K_{max}=16$, hence $1+16+120=137$ classes most of which almost never appear in training — the reason that approach could not scale. Keeping $K_{max}=3$ by processing 5s chunks is what makes powerset practical here.",
+      "symbols": [
+        {
+          "symbol": "K_{powerset}",
+          "meaning": "number of mutually exclusive output classes (7 for K=3)"
+        },
+        {
+          "symbol": "K",
+          "meaning": "upper bound on active speakers in the chunk"
+        },
+        {
+          "symbol": "\\binom{K}{k}",
+          "meaning": "number of speaker subsets of size k"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluated on the official test sets of 9 benchmarks: AISHELL-4, AliMeeting, AMI (headset mix and far-field SDM), DIHARD III (11 unseen sub-domains), Ego4D (validation, test labels unavailable), MSDWild, REPERE, and VoxConverse. Powerset compound training beats multi-label compound training on the 8 in-domain datasets on average (23.5% vs 25.6% DER, 8% relative), and domain adaptation adds another 8% relative (21.7%). On DIHARD III — never seen in training — powerset improves 11% relative (29.9% vs 33.8%), evidence of better robust to domain mismatch. Error decomposition shows most gains come from missed overlapping speech (in-domain missed detection 13.1% → 9.9%). The authors claim state of the art (Feb 2023) on AISHELL-4, AliMeeting, AMI, Ego4D, MSDWild, and REPERE. Code and pretrained models released.",
+  "limitations": "Powerset classes only cover overlaps of at most two speakers — three-plus overlaps (1.6% of compound-training frames) are lumped into pair classes. The approach relies on a chunk-level speaker bound ($K_{max}=3$ holds for 99% of 5s chunks in these datasets); recordings with denser speech would need a larger bound and a quadratic class explosion. The clustering threshold $\\delta$ still must be tuned. Ego4D results use the validation set because test labels were unavailable, and DIHARD being excluded from training likely understates absolute numbers.",
+  "impact": "This became the default segmentation formulation in pyannote.audio, removing the detection-threshold hyperparameter from a widely used open diarization pipeline. The idea — explicit overlap classes — influenced subsequent overlap-aware diarization work and is a standard recipe in modern diarization toolkits. Because it changes only the output layer and the loss, it is one of the cheapest state-of-the-art improvements in the field.",
+  "reading_guide": "Start with Figure 1 to see the encoding change; Section 2 gives the multi-label + PIT formulation worth knowing first; Section 3 is the whole method (four pages of paper total). Skip Section 4 dataset details unless you need reproduction recipes — the key facts are the compound training set (Figure 2), $K_{max}=3$, and 5s windows. Table 1 and Figure 3 carry the results; Figure 3's error decomposition is the most informative single picture.",
+  "discussion_questions": [
+    "Why does making overlap an explicit class remove the detection threshold, and what would multi-label need to achieve the same?",
+    "Powerset classes grow as $O(K^2)$: at what chunk length or speaker density does the quadratic cost force a hybrid formulation?",
+    "The paper drops 3+ speaker overlaps — when would modeling triple overlaps be worth 4 more classes?",
+    "How does the Hungarian bridge (powerset → multi-label → matching → back) interact with the argmax at test time?",
+    "Could the same powerset trick replace thresholds in other frame-wise multi-label tasks, e.g. sound event detection?"
+  ],
+  "glossary": [
+    {
+      "term": "speaker diarization",
+      "explanation": "partitioning audio into homogeneous segments by speaker identity — 'who spoke when'"
+    },
+    {
+      "term": "EEND",
+      "explanation": "end-to-end neural diarization: one network maps audio directly to per-speaker activity"
+    },
+    {
+      "term": "powerset encoding",
+      "explanation": "one class per subset of active speakers (here: up to pairs), making classes mutually exclusive"
+    },
+    {
+      "term": "PIT",
+      "explanation": "permutation-invariant training: loss minimized over all valid speaker orderings, matched by the Hungarian algorithm"
+    },
+    {
+      "term": "DER",
+      "explanation": "diarization error rate: false alarm + missed detection + speaker confusion, as a fraction of speech"
+    },
+    {
+      "term": "BoBW",
+      "explanation": "'best of both worlds' pipelines: chunk-wise neural segmentation plus global embeddings and clustering"
+    },
+    {
+      "term": "SincNet",
+      "explanation": "convolutional front-end learning parametric waveform filters; here extracts frame-wise features"
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2310.13025",
+    "https://doi.org/10.21437/Interspeech.2023-205",
+    "https://github.com/FrenchKrab/IS2023-powerset-diarization"
+  ],
+  "one_liner": "Make each frame belong to one of 7 mutually exclusive classes — including explicit overlap pairs — instead of 3 independent sigmoids plus a threshold.",
+  "keywords": [
+    {
+      "term": "speaker diarization",
+      "meaning": "who spoke when: partition audio into per-speaker segments",
+      "foundation": "voice-activity-diarization"
+    },
+    {
+      "term": "powerset classification",
+      "meaning": "one exclusive class per subset of active labels",
+      "foundation": null
+    },
+    {
+      "term": "permutation-invariant training",
+      "meaning": "loss minimized over speaker orderings via Hungarian matching",
+      "foundation": null
+    },
+    {
+      "term": "cross entropy",
+      "meaning": "penalty between predicted class distribution and target",
+      "foundation": "cross-entropy"
+    },
+    {
+      "term": "DER",
+      "meaning": "false alarm + missed detection + speaker confusion rate",
+      "foundation": "classification-metrics"
+    },
+    {
+      "term": "overlap detection",
+      "meaning": "finding frames where two or more speakers talk at once",
+      "foundation": null
+    },
+    {
+      "term": "clustering threshold",
+      "meaning": "max centroid distance to merge speaker clusters (delta)",
+      "foundation": "speaker-embeddings"
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 20
+  },
+  "read_first": [
+    "pyannote-icassp2020"
+  ],
+  "read_next": [
+    "ecapa-tdnn-interspeech2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\\n  A[5s audio chunk] --> B[SincNet + 4 bi-LSTMs]\\n  B --> C[softmax over 7 powerset classes]\\n  C --> D[argmax: silence / s1 / s2 / s3 / pairs]\\n  D --> E[speaker embeddings on single-speaker regions]\\n  E --> F[agglomerative clustering with threshold delta]\\n  F --> G[global diarization output]"
+  },
+  "idea_in_5": "Multi-label diarization predicts one independent activity channel per speaker and needs a tuned detection threshold. This paper instead assigns each frame exactly one powerset class: none, one speaker, or an overlap pair. With 3 speakers per 5-second chunk, that is 7 mutually exclusive classes and a plain softmax. Permutation invariance survives: the Hungarian matching runs in multi-label space, then cross-entropy is computed in powerset space. Across 9 benchmarks this removes the threshold and improves error mostly on overlapping speech.",
+  "analogy": "Multi-label asks three friends separately \"are you talking?\" — each yes/no needs a cutoff, and talking over each other is an accident. Powerset asks \"which arrangement is this?\" — one answer per moment, with a dedicated slot for Alice-and-Bob overlap.",
+  "toy_example": "A 5s chunk with Alice, Bob, Carol: frames 1-5 Alice solo → class {s1}; frames 6-9 Alice+Bob → class {s1,s2}; frames 10-12 Bob solo → {s2}; frames 13-15 silence → ∅. The network outputs 7 probabilities per frame and takes the argmax — no threshold anywhere. If the model instead called the overlap frames {s1} and {s2} (multi-label), both would survive a 0.5 threshold but the model never learned what overlap looks like; under powerset those frames are a single green row in Figure 1 with its own training signal.",
+  "walkthrough": [
+    {
+      "title": "Slice audio into 5s chunks",
+      "what": "sliding window, 500ms step; local speakers per chunk bounded by Kmax=3",
+      "why": "99% of chunks hold fewer than 3 speakers"
+    },
+    {
+      "title": "Encode each frame as one powerset class",
+      "what": "∅, {s1}, {s2}, {s3}, {s1,s2}, {s1,s3}, {s2,s3} — exactly one per frame",
+      "why": "overlap gets its own training signal"
+    },
+    {
+      "title": "Bridge permutations through multi-label space",
+      "what": "convert target and binarized prediction to multi-label, Hungarian-match, convert back",
+      "why": "powerset permutations are coupled to speaker swaps"
+    },
+    {
+      "title": "Train with plain cross-entropy",
+      "what": "softmax over 7 outputs, Adam at 1e-3, LR halved after 30 idle epochs",
+      "why": "no PIT-BCE, no threshold tuning in the loss"
+    },
+    {
+      "title": "Test with argmax + embeddings + clustering",
+      "what": "argmax replaces threshold θ; ECAPA-TDNN on single-speaker frames; agglomerative clustering with δ",
+      "why": "only δ remains to tune"
+    }
+  ],
+  "pseudocode": {
+    "lang": "text",
+    "code": "# Step 1: slice each conversation into 5s chunks (500ms step); Kmax = 3\\n# Step 2: encode each frame t as one of 7 powerset classes:\\n#          y_t in {empty, {s1}, {s2}, {s3}, {s1,s2}, {s1,s3}, {s2,s3}}\\n# Step 3: forward chunk X -> 7 logits; prediction = argmax\\n# Step 4: convert target and prediction to multi-label encodings\\n#         run Hungarian matching; permute target; convert back to powerset\\n# Step 5: loss = cross_entropy(powerset target, softmax logits)\\n# Step 6: at test time: argmax activity -> embeddings on single-speaker\\n#         frames (ECAPA-TDNN) -> agglomerative clustering with threshold delta"
+  },
+  "results_tables": [
+    {
+      "caption": "Table 1: Performance on 8 different datasets. We report diarization error rates on the official test sets (with the exception of Ego4D validation set because test labels are not available). Best result for each dataset are reported in bold (as well as those less than 5% worse relatively). No forgiveness collar is used for evaluation, except for numbers in italics with a grey background computed with a 250ms forgiveness collar (to allow comparison with some results reported in the literature). The starred rows indicate the winning (ensemble) submission to the VoxSRC or DIHARD III challenges. All values are diarization error rate (%) — lower is better.",
+      "columns": [
+        "System",
+        "AISHELL-4",
+        "AliMeeting",
+        "AMI-IHM",
+        "AMI-SDM",
+        "Ego4D v1 val",
+        "MSDWild",
+        "REPERE",
+        "VoxConverse",
+        "in-domain avg",
+        "DIHARD III"
+      ],
+      "rows": [
+        [
+          "Pretrained pyannote/segmentation baseline",
+          "14.7",
+          "26.1",
+          "19.0",
+          "29.1",
+          "63.2",
+          "34.8",
+          "8.5",
+          "11.9",
+          "25.9",
+          "23.7"
+        ],
+        [
+          "Multi-label compound training",
+          "17.1",
+          "27.2",
+          "22.3",
+          "24.7",
+          "58.7",
+          "33.5",
+          "9.0",
+          "12.1",
+          "25.6",
+          "33.8"
+        ],
+        [
+          "Multi-label + domain adaptation",
+          "14.0",
+          "25.7",
+          "19.8",
+          "24.5",
+          "52.4",
+          "27.1",
+          "9.1",
+          "11.3",
+          "23.0",
+          "22.4"
+        ],
+        [
+          "Multi-label + 250ms forgiveness collar",
+          "8.3",
+          "15.7",
+          "12.2",
+          "16.3",
+          "43.0",
+          "16.0",
+          "6.9",
+          "6.4",
+          "15.6",
+          "12.3"
+        ],
+        [
+          "Powerset compound training",
+          "16.9",
+          "23.3",
+          "19.7",
+          "22.0",
+          "57.2",
+          "29.2",
+          "8.4",
+          "11.6",
+          "23.5",
+          "29.9"
+        ],
+        [
+          "Powerset + domain adaptation",
+          "13.2",
+          "24.5",
+          "18.0",
+          "22.9",
+          "48.2",
+          "28.5",
+          "8.2",
+          "10.4",
+          "21.7",
+          "21.3"
+        ],
+        [
+          "Powerset + 250ms forgiveness collar",
+          "7.6",
+          "15.8",
+          "11.2",
+          "15.3",
+          "38.9",
+          "18.6",
+          "6.3",
+          "5.8",
+          "14.9",
+          "12.1"
+        ],
+        [
+          "State of the art as of Feb. 2023",
+          "16.1",
+          "23.5",
+          "19.0",
+          "23.7",
+          "67.2",
+          "22.0",
+          "12.6",
+          "5.1",
+          "16.8",
+          "-"
+        ]
+      ],
+      "source": "Table 1 of the paper"
+    },
+    {
+      "caption": "Robustness to domain mismatch on DIHARD III (11 sub-domains never seen in compound training) and where the improvement comes from. DER in %; missed-detection averaged over in-domain datasets.",
+      "columns": [
+        "Measure",
+        "Multi-label",
+        "Powerset",
+        "Change"
+      ],
+      "rows": [
+        [
+          "DIHARD III DER, compound training",
+          "33.8",
+          "29.9",
+          "-11% relative"
+        ],
+        [
+          "DIHARD III DER, with domain adaptation",
+          "22.4",
+          "21.3",
+          "-5% relative"
+        ],
+        [
+          "Missed detection, in-domain average",
+          "13.1",
+          "9.9",
+          "-3.2 points"
+        ]
+      ],
+      "source": "Sections 5 and Figure 3 of the paper"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "DER (diarization error rate)",
+      "meaning": "fraction of speech time that is falsely alarmed, missed, or assigned to the wrong speaker",
+      "better": "lower",
+      "context": "in-domain average drops 25.6% → 23.5% (compound) and 23.0% → 21.7% (with domain adaptation)"
+    },
+    {
+      "name": "Missed detection rate",
+      "meaning": "speech time the system fails to attribute to anyone — dominated by overlaps",
+      "better": "lower",
+      "context": "13.1% → 9.9% in-domain average; the main source of the powerset gain"
+    },
+    {
+      "name": "Tuned hyperparameters",
+      "meaning": "thresholds the pipeline needs before deployment",
+      "better": "fewer",
+      "context": "multi-label needs detection threshold θ and clustering δ; powerset needs only δ"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Powerset training consistently beats multi-label on in-domain data",
+      "evidence": "average DER 25.6% → 23.5% across 8 datasets (8% relative); with domain adaptation 21.7%",
+      "source": "Table 1"
+    },
+    {
+      "claim": "It is also more robust to unseen domains",
+      "evidence": "DIHARD III DER 33.8% → 29.9% (11% relative) with DIHARD excluded from training",
+      "source": "Table 1 / Section 5"
+    },
+    {
+      "claim": "The gain comes mostly from missed overlapping speech",
+      "evidence": "in-domain missed detection 13.1% → 9.9%; explicit overlap classes fix exactly this error",
+      "source": "Figure 3"
+    }
+  ],
+  "remember": [
+    "One exclusive class per frame: 7 = silence, 3 speakers, 3 overlap pairs",
+    "Argmax replaces the detection threshold — one less sensitive hyperparameter",
+    "Hungarian matching still works: bridge through multi-label space"
+  ],
+  "self_check": [
+    {
+      "q": "Why did the earlier powerset attempt (Kmax=16) fail to scale?",
+      "a": "16 speakers give 137 powerset classes, most almost never seen in training; the 5s-chunk pipeline keeps Kmax=3, hence 7 classes."
+    },
+    {
+      "q": "What replaces the detection threshold θ at test time?",
+      "a": "a parameter-less argmax over the 7 powerset logits."
+    },
+    {
+      "q": "Why is permutation matching done in multi-label space rather than powerset space?",
+      "a": "swapping two speakers also swaps their pair classes, so the clean Hungarian formulation only applies in multi-label encoding."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "cross-entropy loss",
+      "one_line": "penalizes distance between predicted and target class distributions",
+      "learn": "cross-entropy"
+    },
+    {
+      "concept": "softmax",
+      "one_line": "turns logits into one probability distribution over exclusive classes",
+      "learn": "softmax"
+    },
+    {
+      "concept": "speaker embeddings",
+      "one_line": "fixed vectors summarizing who is speaking, used for clustering",
+      "learn": "speaker-embeddings"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/powerset-ce-interspeech2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Top: 3 binary speaker rows (multi-label) where overlaps require two rows high at once. Bottom: 7 mutually exclusive powerset rows, overlap frames in green as their own class.",
+      "caption": "Figure 1: From multi-label to powerset multi-class encoding. While powerset classes are mutually exclusive, several multi-label classes must be active at the same time to encode overlapping speakers."
+    },
+    {
+      "file": "assets/figs/powerset-ce-interspeech2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Hours per dataset in the compound training set: AliMeeting 111h and AISHELL-4 96h dominate; DIHARD III is excluded to test domain mismatch.",
+      "caption": "Figure 2: Compound multi-domain training set."
+    },
+    {
+      "file": "assets/figs/powerset-ce-interspeech2023/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Stacked DER per DIHARD sub-domain for multi-label vs powerset (hatched = overlap-related errors): powerset bars are shorter mostly in the missed-detection component.",
+      "caption": "Figure 3: Decomposition of diarization error rate on DIHARD III in terms of its false alarm, missed detection, and speaker confusion components. Errors happening in conjunction with overlapping speakers are hatched."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/powerset-ce-interspeech2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Two encodings of the same diarization target: multi-label (top) versus powerset multi-class (bottom)."
+      },
+      {
+        "caption": "Multi-label: one row per speaker; 1s mark the frames where that speaker talks.",
+        "focus": [
+          [
+            0.12,
+            0.05,
+            0.98,
+            0.25
+          ]
+        ]
+      },
+      {
+        "caption": "Ground truth: alice speaks alone, bob joins, and carol overlaps bob at the end.",
+        "focus": [
+          [
+            0.13,
+            0.32,
+            0.98,
+            0.45
+          ]
+        ]
+      },
+      {
+        "caption": "Zoom at the end: carol and bob overlap, so two rows carry 1s in the same frames (faded 1s).",
+        "focus": [
+          [
+            0.6,
+            0.12,
+            0.985,
+            0.255
+          ]
+        ]
+      },
+      {
+        "caption": "Powerset: one row per subset of speakers; the classes are mutually exclusive, only one row active per frame.",
+        "focus": [
+          [
+            0.13,
+            0.47,
+            0.985,
+            0.94
+          ]
+        ]
+      },
+      {
+        "caption": "Silence (empty set) and solo speech (yellow {s1}) each light a single row.",
+        "focus": [
+          [
+            0.13,
+            0.512,
+            0.985,
+            0.638
+          ]
+        ]
+      },
+      {
+        "caption": "Overlap becomes its own class, {s1,s2} — training is plain cross-entropy, no permutation-minimum needed.",
+        "focus": [
+          [
+            0.13,
+            0.755,
+            0.985,
+            0.821
+          ]
+        ]
+      }
+    ]
+  }
+}

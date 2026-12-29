@@ -1,0 +1,562 @@
+{
+ "id": "gpytorch-neurips2018",
+ "title": "GPyTorch: Blackbox Matrix-Matrix Gaussian Process Inference with GPU Acceleration",
+ "authors": [
+  "Jacob R. Gardner",
+  "Geoff Pleiss",
+  "David Bindel",
+  "Kilian Q. Weinberger",
+  "Andrew Gordon Wilson"
+ ],
+ "venue": "NeurIPS 2018",
+ "award": null,
+ "conference": "NeurIPS",
+ "year": 2018,
+ "domain": "ml",
+ "arxiv_id": "1809.11165",
+ "pdf_url": "https://papers.nips.cc/paper_files/paper/2018/file/27e8e17134dd7083b050476733207ea1-Paper.pdf",
+ "code_url": "https://gpytorch.ai",
+ "verified": true,
+ "difficulty": 3,
+ "time_to_read": {
+  "quick": 12,
+  "full": 30
+ },
+ "one_liner": "One batched conjugate-gradient routine computes everything exact Gaussian process inference needs, cutting O($n^{3}$) Cholesky to O($n^{2}$) matrix-matrix work on GPUs.",
+ "tldr": "A single batched conjugate-gradient call computes the GP solve, log determinant and derivatives from matrix-matrix multiplies. Exact inference drops from O($n^{3}$) to O($n^{2}$), up to 32x faster on GPUs; new models take under 50 lines. Ships as GPyTorch.",
+ "remember": [
+  "Batched conjugate gradients return the solve, trace terms and log determinant in one call.",
+  "Matrix-matrix multiplies, not decompositions, are what GPUs actually run fast.",
+  "A rank-5 pivoted Cholesky preconditioner slashes CG iterations for free."
+ ],
+ "prerequisites": "Comfort with Gaussian process regression at the level of Rasmussen & Williams - the predictive mean and covariance, kernel matrices, and hyperparameters trained by marginal likelihood. Basic numerical linear algebra helps: what a linear solve is, and why direct decomposition of an n-by-n matrix costs O($n^{3}$). No exposure to conjugate gradients or preconditioning is assumed; the paper explains both, and this page's walkthrough follows the same path.",
+ "prerequisites_v2": [
+  {
+   "concept": "Gaussian process regression",
+   "one_line": "Kernel method that puts a full distribution over functions and predicts with a posterior mean and variance.",
+   "learn": null
+  },
+  {
+   "concept": "Linear solve and Cholesky decomposition",
+   "one_line": "Solving Kx = y exactly by factoring K, costing O($n^{3}$) time on dense matrices.",
+   "learn": null
+  },
+  {
+   "concept": "Low-rank approximation",
+   "one_line": "Summarizing a matrix with a few rank-one pieces; the pivoted Cholesky preconditioner exploits this.",
+   "learn": "https://paperaward.github.io/paper/svd-low-rank/"
+  },
+  {
+   "concept": "Stochastic gradient methods",
+   "one_line": "Trading exactness for speed to make optimization scale - the same philosophy this paper applies to inference.",
+   "learn": "https://paperaward.github.io/paper/gradient-descent/"
+  }
+ ],
+ "idea_in_5": "Exact Gaussian process inference needs a linear solve, a log determinant, and a matrix-inverse trace term, each O($n^{3}$) via Cholesky decomposition. BBMM computes all three from a single batched conjugate-gradient call that only ever multiplies the kernel matrix by other matrices. That moves exact inference from O($n^{3}$) to O($n^{2}$) and lets GPUs do the heavy lifting. A rank-5 pivoted Cholesky preconditioner then cuts the iterations further at negligible cost. The framework ships as GPyTorch on PyTorch.",
+ "analogy": "Thousands of tiny matrix-vector products are like individual orders a kitchen cannot pipeline; one large matrix-matrix multiply is a banquet batch. BBMM hands the kernel one batch at a time and the GPU - an industrial kitchen - cooks the whole course in a single pass.",
+ "problem": "Gaussian processes are among the most principled tools for small-data Bayesian modeling, but their standard inference engine is a Cholesky decomposition: O($n^{3}$) time, poor GPU utilization, and a tight coupling between the model and its inference procedure. Every new GP variant - multi-output models, sparse approximations, deep kernels - historically required a custom inference implementation, which slowed research down. Iterative matrix-vector alternatives existed, but they ran several sequential Krylov subroutines, lost orthogonality in Lanczos tridiagonalization, and still did not exploit GPUs well.",
+ "why_it_matters": "GP inference becomes one line of linear algebra the hardware loves, so exact GPs and every scalable approximation - SGPR, FITC, SKI, deep kernel learning - share a single engine written in under 50 lines each. Datasets that previously needed approximation now fit exactly on a GPU, up to 32x faster than CPU Cholesky engines, and the stochastic solves can even regularize away Cholesky's numerical jitter. The library, GPyTorch, made this the default GP toolkit for PyTorch users.",
+ "method": "**The three expensive terms.** Exact GP prediction and training need only three operations on the kernel matrix $\\hat{K}_{XX} = K_{XX} + \\sigma^2 I$: the linear solve $\\hat{K}_{XX}^{-1} y$ for the predictive mean, the log determinant $\\log|\\hat{K}_{XX}|$ for the marginal likelihood, and the trace $\\mathrm{Tr}(\\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta})$ for its derivative with respect to hyperparameters. Classical engines compute all three from one Cholesky factorization at O($n^{3}$) cost that parallelizes poorly. Matrix-vector-multiply (MVM) methods based on conjugate gradients and stochastic Lanczos quadrature avoid the factorization, but issue several independent sequential Krylov calls, and Lanczos tridiagonalization needs O(np) storage and loses orthogonality numerically.\n\n**Modified batched conjugate gradients (mBCG).** The paper's fix is one algorithm that produces everything in a single call. Standard CG solves $\\hat{K}_{XX} u = y$ iteratively. mBCG generalizes it in two ways: it solves against many right-hand sides at once, taking a matrix $[y, z_1, \\ldots, z_t]$ as input, and it simultaneously returns partial Lanczos tridiagonalizations $\\tilde{T}_1, \\ldots, \\tilde{T}_t$ of $\\hat{K}_{XX}$ with respect to each probe vector $z_i$. The solves give $u_0 = \\hat{K}_{XX}^{-1} y$ directly. The remaining work - one matrix-matrix multiply with the kernel derivative - turns the returned solves $u_i = \\hat{K}_{XX}^{-1} z_i$ into the stochastic trace estimate, and the tridiagonal terms into the log determinant estimate. Per-iteration work is dominated by large parallel matrix-matrix products; everything downstream is negligible. The tridiagonal terms come from a trick of Saad's that adds O(1) work per CG iteration, so Lanczos is never actually run, dodging its storage and stability problems.\n\n**Stochastic trace and log determinant.** With i.i.d. Rademacher probes $z_i$ (zero mean, identity covariance), the Hutchinson-style identity $\\mathrm{Tr}(A) = \\mathbb{E}[z_i^\\top A z_i]$ turns the trace term into an average of $t$ quadratic forms. For the log determinant, mBCG's partial decompositions $\\tilde{Q}_i \\tilde{T}_i \\tilde{Q}_i^\\top$ yield the estimate $\\frac{1}{t}\\sum_i e_1^\\top (\\log \\tilde{T}_i) e_1$, using only the first column of each $\\tilde{Q}_i$ - a consequence of Lanczos starting from $z_i$ making $\\tilde{Q}_i z_i = e_1$. Both estimators are unbiased and sharpen as iterations grow.\n\n**Complexity and space.** Each mBCG iteration is one kernel multiply, costing $\\Xi(\\hat{K}_{XX})$ - $O(n^2 t)$ for a standard dense kernel - so p iterations run in $O(p\\,\\Xi(\\hat{K}_{XX}))$ time using only O(nt) storage. For a dense kernel this is O($n^{2}$), a strict asymptotic improvement over Cholesky's O($n^{3}$), with none of Lanczos' extra memory.\n\n**Preconditioning.** Iterations are still sequential, so the paper trades a little work per step for far fewer steps: solve $\\tilde{P}^{-1}\\hat{K}_{XX} u = \\tilde{P}^{-1} y$ with preconditioner $\\tilde{P} = L_k L_k^\\top + \\sigma^2 I$ built from a rank-k pivoted Cholesky decomposition $K_{XX} \\approx L_k L_k^\\top$. Two requirements make this practical: solves and log determinants of $\\tilde{P}$ cost only O($nk^{2}$), and - crucially - mBCG estimates $\\log|\\tilde{P}^{-1}\\hat{K}_{XX}|$, so $\\log|\\hat{K}_{XX}| = \\log|\\tilde{P}^{-1}\\hat{K}_{XX}| + \\log|\\tilde{P}|$ with the second term exact. Theory backs the heuristic: for univariate RBF kernels the condition number of $\\tilde{P}^{-1}\\hat{K}_{XX}$ is at most $(1 + O(n e^{-bk}))^2$, so CG convergence improves exponentially in the preconditioner rank k, and the log determinant estimate sharpens with the same decay.\n\n**Blackbox programmability.** Because the engine only needs a routine multiplying the kernel by an n-by-t matrix and its derivative, every model in the GP zoo becomes a few lines: Bayesian linear regression is O(ptnd), the SoR/SGPR approximation $(K_{XU}K_{UU}^{-1}K_{UX} + \\sigma^2 I)$ is $O(tnm + tm^3)$, and SKI with a Toeplitz $K_{UU}$ is $O(tn + t m \\log m)$ - each cheaper than the Cholesky route. Kernel sums and products compose automatically, since $(K_1 K_2 + K_3)M = K_1(K_2 M) + K_3 M$.\n\n**Numerical stability as a side benefit.** Cholesky-based engines frequently add noise - jitter - to the diagonal of the kernel matrix to survive its tiny eigenvalues, and double precision costs extra compute to compensate. mBCG's iterative solves ignore exactly those fragile directions, so the experiments find CG matching or beating float Cholesky on solve residual (Figure 2) without jitter and without double precision, and the truncated solves act as a mild regularizer that even improves final test error on a few datasets. The paper's surprising conclusion: for exact GPs it can pay to avoid the Cholesky decomposition entirely - terminate the pivoted algorithm after five rows for preconditioning, and let CG, not the factorization, do the solving. The same call also extends beyond Gaussian likelihoods: one mBCG invocation computes the KL divergence between two multivariate Gaussians, the most expensive term of the ELBO used by variational GP classifiers.",
+ "experiments": "Three families of models are benchmarked on an Intel Xeon E5-2650 CPU and an NVIDIA Titan Xp GPU: exact GPs on five UCI regression datasets (Skillcraft n=3338 down to Autompg n=392 - the largest that fit in GPU memory), SGPR with 300 inducing points on five datasets up to n=49k, and SKI with 10,000 inducing points and deep kernels on five datasets up to n=515k. All methods use Adam with identical hyperparameters; BBMM runs at most p=20 CG iterations with t=10 Rademacher probes and a rank-5 pivoted Cholesky preconditioner. Baselines are GPFlow's Cholesky engines (exact, SGPR) and the Dong et al. Lanczos-based inference of SKI+deep kernel learning.",
+ "limitations": "The paper targets Gaussian likelihoods; non-Gaussian likelihoods need variational techniques layered on the same machinery. Stochastic trace and log determinant estimates introduce noise that grows with fewer probes or iterations, and the convergence theory (Lemma 1, Theorem 1) is proved only for univariate RBF kernels, though experiments cover deep Matern kernels too. BBMM accelerates inference but does not change the O($n^{2}$) kernel-formation bottleneck that sparse approximations exist to bypass, and GPU overhead means small datasets see little speedup. Finally, the SKI comparison is against Dong et al.'s engine rather than a Cholesky one, since SKI is not intended for Cholesky inference.",
+ "impact": "GPyTorch became one of the standard GP libraries, and BBMM is now the default inference strategy in it. The paper's clearest message - avoid Cholesky even for exact GPs, because batched iterative methods are both faster and numerically gentler - reshaped how kernel methods are implemented, and its preconditioned-CG analysis made low-rank pivoted Cholesky a standard trick beyond GPs.",
+ "reading_guide": "Quick pass: one-liner, remember bullets, and Figure 1 - the speedup bars say the whole story. Full read: Section 4 for mBCG and the two estimators, Section 4.1 for the preconditioner and its bounds, then Section 5 to see how three GP models collapse into a few lines each. Figure 4 is the preconditioner's case study; Figure 2 is the surprise worth pausing on. If Lanczos quadrature from Dong et al. is new, skim its related-work section first.",
+ "toy_example": "Fit a 1D RBF-kernel GP to 50 noisy points on a GPU. Instead of factoring the 50x50 kernel, write one function: multiply $\\hat{K}_{XX}$ by a 50x10 matrix (the labels column plus 9 Rademacher probes). Run 20 mBCG iterations. The first returned column approximates $\\hat{K}^{-1}y$ - the posterior mean weights - the probe columns give the trace term for gradients, and the small tridiagonal outputs give the log determinant. Train the lengthscale and noise by gradient ascent. Prediction on a test point is one more kernel-vector product.",
+ "walkthrough": [
+  {
+   "title": "Identify the three terms inference needs",
+   "what": "Predictive mean needs $\\hat{K}^{-1}y$; marginal likelihood needs $\\log|\\hat{K}|$; hyperparameter gradients need $\\mathrm{Tr}(\\hat{K}^{-1} d\\hat{K}/d\\theta)$.",
+   "why": "Everything else in a GP engine reduces to these three, so optimizing them optimizes the whole framework."
+  },
+  {
+   "title": "Replace Cholesky with batched CG",
+   "what": "mBCG solves $\\hat{K}u = [y, z_1..z_t]$ for all right-hand sides at once using matrix-matrix multiplies with the kernel.",
+   "why": "Dense matrix-matrix products are what GPUs execute fastest, unlike the sequential divide-and-conquer of Cholesky."
+  },
+  {
+   "title": "Estimate the trace from probe solves",
+   "what": "Averaging $z_i^\\top \\hat{K}^{-1} (d\\hat{K}/d\\theta) z_i$ over t=10 Rademacher probes gives an unbiased trace estimate.",
+   "why": "Hutchinson's identity converts an expensive matrix trace into quadratic forms mBCG already computed."
+  },
+  {
+   "title": "Get the log determinant without Lanczos",
+   "what": "mBCG's byproduct tridiagonal terms $\\tilde{T}_i$ yield $\\frac{1}{t}\\sum_i e_1^\\top(\\log\\tilde{T}_i)e_1$ at O(1) extra cost per iteration.",
+   "why": "Runs Lanczos' estimate without Lanczos, avoiding its O(np) storage and loss of orthogonality."
+  },
+  {
+   "title": "Precondition with rank-5 pivoted Cholesky",
+   "what": "Build $\\tilde{P} = L_5 L_5^\\top + \\sigma^2 I$ from the first five pivoted Cholesky rows; solves and its log determinant cost O($nk^{2}$).",
+   "why": "Condition number decays exponentially in rank, so CG converges in far fewer sequential steps at no real cost."
+  },
+  {
+   "title": "Add log|P| back exactly",
+   "what": "Recover the true log determinant as the estimate of $\\log|\\tilde{P}^{-1}\\hat{K}|$ plus the exactly computed $\\log|\\tilde{P}|$.",
+   "why": "Preconditioning must not corrupt the likelihood; this identity keeps it exact and improving as rank grows."
+  },
+  {
+   "title": "Plug in any model via its kernel multiply",
+   "what": "Provide kernel-times-matrix routines: exact RBF O($n^{2}$), SGPR's SoR term, or SKI's sparse interpolation grid - each under 50 lines.",
+   "why": "Complexity of each model follows from its multiply; new GP models need no new inference engine at all."
+  }
+ ],
+ "pseudocode": [
+  "# BBMM inference step (one call serves training and prediction)",
+  "input: kernel multiply routines for K_hat = K + $sigma^{2}$ I and dK_hat/dtheta",
+  "probes z_1..z_t ~ Rademacher; right-hand side y",
+  "L_5 = pivoted_cholesky(K, rank=5); P_tilde = L_5 L_$5^{T}$ + $sigma^{2}$ I",
+  "u_0..u_t, T_1..T_t = mBCG(P_tilde^-1 K_hat, [y, z_1..z_t], p=20 iters)",
+  "    # each iteration: one matrix-matrix multiply with the preconditioned kernel",
+  "solve = u_0                                    # K_hat^-1 y",
+  "trace = (1/t) sum_i (u_i . (dK_hat/dtheta) z_i) # stochastic trace",
+  "logdet = (1/t) sum_i $e1^{T}$ log(T_i) e1 + log|P_tilde|  # exact log|P| added back",
+  "return solve, trace, logdet, and their theta-gradients"
+ ],
+ "key_equations": [
+  {
+   "name": "GP predictive distribution",
+   "latex": "\\mu_{f|D}(x^*) = \\mu(x^*) + k_{Xx^*}^\\top \\hat{K}_{XX}^{-1} y, \\qquad k_{f|D}(x^*, x^{*\\prime}) = k_{x^* x^{*\\prime}} - k_{Xx^*}^\\top \\hat{K}_{XX}^{-1} K_{Xx^{*\\prime}}",
+   "explanation": "Posterior mean and covariance at test inputs, in terms of kernel vectors against training data and the inverse of the noise-augmented kernel matrix.",
+   "intuition": "Predictions are weighted similarities to training points, with weights set by solving one linear system against the labels.",
+   "symbols": [
+    {
+     "symbol": "$\\hat{K}_{XX} = K_{XX} + \\sigma^2 I$",
+     "meaning": "kernel matrix plus noise jitter"
+    },
+    {
+     "symbol": "$k_{Xx^*}$",
+     "meaning": "kernel values between training points and the test point"
+    },
+    {
+     "symbol": "$y$",
+     "meaning": "training labels"
+    },
+    {
+     "symbol": "$\\sigma^2$",
+     "meaning": "Gaussian likelihood noise variance"
+    }
+   ]
+  },
+  {
+   "name": "Marginal likelihood gradient",
+   "latex": "\\frac{dL}{d\\theta} = y^\\top \\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta} \\hat{K}_{XX}^{-1} y + \\mathrm{Tr}\\left(\\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta}\\right)",
+   "explanation": "Gradient of the log marginal likelihood w.r.t. hyperparameters - the source of both inference terms BBMM must estimate.",
+   "intuition": "One term rewards fitting the labels, the trace term penalizes hyperparameters that make the kernel overconfident.",
+   "symbols": [
+    {
+     "symbol": "$L$",
+     "meaning": "log marginal likelihood"
+    },
+    {
+     "symbol": "$\\theta$",
+     "meaning": "hyperparameters: lengthscale, noise, inducing points, deep-kernel weights"
+    },
+    {
+     "symbol": "$\\frac{d\\hat{K}_{XX}}{d\\theta}$",
+     "meaning": "derivative of the kernel matrix w.r.t. one hyperparameter"
+    }
+   ]
+  },
+  {
+   "name": "Modified batched CG (mBCG)",
+   "latex": "[u_0, u_1, \\ldots, u_t] = \\hat{K}_{XX}^{-1} [y, z_1, \\ldots, z_t], \\qquad \\tilde{T}_1, \\ldots, \\tilde{T}_t",
+   "explanation": "One mBCG call returns batched solves of the kernel matrix and partial Lanczos tridiagonalizations with respect to each probe vector.",
+   "intuition": "A single Krylov sweep now serves the solve, the gradient's trace term, and the log determinant simultaneously.",
+   "symbols": [
+    {
+     "symbol": "$z_1, \\ldots, z_t$",
+     "meaning": "Rademacher probe vectors (t=10 in experiments)"
+    },
+    {
+     "symbol": "$u_i$",
+     "meaning": "i-th column of the batched solve, $\\hat{K}_{XX}^{-1} z_i$"
+    },
+    {
+     "symbol": "$\\tilde{T}_i$",
+     "meaning": "partial tridiagonalization of $\\hat{K}_{XX}$ from probe $z_i$, in O(1) extra work per iteration"
+    },
+    {
+     "symbol": "$p$",
+     "meaning": "number of CG iterations (20 in experiments)"
+    }
+   ]
+  },
+  {
+   "name": "Stochastic trace estimator",
+   "latex": "\\mathrm{Tr}\\left(\\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta}\\right) = \\mathbb{E}\\left[z_i^\\top \\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta} z_i\\right] \\approx \\frac{1}{t}\\sum_{i=1}^{t} z_i^\\top \\hat{K}_{XX}^{-1} \\frac{d\\hat{K}_{XX}}{d\\theta} z_i",
+   "explanation": "Hutchinson's identity: with zero-mean, unit-covariance probes the trace equals an expectation of quadratic forms, estimated by averaging over t samples.",
+   "intuition": "Random directions probe the matrix on average exactly, so a handful of solves replaces the full inverse.",
+   "symbols": [
+    {
+     "symbol": "$z_i$",
+     "meaning": "i.i.d. probes with $\\mathbb{E}[z_i] = 0$, $\\mathbb{E}[z_i z_i^\\top] = I$"
+    },
+    {
+     "symbol": "$t$",
+     "meaning": "number of probe vectors averaged"
+    },
+    {
+     "symbol": "$\\mathrm{Tr}(A)$",
+     "meaning": "sum of diagonal entries of A"
+    }
+   ]
+  },
+  {
+   "name": "Lanczos-free log determinant estimate",
+   "latex": "\\log|\\hat{K}_{XX}| \\approx \\frac{1}{t} \\sum_{i=1}^{t} e_1^\\top (\\log \\tilde{T}_i)\\, e_1",
+   "explanation": "Each probe's partial tridiagonalization gives a log-determinant contribution readable from its first entry, averaging to an unbiased estimate of the full log determinant.",
+   "intuition": "Lanczos from a probe makes $\\tilde{Q}_i z_i = e_1$, so the whole quadratic form collapses to the (1,1) entry of $\\log \\tilde{T}_i$.",
+   "symbols": [
+    {
+     "symbol": "$\\tilde{T}_i$",
+     "meaning": "partial tridiagonalization from probe $z_i$"
+    },
+    {
+     "symbol": "$e_1$",
+     "meaning": "first column of the identity matrix"
+    },
+    {
+     "symbol": "$\\log \\tilde{T}_i$",
+     "meaning": "matrix logarithm of the small t-by-t tridiagonal matrix"
+    }
+   ]
+  },
+  {
+   "name": "Preconditioned system and its condition number",
+   "latex": "\\tilde{P}^{-1}\\hat{K}_{XX} u = \\tilde{P}^{-1} y, \\qquad \\tilde{P} = L_k L_k^\\top + \\sigma^2 I, \\qquad \\kappa(\\tilde{P}_k^{-1}\\hat{K}_{XX}) \\leq (1 + O(n e^{-bk}))^2",
+   "explanation": "CG solves the preconditioned system; for univariate RBF kernels the pivoted Cholesky preconditioner of rank k makes the condition number approach 1 exponentially in k, giving exponential convergence gains.",
+   "intuition": "A five-row low-rank summary of the kernel is already close enough that CG barely needs to iterate.",
+   "symbols": [
+    {
+     "symbol": "$L_k$",
+     "meaning": "first k rows of the pivoted Cholesky factor, $K_{XX} \\approx L_k L_k^\\top$"
+    },
+    {
+     "symbol": "$\\kappa(\\cdot)$",
+     "meaning": "condition number controlling CG convergence"
+    },
+    {
+     "symbol": "$b$",
+     "meaning": "constant in the exponential decay bound"
+    },
+    {
+     "symbol": "$\\log|\\hat{K}_{XX}| = \\log|\\tilde{P}^{-1}\\hat{K}_{XX}| + \\log|\\tilde{P}|$",
+     "meaning": "exact recovery of the true log determinant"
+    }
+   ]
+  }
+ ],
+ "results_tables": [
+  {
+   "title": "Speedups of GPU BBMM over CPU baselines (Figure 1, Titan Xp vs Xeon E5-2650)",
+   "columns": [
+    "Model family",
+    "Datasets (n)",
+    "BBMM vs CPU baseline",
+    "GPU baseline"
+   ],
+   "rows": [
+    [
+     "Exact GP (RBF)",
+     "Skillcraft 3338, Gas 2565, Wine 1599, Airfoil 1503, Autompg 392",
+     "up to 32x faster",
+     "GPU Cholesky: only ~4x over CPU"
+    ],
+    [
+     "SGPR (Matern 5/2, 300 inducing points)",
+     "KEGG 49k, Protein 45k, Kin40k 40k, Elevators 17k, PolTele 15k",
+     "up to 10x faster",
+     "GPU Cholesky: roughly 4x"
+    ],
+    [
+     "SKI + deep kernels (10,000 inducing points)",
+     "Song 515k, Buzz 583k, KEGG 49k, Protein 45k, Kin40k 40k",
+     "up to 32x faster",
+     "Dong et al. on GPU: below BBMM everywhere"
+    ]
+   ]
+  },
+  {
+   "title": "Accuracy and preconditioning findings (Sections 6, Figures 2-4)",
+   "columns": [
+    "Finding",
+    "Evidence in paper"
+   ],
+   "rows": [
+    [
+     "BBMM matches or beats Cholesky test accuracy",
+     "At least as accurate on all datasets; improves final MAE on Gas, Airfoil, Wine (Exact GPs)"
+    ],
+    [
+     "CG can solve more accurately than float Cholesky",
+     "Figure 2: mBCG residual drops below Cholesky float toward Cholesky double precision"
+    ],
+    [
+     "No jitter needed",
+     "Cholesky engines add diagonal noise for stability; BBMM avoids it without double precision"
+    ],
+    [
+     "Rank-5 preconditioner converges fast and free",
+     "Figure 4: rank 2/5/9 cut CG iterations dramatically; wall-clock impact per iteration negligible"
+    ],
+    [
+     "SKI outputs identical to Dong et al.",
+     "Footnote: same estimates returned, but BBMM computes all terms in parallel instead of in series"
+    ]
+   ]
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Speedup factor",
+   "meaning": "Wall-clock ratio of the CPU baseline engine to the GPU engine on the same model and data.",
+   "better": "higher",
+   "context": "Up to 32x for exact GPs and SKI, up to 10x for SGPR; GPU Cholesky manages only about 4x."
+  },
+  {
+   "name": "Test MAE",
+   "meaning": "Final test mean absolute error after training all hyperparameters with Adam.",
+   "better": "lower",
+   "context": "BBMM is at least as accurate as Cholesky everywhere and better on several UCI datasets."
+  },
+  {
+   "name": "Solve error vs CG iterations",
+   "meaning": "Relative residual of the linear solve as a function of iterations, with and without preconditioning.",
+   "better": "lower",
+   "context": "Rank 2/5/9 pivoted Cholesky preconditioners converge far faster than none; rank 5 is the recommendation."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "One batched mBCG call yields solve, trace and log determinant, cutting exact inference from O($n^{3}$) to O($n^{2}$).",
+   "evidence": "Section 4: p iterations of O($n^{2}$ t) work and O(nt) space replace Cholesky's O($n^{3}$), with every inference term from a single call.",
+   "source": "Section 4"
+  },
+  {
+   "claim": "GPU BBMM is up to 32x faster than CPU engines; GPU Cholesky only about 4x.",
+   "evidence": "Figure 1 (Titan Xp): the exact-GP panel includes KEGG at n=49k, the SGPR panel includes Buzz at n=583k; the SKI+DKL panel's dataset sizes were not read.",
+   "source": "Figure 1, Section 6"
+  },
+  {
+   "claim": "Rank-5 pivoted Cholesky preconditioning slashes CG iterations at negligible cost.",
+   "evidence": "Figure 4 on Protein and KEGG: higher ranks converge in far fewer iterations with virtually no wall-clock overhead (the paper's wording).",
+   "source": "Figure 4, Section 6"
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/gpytorch-neurips2018/fig1.png",
+   "label": "Figure 1",
+   "section": "results",
+   "what_to_see": "Speedup of GPU-accelerated inference engines. BBMM is in blue, and competing GPU methods are in gray. Left: Exact GPs. Middle: SGPR [21, 45] - speedup over CPU Cholesky-based inference engines.",
+   "caption": "Figure 1: Speedup of GPU-accelerated inference engines. BBMM is in blue, and competing GPU methods are in gray. Left: Exact GPs. Middle: SGPR [21, 45] - speedup over CPU Cholesky-based inference engines. Right: SKI+DKL [50, 52] - speedup over CPU inference of Dong et al. [13]."
+  },
+  {
+   "file": "assets/figs/gpytorch-neurips2018/fig3.png",
+   "label": "Figure 3",
+   "section": "results",
+   "what_to_see": "Comparing final Test MAE when using BBMM versus Cholesky based inference.",
+   "caption": "Figure 3: Comparing final Test MAE when using BBMM versus Cholesky based inference. The left two plots compare errors using Exact GPs with RBF and Matern-5/2 kernels, and the final plot compares error using SGPR with a Matern-5/2 kernel on significantly larger datasets."
+  },
+  {
+   "file": "assets/figs/gpytorch-neurips2018/fig4.png",
+   "label": "Figure 4",
+   "section": "results",
+   "what_to_see": "The effect of preconditioning on solve errors achieved by linear conjugate gradients using no preconditioner versus rank 2, 5, and 9 pivoted Cholesky preconditioners on 2 UCI benchmark datasets using",
+   "caption": "Figure 4: The effect of preconditioning on solve errors achieved by linear conjugate gradients using no preconditioner versus rank 2, 5, and 9 pivoted Cholesky preconditioners on 2 UCI benchmark datasets using deep RBF and deep Matern kernels. The hyperparameters of K were learned by maximizing the marginal log likelihood on each dataset."
+  },
+  {
+   "file": "assets/figs/gpytorch-neurips2018/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "Solve error for mBCG and Cholesky.",
+   "caption": "Figure 2: Solve error for mBCG and Cholesky."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/gpytorch-neurips2018/fig4.png",
+  "source": "Figure 4 of the paper",
+  "steps": [
+   {
+    "caption": "Overview: two UCI datasets, one question: how much do pivoted Cholesky preconditioners help conjugate gradients? Top row: solve error per CG iteration. Bottom row: test error per second of wall-clock time.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.5,
+      1.0
+     ],
+     [
+      0.5,
+      0.0,
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Protein with a deep RBF kernel: without preconditioning the solve error falls slowly, while Rank 2, 5, and 9 pivoted Cholesky preconditioners cut it down within far fewer of the 100 CG iterations.",
+    "focus": [
+     [
+      0.01,
+      0.01,
+      0.5,
+      0.49
+     ]
+    ]
+   },
+   {
+    "caption": "KEGG with a deep Matern-5/2 kernel shows the same pattern: each higher-rank preconditioner reaches low solve error in fewer CG iterations than the unpreconditioned run.",
+    "focus": [
+     [
+      0.51,
+      0.01,
+      1.0,
+      0.49
+     ]
+    ]
+   },
+   {
+    "caption": "Wall-clock matters more: on Protein, the Rank 5 preconditioner reaches its low test MAE within seconds, while no preconditioning needs over a minute of CG iterations.",
+    "focus": [
+     [
+      0.01,
+      0.51,
+      0.5,
+      0.99
+     ]
+    ]
+   },
+   {
+    "caption": "KEGG agrees: Rank 5 preconditioning lands near its best test MAE in a few seconds, while the unpreconditioned run keeps improving only slowly as minutes pass.",
+    "focus": [
+     [
+      0.51,
+      0.51,
+      1.0,
+      0.99
+     ]
+    ]
+   },
+   {
+    "caption": "Takeaway: even a rank-5 pivoted Cholesky preconditioner makes conjugate-gradient solves dramatically cheaper, reaching the same test accuracy in a fraction of the wall-clock time on both datasets.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.5,
+      1.0
+     ],
+     [
+      0.5,
+      0.0,
+      1.0,
+      1.0
+     ]
+    ]
+   }
+  ]
+ },
+ "keywords": [
+  {
+   "term": "BBMM inference",
+   "meaning": "Blackbox Matrix-Matrix: GP inference from one kernel-multiply routine only.",
+   "foundation": null
+  },
+  {
+   "term": "conjugate gradients",
+   "meaning": "Iterative solver for linear systems, converging in few matrix multiplies.",
+   "foundation": null
+  },
+  {
+   "term": "stochastic trace estimation",
+   "meaning": "Estimate a matrix trace by averaging random probe vectors' quadratic forms.",
+   "foundation": null
+  },
+  {
+   "term": "pivoted Cholesky preconditioner",
+   "meaning": "Rank-k low-rank kernel summary that makes CG converge exponentially faster.",
+   "foundation": "svd-low-rank"
+  },
+  {
+   "term": "log determinant estimation",
+   "meaning": "Unbiased probe-based estimate of log |K| from partial tridiagonalizations.",
+   "foundation": null
+  },
+  {
+   "term": "structured kernel interpolation",
+   "meaning": "SKI: interpolate the kernel on a grid for fast structured multiplies.",
+   "foundation": null
+  }
+ ],
+ "tags": [
+  "gaussian-processes",
+  "kernel-methods",
+  "gpu",
+  "numerical-linear-algebra",
+  "software",
+  "inference"
+ ],
+ "diagram": {
+  "mermaid": "flowchart TB\n    k[\"blackbox routine: multiply K_hat by n-by-t matrix, and its derivative\"] --> m[\"mBCG: batched CG, p=20 iterations\"]\n    pc[\"rank-5 pivoted Cholesky P_tilde\"] --> m\n    m --> s[\"u_0 = K_hat^-1 y  (predictive mean weights)\"]\n    m --> tr[\"(1/t) sum z_i^T K_hat^-1 (dK/dtheta) z_i  (trace term)\"]\n    m --> ld[\"(1/t) sum e_1^T log(T_i) e_1 + log|P_tilde|  (log determinant)\"]\n    s --> out[\"prediction + marginal likelihood gradients\"]\n    tr --> out\n    ld --> out",
+  "caption": "One blackbox kernel multiply feeds mBCG, which returns the solve, the stochastic trace term and the log determinant - all the GP engine needs."
+ },
+ "self_check": [
+  {
+   "q": "Why does batched matrix-matrix multiplication beat repeated matrix-vector products on GPUs?",
+   "a": "GPU throughput rewards large parallel operations; Cholesky's sequential divide-and-conquer and separate sequential Krylov calls underuse it. mBCG's iterations each contain one dense matrix-matrix multiply, so every step saturates the hardware."
+  },
+  {
+   "q": "Why can mBCG estimate the log determinant without running Lanczos?",
+   "a": "Running CG from a probe z_i implicitly builds the same Krylov information; Saad's trick extracts the partial tridiagonalization T_i from CG's coefficients at O(1) extra work per iteration, and the estimate reads only the (1,1) entry of log T_i."
+  },
+  {
+   "q": "Why is the rank-5 preconditioner enough when the theory suggests bigger k converges faster?",
+   "a": "The bound decays exponentially in k, so five rows already make the condition number near 1 for the RBF-like kernels tested; and since solves and log|P| cost only O($nk^{2}$), extra rank would add work without visible iteration savings."
+  }
+ ],
+ "discussion_questions": [
+  "The CG solves sometimes beat Cholesky on accuracy by ignoring tiny eigenvalues. Is that regularization a feature worth keeping, or an error the community should correct?",
+  "SKI's speedup came from structured multiplies inside BBMM. Could a learned or adaptive structure push the exact-GP regime to millions of points?",
+  "BBMM keeps the kernel matrix dense in its multiplies. Where does it lose to methods that never form kernel rows at all, like conjugate-gradient on matrix-free operators?",
+  "GPyTorch generalized to attention-based models later. Which other 'decomposition-bound' algorithms in ML could be re-expressed as blackbox multiplies?"
+ ],
+ "glossary": [
+  {
+   "term": "conjugate gradients (CG)",
+   "explanation": "An iterative algorithm that solves linear systems using only matrix-vector products, converging exactly in n steps for n-dimensional systems."
+  },
+  {
+   "term": "preconditioner",
+   "explanation": "A matrix P that transforms the system so the preconditioned matrix P^-1 K is better conditioned, letting CG converge in fewer iterations."
+  },
+  {
+   "term": "pivoted Cholesky decomposition",
+   "explanation": "A column-selection scheme for Cholesky factorization that yields the best rank-k low-rank approximation of a positive definite matrix."
+  },
+  {
+   "term": "stochastic Lanczos quadrature",
+   "explanation": "A family of estimators that use Lanczos tridiagonalizations plus random probes to estimate traces of matrix functions."
+  },
+  {
+   "term": "subset of regressors (SoR)",
+   "explanation": "Sparse GP approximation writing the kernel as a low-rank product through m inducing points, used by SGPR and FITC."
+  },
+  {
+   "term": "KISS-GP / SKI",
+   "explanation": "Structured kernel interpolation: a sparse interpolation matrix times a structured kernel matrix, enabling fast multiplies at scale."
+  }
+ ],
+ "read_first": [
+  "svd-low-rank"
+ ],
+ "read_next": [
+  "gp-bo-nips2012",
+  "spectral-mixture-kernels-icml2013"
+ ],
+ "sources": [
+  "https://papers.nips.cc/paper_files/paper/2018/file/27e8e17134dd7083b050476733207ea1-Paper.pdf",
+  "https://papers.nips.cc/paper_files/paper/2018/hash/27e8e17134dd7083b050476733207ea1-Abstract.html",
+  "https://arxiv.org/abs/1809.11165",
+  "https://gpytorch.ai"
+ ]
+}

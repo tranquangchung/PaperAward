@@ -1,0 +1,645 @@
+{
+  "id": "causvid-cvpr2025",
+  "title": "From Slow Bidirectional to Fast Autoregressive Video Diffusion Models",
+  "authors": [
+    "Tianwei Yin",
+    "Qiang Zhang",
+    "Richard Zhang",
+    "William T. Freeman",
+    "Fredo Durand",
+    "Eli Shechtman",
+    "Xun Huang"
+  ],
+  "year": 2025,
+  "venue": "CVPR 2025",
+  "conference": "CVPR",
+  "domain": "vision",
+  "difficulty": 4,
+  "arxiv_id": "2412.07772",
+  "code_url": "https://github.com/tianweiy/CausVid",
+  "pdf_url": "https://arxiv.org/pdf/2412.07772",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "video diffusion",
+    "autoregressive generation",
+    "distillation",
+    "distribution matching",
+    "streaming",
+    "KV cache"
+  ],
+  "time_to_read": {
+    "quick": 8,
+    "full": 22
+  },
+  "tldr": "Turn a 219-second bidirectional video diffusion teacher into a 4-step causal student that starts streaming frames in 1.3 seconds at 9.4 FPS. Asymmetric DMD distillation plus ODE initialization. First place on VBench-Long with 84.27.",
+  "one_liner": "Bidirectional teacher, causal few-step student: distill a slow video diffusion model into a 4-step streaming generator.",
+  "why_it_matters": "Modern video diffusion models are bidirectional: every frame attends to every other frame, so nothing can be shown until all 50 denoising steps finish on the full sequence. That is why generating one 10-second clip from MovieGen or CogVideoX takes minutes, and why none of them can power an interactive tool, a game engine, or a robot watching a simulated world. CausVid flips this around. It keeps the quality of a big bidirectional teacher but reshapes the model into a causal, autoregressive generator that denoises one chunk of frames at a time with only 4 steps, so the first frames appear after 1.3 seconds and then keep flowing at about 9.4 FPS on a single H100 - a 160x latency reduction versus the similarly sized CogVideoX-5B. The trick that makes it work is asymmetric distillation: the teacher stays bidirectional and never sees the future-free constraint, while the student is forced to be causal and learns purely from a distribution-matching objective plus a short ODE-regression warm start. The result topped the official VBench-Long leaderboard (total score 84.27, first among all officially evaluated video models) while being the fastest entry by orders of magnitude, and it streamed videos of 10 seconds and even 14 minutes without the quality collapse that plagues earlier autoregressive video models. For anyone building interactive video systems - editing, animation preview, world models - this paper is the template for how to buy back latency without buying back the quality loss.",
+  "problem": "Bidirectional video diffusion produces the best quality but cannot stream: attention couples all frames, generation must finish before anything is visible, and 50-step sampling multiplies the wait. Making the model causal fixes the streaming structure but costs quality - a naive causal fine-tune drops temporal quality from 94.6 to 92.4 and degrades rapidly over time due to error accumulation. And distilling a causal model from a causal teacher inherits both the teacher's weakness and its error accumulation. CausVid must deliver a generator that is causal by construction, few-step by construction, and still matches the bidirectional state of the art.",
+  "idea_in_5": "Keep the teacher bidirectional and freeze it as the quality source. Force only the student to be causal: it denoises one latent-frame chunk at a time, attending backward but never forward. Train it with distribution matching distillation, so its whole output distribution matches the teacher's. Warm-start on a few teacher ODE pairs for stable convergence, and cache keys and values across chunks so streaming stays cheap. The asymmetry is the point: no weak causal teacher, LLM-style streaming.",
+  "analogy": "A master translator hears a whole speech before rendering it - perfect but slow. The student must translate live, word by word, practicing against the master's finished recordings, matching final quality. A short course on the master's drafts gets it speaking before real training.",
+  "sources": [
+    "https://arxiv.org/abs/2412.07772",
+    "https://causvid.github.io/",
+    "https://doi.org/10.1109/CVPR52734.2025.02138"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    T[\"Bidirectional teacher DiT\\n50 steps, sees all frames\"] -->|ODE trajectories| I[\"Student init:\\nregression on 1000 ODE pairs\"]\n    I --> S[\"Causal student DiT\\n4 steps, chunked attention\"]\n    T -->|frozen real score| D[\"DMD: score difference\"]\n    G[\"Learned fake score\"] --> D\n    S -->|generated chunks| D\n    D -->|gradient| S\n    S -->|KV cache| C[\"Streaming inference:\\nchunk by chunk at 9.4 FPS\"]",
+    "caption": "The bidirectional teacher supplies both the ODE trajectories for initialization and the frozen real score for asymmetric DMD; the causal student only ever sees its own past."
+  },
+  "toy_example": "Prompt: 'a diver in an antique helmet walking on the veins of a leaf, realistic style'. The teacher needs 219 seconds and 50 denoising steps over all 128 frames before frame one exists. The student starts from pure noise, spends 4 denoising steps on the first 5 latent frames, decodes them, and the diver is walking after 1.3 seconds; every following frame pops out roughly every 0.1 second, and you can even change the prompt mid-stream and watch the scene switch while frames keep flowing.",
+  "method": "CausVid converts a many-step bidirectional video diffusion model into a few-step causal streaming generator through three ideas: an autoregressive architecture, asymmetric distribution matching distillation, and a cheap ODE-regression warm start. This section walks through each, then the KV-cache inference loop that makes streaming cheap.\n\nArchitecture. Video is first compressed by a 3D VAE: the encoder maps each chunk of 16 raw video frames to 5 latent frames, and the decoder reconstructs pixels from each latent chunk independently. The diffusion transformer $G_\\phi$ (a DiT-style denoiser in this latent space) is given a block-wise causal attention mask. Within a chunk, latent frames attend bidirectionally to each other, which keeps local motion coherent; across chunks, attention is strictly causal, so no token can see a future chunk. Formally the mask is $M_{i,j} = 1$ when frame $j$'s chunk index is less than or equal to frame $i$'s chunk index, and 0 otherwise, where the chunk index is the frame index divided by the chunk size $k$ and rounded down. Crucially the core DiT structure is untouched, so the model can be initialized from the pretrained bidirectional weights and converges quickly instead of training a causal model from scratch. Because the VAE decoder still needs a full block of 5 latent frames before any pixels exist, this design costs the same latency as fully causal attention while buying better within-chunk consistency.\n\nWhy not distill from a causal teacher. The obvious recipe - fine-tune the bidirectional DiT with causal masks using the per-chunk noise-level scheme of Diffusion Forcing, then distill whatever causal model emerges - fails for two reasons the paper measures directly. First, causal diffusion models are inherently weaker than bidirectional ones (temporal quality 92.4 versus 94.6 in their ablation), so the student inherits a ceiling. Second, a causal teacher accumulates error over a long video, and that degradation propagates into the student. So the paper keeps the teacher bidirectional and asymmetric: the student is the only causal side of the pipeline.\n\nAsymmetric distillation with DMD. Training minimizes a reverse-KL-style distribution matching objective between the student's output distribution and the teacher's data distribution. Concretely, one training iteration samples a video, splits it into chunks, adds noise at an independent per-chunk timestep, and lets the student denoise all chunks in one block-causal forward pass. The student's clean prediction is re-noised at a fresh single timestep, and the gradient that updates the student is the difference between two score functions evaluated at that noisy prediction: a frozen score from the bidirectional teacher (the real data distribution) and a learned score network $s_{gen,\\xi}$ that tracks the student's own output distribution and is trained with the ordinary denoising loss. This is distribution matching distillation, here applied across a chunked causal generator for the first time; the two-network update rule follows DMD2 with a 5:1 ratio and a guidance scale of 3.5. The teacher never learns causality, and the student never receives trajectory-level supervision - it only has to make its distribution indistinguishable from the teacher's.\n\nStudent initialization. Jumping straight into DMD is unstable because the causal attention mask is a large architectural change from the pretrained bidirectional weights. The fix is cheap: run the frozen teacher's ODE solver on about 1000 noise inputs, recording the full trajectory from pure noise to clean video at every timestep; then regress the student onto the endpoints, matching each intermediate noisy state to the clean chunk the teacher would have produced. This is a plain mean-squared-error loss over the few timesteps the student will use at inference. Only 3000 AdamW iterations at learning rate $5 \\times 10^{-6}$ are needed, and the ablation shows the warm start lifts frame quality from 60.6 to 64.4 in the final configuration.\n\nStreaming inference with KV caching. At inference the student starts each new chunk from Gaussian noise and runs exactly 4 denoising steps at timesteps 999, 748, 502, and 247, conditioned on previously generated clean chunks. Because the cache stores the key and value tensors of all past chunks, the network never recomputes them; after each chunk is finished, one extra forward pass appends its keys and values to the cache. Two consequences: the per-chunk cost stays roughly constant no matter how long the video gets, and - since block-wise causal masking is only needed during training - inference can use a fast bidirectional attention kernel. Long videos are produced with a sliding window that feeds the final frames of the previous 10-second segment as context for the next, which the paper shows prevents error accumulation for at least 30 seconds and still produces coherent 14-minute videos.\n\nTraining scale. The teacher is a CogVideoX-style bidirectional DiT trained on 10-second videos at 352 by 640 resolution and 12 FPS. The student is distilled on a mixed image-and-video set of about 400K single-shot videos: 3000 iterations of ODE regression followed by 6000 iterations of asymmetric DMD, taking roughly 2 days on 64 H100 GPUs. Inference numbers are measured on a single H100.",
+  "keywords": [
+    {
+      "term": "block-wise causal attention",
+      "meaning": "frames attend bidirectionally inside a chunk, strictly backward across chunks",
+      "foundation": "video-diffusion-neurips2022"
+    },
+    {
+      "term": "distribution matching distillation",
+      "meaning": "student matches teacher's output distribution via difference of two score functions",
+      "foundation": "latent-diffusion-cvpr2022"
+    },
+    {
+      "term": "ODE initialization",
+      "meaning": "regress student onto teacher's ODE trajectories before unstable distillation",
+      "foundation": null
+    },
+    {
+      "term": "KV cache",
+      "meaning": "store past chunks' keys and values so streaming inference skips recomputation",
+      "foundation": null
+    },
+    {
+      "term": "chunk",
+      "meaning": "5 latent frames (16 raw frames) denoised together as one autoregressive unit",
+      "foundation": "dit-iccv2023"
+    },
+    {
+      "term": "error accumulation",
+      "meaning": "quality drift in autoregressive models as errors feed back into later frames",
+      "foundation": null
+    }
+  ],
+  "experiments": "Evaluation runs on VBench with the first 128 prompts from MovieGen, measuring temporal quality, frame quality, and text alignment, with inference timed on one H100. On short text-to-video generation (Table 1, each method at its closest supported length to 10 seconds), CausVid beats CogVideoX-5B, OpenSORA, Pyramid Flow, and MovieGen on all three metrics: temporal quality 94.7 (next best MovieGen 91.5), frame quality 64.4 (MovieGen 61.1), text alignment 30.1 (MovieGen 28.8). On the official VBench-Long leaderboard with all 946 prompts and 16 metrics it takes first place among all officially evaluated video generation models with a total score of 84.27, leading notably on dynamic degree, aesthetic quality, imaging quality, object class, multiple objects, and human action (Table 7, Figure 10 radar). A Prolific user study over the first 29 MovieGenBench prompts (87 ratings per model pair) has CausVid preferred over MovieGen 60.9 percent of the time, over CogVideoX 69.0 percent, over Pyramid Flow 87.4 percent, and - the striking one - 51.7 percent against its own 50-step bidirectional teacher, i.e. the distilled student is rated at least as good as the model it was distilled from while running far faster. For long videos (about 30 seconds, Table 2) it tops temporal quality at 94.9 and frame quality at 63.4 versus FIFO-Diffusion's 93.1 and 57.9, and Figure 8 shows its imaging-quality curve staying flat over 30 seconds while the causal teacher, StreamingT2V, and Pyramid Flow all decay. Efficiency (Table 3, 10-second 120-frame video at 640 by 352): latency 1.3 seconds versus 208.6 for CogVideoX-5B and 219.2 for its own teacher - a 160x reduction - and throughput 9.4 FPS versus 0.6, a 16x improvement. Ablations (Table 4): a many-step causal fine-tune loses to the bidirectional model (92.4 versus 94.6 temporal); among 4-step students, removing ODE initialization drops frame quality from 64.4 to 60.6, and swapping the bidirectional teacher for a causal one gives 91.9/61.7 instead of the final 94.7/64.4. Applications: streaming video-to-video translation beats StreamV2V on 60 DAVIS videos (93.2 versus 92.5 temporal, 61.7 versus 59.3 frame) with no per-concept fine-tuning; image-to-video works zero-shot by duplicating the input image as the first segment and beats CogVideoX-5B and Pyramid Flow on VBench-I2V (92.0 versus 87.0 and 88.4 temporal); and a 14-minute video is generated with sliding-window inference (Figure 9). The paper is candid that beyond about 30 seconds quality still degrades, that latency is capped by the 5-latent-frame VAE chunk, and that reverse-KL distillation trades away some output diversity.",
+  "limitations": "Quality still degrades on extremely long videos - the 30-second mark is where degradation becomes visible, and error accumulation over sliding windows remains future work. Latency is bounded by the VAE design: five latent frames must be generated before any pixels appear, so a frame-wise VAE could buy another order of magnitude. The DMD reverse-KL objective reduces output diversity relative to the teacher, and the student shows slightly more temporal flickering; the authors point to EM-distillation or Score Implicit Matching as alternatives. Throughput of about 10 FPS is fast but not real-time on current code; compilation, quantization, and parallelization are left as engineering work. The distillation itself is expensive - 2 days on 64 H100 GPUs on top of the pretrained teacher - and the training data is an internal 400K-video dataset, so reproducing the exact numbers requires a similar-scale setup.",
+  "impact": "CausVid established that autoregressive and bidirectional video diffusion can coexist at equal quality: the first AR video model to match a bidirectional state of the art on a major benchmark. That reframed streaming video generation as a distillation problem rather than an architecture problem, and the asymmetric recipe - freeze a bidirectional teacher, constrain only the student, match distributions not trajectories - was picked up by the wave of causal video distillation work that followed, including the self-forcing line of research and real-time interactive world models. The 1.3-second first-frame latency and 9.4 FPS throughput turned 'video generation you can watch happen' from a demo curiosity into an engineering target, and the KV-cache streaming loop it popularized is now standard in interactive video systems. On the leaderboard side, an 84.27 VBench-Long total held first place among officially evaluated models at publication. The honest failure modes it documented - error accumulation past 30 seconds, diversity loss under reverse KL - became the research questions the next generation of causal video papers attack.",
+  "reading_guide": "Read Sections 3.1 and 3.2 first if diffusion and DMD are new - they define the noise schedule, score function, and the distillation gradient in about two pages. Section 4.1 is the architectural core: the block-wise causal mask and the chunk structure. Section 4.2 plus Algorithm 1 give the asymmetric distillation loop; the key mental model is that the teacher keeps bidirectional attention throughout. Section 4.3's ODE initialization is short but the ablation in Table 4 shows it is load-bearing. Section 4.4 and Algorithm 2 cover the streaming inference loop with KV caching. In experiments, Table 1 and Table 3 carry the headline claims, Table 4 carries the design-justification claims, and Figure 8 is the single most informative picture for why the teacher must stay bidirectional. The appendix adds the full 16-metric VBench-Long table and the user-study interface.",
+  "discussion_questions": [
+    "Why does keeping the teacher bidirectional avoid the error-accumulation problem that plagues causal-to-causal distillation, and what would a bidirectional teacher that was itself fine-tuned causally change?",
+    "The user study rates the 4-step student 51.7 percent against its 50-step teacher. Is statistical parity with the teacher the right target for distillation, or should the student be pushed past it?",
+    "ODE initialization costs only about 1000 trajectories and 3000 iterations yet lifts frame quality from 60.6 to 64.4. What exactly does the regression teach the causal model that DMD alone cannot?",
+    "Latency is capped by the 5-latent-frame VAE chunk. How would a frame-wise or causal VAE change the product surface of interactive video generation?",
+    "Reverse-KL matching reduces output diversity. When would you prefer a forward-KL or trajectory-matching objective, and what would you give up?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Compress video into latent chunks",
+      "what": "The 3D VAE encoder maps each group of 16 raw frames to 5 latent frames; the decoder will later rebuild pixels chunk by chunk.",
+      "why": "Diffusion runs in a compressed space, and the chunk is the unit that both attention and the cache operate on."
+    },
+    {
+      "title": "Generate teacher ODE trajectories",
+      "what": "Run the frozen bidirectional teacher's ODE solver on 1000 noise inputs, recording every intermediate noisy state down to clean video.",
+      "why": "These trajectories are the only place where a causal architecture ever sees supervised targets."
+    },
+    {
+      "title": "Warm-start the causal student",
+      "what": "Install causal masks on the teacher's DiT weights and regress the student's denoiser onto the ODE endpoints for 3000 iterations.",
+      "why": "Stabilizes distillation: without it, DMD lands at 60.6 frame quality instead of 64.4."
+    },
+    {
+      "title": "Run asymmetric DMD",
+      "what": "Denoise noisy chunks with the 4-step student, re-noise its prediction, and push its distribution toward the frozen bidirectional teacher's via the score difference.",
+      "why": "Distribution matching transfers teacher quality without ever asking a causal teacher for supervision."
+    },
+    {
+      "title": "Denoise chunk by chunk with KV cache",
+      "what": "Start each new chunk from noise, run 4 steps at timesteps 999/748/502/247 using cached keys and values from all past chunks, then append the chunk's new KV pairs.",
+      "why": "Per-chunk cost stays constant, so streaming works for arbitrarily long videos."
+    },
+    {
+      "title": "Stream or extend with a sliding window",
+      "what": "Show frames as they decode; for long videos feed the last frames of the previous 10-second segment as context for the next.",
+      "why": "The window resets drift, keeping quality flat over 30 seconds and coherent at 14 minutes."
+    }
+  ],
+  "pseudocode": "# Step 1: compress\nchunks = VAE.encode(video)          # 16 raw frames -> 5 latent frames per chunk\n# Step 2: teacher ODE trajectories\nfor eps in sample_noise(1000):\n    traj[eps] = ODE.solve(teacher, eps)   # noisy states down to clean video\n# Step 3: warm start\nstudent = copy_weights(teacher) + causal_masks\ntrain(student, MSE(student(states), clean[traj]), iters=3000, lr=5e-6)\n# Step 4: asymmetric DMD\nwhile training:\n    x0 = sample_video(); chunks = split(x0)\n    xt = add_noise(chunks, per_chunk_timesteps)\n    xhat0 = student(xt, causal=True)               # 4-step student, causal\n    xhat = add_noise(xhat0, t)\n    grad = score_teacher(xhat) - score_fake(xhat) # bidirectional vs learned\n    update(student, grad); update(score_fake, denoising_loss)\n# Step 5: streaming inference\ncache = empty()\nfor chunk_i in range(L):\n    x = randn()\n    for t in [999, 748, 502, 247]:\n        x = student.denoise_step(x, t, cache=cache)\n    cache.append(forward_clean(student, x))        # KV update\n    stream(VAE.decode(x))\n# Step 6: sliding window for long video\ncontext = last_frames_of(previous_segment)\ncontinue_streaming(context)",
+  "key_equations": [
+    {
+      "latex": "x_t = \\alpha_t x_0 + \\sigma_t \\epsilon, \\quad \\epsilon \\sim \\mathcal{N}(0, I)",
+      "name": "Forward noise process (Eq. 1)",
+      "explanation": "Training noise is added to a clean chunk in closed form: the signal is scaled by $\\alpha_t$ and Gaussian noise by $\\sigma_t$. Every part of this pipeline - teacher trajectories, DMD re-noising, per-chunk timestep sampling - is built on this one mixing rule.",
+      "symbols": [
+        {
+          "symbol": "$x_0$",
+          "meaning": "clean video (or latent chunk) from the data distribution"
+        },
+        {
+          "symbol": "$x_t$",
+          "meaning": "the noisy version of $x_0$ at diffusion time $t$"
+        },
+        {
+          "symbol": "$\\alpha_t, \\sigma_t$",
+          "meaning": "scalar schedule coefficients setting the signal-to-noise ratio at step $t$"
+        },
+        {
+          "symbol": "$t$",
+          "meaning": "diffusion timestep; each chunk can carry its own $t$ during training"
+        },
+        {
+          "symbol": "$\\epsilon$",
+          "meaning": "standard Gaussian noise sample"
+        }
+      ]
+    },
+    {
+      "latex": "\\nabla_\\phi \\mathcal{L}_{DMD} \\approx -\\mathbb{E}_t \\left[ \\int \\left( s_{data}(\\Psi(G_\\phi(\\epsilon), t), t) - s_{gen,\\xi}(\\Psi(G_\\phi(\\epsilon), t), t) \\right) \\frac{dG_\\phi(\\epsilon)}{d\\phi} d\\epsilon \\right]",
+      "name": "Asymmetric DMD gradient (Eq. 4)",
+      "explanation": "The student is pushed so that its output distribution matches the teacher's. At each noisy point the two score functions are compared: the frozen bidirectional teacher's score (where real data wants to go) minus a learned score tracking the student's own outputs (where the student currently wants to go). Where the teacher's pull differs, the student parameters move. Because the teacher is bidirectional throughout, no causal teacher's weaknesses or error accumulation ever enter.",
+      "symbols": [
+        {
+          "symbol": "$\\phi$",
+          "meaning": "student generator parameters"
+        },
+        {
+          "symbol": "$\\mathcal{L}_{DMD}$",
+          "meaning": "distribution matching distillation objective (reverse KL between output and data distributions)"
+        },
+        {
+          "symbol": "$G_\\phi$",
+          "meaning": "the few-step causal student generator"
+        },
+        {
+          "symbol": "$\\epsilon$",
+          "meaning": "Gaussian noise input the generator maps to a sample"
+        },
+        {
+          "symbol": "$\\Psi$",
+          "meaning": "forward diffusion process (Eq. 1) that noisifies a sample to level $t$"
+        },
+        {
+          "symbol": "$s_{data}$",
+          "meaning": "frozen score function of the bidirectional teacher (real data distribution)"
+        },
+        {
+          "symbol": "$s_{gen,\\xi}$",
+          "meaning": "learned score network $\\xi$ tracking the student's output distribution"
+        },
+        {
+          "symbol": "$t$",
+          "meaning": "randomly sampled timestep at which the two scores are compared"
+        }
+      ]
+    },
+    {
+      "latex": "M_{i,j} = \\begin{cases} 1 & \\text{if } \\lfloor j/k \\rfloor \\le \\lfloor i/k \\rfloor \\\\ 0 & \\text{otherwise} \\end{cases}",
+      "name": "Block-wise causal attention mask (Eq. 5)",
+      "explanation": "Frame $i$ may attend to frame $j$ only when $j$'s chunk is not newer than $i$'s. Inside a chunk attention is bidirectional, so local motion stays coherent; across chunks it is strictly one-directional, which is what makes the model autoregressive and streamable. Chunk index is the frame index divided by chunk size and floored.",
+      "symbols": [
+        {
+          "symbol": "$M_{i,j}$",
+          "meaning": "attention mask entry: 1 means frame $i$ attends to frame $j$"
+        },
+        {
+          "symbol": "$i, j$",
+          "meaning": "frame indices in the latent sequence"
+        },
+        {
+          "symbol": "$k$",
+          "meaning": "chunk size in latent frames (5 in this paper)"
+        },
+        {
+          "symbol": "$\\lfloor \\cdot \\rfloor$",
+          "meaning": "floor function mapping a frame index to its chunk index"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{init} = \\mathbb{E}_{x, t_i} \\left\\| G_\\phi(\\{x^i_{t_i}\\}_{i=1}^N, \\{t_i\\}_{i=1}^N) - \\{x^i_0\\}_{i=1}^N \\right\\|_2^2",
+      "name": "ODE regression initialization (Eq. 6)",
+      "explanation": "Before any distillation, the causal student must learn to denoise under its new masks. It is trained with a plain squared-error loss on about 1000 teacher-generated ODE trajectories: given the noisy states along a trajectory, predict the clean chunk. Cheap (3000 iterations) but decisive - with it, the distilled model reaches 64.4 frame quality instead of 60.6.",
+      "symbols": [
+        {
+          "symbol": "$\\mathcal{L}_{init}$",
+          "meaning": "regression loss used only for the warm-start phase"
+        },
+        {
+          "symbol": "$x^i_{t_i}$",
+          "meaning": "noisy state of chunk $i$ at its assigned timestep along the teacher's ODE trajectory"
+        },
+        {
+          "symbol": "$x^i_0$",
+          "meaning": "clean chunk $i$, the regression target"
+        },
+        {
+          "symbol": "$t_i$",
+          "meaning": "per-chunk timestep, restricted to the few values the student uses at inference"
+        },
+        {
+          "symbol": "$N$",
+          "meaning": "number of chunks in the video"
+        },
+        {
+          "symbol": "$G_\\phi$",
+          "meaning": "causal student generator, initialized from the teacher's weights"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Initial latency (s)",
+      "meaning": "seconds from prompt to first visible decoded frames on one H100",
+      "better": "lower",
+      "context": "1.3 for CausVid vs 219.2 for its own bidirectional teacher on a 10-second, 120-frame video (Table 3)"
+    },
+    {
+      "name": "Throughput (FPS)",
+      "meaning": "video frames produced per second once streaming has started",
+      "better": "higher",
+      "context": "9.4 FPS sustained on a single H100, 16x the 0.6 FPS of CogVideoX-5B (Table 3)"
+    },
+    {
+      "name": "VBench-Long total score",
+      "meaning": "aggregate of 16 standardized video-generation metrics over 946 prompts",
+      "better": "higher",
+      "context": "84.27, first place among all officially evaluated video generation models (Table 7)"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1. Text-to-short-video generation on VBench; each method evaluated at its closest supported length to 10 seconds.",
+      "columns": [
+        "Method",
+        "Length (s)",
+        "Temporal Quality",
+        "Frame Quality",
+        "Text Alignment"
+      ],
+      "rows": [
+        [
+          "CogVideoX-5B",
+          "6",
+          "89.9",
+          "59.8",
+          "29.1"
+        ],
+        [
+          "OpenSORA",
+          "8",
+          "88.4",
+          "52.0",
+          "28.4"
+        ],
+        [
+          "Pyramid Flow",
+          "10",
+          "89.6",
+          "55.9",
+          "27.1"
+        ],
+        [
+          "MovieGen",
+          "10",
+          "91.5",
+          "61.1",
+          "28.8"
+        ],
+        [
+          "CausVid (Ours)",
+          "10",
+          "94.7",
+          "64.4",
+          "30.1"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 3. Latency and throughput for 10-second, 120-frame videos at 640x352 on one H100; total time includes text encoder, diffusion model, and VAE decoder.",
+      "columns": [
+        "Method",
+        "Latency (s, lower better)",
+        "Throughput (FPS, higher better)"
+      ],
+      "rows": [
+        [
+          "CogVideoX-5B",
+          "208.6",
+          "0.6"
+        ],
+        [
+          "Pyramid Flow",
+          "6.7",
+          "2.5"
+        ],
+        [
+          "Bidirectional Teacher",
+          "219.2",
+          "0.6"
+        ],
+        [
+          "CausVid (Ours)",
+          "1.3",
+          "9.4"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 4. Ablations on 10-second videos: many-step causal fine-tuning versus distillation-framework design choices; the last row is the final configuration.",
+      "columns": [
+        "Model",
+        "Causal",
+        "ODE Init.",
+        "Teacher",
+        "Fwd passes",
+        "Temporal",
+        "Frame",
+        "Text"
+      ],
+      "rows": [
+        [
+          "Bidirectional, many-step",
+          "no",
+          "-",
+          "-",
+          "100",
+          "94.6",
+          "62.7",
+          "29.6"
+        ],
+        [
+          "Causal, many-step fine-tune",
+          "yes",
+          "-",
+          "-",
+          "100",
+          "92.4",
+          "60.1",
+          "28.5"
+        ],
+        [
+          "4-step student",
+          "yes",
+          "no",
+          "Bidirectional",
+          "4",
+          "93.4",
+          "60.6",
+          "29.4"
+        ],
+        [
+          "4-step student",
+          "yes",
+          "yes",
+          "None",
+          "4",
+          "92.9",
+          "48.1",
+          "25.3"
+        ],
+        [
+          "4-step student",
+          "yes",
+          "yes",
+          "Causal",
+          "4",
+          "91.9",
+          "61.7",
+          "28.2"
+        ],
+        [
+          "4-step student (final)",
+          "yes",
+          "yes",
+          "Bidirectional",
+          "4",
+          "94.7",
+          "64.4",
+          "30.1"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "A causal few-step student can match its bidirectional teacher in human preference",
+      "evidence": "51.7% preference for the 4-step student over the 50-step teacher across 87 Prolific ratings per pair, and top VBench scores among all officially evaluated models",
+      "source": "Figure 7, Table 7"
+    },
+    {
+      "claim": "Streaming buys a 160x latency reduction with no quality cut",
+      "evidence": "1.3s initial latency and 9.4 FPS on one H100 versus 208.6s and 0.6 FPS for CogVideoX-5B, while temporal quality rises from 89.9 to 94.7",
+      "source": "Table 3, Table 1"
+    },
+    {
+      "claim": "Both distillation ingredients are load-bearing",
+      "evidence": "Removing ODE init drops frame quality from 64.4 to 60.6; using a causal teacher instead of the bidirectional one drops temporal quality to 91.9 and transfers error accumulation",
+      "source": "Table 4, Figure 8"
+    }
+  ],
+  "remember": [
+    "Keep the teacher bidirectional; make only the student causal.",
+    "Four denoising steps per chunk, one KV-cache update per chunk.",
+    "ODE warm start first, asymmetric DMD second - order matters."
+  ],
+  "self_check": [
+    {
+      "q": "Why does CausVid distill from a bidirectional teacher instead of a causal one?",
+      "a": "A causal teacher is both weaker (92.4 vs 94.6 temporal quality) and error-prone over time; its degradation would propagate into the student. The asymmetric setup gets causal streaming without a causal teacher."
+    },
+    {
+      "q": "What does the KV cache do at inference?",
+      "a": "It stores keys and values of all previously generated chunks, so each new chunk's 4 denoising steps never recompute the past, and one forward pass per finished chunk appends its KV pairs."
+    },
+    {
+      "q": "Why is ODE initialization needed before DMD?",
+      "a": "Adding causal masks is a big architectural change; regressing onto ~1000 teacher ODE trajectories for 3000 iterations stabilizes the distillation, lifting frame quality from 60.6 to 64.4."
+    }
+  ],
+  "prerequisites": "## Background needed\n- Diffusion models and the noise schedule: how $x_t = \\alpha_t x_0 + \\sigma_t \\epsilon$ training works and what a score function is.\n- Latent video diffusion: compressing video with a 3D VAE and running the denoiser in latent space (see the Video Diffusion Models and Latent Diffusion pages on this site).\n- Diffusion transformers (DiT): attention over spatiotemporal token patches rather than U-Nets.\n- Distillation basics: what it means to shrink a multi-step sampler into a few-step generator; distribution matching distillation is introduced self-contained in Section 3.2.\n- Autoregressive generation and KV caching from language models - the streaming inference loop is the LLM recipe applied to video chunks.",
+  "prerequisites_v2": [
+    {
+      "concept": "Latent video diffusion",
+      "one_line": "3D-VAE-compressed video where a denoiser operates on latent frames",
+      "learn": "video-diffusion-neurips2022"
+    },
+    {
+      "concept": "Diffusion transformer",
+      "one_line": "attention-based denoiser over latent tokens, the backbone here",
+      "learn": "dit-iccv2023"
+    },
+    {
+      "concept": "Denoising diffusion basics",
+      "one_line": "forward noise process, score functions, and iterative sampling",
+      "learn": "ddpm-neurips2020"
+    },
+    {
+      "concept": "Causal video distillation",
+      "one_line": "the self-forcing line that grew directly out of this recipe",
+      "learn": "self-forcing-neurips2025"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/causvid-cvpr2025/fig-teaser.png",
+      "label": "Figure 1",
+      "section": "story",
+      "what_to_see": "Same prompt, two pipelines: the bidirectional teacher needs 219 seconds before frame one exists, while the causal student shows frames after 1.3 seconds and keeps streaming at 9.4 FPS.",
+      "caption": "Figure 1: Traditional bidirectional diffusion models (top) deliver high-quality outputs but suffer from significant latency, taking 219 seconds to generate a 128-frame video. Users must wait for the entire sequence to complete before viewing any results. In contrast, we distill the bidirectional diffusion model into a few-step autoregressive generator (bottom), dramatically reducing computational overhead. Our model (CausVid) achieves an initial latency of only 1.3 seconds, after which frames are generated continuously in a streaming fashion at approximately 9.4 FPS, facilitating interactive workflows for video content creation."
+    },
+    {
+      "file": "assets/figs/causvid-cvpr2025/fig-training.png",
+      "label": "Figure 6",
+      "section": "method",
+      "what_to_see": "Both training stages: top, regress the causal student on teacher ODE trajectories; bottom, distill with DMD where the teacher keeps bidirectional attention and the student is causal.",
+      "caption": "Figure 6: Our method distills a many-step, bidirectional video diffusion model's data into a 4-step, causal generator G_phi. The training process consists of two stages. (top) Student Initialization: we initialize the causal student by pretraining it on a small set of ODE solution pairs generated by the bidirectional teacher (Sec. 4.3). This step helps stabilize the subsequent distillation training. (bottom) Asymmetric Distillation: using the bidirectional teacher, we train the causal student generator through a distribution matching distillation loss (Sec. 4.2)."
+    },
+    {
+      "file": "assets/figs/causvid-cvpr2025/fig-user-study.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Preference bars against four baselines: the student wins 60.9% over MovieGen and 51.7% over its own teacher, the model it was distilled from.",
+      "caption": "Figure 7: User study comparing our distilled causal video generator with its teacher model and existing video diffusion models. Our model demonstrates superior video quality (scores > 50%), while achieving a significant reduction in latency by multiple orders of magnitude."
+    },
+    {
+      "file": "assets/figs/causvid-cvpr2025/fig-vbench-radar.png",
+      "label": "Figure 10",
+      "section": "results",
+      "what_to_see": "Radar over VBench's 16 metrics: the red CausVid curve bulges outward on dynamic degree, imaging quality, object class, and human action versus Gen-3, Kling, and CogVideoX.",
+      "caption": "Figure 10: VBench metrics and comparison with previous state-of-the-art methods. Our method (red) performs strongly across different dimensions."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Block-wise causal attention",
+      "explanation": "Attention that is bidirectional within a chunk of latent frames and strictly backward across chunks - the mask that makes the generator autoregressive."
+    },
+    {
+      "term": "Chunk",
+      "explanation": "The autoregressive unit: 5 latent frames produced by the VAE from 16 raw frames, denoised together and cached together."
+    },
+    {
+      "term": "Asymmetric distillation",
+      "explanation": "Distilling where teacher and student differ structurally: the bidirectional teacher supervises a causal student, avoiding inherited weaknesses and error accumulation."
+    },
+    {
+      "term": "Distribution matching distillation (DMD)",
+      "explanation": "Training a few-step generator by matching its output distribution to the teacher's via the difference of two score functions."
+    },
+    {
+      "term": "ODE initialization",
+      "explanation": "Warm-starting the causal student by regressing onto endpoints of teacher ODE trajectories before the unstable distillation phase."
+    },
+    {
+      "term": "KV cache",
+      "explanation": "Stored keys and values of previously generated chunks; new chunks condition on them without recomputation, keeping streaming cost constant per chunk."
+    },
+    {
+      "term": "Error accumulation",
+      "explanation": "Progressive quality drift in autoregressive generation, where later frames are conditioned on imperfect earlier ones - the failure mode the sliding window and asymmetric teacher both fight."
+    }
+  ],
+  "read_first": [
+    "video-diffusion-neurips2022",
+    "dit-iccv2023"
+  ],
+  "read_next": [
+    "cogvideox-iclr2025",
+    "self-forcing-neurips2025"
+  ],
+  "animation": {
+    "src": "assets/anim/causvid-cvpr2025.js",
+    "caption": "From a 219-second bidirectional teacher to a 1.3-second streaming student: the chunked causal architecture, the two-stage distillation, and the headline latency and quality numbers."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/causvid-cvpr2025/fig-training.png",
+    "source": "From Slow Bidirectional to Fast Autoregressive Video Diffusion Models paper, Figure 6 (Tianwei Yin, Qiang Zhang, Richard Zhang, William T. Freeman, Fredo Durand, Eli Shechtman, Xun Huang, CVPR 2025) — Our method distills a many-step, bidirectional video diffusion model sdata into a 4-step, causal generator G_phi. The training process consists of two stages. (top) Student Initialization: we initialize the causal student by pretraining it on a small set of ODE solution pairs generated by the bidirectional teacher (Sec. 4.3). This step helps stabilize the subsequent distillation training. (bottom) Asymmetric Distillation: using the bidirectional teacher, we train the causal student generator through a distribution matching distillation loss (Sec. 4.2).",
+    "steps": [
+      {
+        "caption": "The training pipeline has two stages: student initialization on teacher-generated trajectories (top), then asymmetric distillation with a distribution-matching loss (bottom).",
+        "focus": [
+          [
+            0.05,
+            0.1,
+            0.99,
+            0.93
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Student initialization: the bidirectional teacher $s_{data}$ generates ODE solution pairs from prompts.",
+        "focus": [
+          [
+            0.13,
+            0.02,
+            0.3,
+            0.48
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "The teacher's ODE trajectory is sampled across timesteps with variable per-frame noise; the last frames stay clean.",
+        "focus": [
+          [
+            0.29,
+            0.02,
+            0.65,
+            0.48
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "The causal student $G_\\phi$ with causal attention denoises the trajectory and is compared against the teacher's reconstruction via MSE.",
+        "focus": [
+          [
+            0.62,
+            0.02,
+            0.99,
+            0.48
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Asymmetric distillation: videos are sampled from a dataset and fresh noise is injected at the plus node.",
+        "focus": [
+          [
+            0.13,
+            0.52,
+            0.56,
+            0.99
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "The causal student $G_\\phi$, conditioned on the prompt, generates the 4-step videos that the DMD loss scores.",
+        "focus": [
+          [
+            0.6,
+            0.52,
+            0.86,
+            0.99
+          ]
+        ],
+        "arrows": []
+      },
+      {
+        "caption": "Distribution matching distillation (DMD): the bidirectional teacher $s_{data}$ supervises the student against a generated-score network $s_{gen}$.",
+        "focus": [
+          [
+            0.83,
+            0.28,
+            0.99,
+            0.99
+          ]
+        ],
+        "arrows": []
+      }
+    ]
+  }
+}

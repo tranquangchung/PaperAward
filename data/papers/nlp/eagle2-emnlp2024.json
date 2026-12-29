@@ -1,0 +1,628 @@
+{
+ "id": "eagle2-emnlp2024",
+ "title": "EAGLE-2: Faster Inference of Language Models with Dynamic Draft Trees",
+ "authors": [
+  "Yuhui Li",
+  "Fangyun Wei",
+  "Chao Zhang",
+  "Hongyang Zhang"
+ ],
+ "year": 2024,
+ "conference": "EMNLP",
+ "venue": "EMNLP 2024",
+ "domain": "nlp",
+ "award": null,
+ "tags": [
+  "speculative decoding",
+  "inference acceleration",
+  "draft tree",
+  "lossless acceleration",
+  "LLM serving",
+  "speculative sampling",
+  "draft model"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2406.16858",
+ "pdf_url": "https://arxiv.org/pdf/2406.16858v2",
+ "code_url": "https://github.com/SafeAILab/EAGLE",
+ "tldr": "EAGLE-2 speeds up LLM inference by letting the draft model grow a dynamic draft tree chosen by predicted acceptance likelihood. It delivers 3.05x-4.26x lossless speedup over six tasks, 20%-40% faster than EAGLE.",
+ "why_it_matters": "Every token an LLM emits costs a full forward pass over billions of weights, so inference dominates serving cost. Speculative decoding reclaims that cost by verifying several drafted tokens per pass - but only if the drafts are good. EAGLE-2 makes the draft tree adapt to the prompt using the draft model's own calibrated confidence scores, turning a fixed guess into a planned one. The payoff is large and free of quality risk: speedup ratios of 3.05x-4.26x across six tasks, 20%-40% faster than EAGLE-1, with no fine-tuning and a provably identical output distribution.",
+ "prerequisites": "Familiarity with autoregressive transformer decoding and sampling temperature. The basics of speculative decoding (draft-then-verify) help, but Section 2.1 of the paper is self-contained. Basic probability - distributions and normalization - is enough for the acceptance rule.",
+ "problem": "Autoregressive LLM inference is memory-bound: each generated token requires a full forward pass over all model weights. Speculative decoding attacks this by drafting candidate tokens with a cheap draft model and verifying them all in one pass with the target LLM, but two weaknesses remain in EAGLE and its peers. First, draft quality is context-dependent: acceptance rates vary widely at the same tree position depending on the prompt (Figure 5), yet EAGLE grows a fixed-shape draft tree regardless. Second, a static tree spends verification budget on branches that will certainly be rejected - for the query '10+2=', the next token is nearly certain, so extra candidates are wasted slots. The result is a ceiling on the achievable speedup that context-aware planning can break.",
+ "method": "EAGLE-2 is an inference-time acceleration method for autoregressive LLMs. It keeps the target LLM completely frozen and adds a small draft model, trained once offline, that proposes candidate continuations. The target then verifies many candidates in a single forward pass. Because verification is parallel while drafting is sequential, the whole scheme is fast only if most drafted tokens are accepted.\n\nThe statistical backbone is speculative sampling. Given a draft token $\\hat{t}_{j+i}$ proposed by the draft model, the target LLM - which has already computed its own distribution at that position - accepts the token with probability $\\min\\left(1, \\frac{p_{j+i}(\\hat{t}_{j+i})}{\\hat{p}_{j+i}(\\hat{t}_{j+i})}\\right)$, where $p$ is the target probability and $\\hat{p}$ the draft probability of that token. On rejection, the token is resampled from the residual distribution $\\mathrm{norm}(\\max(0, p_{j+i} - \\hat{p}_{j+i}))$ and all later drafts are discarded. Leviathan et al. proved this rule makes the output distribution exactly equal to plain autoregressive decoding from the target model, so any accepted-or-not bookkeeping is lossless.\n\nEAGLE's contribution was where the draft model works: instead of autoregressing over tokens, it autoregresses over the target model's features at the second-to-top layer, before the LM head, and feeds in the token sequence advanced one timestep so that sampling uncertainty is resolved before the next prediction. Its draft head is tiny - one transformer layer plus the shared LM head - and EAGLE-2 reuses EAGLE's pre-trained weights unchanged, so no new training is needed for any task.\n\nEAGLE-2 builds on two measurements. The first (Section 3.1, Figure 5): acceptance rates depend on context, not just tree position. Measured on Alpaca with Vicuna-7B, position 1 tokens are accepted most often and position 6 least, but at every position the acceptance rate varies widely from example to example - the same structural slot can be a guaranteed hit or a guaranteed miss depending on the prompt. The second (Section 3.2, Figure 6): the draft model is well-calibrated. Bucketing draft tokens by their confidence scores and measuring the real acceptance rate in each bucket shows a strong positive correlation - confidence below 0.05 corresponds to an acceptance rate of about 0.04, confidence above 0.95 to about 0.98. The calibration holds for GLIDE and CAPE draft variants too, and costs nothing to obtain.\n\nWith these facts, EAGLE-2 defines a value for every drafted node: $V_i = \\prod_{t_j \\in \\mathrm{Path}(\\mathrm{root}, t_i)} p_j \\approx \\prod_{t_j \\in \\mathrm{Path}(\\mathrm{root}, t_i)} c_j$, the product of acceptance probabilities along the path from the tree root to node $i$, approximated by the draft model's confidence scores $c_j$. A token is useful only if every token before it in the tree is accepted, so the path product - not the local confidence - is the right measure of a branch's worth, and confidence is a free, calibrated proxy for it.\n\nThe algorithm then runs in two phases. Expansion: starting from the current draft tree, select the top-$k$ nodes of the current layer by value (k = 10 by default), feed them to the draft model with tree attention so all branches are drafted in one pass, and attach the new candidates with their confidences; repeat until the token budget is spent - 60 draft tokens for 7B/8B models, 50 for 13B, 48 for 70B, with tree depth capped at 6. Reranking: consider all drafted tokens globally, sort by value, and keep the top $m$; ties prefer shallower nodes, which keeps the selected set a connected subtree and cheaper to verify. The selected tokens are flattened into a one-dimensional sequence, and the attention mask is adjusted so each token attends only to its ancestors.\n\nThe target LLM verifies the flattened tree in one forward pass, standard speculative sampling accepts or replaces tokens along each branch, and the cycle repeats from the newly accepted prefix. Everything about correctness is inherited from speculative sampling: the output distribution is identical to vanilla decoding at any temperature, and unlike Medusa or Hydra, EAGLE-2 never relaxes the acceptance condition. In practice this yields mean acceptance lengths around 4.7 tokens per cycle and speedups that beat every compared baseline on every model-task cell tested.",
+ "key_equations": [
+  {
+   "latex": "\\min\\left(1,\\ \\frac{p_{j+i}(\\hat{t}_{j+i})}{\\hat{p}_{j+i}(\\hat{t}_{j+i})}\\right)",
+   "explanation": "The acceptance rule of speculative sampling: the i-th draft token after verified position j is accepted with the ratio of the target model's probability to the draft model's probability, capped at 1.",
+   "intuition": "The target gets the final say: keep a draft token if the target likes it at least as much, otherwise reject it probabilistically so nothing is over-represented.",
+   "symbols": [
+    {
+     "symbol": "p_{j+i}(\\hat{t}_{j+i})",
+     "meaning": "probability the target LLM assigns to the drafted token at that position"
+    },
+    {
+     "symbol": "\\hat{p}_{j+i}(\\hat{t}_{j+i})",
+     "meaning": "probability the draft model assigned to the same token when drafting it"
+    },
+    {
+     "symbol": "\\hat{t}_{j+i}",
+     "meaning": "the i-th draft token proposed after position j"
+    },
+    {
+     "symbol": "j",
+     "meaning": "position of the most recently verified (accepted) token"
+    },
+    {
+     "symbol": "i",
+     "meaning": "index of the draft token within the current draft tree"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathrm{norm}\\left(\\max\\left(0,\\ p_{j+i} - \\hat{p}_{j+i}\\right)\\right)",
+   "explanation": "The replacement rule: when a draft token is rejected, a new token is sampled from the normalized positive part of the difference between the two distributions, and all later draft tokens are discarded.",
+   "intuition": "The residual compensates for overestimated draft tokens, so accepted plus replaced tokens reproduce the target distribution exactly - the key to losslessness.",
+   "symbols": [
+    {
+     "symbol": "p_{j+i}",
+     "meaning": "target LLM's distribution over tokens at this position"
+    },
+    {
+     "symbol": "\\hat{p}_{j+i}",
+     "meaning": "draft model's distribution over tokens at this position"
+    },
+    {
+     "symbol": "\\max(0, \\cdot)",
+     "meaning": "keeps only the part where the target likes a token more than the draft model did"
+    },
+    {
+     "symbol": "\\mathrm{norm}(\\cdot)",
+     "meaning": "renormalizes the residual into a probability distribution"
+    }
+   ]
+  },
+  {
+   "latex": "V_i = \\prod_{t_j \\in \\mathrm{Path}(\\mathrm{root},\\, t_i)} p_j \\;\\approx\\; \\prod_{t_j \\in \\mathrm{Path}(\\mathrm{root},\\, t_i)} c_j",
+   "explanation": "The global value of draft node i: the product of acceptance rates of all tokens on the path from the tree root to node i, approximated by the product of the draft model's confidence scores along the same path.",
+   "intuition": "Usefulness multiplies along the path: a branch only helps if every earlier token is accepted. Draft confidences are calibrated, so this plan is free.",
+   "symbols": [
+    {
+     "symbol": "V_i",
+     "meaning": "global value used to rank and select draft node i"
+    },
+    {
+     "symbol": "t_i",
+     "meaning": "the i-th draft token in the tree"
+    },
+    {
+     "symbol": "t_j",
+     "meaning": "a draft token lying on the path from root to t_i"
+    },
+    {
+     "symbol": "\\mathrm{Path}(\\mathrm{root}, t_i)",
+     "meaning": "sequence of draft tokens from the tree root down to node i"
+    },
+    {
+     "symbol": "p_j",
+     "meaning": "true acceptance rate of token t_j under speculative sampling"
+    },
+    {
+     "symbol": "c_j",
+     "meaning": "draft model's confidence score for t_j, the calibrated proxy for p_j"
+    }
+   ]
+  }
+ ],
+ "experiments": "Models: Vicuna-7B/13B, LLaMA2-Chat-7B/13B/70B, and LLaMA3-Instruct-8B/70B. Tasks: MT-bench (multi-turn conversation), HumanEval (code), GSM8K (math), Alpaca (instruction following), CNN/Daily Mail (summarization), Natural Questions (QA), run zero-shot or few-shot with the same draft weights across all tasks. Metrics: speedup ratio over vanilla autoregressive decoding (1.00x baseline) and average acceptance length in tokens per draft-verify cycle, a hardware-independent measure. EAGLE-2 achieves the highest speedup and acceptance length on every model-task cell. Mean speedups at temperature 0 reach 4.04x on Vicuna-13B and 4.10x on LLaMA2-Chat-13B, with acceptance lengths near 4.7 tokens - roughly double those of SpS and Medusa. On MT-bench, EAGLE-2 is about 2x faster than Medusa and 2.3x faster than Lookahead. Ablations confirm both value-based expansion and reranking contribute to the gain.",
+ "limitations": "The EAGLE draft weights are trained offline on instruction-tuning data, so gains shrink on tasks needing world knowledge: on Natural Questions and CNN/Daily Mail, EAGLE-2's acceptance length drops to 3.7-4.2 tokens versus ~5 on code and math. The calibration observation is validated on the paper's draft variants (EAGLE, GLIDE, CAPE) but is an empirical regularity, not a guarantee for every model or domain. Acceptance lengths still cap around 4-5.5 tokens per cycle, and enlarging the draft tree raises the target's verification cost, so there is a real budget trade-off. Finally, EAGLE-2 needs the target model's second-to-top-layer features, which rules out purely API-only deployments where hidden states are unavailable.",
+ "impact": "The official implementation lives in the EAGLE repository (github.com/SafeAILab/EAGLE) and became one of the most widely used lossless-acceleration codebases for open-weight LLMs. Its core idea - use the draft model's own calibrated confidences to plan a dynamic draft tree - became a design choice in later speculative decoding systems. Practitioners get roughly 3x-4x faster serving of the same models with a provably identical output distribution and no additional training of the target model.",
+ "reading_guide": "Start with Section 3 for the two observations (context-dependent acceptance and draft calibration) that motivate everything; Section 4 is short and covers the expansion and reranking phases. Tables 1 and 2 hold the main results and Table 3 the ablation; Appendix A lists the hyperparameters. If speculative sampling is new, read Section 2.1 and a speculative-decoding primer first.",
+ "discussion_questions": [
+  "Why does EAGLE-2 approximate node values with the draft model's confidence scores instead of measuring true acceptance rates online during decoding?",
+  "Acceptance rates vary with context even at the same tree position (Figure 5). What other inference-time decisions could a calibrated draft model guide?",
+  "EAGLE-2 is 20%-40% faster than EAGLE at comparable draft cost. Where else could value-based tree planning beat a static tree shape?",
+  "The draft model underperforms on Natural Questions and CNN/Daily Mail. What would fixing that require - different training data, a bigger draft, or a different feature target?"
+ ],
+ "glossary": [
+  {
+   "term": "Speculative sampling",
+   "explanation": "Draft-then-verify decoding: a cheap model proposes tokens and the large model verifies them in parallel, with a rule that keeps outputs identical."
+  },
+  {
+   "term": "Draft model",
+   "explanation": "The small auxiliary model that guesses the continuation; in EAGLE-2 it is a single trained transformer layer predicting target-model features."
+  },
+  {
+   "term": "Draft tree",
+   "explanation": "A tree of candidate continuations instead of one chain, so several possible futures are verified in the same forward pass."
+  },
+  {
+   "term": "Tree attention",
+   "explanation": "An attention mask that lets every drafted token attend only to its ancestors, making parallel multi-branch drafting and verification exact."
+  },
+  {
+   "term": "Acceptance length",
+   "explanation": "The average number of tokens produced per draft-and-verify cycle; hardware-independent, so it compares methods fairly."
+  },
+  {
+   "term": "Confidence score",
+   "explanation": "The draft model's own probability for a token; EAGLE-2 uses it as a free proxy for the token's true acceptance rate."
+  },
+  {
+   "term": "Autoregressive decoding",
+   "explanation": "The standard generation loop where the model emits one token per forward pass, which is what acceleration methods try to beat."
+  },
+  {
+   "term": "Temperature",
+   "explanation": "Sampling knob controlling randomness; EAGLE-2 stays lossless at temperature 0 (greedy) and 1 (full sampling) alike."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2406.16858",
+  "https://github.com/SafeAILab/EAGLE"
+ ],
+ "verified": true,
+ "one_liner": "A draft model that plans its own tree by confidence makes speculative decoding 3x-4x faster without changing a single output.",
+ "keywords": [
+  {
+   "term": "Speculative decoding",
+   "meaning": "Draft-then-verify inference that keeps outputs identical while decoding several tokens per pass.",
+   "foundation": "speculative-decoding"
+  },
+  {
+   "term": "Draft tree",
+   "meaning": "Tree of candidate continuations verified in parallel by the target model."
+  },
+  {
+   "term": "Confidence calibration",
+   "meaning": "Draft model's own probabilities match real acceptance rates, enabling free planning."
+  },
+  {
+   "term": "Lossless acceleration",
+   "meaning": "Speedup that provably leaves the output distribution unchanged.",
+   "foundation": "speculative-decoding"
+  },
+  {
+   "term": "Acceptance length",
+   "meaning": "Average tokens produced per draft-and-verify cycle, independent of hardware.",
+   "foundation": "speculative-decoding"
+  },
+  {
+   "term": "Feature-level drafting",
+   "meaning": "Drafting next-layer features instead of tokens, as EAGLE pioneered."
+  }
+ ],
+ "time_to_read": {
+  "quick": 10,
+  "full": 25
+ },
+ "read_first": [
+  "speculative-decoding-icml2023",
+  "medusa-icml2024"
+ ],
+ "read_next": [
+  "nucleus-sampling-iclr2020"
+ ],
+ "diagram": {
+  "mermaid": "flowchart LR\n  P[Prompt] --> D[Draft model drafts features + confidences]\n  D --> V[Value = product of path confidences]\n  V --> E{Expand top-k nodes?}\n  E -->|budget left| D\n  E -->|budget spent| R[Rerank all tokens, keep top-m]\n  R --> F[Flatten to 1D + tree attention mask]\n  F --> T[Target LLM verifies in one pass]\n  T -->|accepted tokens| D\n  T -->|first rejection| O[Output token]"
+ },
+ "animation": {
+  "src": "assets/anim/eagle2-emnlp2024.js",
+  "caption": "How EAGLE-2 grows a draft tree: confidence scores rank candidate branches, top-k nodes expand, the best tokens are reranked, flattened, and verified in a single pass."
+ },
+ "idea_in_5": "LLMs decode one token per forward pass, which is slow. Speculative decoding lets a small draft model guess ahead, and the big model verifies all guesses at once. EAGLE drafts at the feature level and builds a tree of candidates. EAGLE-2's new trick: the draft model's own confidence scores say which branches will actually be accepted, so the tree grows where it pays off. The result is 3.05x-4.26x faster inference with mathematically identical outputs.",
+ "analogy": "A chess grandmaster plays blitz while an assistant predicts their next moves. The assistant only draws out the lines they think will actually be played, using their own sense of which openings the master prefers - so the master confirms one long sequence instead of five short ones.",
+ "toy_example": "Ask the model to compute '10+2='. After the equals sign, the next token is almost certainly '1', so the draft model gives that candidate a very high confidence and the alternative '3' a very low one. Because a node's value is the product of confidences along its path, the '1' branch dominates: EAGLE-2 spends its expansion budget growing '1' deeper while '3' stays a leaf. Verification then confirms several tokens in a single pass. Give the model '10+2' without the equals sign and the situation flips: prediction is hard, confidences are similar, and the tree grows two candidates instead of one. Same model, same budget - the tree shape follows the context.",
+ "walkthrough": [
+  {
+   "title": "Draft in feature space",
+   "what": "The draft model predicts the target's second-to-top-layer features one step ahead, producing candidate tokens with confidence scores.",
+   "why": "Feature-level prediction sees the target's actual reasoning state, making drafts more accurate than a separate small model."
+  },
+  {
+   "title": "Score nodes by value",
+   "what": "Each candidate's value is the product of confidence scores along its path from the tree root ($V_i$).",
+   "why": "A branch is only useful if every token before it is accepted, so path products predict end-to-end usefulness."
+  },
+  {
+   "title": "Expand the most promising branches",
+   "what": "Expand the top-$k$ nodes of the current layer by value with the draft model, using tree attention to draft all branches in parallel.",
+   "why": "Context decides where uncertainty lives; expanding only high-value nodes spends the draft budget where acceptance is likely."
+  },
+  {
+   "title": "Rerank the whole tree",
+   "what": "Rank every drafted token by value, keep the top-$m$, and prefer shallow tokens when values tie.",
+   "why": "The best tokens can sit at any depth; shallow-first ties keep verification cheap and the tree a valid subtree."
+  },
+  {
+   "title": "Flatten and verify in one pass",
+   "what": "Flatten selected tokens to a 1D sequence and mask attention so each token only sees its ancestors.",
+   "why": "The target verifies the entire tree in a single forward pass - that is where the speedup comes from."
+  },
+  {
+   "title": "Accept, reject, or resample",
+   "what": "Speculative sampling accepts each draft token with probability $\\min(1, p/\\hat{p})$; rejected tokens are resampled from the residual distribution.",
+   "why": "This provably keeps the output distribution identical to plain autoregressive decoding - lossless."
+  }
+ ],
+ "pseudocode": {
+  "lang": "python",
+  "caption": "One cycle of EAGLE-2: draft at feature level, grow the tree by value, rerank, then verify in a single pass.",
+  "code": "def eagle2_draft(prompt, draft_model, target_llm, max_tokens=60):\n    tokens = [tokenize(prompt)]\n    while not done(tokens):\n        # Step 1: draft feature-level candidates with confidence scores\n        feats, confs = draft_model.forecast(tokens)\n        # Step 2: score nodes by value = product of path confidences\n        values = {node: product(path_confs(node)) for node in feats}\n        # Step 3: expand the top-k nodes of each layer\n        for layer in layers(feats):\n            for node in topk(layer, values, k):\n                grow(draft_model, node, feats, confs, values)\n        # Step 4: rerank all tokens, keep top-m (shallow first on ties)\n        draft = topm_sorted(feats, values)[:60]\n        # Step 5: flatten tree to 1D with ancestor-only attention mask\n        mask = build_tree_mask(draft)\n        # Step 6: verify in one pass; accept, reject, or resample\n        tokens = verify(target_llm, tokens + draft, mask, confs)\n    return tokens"
+ },
+ "results_tables": [
+  {
+   "caption": "Speedup ratios and acceptance lengths, six tasks (temperature = 0)",
+   "columns": [
+    "Model group",
+    "Method",
+    "Speedup",
+    "Acceptance length"
+   ],
+   "rows": [
+    [
+     "Vicuna-13B",
+     "EAGLE-2",
+     "4.04x",
+     "4.65"
+    ],
+    [
+     "Vicuna-13B",
+     "EAGLE",
+     "2.95x",
+     "3.82"
+    ],
+    [
+     "Vicuna-13B",
+     "Hydra",
+     "2.69x",
+     "3.40"
+    ],
+    [
+     "Vicuna-13B",
+     "Medusa",
+     "2.07x",
+     "2.44"
+    ],
+    [
+     "Vicuna-13B",
+     "SpS",
+     "1.88x",
+     "2.18"
+    ],
+    [
+     "LLaMA2-Chat-13B",
+     "EAGLE-2",
+     "4.10x",
+     "4.68"
+    ],
+    [
+     "LLaMA2-Chat-13B",
+     "EAGLE",
+     "3.09x",
+     "3.89"
+    ],
+    [
+     "Vicuna-7B",
+     "EAGLE-2",
+     "3.39x",
+     "4.68"
+    ],
+    [
+     "Vicuna-7B",
+     "EAGLE",
+     "2.78x",
+     "3.79"
+    ],
+    [
+     "Vicuna-7B",
+     "Hydra",
+     "2.55x",
+     "3.37"
+    ],
+    [
+     "LLaMA2-Chat-7B",
+     "EAGLE-2",
+     "3.43x",
+     "4.64"
+    ],
+    [
+     "LLaMA2-Chat-7B",
+     "EAGLE",
+     "2.78x",
+     "3.71"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "Larger and newer models on MT-bench (temperature = 0)",
+   "columns": [
+    "Model group",
+    "Method",
+    "Speedup",
+    "Acceptance length"
+   ],
+   "rows": [
+    [
+     "LLaMA2-Chat-70B",
+     "PLD",
+     "1.31x",
+     "1.39"
+    ],
+    [
+     "LLaMA2-Chat-70B",
+     "Lookahead",
+     "1.52x",
+     "1.64"
+    ],
+    [
+     "LLaMA2-Chat-70B",
+     "EAGLE",
+     "3.01x",
+     "3.81"
+    ],
+    [
+     "LLaMA2-Chat-70B",
+     "EAGLE-2",
+     "3.51x",
+     "4.48"
+    ],
+    [
+     "LLaMA3-Instruct-70B",
+     "EAGLE",
+     "2.83x",
+     "3.62"
+    ],
+    [
+     "LLaMA3-Instruct-70B",
+     "EAGLE-2",
+     "3.29x",
+     "4.16"
+    ],
+    [
+     "LLaMA3-Instruct-8B",
+     "EAGLE",
+     "2.72x",
+     "3.65"
+    ],
+    [
+     "LLaMA3-Instruct-8B",
+     "EAGLE-2",
+     "3.46x",
+     "4.53"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Ablation on Vicuna-7B (temperature = 0)",
+   "columns": [
+    "Variant",
+    "MT-bench speedup",
+    "MT-bench tau",
+    "GSM8K speedup",
+    "GSM8K tau"
+   ],
+   "rows": [
+    [
+     "w/o value + reranking",
+     "2.81x",
+     "3.92",
+     "2.85x",
+     "3.93"
+    ],
+    [
+     "w/o value",
+     "3.21x",
+     "4.39",
+     "2.93x",
+     "3.96"
+    ],
+    [
+     "w/o reranking",
+     "3.48x",
+     "4.86",
+     "3.50x",
+     "4.85"
+    ],
+    [
+     "EAGLE-2 (full)",
+     "3.62x",
+     "4.98",
+     "3.63x",
+     "4.97"
+    ]
+   ],
+   "source": "Table 3"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Speedup Ratio",
+   "meaning": "wall-clock generation speed relative to vanilla autoregressive decoding of the same model",
+   "better": "higher",
+   "context": "vanilla decoding is 1.00x; EAGLE-2 reaches 3.05x-4.26x"
+  },
+  {
+   "name": "Average Acceptance Length",
+   "meaning": "average number of tokens accepted per draft-and-verify cycle; independent of hardware",
+   "better": "higher",
+   "context": "EAGLE-2 averages about 4.7 tokens per cycle versus ~2.2-2.4 for SpS and Medusa"
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "EAGLE-2 beats every baseline on every model-task cell",
+   "evidence": "On Vicuna-13B at temperature 0 it averages 4.04x speedup with 4.65 accepted tokens per cycle versus EAGLE's 2.95x",
+   "source": "Table 1"
+  },
+  {
+   "claim": "Gains hold on the largest and newest models",
+   "evidence": "On MT-bench, LLaMA2-Chat 70B reaches 3.51x and LLaMA3-Instruct 70B 3.29x, both above EAGLE",
+   "source": "Table 2"
+  },
+  {
+   "claim": "Both new phases contribute",
+   "evidence": "Removing value-based expansion or reranking each lowers speedup; the full method hits 3.62x on Vicuna-7B MT-bench versus 2.81x with neither",
+   "source": "Table 3"
+  }
+ ],
+ "remember": [
+  "A well-calibrated draft model can predict which branches are worth expanding.",
+  "Node value is the product of confidences along its path from the root.",
+  "Reranking and flattening keep verification cheap without changing the output distribution."
+ ],
+ "self_check": [
+  {
+   "q": "Why can the draft model's confidence scores stand in for true acceptance rates?",
+   "a": "Because the draft model is well-calibrated: tokens with confidence below 0.05 are accepted about 4% of the time and tokens above 0.95 about 98% of the time (Figure 6), so confidence is a free, no-overhead estimate."
+  },
+  {
+   "q": "Why is a node's value a product of confidences along its path rather than its own confidence?",
+   "a": "A token only enters the output if every draft token before it on the path is accepted, so the probability that node i helps is the product of the acceptance probabilities from root to node i."
+  },
+  {
+   "q": "Why is EAGLE-2's acceleration lossless?",
+   "a": "It uses standard speculative sampling: drafts are accepted with probability min(1, p/p-hat) and rejections resample from the residual distribution, which provably reproduces the target model's exact output distribution at any temperature."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Autoregressive decoding",
+   "one_line": "Generating text one token at a time, one model forward pass per token."
+  },
+  {
+   "concept": "Speculative sampling",
+   "one_line": "Draft-then-verify decoding with an acceptance rule that preserves the output distribution."
+  },
+  {
+   "concept": "Draft model",
+   "one_line": "A small model that guesses the next tokens cheaply so the big model can verify them in parallel."
+  },
+  {
+   "concept": "Attention mask",
+   "one_line": "A matrix that restricts which positions may attend to which, enabling tree-structured attention."
+  },
+  {
+   "concept": "Temperature",
+   "one_line": "A sampling knob trading off determinism against diversity in generated text."
+  }
+ ],
+ "paper_figures": [
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig1.png",
+   "label": "Figure 1",
+   "section": "results",
+   "what_to_see": "Speedup ratios at temperature=1 for Vicuna 7B/13B and LLaMA2-Chat 7B/13B: EAGLE-2 (pink) is tallest everywhere, e.g. 3.92x on LLaMA2-Chat 13B vs 2.68x for EAGLE; LLaMA2 lacks a speculative-sampling draft model, marked N/A.",
+   "caption": "Figure 1: Speedup ratios of different methods at temperature=1. For speculative sampling, the Vicuna series uses Vicuna-68M as the draft model. LLaMA2-Chat lacks a suitable draft model, and is marked as N/A. Methods like Medusa relax acceptance conditions under non-greedy settings, which do not guarantee lossless acceleration. In this paper, we only compare with speculative sampling based methods ensuring the output text distribution remains constant. In Table 1, we present comparisons with additional methods, but this figure only showcases a subset, including the fastest among these methods, EAGLE."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "The same comparison at temperature=0 across seven models and five baselines: EAGLE-2 reaches up to 4.26x (Vicuna 13B on MT-bench), 20%-40% faster than EAGLE.",
+   "caption": "Figure 2: Speedup ratios of different methods at temperature=0. For speculative sampling, the Vicuna series uses Vicuna-68M as the draft model. LLaMA2-Chat 7B, 13B, and LLaMA3-Instruct 8B lack suitable draft models and are marked as N/A. LLaMA2-Chat 70B and LLaMA3-Instruct 70B use LLaMA2-Chat 7B and LLaMA3-Instruct 8B as draft models, respectively. In Table 1, we present comparisons with additional methods, but this figure only showcases a subset, including the fastest among these methods, EAGLE."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig3.png",
+   "label": "Figure 3",
+   "section": "method",
+   "what_to_see": "Standard speculative sampling drafts tokens one by one from token embeddings; EAGLE drafts from second-to-top-layer features, so a whole draft tree is verified in a single pass.",
+   "caption": "Figure 3: Comparison of standard speculative sampling and EAGLE. For simplicity, EAGLE's tree-structured draft is shown only in the verification stage, while the illustration of the drafting stage uses a chain-structured draft. Here, ti denotes the i-th token embedding, and fi denotes the i-th feature vector in the second-to-top-layer of LLM before LM head."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig4.png",
+   "label": "Figure 4",
+   "section": "idea",
+   "what_to_see": "For the query '10+2=' EAGLE-2 expands only the certain branch; for the harder query '10+2' it adds candidates. The draft tree grows where uncertainty is, unlike EAGLE's fixed shape.",
+   "caption": "Figure 4: Differences between EAGLE and EAGLE-2. EAGLE always uses a fixed draft shape. When the query is \"10+2=\", the next token is very likely to be correctly predicted as \"1\". However, with a static draft tree, EAGLE would still add two candidates, even though the probability of the other candidate \"3\" being correct is very low. EAGLE-2, on the other hand, adjusts the shape of draft tree based on the context. When the query is \"10+2\", the next token is difficult to predict, so EAGLE-2 adds two candidates. For the simpler query \"10+2=\", EAGLE-2 adds only one candidate \"1\"."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig5.png",
+   "label": "Figure 5",
+   "section": "method",
+   "what_to_see": "Tokens deep in the tree are accepted less often: acceptance rate drops steadily from position 1 to position 6, motivating a tree that grows only along likely branches.",
+   "caption": "Figure 5: Acceptance rates of draft tokens at different positions. In the left figure, P1-P6 indicate positions in the token tree, corresponding to positions 1-6 on the horizontal axis in the right figure. The right figure shows the acceptance rates of draft tokens at positions P1-P6."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig6.png",
+   "label": "Figure 6",
+   "section": "method",
+   "what_to_see": "Draft-model confidence predicts acceptance almost perfectly: below 0.05 confidence acceptance is about 0.04, above 0.95 it is about 0.98, so confidence alone can rank draft nodes.",
+   "caption": "Figure 6: Average acceptance rates for different confidence score intervals of the draft model. The red dashed line connects (0,0) and (1,1) to aid in visual assessment. The original LLM is Vicuna 7B."
+  },
+  {
+   "file": "assets/figs/eagle2-emnlp2024/fig7.png",
+   "label": "Figure 7",
+   "section": "method",
+   "what_to_see": "Expand (Top-2) tree: It (1.0) branches to is (0.6) and has (0.2); Rerank (Top-8) recolors the nodes blue; Flatten to 1D orders It is has a the to good be; attention-mask grid holds red checks.",
+   "caption": "Figure 7: Illustration of EAGLE-2. The numbers beside the edges represent the confidence scores of the draft model, and the numbers in brackets within the blocks represent the value of the nodes. During the expansion phase, we select the top 2 nodes with the highest value from the current layer (orange blocks) as inputs to the draft model and connect the generated tokens (green blocks) to the draft tree. In the rerank phase, we select the top 8 nodes with the highest value from all nodes (blue blocks), flatten them into a 1-dimensional sequence to form the final draft. We then construct the attention mask according to the tree structure, ensuring each token can only see its ancestor nodes."
+  }
+ ],
+ "figure_anim": {
+  "figure": "assets/figs/eagle2-emnlp2024/fig4.png",
+  "source": "Figure 4 of the paper",
+  "steps": [
+   {
+    "caption": "EAGLE (left) and EAGLE-2 (right) draft trees for two queries: the harder '10+2' and the more certain '10+2='. EAGLE uses one fixed tree shape for every context; EAGLE-2 adapts the tree to how confident the draft model is."
+   },
+   {
+    "caption": "First the EAGLE side. Each query gets the same static draft tree: two candidate next tokens for '10+2', and two candidates for '10+2=' as well, regardless of how predictable the continuation is.",
+    "focus": [
+     [
+      0.0,
+      0.0,
+      0.48,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Now the EAGLE-2 side. For the uncertain query '10+2' the tree still branches into two candidates, but for '10+2=' — where the next tokens are almost certain — the tree collapses to a single chain 1 -> 2, spending no draft budget on branches that would be rejected.",
+    "focus": [
+     [
+      0.52,
+      0.0,
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "Zoom in on the certain query '10+2='. Under EAGLE both drafts are explored in a fixed fan; under EAGLE-2 confidence-based expansion keeps only the high-probability path, which is where the extra speedup over EAGLE comes from.",
+    "focus": [
+     [
+      0.24,
+      0.2,
+      0.52,
+      0.95
+     ],
+     [
+      0.72,
+      0.2,
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   {
+    "caption": "The uncertain query '10+2' looks the same on both sides — branching is exactly where the draft model is unsure, and EAGLE-2 preserves those candidates. The whole difference between the methods lives in how each handles certainty.",
+    "focus": [
+     [
+      0.0,
+      0.2,
+      0.24,
+      0.95
+     ],
+     [
+      0.51,
+      0.2,
+      0.75,
+      0.95
+     ]
+    ]
+   }
+  ]
+ }
+}

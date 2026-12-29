@@ -1,0 +1,640 @@
+{
+  "id": "p2p-cvpr2023",
+  "title": "Plug-and-Play Diffusion Features for Text-Driven Image-to-Image Translation",
+  "authors": [
+    "Narek Tumanyan",
+    "Michal Geyer",
+    "Shai Bagon",
+    "Tali Dekel"
+  ],
+  "year": 2023,
+  "conference": "CVPR",
+  "venue": "CVPR 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "diffusion",
+    "image-to-image",
+    "text-guided",
+    "stable-diffusion",
+    "editing",
+    "training-free"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2211.12572",
+  "pdf_url": "https://arxiv.org/pdf/2211.12572",
+  "code_url": "https://github.com/MichalGeyer/plug-and-play",
+  "tldr": "Translate an image by changing the text: invert the guidance image with DDIM, then denoise a copy whose decoder features and self-attention maps are injected from the guidance run of a frozen Stable Diffusion. No training, structure preserved, appearance replaced.",
+  "why_it_matters": "Text-driven image translation used to require per-image fine-tuning or paired training data. This paper showed that a pre-trained text-to-image diffusion model already contains everything needed: its decoder features carry localized semantics and its self-attention maps carry layout, so swapping them between a guidance run and an edited run transfers structure while the text prompt replaces appearance. The recipe is training-free, model-agnostic, and became a standard baseline for diffusion editing, influencing negative-prompting practice and later tuning-free editors.",
+  "prerequisites": "Familiarity with diffusion models and DDIM sampling helps (see ddpm-neurips2020 and ddim-iclr2021), as does knowing what the U-Net, self-attention and cross-attention blocks do. Latent diffusion (latent-diffusion-cvpr2022) and CLIP-style text encoders (clip-icml2021) are useful background but not required.",
+  "problem": "Given a guidance image $I^G$ and a target text prompt $P$ describing how its content should be restyled, produce a translated image $I^*$ that keeps the layout and object structure of $I^G$ but takes on the new appearance demanded by $P$. Prior routes each hurt something: noising-and-denoising samplers like SDEdit preserve too much appearance at low noise and destroy structure at high noise; methods that align cross-attention to word-aligned prompt pairs (Prompt-to-Prompt, cited here as baseline P2P) need the source and target prompts to share words, so they cannot change an object's category (for example a cat into a dog); methods that fine-tune per image (DiffuseIT) are slow and need many images; CLIP-guided optimization (VQGAN-CLIP) drifts from the guidance content. The paper's goal is a single frozen model, no training, no prompt alignment, no per-image optimization.",
+  "method": "The framework is training-free: it runs one frozen pre-trained text-to-image diffusion model (Stable Diffusion) twice on the same image. The first run inverts the guidance image $I^G$ to pure noise via DDIM inversion; the second run generates the translated image from that same noise, but steers it with the internal features harvested from the first run. Two kinds of features are harvested from the decoder of the U-Net during the guidance run: the intermediate spatial feature maps $f^l_t$ at a chosen intermediate layer, and the self-attention matrices $A^l_t$ of the decoder's attention blocks.\n\nWhy these two? The paper starts from an observation about what diffusion decoder features actually encode. Running PCA over spatial features extracted from many humanoid images at a mid-generation timestep (roughly $t = 540$, using 20 images and the top three components) shows that intermediate features (layer 4) carry localized semantic regions -- legs, torso, face -- that are shared across images despite huge variation in appearance and domain, while deeper features carry high-frequency detail that eventually forms the predicted output noise. If intermediate features are semantic-and-domain-agnostic, they are exactly the right carrier for structure: inject them into a generation guided by different text, and the new image should keep the old layout while the text replaces the look.\n\nBut the paper's ablation shows features alone are not enough. Injecting only the intermediate-layer features does preserve semantics but the structure is still weak; injecting deeper, higher-resolution features preserves structure better but leaks the guidance image's appearance into the output. The fix is to also replace the self-attention matrices. Self-attention in the decoder, $\\hat{f}^l_t = A^l_t v^l_t$ with $A^l_t = \\mathrm{Softmax}(q^l_t (k^l_t)^T)$, computes affinities between all image features, so it encodes the layout: visualizing its three leading principal components shows similar regions sharing colors (all pixels of the pants get the same color even though their appearance varies across the input). Injecting the attention maps pulls the generated features together according to the guidance affinities, which locks in the structure; injecting features only at the intermediate layer plus attention at the high-resolution layers avoids appearance leakage.\n\nConcretely, the denoising step of the translation run is modified in two ways. Feature injection: the predicted noise at step $t$ is computed by the same network but with the guidance run's features swapped into the decoder, written $z^*_{t-1} = \\hat{\\epsilon}_\\theta(x^*_t, P, t; \\{f^l_t\\})$; with nothing injected the notation reduces to the standard step $\\epsilon_\\theta(x_t, P, t)$. Self-attention injection replaces the attention matrix $A^l_t$ inside the attention block with the guidance run's matrix, which pulls the generated features close together according to the affinities encoded in $A^l_t$. Both injections are gated by timestep thresholds $\\tau_f$ and $\\tau_A$ (out of 50 sampling steps): features are injected only while $t > \\tau_f$ (default $\\tau_f = 40$) and attention only while $t > \\tau_A$ (default $\\tau_A = 25$), because early high-noise steps want the guidance's semantics and structure, while late low-noise steps must be free to paint the new appearance.\n\nBecause the translation run starts from the guidance noise $x^*_T = x^G_T$, its overall composition is anchored to the guidance image. On top of that, the paper uses classifier-free guidance with strength $w > 1$, $\\epsilon = w\\epsilon_\\theta(x_t, P, t) + (1-w)\\epsilon_\\theta(x_t, \\emptyset, t)$, extrapolating toward the conditional prediction and away from the unconditional one. The unconditional prediction is then itself replaced by negative prompting: a blend $\\tilde{\\epsilon} = \\alpha\\epsilon_\\theta(x_t, \\emptyset, t) + (1-\\alpha)\\epsilon_\\theta(x_t, P_n, t)$ where $P_n$ is a prompt describing the guidance image (for a person: \"portrait of a man/woman, face, hair, eyes, nose, mouth\"). The blended prediction is plugged in place of the unconditional one in the guidance formula. Steer away from a description of the original content and the denoised image is pulled away from the original appearance; this helps most on textureless guidance images (silhouettes, sketches), where inversion can otherwise encode the dominant low-frequency appearance, and is only minor for natural-looking images.\n\nEverything is a plain modification of a forward pass of the frozen network: no training, no per-image optimization, no paired data, and -- unlike the Prompt-to-Prompt baseline (called P2P here) -- no requirement that source and target prompts share words, so object categories can change. The full loop is Algorithm 1: invert, then run the dual denoising loops with the two gated injections, then output the translated image $I^*$.",
+  "key_equations": [
+    {
+      "latex": "x_t = \\sqrt{\\alpha_t}\\, x_0 + \\sqrt{1 - \\alpha_t}\\, z",
+      "explanation": "The forward diffusion process: a clean image x_0 is mixed with Gaussian noise z to produce the noisy image x_t at timestep t, with the mixing ratio set by the noise schedule {\\alpha_t}.",
+      "intuition": "Think of a dial that blends picture and static; the schedule says how much static to add at each step.",
+      "symbols": [
+        {
+          "symbol": "x_t",
+          "meaning": "noisy image at diffusion step $t$"
+        },
+        {
+          "symbol": "x_0",
+          "meaning": "the clean (original) image"
+        },
+        {
+          "symbol": "z",
+          "meaning": "Gaussian noise, $z \\sim \\mathcal{N}(0, I)$"
+        },
+        {
+          "symbol": "\\\\alpha_t",
+          "meaning": "noise-schedule coefficient controlling signal-vs-noise ratio at step $t$"
+        },
+        {
+          "symbol": "\\\\{\\\\alpha_t\\\\}",
+          "meaning": "the noise schedule over all timesteps"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{f}^l_t = A^l_t v^l_t, \\\\quad A^l_t = \\\\mathrm{Softmax}(q^l_t (k^l_t)^T)",
+      "explanation": "Self-attention in decoder layer l at step t: each pixel's feature is rewritten as a weighted average of all pixel features, the weights $A^{l}$_t coming from query-key affinities.",
+      "intuition": "Every pixel votes on every other pixel; the vote matrix is the layout of the image, which is why it transfers structure across appearances.",
+      "symbols": [
+        {
+          "symbol": "f^l_t",
+          "meaning": "spatial features of layer $l$ at step $t$"
+        },
+        {
+          "symbol": "\\\\hat{f}^l_t",
+          "meaning": "features after the self-attention update"
+        },
+        {
+          "symbol": "A^l_t",
+          "meaning": "self-attention (affinity) matrix of layer $l$"
+        },
+        {
+          "symbol": "q^l_t, k^l_t, v^l_t",
+          "meaning": "query, key and value projections of layer $l$"
+        },
+        {
+          "symbol": "\\\\mathrm{Softmax}",
+          "meaning": "turns scores into per-pixel weight distributions"
+        }
+      ]
+    },
+    {
+      "latex": "z^*_{t-1} = \\\\hat{\\\\epsilon}_\\\\theta(x^*_t, P, t; \\\\{f^l_t\\\\})",
+      "explanation": "Feature injection: the translation run's predicted noise at step t is produced by the frozen network with the guidance run's intermediate features \\{$f^{l}$_t\\} injected into the decoder; without injection the notation reduces to the standard step $\\epsilon_\\theta(x_t, P, t)$.",
+      "intuition": "Same network, same prompt, but the decoder is handed the guidance image's semantic feature maps so it keeps painting that layout.",
+      "symbols": [
+        {
+          "symbol": "z^*_{t-1}",
+          "meaning": "predicted noise at step $t$ for the translated image"
+        },
+        {
+          "symbol": "x^*_t",
+          "meaning": "current noisy state of the translation run"
+        },
+        {
+          "symbol": "P",
+          "meaning": "target text prompt"
+        },
+        {
+          "symbol": "\\\\hat{\\\\epsilon}_\\\\theta(\\\\cdot\\\\,;\\\\, \\\\{f^l_t\\\\})",
+          "meaning": "denoising step with injected guidance features"
+        },
+        {
+          "symbol": "\\\\{f^l_t\\\\}",
+          "meaning": "guidance run's spatial features, layer $l$, step $t$"
+        },
+        {
+          "symbol": "\\\\epsilon_\\\\theta",
+          "meaning": "the frozen network's standard noise prediction"
+        }
+      ]
+    },
+    {
+      "latex": "z^*_{t-1} = \\\\hat{\\\\epsilon}_\\\\theta(x_t, P, t; f^4_t, \\\\{A^l_t\\\\})",
+      "explanation": "The paper's full modification: inject the intermediate-layer features $f^{4}$_t and replace the self-attention matrices \\{$A^{l}$_t\\} of the guidance run (written here with x_t as in Eq. 4 of the paper). Replacing $A^{l}$_t pulls the generated features close together according to the affinities encoded in $A^{l}$_t.",
+      "intuition": "Features supply what each region means, attention supplies where the regions are; the combination preserves structure without leaking appearance.",
+      "symbols": [
+        {
+          "symbol": "f^4_t",
+          "meaning": "guidance features at the intermediate layer 4"
+        },
+        {
+          "symbol": "\\\\{A^l_t\\\\}",
+          "meaning": "guidance run's self-attention matrices, all decoder layers"
+        },
+        {
+          "symbol": "z^*_{t-1}",
+          "meaning": "predicted noise of the translated image at step $t$"
+        },
+        {
+          "symbol": "P",
+          "meaning": "target text prompt"
+        },
+        {
+          "symbol": "\\\\hat{\\\\epsilon}_\\\\theta",
+          "meaning": "modified denoising step with both injections"
+        }
+      ]
+    },
+    {
+      "latex": "\\epsilon = w\\\\,\\\\epsilon_\\\\theta(x_t, P, t) + (1-w)\\\\,\\\\epsilon_\\theta(x_t, \\\\emptyset, t)",
+      "explanation": "Classifier-free guidance: the final noise prediction extrapolates from the unconditional prediction toward the conditional one with strength w > 1, sharpening conformity to the prompt P.",
+      "intuition": "Overweight the 'follow the text' direction and underweight 'follow nothing', so the sample overshoots toward the words.",
+      "symbols": [
+        {
+          "symbol": "\\\\epsilon",
+          "meaning": "final guided noise prediction used for the sampling step"
+        },
+        {
+          "symbol": "w",
+          "meaning": "guidance strength, $w > 1$ (15.0 for real guidance images, 7.5 for generated ones)"
+        },
+        {
+          "symbol": "\\\\epsilon_\\\\theta(x_t, P, t)",
+          "meaning": "conditional prediction given prompt $P$"
+        },
+        {
+          "symbol": "\\\\epsilon_\\\\theta(x_t, \\\\emptyset, t)",
+          "meaning": "unconditional prediction, empty prompt"
+        },
+        {
+          "symbol": "\\\\emptyset",
+          "meaning": "the empty (null) prompt"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{\\\\epsilon} = \\\\alpha\\\\,\\\\epsilon_\\theta(x_t, \\\\emptyset, t) + (1-\\\\alpha)\\\\,\\\\epsilon_\\theta(x_t, P_n, t)",
+      "explanation": "Negative prompting: the unconditional prediction is replaced by a blend of the empty-prompt prediction and a prediction conditioned on P_n, a prompt describing the guidance image; \\tilde{\\epsilon} is then plugged into the classifier-free guidance formula in place of $\\epsilon_\\theta(x_t, \\emptyset, t)$.",
+      "intuition": "Pushing away from a description of the original content actively erases its appearance instead of passively ignoring a prompt.",
+      "symbols": [
+        {
+          "symbol": "\\\\tilde{\\\\epsilon}",
+          "meaning": "blended prediction replacing the unconditional one"
+        },
+        {
+          "symbol": "\\\\alpha",
+          "meaning": "balance weight, $\\alpha \\in [0,1]$, between neutral and negative prompting"
+        },
+        {
+          "symbol": "P_n",
+          "meaning": "negative prompt describing the guidance image"
+        },
+        {
+          "symbol": "\\\\epsilon_\\\\theta(x_t, P_n, t)",
+          "meaning": "prediction conditioned on the negative prompt"
+        },
+        {
+          "symbol": "\\\\epsilon_\\\\theta(x_t, \\\\emptyset, t)",
+          "meaning": "standard unconditional prediction"
+        }
+      ]
+    }
+  ],
+  "experiments": "Evaluation uses two new benchmarks. Wild-TI2I holds 148 text-image pairs gathered from the web, 53% of them real photographs (the rest generated); ImageNet-R-TI2I holds 150 image-text pairs built from 3 high-quality images per class across 10 ImageNet-R classes, sampled to span categories and styles. Three metrics are reported: CLIP cosine similarity between the output and the target text (higher is better, text faithfulness), DINO-ViT self-similarity distance to the guidance image (lower is better, structure preservation), and LPIPS distance to the guidance image (deviation from it).\n\nBaselines: SDEdit at three noising levels (0.6, 0.75, 0.85), Prompt-to-Prompt (labeled P2P in the paper's comparison, which requires word-aligned source and target prompts), DiffuseIT, and VQGAN-CLIP; qualitative comparisons also show Text2LIVE, DiffusionCLIP and FlexIT. Because of the prompt-alignment restriction, P2P could only be compared on ImageNet-R-TI2I and Generated-ImageNet-R-TI2I, not on Wild-TI2I.\n\nQuantitatively (Table 1, which also ablates the design): on Wild-TI2I Real the full method reaches self-similarity 0.058, CLIP 0.282, LPIPS 0.521; removing features (w/o feat.) degrades self-similarity to 0.090 and removing self-attention (w/o self-attn.) to 0.097, roughly doubling the structure distance, while CLIP stays near 0.286-0.288 -- i.e. the injections buy structure, not text adherence. On Wild-TI2I Generated: 0.048 / 0.289 / 0.542 for the full method vs 0.084 / 0.297 / 0.633 without features and 0.090 / 0.295 / 0.657 without self-attention. On ImageNet-R-TI2I: 0.051 / 0.275 / 0.462 vs 0.076 / 0.281 / 0.534 and 0.089 / 0.278 / 0.564. The scatter plots (Fig. 9) show all baselines struggling to achieve both low structure distance and high CLIP score simultaneously, while the paper's method exhibits a better balance between these two ends across all benchmarks. The paper also notes its self-similarity distance is significantly lower than P2P with cross-attention injected at all timesteps (t = 1000).\n\nThe ablation rows in Table 1 are leave-one-out from the full configuration (encoder features + self-attention injection + negative prompting): w/ encoder-feat-7 injects features from layer 7 instead of 4 (0.058 / 0.280 / 0.527 on Real), and w/o neg. prompt removes negative prompting (0.052 / 0.281 / 0.490 on Real -- slightly lower structure distance there, but the paper reports the full configuration as the best balance across the three metrics and the three datasets). The paper states the reported configuration is the best balance between the three metrics across the datasets.\n\nImplementation: 50 DDIM sampling steps for translation; real-image inversion uses 1000 forward and 1000 backward steps; defaults \\tau_A = 25 and \\tau_f = 40 out of the 50 steps (for textureless 'primitive' guidance images both are set to 25); classifier-free guidance scale 15.0 for real guidance images and 7.5 for generated ones. The feature visualizations use 20 humanoid images at t = 540 with PCA top-3 components. Self-attention is injected into all decoder layers by default.",
+  "limitations": "The paper is explicit about where the method breaks. When no semantic association exists between guidance and target -- its example is detailed label segmentation masks with arbitrary colors -- there are no transferable semantics to inject and the translation fails (Fig. 12). On textureless 'minimal' images such as silhouettes or sketches, DDIM inversion can encode the dominant low-frequency appearance of the guidance image, which then leaks into the output; this is why the negative prompt helps most there and why the injection thresholds are retuned (both set to 25) for primitive inputs. Negative prompting itself is only a minor help for natural-looking images. And the pipeline is not free: it runs the network twice per edit (a full 1000-step inversion plus a 50-step translation), and the fixed injection thresholds and layer choices are hyperparameters tuned per input class -- the paper reports defaults, not an automatic selection rule. Qualitative comparisons also cover only the paper's own two benchmarks; no human study is reported.",
+  "impact": "The paper's central insight -- that a frozen text-to-image diffusion model's decoder features and self-attention carry transferable structure, so editing is a matter of swapping internal signals rather than retraining -- became one of the standard recipes for tuning-free diffusion editing. Feature-and-attention injection, the timestep-gated schedule, and the negative-prompting blend all spread through later editing work (pix2pix-zoo-style editors, attention-control suites, ComBench-era pipelines) and into everyday Stable Diffusion practice, where CFG and negative prompts are now default UI. The two benchmarks, Wild-TI2I and ImageNet-R-TI2I, were adopted as evaluation sets by subsequent editing papers. Methodologically it also fed the broader 'diffusion features are semantic' line of analysis (feature maps as correspondence and segmentation signals), and its observation that structure lives in attention affinities rather than in raw features shaped how attention-map editing tools were designed.",
+  "reading_guide": "Skim the teaser (Fig. 1) and the method overview (Fig. 2) to get the two-run picture, then read Section 4 with Eq. 3 and Eq. 4 side by side -- those two lines are the whole method. The PCA figure (Fig. 3) is the empirical justification for injecting layer-4 features; Fig. 5 is the ablation that motivates adding attention injection, and Fig. 6 shows what the attention maps look like. If you only care about results, jump to Fig. 9 (the scatter) and Table 1 in the appendix, and read the ablation rows as leave-one-out from the full configuration. Algorithm 1 in the appendix is the complete procedure with both thresholds; skim it after the walkthrough here if you plan to reproduce. Background worth having first: DDIM inversion (ddim-iclr2021) and classifier-free guidance as used in guided-diffusion-neurips2021.",
+  "discussion_questions": [
+    "Why does injecting features only at layer 4 preserve semantics but fail to preserve structure, while injecting deeper features preserves structure but leaks appearance -- and why does adding attention injection at high-resolution layers resolve both?",
+    "The ablation 'w/o neg. prompt' row has slightly lower self-similarity (0.052 vs 0.058) on Wild-TI2I Real. How do you reconcile that with the paper's claim that the full configuration is the best balance across the three metrics and three datasets?",
+    "Since self-attention matrices encode layout as pairwise affinities, what breaks when the guidance image and the target prompt describe objects at different scales or counts -- does the affinity structure still transfer?",
+    "The method needs a full inversion (1000 forward + 1000 backward steps) before the 50-step translation. Which single-step or few-step inversion could replace it without the appearance leakage on textureless inputs?",
+    "Negative prompting is described as minor for natural images. Under what input statistics does the blend weight $\\alpha$ stop mattering, and is there an automatic way to set it per input?"
+  ],
+  "glossary": [
+    {
+      "term": "DDIM inversion",
+      "explanation": "Running the DDIM sampler backwards from an image to recover its noise latent, so a copy can be denoised back to (approximately) the same image."
+    },
+    {
+      "term": "guidance image",
+      "explanation": "The input image whose structure is preserved; denoted $I^G$ in the paper."
+    },
+    {
+      "term": "plug-and-play diffusion features",
+      "explanation": "The paper's framework: inject intermediate decoder features and self-attention maps from a guidance run into a translated run of the same frozen model."
+    },
+    {
+      "term": "P2P (baseline)",
+      "explanation": "In this paper's comparisons, 'P2P' denotes the Prompt-to-Prompt baseline, which needs word-aligned source and target prompts -- distinct from the paper's own feature-injection framework."
+    },
+    {
+      "term": "self-attention injection",
+      "explanation": "Replacing the attention matrix $A^l_t$ of the translated run with the guidance run's matrix, so generated features follow the guidance affinities."
+    },
+    {
+      "term": "classifier-free guidance",
+      "explanation": "Extrapolating the noise prediction from unconditional toward conditional with strength $w > 1$ to follow the prompt more closely."
+    },
+    {
+      "term": "negative prompting",
+      "explanation": "Replacing the unconditional prediction with a blend toward a prompt describing the guidance image, steering the output away from the original content."
+    },
+    {
+      "term": "injection thresholds",
+      "explanation": "Timestep cutoffs $\\tau_f$ and $\\tau_A$ (of 50 steps) controlling until when features and attention are injected; defaults 40 and 25."
+    },
+    {
+      "term": "DINO-ViT self-similarity",
+      "explanation": "Distance between self-similarity matrices of two images; the paper's structure-preservation metric (lower is better)."
+    },
+    {
+      "term": "LPIPS",
+      "explanation": "Learned perceptual image patch similarity; used here as deviation-from-guidance-image (higher means more deviation)."
+    },
+    {
+      "term": "Wild-TI2I",
+      "explanation": "The paper's web-gathered benchmark of 148 text-image pairs, 53% real photographs."
+    },
+    {
+      "term": "ImageNet-R-TI2I",
+      "explanation": "The paper's benchmark of 150 image-text pairs from 3 images per class over 10 ImageNet-R classes."
+    },
+    {
+      "term": "DDIM",
+      "explanation": "Denoising diffusion implicit models: a deterministic sampler that enables the inversion used here."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2211.12572",
+    "https://pnp-diffusion.github.io",
+    "https://doi.org/10.1109/cvpr52729.2023.00191"
+  ],
+  "one_liner": "Training-free text-driven image translation: inject decoder features and self-attention from a guidance run into a second denoising pass of frozen Stable Diffusion.",
+  "keywords": [
+    {
+      "term": "text-driven image translation",
+      "meaning": "changing an image's appearance per a text prompt while keeping its structure"
+    },
+    {
+      "term": "feature injection",
+      "meaning": "swapping guidance-run decoder features into the translated run"
+    },
+    {
+      "term": "self-attention maps",
+      "meaning": "pixel-affinity matrices encoding layout; injected to lock structure"
+    },
+    {
+      "term": "DDIM inversion",
+      "meaning": "backward sampling that recovers an image's noise latent"
+    },
+    {
+      "term": "negative prompting",
+      "meaning": "steering away from a description of the original content"
+    },
+    {
+      "term": "tuning-free editing",
+      "meaning": "no training, no per-image optimization, no paired data"
+    },
+    {
+      "term": "Stable Diffusion",
+      "meaning": "the frozen latent text-to-image model used as the engine"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "read_first": [
+    "ddpm-neurips2020",
+    "ddim-iclr2021",
+    "latent-diffusion-cvpr2022"
+  ],
+  "read_next": [
+    "sdedit-iclr2021",
+    "clip-icml2021",
+    "guided-diffusion-neurips2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  IG[Guidance image IG] --> INV[DDIM inversion: 1000 forward + 1000 backward steps]\n  INV --> xT[Noise latent xT-G]\n  xT --> RUN1[Guidance run: denoise with empty prompt]\n  RUN1 --> F[Features f4-t at layer 4]\n  RUN1 --> A[Self-attention maps At-l]\n  xT --> RUN2[Translation run: denoise with target prompt P]\n  F -->|inject while t > tau-f| RUN2\n  A -->|replace while t > tau-A| RUN2\n  NP[Negative prompt Pn describing IG] --> RUN2\n  RUN2 --> OUT[Translated image I-star]",
+    "caption": "Two denoising passes share one noise: guidance-run features and attention steer the translation pass."
+  },
+  "idea_in_5": "A frozen diffusion model already knows an image's layout. Run it twice from the same noise: once on the guidance image to harvest decoder features and self-attention maps, then once more under the target prompt. Inject the features early and replace the attention maps until a timestep threshold passes; after that the run repaints freely. Negative prompting pushes the output away from the original content. No training, no paired data, no word alignment.",
+  "analogy": "A set designer reads the floor plan of an old house (features + attention from the guidance run), then builds a new house on the same plot: same rooms, new facades chosen by the text prompt. Late in construction the designer stops consulting the plan and decorates.",
+  "toy_example": "Toy numbers on a 4-step toy schedule (not the paper's settings). Timesteps t = 4, 3, 2, 1; thresholds tau_f = 3, tau_A = 2; injection is active only while t exceeds the threshold. Step 4: features on (4 > 3), attention on (4 > 2). Step 3: features off (3 > 3 fails), attention on (3 > 2). Steps 2 and 1: both off -- the run only paints. So the guidance signals shape the early high-noise steps and the text prompt alone decides the rest. With the paper's real settings -- 50 sampling steps, tau_f = 40, tau_A = 25 -- features are injected for the steps above 40 and attention for the steps above 25, i.e. attention steers roughly the first half of sampling and features the first few steps.",
+  "walkthrough": [
+    {
+      "title": "Invert the guidance image",
+      "what": "Run DDIM inversion on the guidance image $I^G$ with the empty prompt: 1000 forward steps to the noise latent $x^G_T$, then 1000 backward steps that record the trajectory.",
+      "why": "The translation must start from the exact noise the guidance image came from, so composition stays anchored."
+    },
+    {
+      "title": "Initialize the translation from the same noise",
+      "what": "Set the translation run's starting state $x^*_T$ equal to the guidance noise $x^G_T$.",
+      "why": "Same seed means the new image inherits the guidance image's coarse layout before any injection."
+    },
+    {
+      "title": "Guidance run harvests features and attention",
+      "what": "Denoise the guidance state with the empty prompt, $z^G_{t-1} = \\epsilon_\\theta(x^G_t, \\emptyset, t)$, extracting layer-4 features $f^4_t$ and all decoder self-attention matrices $\\{A^l_t\\}$ at every step (CFG scale 15.0 for real images).",
+      "why": "These internal signals carry the guidance image's semantics and layout in a domain-agnostic form."
+    },
+    {
+      "title": "Inject features while $t > \\tau_f$",
+      "what": "While the timestep exceeds the feature threshold (default 40 of 50 steps), feed the guidance features $f^4_t$ into the translation run's decoder; beyond it, inject nothing.",
+      "why": "Early high-noise steps need the guidance semantics; late steps must be free to repaint appearance."
+    },
+    {
+      "title": "Replace attention while $t > \\tau_A$",
+      "what": "While the timestep exceeds the attention threshold (default 25), replace the translation run's self-attention matrices with the guidance run's $\\{A^l_t\\}$; beyond it, use its own.",
+      "why": "Affinities encode layout; injecting them preserves structure without leaking appearance from deep features."
+    },
+    {
+      "title": "Translate with the target prompt and negative prompting",
+      "what": "Each step predicts noise via $z^*_{t-1} = \\hat{\\epsilon}_\\theta(x^*_t, P, t; f^{*4}_t, \\{A^{*l}_t\\})$ under classifier-free guidance; the unconditional term is the negative-prompt blend using $P_n$ describing the guidance image.",
+      "why": "The prompt swaps appearance, and steering away from the original description suppresses residual content leakage."
+    },
+    {
+      "title": "Denoise to the output",
+      "what": "Continue the 50-step DDIM loop until $t = 0$ and output $I^*$ from $x^*_0$.",
+      "why": "The final latent is the translated image: guidance structure, text-driven appearance."
+    }
+  ],
+  "figure_anim": {
+    "source": "Figure 2 of the paper",
+    "figure": "assets/figs/p2p-cvpr2023/overview.png",
+    "steps": [
+      {
+        "focus": [],
+        "caption": "The full method at a glance. Panel a runs two frozen diffusion models side by side, panel b opens one U-Net layer. The translation happens by feeding features from the untouched original image into the edited generation at every step."
+      },
+      {
+        "focus": [
+          [
+            0.0,
+            0.0,
+            0.33,
+            0.45
+          ]
+        ],
+        "caption": "First run, top row: the input photo is pushed back into noise space with DDIM inversion, then a frozen diffusion model denoises it. The reconstruction matches the original because every model weight stayed frozen and only the noise was estimated."
+      },
+      {
+        "focus": [
+          [
+            0.0,
+            0.45,
+            0.62,
+            1.0
+          ]
+        ],
+        "caption": "Second run, bottom row: the same starting noise is edited with the new text prompt. As the model denoises, it receives internal features and attention maps copied from the first run, which locks the pose and layout onto the new scene."
+      },
+      {
+        "focus": [
+          [
+            0.32,
+            0.26,
+            0.53,
+            0.5
+          ]
+        ],
+        "caption": "The injection points, marked by the light blue arrows. A decoder feature cube and a self-attention matrix are lifted out of the first run and added into the second run's layers. Nothing else changes, so no retraining or fine tuning is needed."
+      },
+      {
+        "focus": [
+          [
+            0.63,
+            0.0,
+            1.0,
+            0.8
+          ]
+        ],
+        "caption": "Panel b zooms into one U-Net layer. The residual block's output features are injected, the query and key used by self-attention are replaced with the ones from the original image run, and only the cross-attention block still reads the new prompt."
+      }
+    ]
+  },
+  "pseudocode": {
+    "lang": "text",
+    "code": "# Inputs: guidance image IG, target prompt P, thresholds tau_f, tau_A\nxG_T <- DDIM_inv(IG)                      # Step 1: invert with empty prompt\nx*_T <- xG_T                              # Step 2: same noise for translation\nfor t = T .. 1:\n    zG, f4_t, {A_l} <- eps(xG_t, empty, t)  # Step 3: guidance run harvests features + attention\n    if t > tau_f: f*_t <- f4_t else f*_t <- empty   # Step 4: gated feature injection\n    if t > tau_A: A*_t <- {A_l} else A*_t <- empty  # Step 5: gated attention replacement\n    e <- neg_prompt_blend(x*_t, P, Pn)      # Step 6: CFG with negative prompting\n    x*_{t-1} <- DDIM_samp(x*_t, e)\nI* <- x*_0                               # Step 7: output the translated image",
+    "caption": "Algorithm 1 of the paper: two denoising passes, with gated feature and attention injection."
+  },
+  "results_tables": [
+    {
+      "caption": "Table 1. Quantitative evaluation on WILD-Real benchmark. We evaluate the distance in DINO-ViT self-similarity for structure preservation, CLIP score for target text faithfulness and LPIPS distance for deviation from the guidance image. We ablate the features injection, self-attention injection, negative prompting, and additional feature injection in the encoder blocks. We report these scores on our three text guided I2I benchmarks. The configuration reported in the main paper (encoder features + self-attention injection and negative prompting) is the best balance between the three metrics across the datasets.",
+      "columns": [
+        "Method",
+        "Wild-TI2I Real Self-Sim ↓",
+        "Wild-TI2I Real CLIP ↑",
+        "Wild-TI2I Real LPIPS ↑",
+        "Wild-TI2I Generated Self-Sim ↓",
+        "Wild-TI2I Generated CLIP ↑",
+        "Wild-TI2I Generated LPIPS ↑",
+        "ImageNet-R-TI2I Self-Sim ↓",
+        "ImageNet-R-TI2I CLIP ↑",
+        "ImageNet-R-TI2I LPIPS ↑"
+      ],
+      "rows": [
+        [
+          "w/ encoder-feat-7",
+          "0.058",
+          "0.280",
+          "0.527",
+          "0.035",
+          "0.264",
+          "0.453",
+          "0.05",
+          "0.273",
+          "0.458"
+        ],
+        [
+          "w/o neg. prompt",
+          "0.052",
+          "0.281",
+          "0.490",
+          "0.033",
+          "0.275",
+          "0.441",
+          "0.048",
+          "0.274",
+          "0.451"
+        ],
+        [
+          "w/o feat.",
+          "0.090",
+          "0.288",
+          "0.584",
+          "0.084",
+          "0.297",
+          "0.633",
+          "0.076",
+          "0.281",
+          "0.534"
+        ],
+        [
+          "w/o self-attn.",
+          "0.097",
+          "0.286",
+          "0.597",
+          "0.090",
+          "0.295",
+          "0.657",
+          "0.089",
+          "0.278",
+          "0.564"
+        ],
+        [
+          "Our method",
+          "0.058",
+          "0.282",
+          "0.521",
+          "0.048",
+          "0.289",
+          "0.542",
+          "0.051",
+          "0.275",
+          "0.462"
+        ]
+      ],
+      "source": "Table 1"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "DINO-ViT self-similarity distance",
+      "meaning": "Distance between self-similarity matrices of the output and the guidance image; gauges structure preservation.",
+      "better": "lower",
+      "context": "Table 1 and Fig. 9 across Wild-TI2I Real, Wild-TI2I Generated and ImageNet-R-TI2I."
+    },
+    {
+      "name": "CLIP cosine similarity",
+      "meaning": "Cosine similarity between the output and the target text prompt; gauges text faithfulness.",
+      "better": "higher",
+      "context": "Table 1 and Fig. 9 across all three benchmarks."
+    },
+    {
+      "name": "LPIPS deviation",
+      "meaning": "Perceptual distance between the output and the guidance image; gauges how much the appearance deviated.",
+      "better": "Table 1 prints an up arrow (more deviation = more translation); the paper seeks a balance, not maximization.",
+      "context": "Table 1; the appendix links higher LPIPS to the negative prompt component."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Removing either injection raises structure distance by about 55-67% while CLIP barely moves.",
+      "evidence": "On Wild-TI2I Real, Self-Sim distance rises from 0.058 (full method) to 0.090 without feature injection and 0.097 without self-attention injection, while CLIP stays within 0.280-0.288.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Negative prompting slightly increases deviation and costs little structure preservation.",
+      "evidence": "The full method shows Self-Sim 0.058 vs 0.052 and LPIPS 0.521 vs 0.490 without the negative prompt on Wild-TI2I Real; the appendix reports the effect is largest for textureless primitive images.",
+      "source": "Table 1, Appendix A.1"
+    },
+    {
+      "claim": "The paper reports its method best balances structure preservation and text faithfulness.",
+      "evidence": "Fig. 9 scatter plots show all baselines struggle to achieve both low structure distance and high CLIP score at once; the paper states its method exhibits a better balance across the benchmarks.",
+      "source": "Fig. 9"
+    }
+  ],
+  "remember": [
+    "Structure lives in self-attention affinities; semantics live in mid-level decoder features.",
+    "Injections are gated: features until step 40, attention until step 25 of 50.",
+    "The shared noise seed anchors the translation to the guidance layout."
+  ],
+  "self_check": [
+    {
+      "q": "Why inject features only at layer 4 but attention at higher-resolution layers?",
+      "a": "Layer-4 features alone carry semantics but not enough structure; injecting deeper features preserves structure but leaks appearance from the guidance image; replacing attention at higher-resolution layers fixes both issues."
+    },
+    {
+      "q": "What do the injection thresholds control, and what are the defaults?",
+      "a": "They gate injection by timestep: features are injected while the step count exceeds the feature threshold (default 40) and attention while it exceeds the attention threshold (default 25), out of 50 sampling steps."
+    },
+    {
+      "q": "Why is the paper's own 'P2P' not the same as Prompt-to-Prompt?",
+      "a": "In this paper, P2P names the Prompt-to-Prompt baseline it compares against; the paper's own framework is called plug-and-play diffusion features."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Diffusion models",
+      "one_line": "Generative models that learn to denoise noise step by step.",
+      "learn": "ddpm-neurips2020"
+    },
+    {
+      "concept": "DDIM sampling and inversion",
+      "one_line": "Deterministic sampler whose inversion maps an image back to a noise latent.",
+      "learn": "ddim-iclr2021"
+    },
+    {
+      "concept": "Latent diffusion",
+      "one_line": "Diffusion inside a compressed latent space, as used by Stable Diffusion.",
+      "learn": "latent-diffusion-cvpr2022"
+    },
+    {
+      "concept": "Self-attention",
+      "one_line": "Pixel-to-pixel affinity maps computed inside U-Net decoder blocks.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "CLIP",
+      "one_line": "Joint image-text embeddings, used here as the text-faithfulness metric.",
+      "learn": "clip-icml2021"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/p2p-cvpr2023/teaser.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "One real input translated many ways: semantics change, layout stays; each row is a different target text.",
+      "caption": "Given a single real-world image as input, our framework enables versatile text-guided translations of the original content. Our results exhibit high fidelity to the input structure and scene layout, while significantly changing the perceived semantic meaning of objects and their appearance. Our method does not require any training, but rather harnesses the power of a pre-trained text-to-image diffusion model through its internal representation. We present new insights about deep features encoded in such models, and an effective framework to control the generation process through simple modification of these features."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/overview.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The full pipeline: guidance image inverts to shared noise; the guidance run harvests features and attention, which are injected into the translation run.",
+      "caption": "Plug-and-play Diffusion Features. (a) Our framework takes as input a guidance image and a text prompt describing the desired translation; the guidance image is inverted to initial noise $x^G_T$, which is then progressively denoised using DDIM sampling. During this process, we extract $(f^l_t, q^l_t, k^l_t)$ – spatial features from the decoder layers and their self-attention, as illustrated in (b). To generate our text-guided translated image, we fix $x^*_T = x^G_T$ and inject the guidance features $(f^l_t, q^l_t, k^l_t)$ at certain layers, as discussed in Sec. 4."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/pca_features.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "PCA of decoder features across 20 humanoid images: layer 4 shows shared semantic regions (legs, torso) despite appearance differences.",
+      "caption": "Visualising diffusion features. We used a collection of 20 humanoid images (real and generated), and extracted spatial features from different decoder layers, at roughly 50% of the generation process (t = 540). For each block, we applied PCA on the extracted features across all images and visualized the top three leading components. Intermediate features (layer 4) reveal semantic regions (e.g., legs or torso) that are shared across all images, under large variations in object appearance and the domain of images. Deeper features capture more high-frequency information, which eventually forms the output noise predicted by the model. See SM for additional visualizations."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/inject_ablation.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Four injection configurations compared: features-only leaks appearance when deepened; attention-only loses semantics; the orange row is the final mix.",
+      "caption": "Ablating features and attention injection. (a) Features extracted from the guidance image (left) are injected into the generation process of the translated image (guided by a given text prompt). While features at intermediate layers (Layer 4) exhibit localized semantic information (Fig. 3), solely injecting these features is insufficient for retaining the guidance structure. Incorporating deeper (and higher resolution) features leads to better structure preservation, but results in appearance leakage from the guidance image to the generated one (Layers 4-11). (b) Injecting features only at layer 4 and self-attention maps at higher-resolution layers alleviates this issue. (c) Injecting only self-attention maps restricts the affinities between the features, yet there is no semantic association between the guidance features and the generated ones, resulting in misaligned structure. The result of our final configuration is highlighted in orange."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/layer_features.png",
+      "label": "Figure 6",
+      "section": "method",
+      "what_to_see": "Top-3 principal components of the attention matrix: same-color pixels attend together -- pants share a color despite varied appearance.",
+      "caption": "Self-attention visualization. Showing 3 leading components of the self-attention matrix $A^l_t$ computed for the input image for three different layers. The principal components are aligned with the layout of the image: similar regions share similar colors. Note how all pixels of the pants share similar color, despite their different appearance in the input image."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/benchmark.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Qualitative samples on both benchmarks: guidance image plus target prompt on top, translated results below.",
+      "caption": "Sample results of our method on image-text pairs from Wild-TI2I and ImageNet-R-TI2I benchmarks."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/comparison.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Row-by-row comparison against P2P, DiffuseIT, three SDEdit levels and VQ+CLIP; look for structure loss and appearance leaks in the baselines.",
+      "caption": "Comparisons. Sample results are shown for each of the two benchmarks: ImageNet-R-TI2I and Wild-TI2I, which includes both real and generated guidance images. From left to right: the guidance image and text prompt, our results, P2P [16], DiffuseIT [25], SDedit [27] with 3 different noising levels, and VQ+CLIP [9]."
+    },
+    {
+      "file": "assets/figs/p2p-cvpr2023/scatter.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Structure distance vs CLIP score on three benchmarks; the paper's points sit in the desirable corner while baselines trade one off against the other.",
+      "caption": "Quantitative evaluation. We measure CLIP cosine similarity (higher is better) and DINO-ViT self-similarity distance (lower is better) to quantify the fidelity to text and preservation of structure, respectively. We report these metrics on three benchmarks: (a) Wild-TI2I for which an ablation of our method is included, (b) ImageNet-R-TI2I, and (c) Generated-ImageNet-R-TI2I. Note that we could compare to P2P only for (b) and (c) due to their prompts restriction. All baselines struggle to achieve both low structure distance and a high CLIP score. Our method exhibit a better balance between these two ends across all benchmarks."
+    }
+  ]
+}

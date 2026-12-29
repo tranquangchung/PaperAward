@@ -1,0 +1,738 @@
+{
+  "id": "ring-attention-neurips2023",
+  "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+  "authors": [
+    "Hao Liu",
+    "Matei Zaharia",
+    "Pieter Abbeel"
+  ],
+  "year": 2023,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2023",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "distributed training",
+    "long context",
+    "transformer",
+    "memory efficiency",
+    "sequence parallelism",
+    "attention"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2310.01889",
+  "pdf_url": "https://arxiv.org/pdf/2310.01889",
+  "code_url": "https://github.com/lhao499/llm_large_context",
+  "tldr": "Ring Attention shards sequences across devices in a ring: each host holds one query block while key-value blocks circulate, overlapped with blockwise attention. Memory no longer grows with sequence length, enabling over 500x longer training contexts with zero overhead.",
+  "why_it_matters": "Long context is blocked by memory, not FLOPs: activation sizes grow with sequence length, so the traineeable context plateaus at what one device's HBM can hold. Ring Attention makes the maximum trainable context grow linearly with the number of devices up to 500x beyond prior memory-efficient methods, with zero approximation and zero communication or computation overhead. The same blockwise-circulation recipe also enlarges inference context by circulating the KV cache, and its 32xA100 and TPUv4 results became a reference point for long-context training stacks.",
+  "prerequisites": "## Background needed\n- Transformer self-attention, multi-head attention, and the scaled dot-product formula (see attention-neurips2017).\n- How memory-efficient attention avoids materializing the full attention matrix by tiling over blocks (flashattention-neurips2022).\n- Sharding models across GPUs/TPUs: collectives such as all-to-all and ppermute, and FSDP for parameter sharding.\n- The online (streaming) softmax idea: accumulating a softmax with a running max and rescaled numerator/denominator so block order does not matter.",
+  "problem": "Training a Transformer on a long sequence hits a memory wall before a compute wall. The attention layer materializes a score matrix that is quadratic in the sequence length, and the feed-forward network's activations grow linearly with it. In bfloat16, a 100-million-token sequence with batch size 1 and hidden size 1024 already needs over 1000 GB of activation memory, while modern GPUs and TPUs have under 100 GB of HBM. At the time of the paper, production systems topped out around 16K (GPT-3.5) to 100K (Anthropic Claude) tokens of context.\n\nTwo prior techniques help but only partially. Memory-efficient attention removes the quadratic attention term by never materializing the score matrix, but leaves the feed-forward term at $8bsh$ bytes per layer. Blockwise Parallel Transformers (BPT) also blockwise the feed-forward, cutting total activations to $2bsh$ bytes per layer, but that is still quadratic in the sequence length $s$. So for both methods, per-device memory grows with context: adding devices buys more memory but context still cannot scale linearly with device count. The paper's goal is a method whose activation memory is independent of sequence length, so that context grows linearly with the number of hosts, without approximating attention and without paying visible communication or computation overhead.",
+  "method": "**Setup and what must fit in memory.** Ring Attention keeps the standard Transformer architecture —\nthe same layers as the original Transformer, with scaled dot-product attention\n$$\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\left(\\frac{QK^{\\top}}{\\sqrt{d}}\\right)V$$\nwhere the softmax is taken row-wise, followed by the feed-forward network\n$$\\mathrm{FFN}(x) = \\max(0, xW_1 + b_1)W_2 + b_2$$\n— but reorganizes the compute. The sequence of $s$ tokens is split into $N_h$ blocks of $c$\nconsecutive tokens, one block per host, so $s = N_h c$. Each host computes local queries, keys and\nvalues for its own block. What must fit in a host's HBM is then governed by the activation sizes in\nTable 1 of the paper: the vanilla Transformer needs $2bns^2$ bytes for attention scores and $8bsh$\nbytes for the feed-forward (per layer, bfloat16, with $b$ the batch size, $n$ the number of heads,\n$h$ the hidden dimension).\n\n**Two prior partial fixes.** Memory-efficient attention computes the softmax over $QK^{\\top}$ in\ntiles without materializing the full score matrix, removing the quadratic attention term. BPT goes\nfurther and processes the feed-forward block-by-block as well, bringing the maximum activation to\n$2bsh$ bytes per layer. Both are still functions of the sequence length $s$: when $s$ grows, memory\ngrows, and context cannot scale with the number of devices.\n\n**The Ring Attention idea: circulate K,V blocks while computing.** Ring Attention combines the two\nblockwise tricks and adds the key idea of overlap. Within one Transformer layer, host $i$ computes\nattention between its local query block and all key/value blocks — but instead of storing every K,V\nblock, the blocks travel around a ring of hosts: each host sends its key and value block to the next\nhost and receives one from the previous host. Communication is overlapped with useful computation:\nwhile a K,V block is in flight, the host runs blockwise memory-efficient attention on the block it\nhas. An online-softmax state — a running maximum plus rescaled numerator and denominator, updated as\neach new block arrives — accumulates the partial attention, so the order of blocks does not matter\nand the result is exact, not approximate. After $N_h$ hops, every host holds the complete attention\noutput for its query block; each host then runs the blockwise feed-forward on its own attention\noutput. No approximation is made anywhere: the same attention matrix as the original Transformer is\ncomputed, only in a different order.\n\n**Why the overlap is free.** For one hop, a host sends and receives one key-value block: $2cd$ bytes\nfor the keys plus $2cd$ bytes for the values, a total communication demand of $4cd$ bytes. The\nreceived block requires $2dc^2$ FLOPs for the scores and $2dc^2$ FLOPs for scores times values, a\ntotal of $4dc^2$ FLOPs. On a host delivering $F$ FLOPS with interconnect bandwidth $B$ bytes per\nsecond, communication hides behind computation when\n$$\\frac{4dc^2}{F} \\geq \\frac{4cd}{B} \\;\\Longleftrightarrow\\; c \\geq \\frac{F}{B}.$$\nThe block size only needs to be at least the FLOPS-to-bandwidth ratio. The analysis counts only\nattention communication and simplifies away projections, which makes the condition conservative; it\napplies to both GPU all-to-all collectives and TPU torus topologies, where each host only talks to\nits immediate previous and next neighbors, and the same overlap works for the forward and backward\npasses.\n\n**How much sequence does the ring need?** Storing six blocks per host — one query block, two for\nthe current key and value blocks, two for incoming key-value blocks, and one for the attention\noutput, which keeps the query shape — costs $6bch$ bytes, and the blockwise feed-forward's\n$2bch$ bytes fit inside that budget. So the minimum sequence length is $s = 6c$. Plugging in real\nhardware (Table 2): an A100 with NVLink (312 TFLOPS, 300 GB/s) needs a minimal block size of about\n1.0K tokens and a minimal sequence of 6.2K; the same GPU over InfiniBand (12.5 GB/s) needs 24.5K\nand 149.5K; TPU v3, v4 and v5e all land between 6.2K and 6.6K. The paper summarizes that typical\nrequirements are 6K to 10K sequence length per host and about 1K block size on high-bandwidth\ninterconnects.\n\n**Implementation and scaling.** The reference implementation is in JAX: `jax.lax.ppermute` rotates\nK,V blocks around the device ring, `lax.scan` accumulates the online-softmax state across blocks,\nand `lax.dynamic_slice_in_dim` applies attention biases per block. Combined with FSDP parameter\nsharding, context scales linearly with device count: where BPT's context per device is $s$, Ring\nAttention trains $N_h \\cdot s$ at the same per-device memory. The appendix works a 512-device\nexample: a 30B model shards parameters 8-ways with FSDP and rings 32 devices for 32x context, while\n7B and 3B models need no FSDP sharding and ring all 512 devices for 512x context — 16 million tokens\nstarting from a 256K context on 8x A100.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\left(\\frac{QK^{\\top}}{\\sqrt{d}}\\right)V",
+      "explanation": "Scaled dot-product attention over a sequence of length $s$ with head dimension $d$; the softmax is taken row-wise, so each query's output depends on all keys in the sequence. Ring Attention computes exactly this function, block by block, with no approximation.",
+      "intuition": "Every query attends to every key, and the row-wise softmax couples the whole row, which is why the naive computation needs the full score matrix in memory.",
+      "symbols": [
+        {
+          "symbol": "Q",
+          "meaning": "$s \\times d$ matrix of queries; each host holds the $c$ rows of its own block"
+        },
+        {
+          "symbol": "K",
+          "meaning": "$s \\times d$ matrix of keys, circulated around the host ring one block at a time"
+        },
+        {
+          "symbol": "V",
+          "meaning": "$s \\times d$ matrix of values, sent alongside each key block"
+        },
+        {
+          "symbol": "s",
+          "meaning": "sequence length, split into $N_h$ blocks of $c$ tokens"
+        },
+        {
+          "symbol": "d",
+          "meaning": "head dimension"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{FFN}(x) = \\max(0,\\, xW_1 + b_1)\\,W_2 + b_2",
+      "explanation": "The Transformer feed-forward network: two linear transformations with a ReLU between them. Its activations grow linearly with sequence length, so BPT-style blockwise processing of this layer is required to reach a total memory that does not depend on $s$.",
+      "intuition": "Each token is transformed independently, so the layer can be applied to one block at a time with no cross-block communication at all.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input activations for one block of tokens"
+        },
+        {
+          "symbol": "W_1",
+          "meaning": "first linear layer's weight matrix"
+        },
+        {
+          "symbol": "b_1",
+          "meaning": "first linear layer's bias"
+        },
+        {
+          "symbol": "W_2",
+          "meaning": "second linear layer's weight matrix"
+        },
+        {
+          "symbol": "b_2",
+          "meaning": "second linear layer's bias"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{4dc^2}{F} \\geq \\frac{4cd}{B} \\;\\Longleftrightarrow\\; c \\geq \\frac{F}{B}",
+      "explanation": "The overlap condition. One ring hop moves a key and a value block, $4cd$ bytes total, while the receiving host spends $4dc^2$ FLOPs computing with that block. Communication is hidden whenever compute time exceeds transfer time, which holds exactly when the block size $c$ is at least the FLOPS-to-bandwidth ratio $F/B$.",
+      "intuition": "Bigger blocks make arithmetic grow quadratically in $c$ but communication only linearly, so any fixed hardware has a block size beyond which the ring is free.",
+      "symbols": [
+        {
+          "symbol": "d",
+          "meaning": "head dimension"
+        },
+        {
+          "symbol": "c",
+          "meaning": "block size in tokens; must satisfy $c \\geq F/B$"
+        },
+        {
+          "symbol": "F",
+          "meaning": "host compute throughput in FLOPS"
+        },
+        {
+          "symbol": "B",
+          "meaning": "interconnect bandwidth in bytes per second (unidirectional)"
+        }
+      ]
+    },
+    {
+      "latex": "6bch \\ \\text{bytes per layer} \\quad \\text{vs.} \\quad 2bsh",
+      "explanation": "Maximum activation memory per layer (bfloat16). Ring Attention stores six block-sized buffers — query, current key and value blocks, two blocks for incoming key-values, and the output — for $6bch$ bytes, independent of the sequence length. BPT's total is $2bsh$ bytes, still quadratic in $s$.",
+      "intuition": "Trading sequence-length dependence for block-size dependence is the whole trick: memory stops growing when the context does.",
+      "symbols": [
+        {
+          "symbol": "b",
+          "meaning": "batch size"
+        },
+        {
+          "symbol": "c",
+          "meaning": "block size in tokens"
+        },
+        {
+          "symbol": "h",
+          "meaning": "hidden dimension"
+        },
+        {
+          "symbol": "s",
+          "meaning": "sequence length"
+        }
+      ]
+    },
+    {
+      "latex": "s = 6c",
+      "explanation": "Minimal sequence length for the ring. Because each host must simultaneously hold six block-sized buffers, the sequence must be at least six times the minimal block size $c = F/B$; this yields 6.2K-149.5K minimal sequence lengths across the accelerators in Table 2.",
+      "intuition": "Six buffers is the price of keeping one hop of communication always in flight while another is being computed.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "minimal sequence length per ring"
+        },
+        {
+          "symbol": "c",
+          "meaning": "minimal block size, $F/B$"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{\\text{FLOPs}(s_2)/s_2}{\\text{FLOPs}(s_1)/s_1} = \\frac{6h + s_2}{6h + s_1}",
+      "explanation": "Per-token training FLOPs ratio when moving from a baseline context $s_1$ (4K) to a longer context $s_2$, from Appendix D: per-sequence FLOPs are $(24bsh^2 + 4bs^2h)n$; with the total number of tokens held fixed, dividing the per-dataset ratio by the token-count ratio $s_2/s_1$ leaves this per-token form. The ratio shrinks as the hidden dimension $h$ grows relative to the context.",
+      "intuition": "Per-token normalization removes the quadratic attention cost: when the context is small relative to $6h$, the ratio stays near 1, so longer contexts are relatively cheap in FLOPs for big models.",
+      "symbols": [
+        {
+          "symbol": "h",
+          "meaning": "hidden dimension"
+        },
+        {
+          "symbol": "s_1",
+          "meaning": "baseline context length, 4K in the paper's example"
+        },
+        {
+          "symbol": "s_2",
+          "meaning": "target longer context length"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of layers (cancels in the ratio)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Four experiment families, all in full precision with gradient checkpointing on every method. (1) Maximum trainable context (Table 3): end-to-end training with FSDP on 8x A100 NVLink, 32x A100 InfiniBand, and TPU v3/v4/v5e slices up to 1024 chips, LLaMA-architecture models of 3B/7B/13B/30B. Ring Attention reaches 512K tokens on 8x A100 for 3B (8x the 64K best baseline), 4M tokens on 32x A100 for 7B (32x), and 16M tokens on TPUv4-1024 for 3B (512x); the prose highlights over 1 million tokens for 7B on 32x A100 (a 32x improvement) and a 256x increase on TPUv4 slices. (2) Model flops utilization configurations (Table 4): contexts of up to 4M tokens for models from 7B to 65B on 8x/32x A100 and TPUv4-1024, with the authors expecting somewhat lower MFU than baselines but no loss of trainability. (3) Offline RL with the ExoRL benchmark (Table 5): transformer decision-transformer-style training on 128 trajectories of 1000 steps each; AT+Ring beats AT+BPT on all six tasks while the memory-efficient-attention and 128-trajectory BPT columns run out of memory. (4) Long-context finetuning: LLaMA-13B finetuned to 512K context on 32x A100 with cleaned ShareGPT (125K conversations after filtering HTML to markdown), evaluated on the line-retrieval test where it maintains accuracy that GPT-3.5-turbo-16K, Vicuna-16B-16K and Claude-2-100K cannot extend to such lengths. Appendix analyses cover a 512-device scaling example, KV-cache circulation for inference (32x larger context on 32x TPUv5e for LLaMA-7B under an assumed 40% MFU), and the per-dataset FLOPs ratio.",
+  "limitations": "Three caveats the paper itself states. First, the overlap condition is derived with simplifications — projection FLOPs and blockwise feed-forward compute are excluded — so it is conservative rather than tight. Second, the authors expect Ring Attention's MFU to be somewhat lower than baselines', because self-attention has lower MFU than feed-forward and Ring Attention raises the attention share of FLOPs; Table 4 lists the context configurations they trained at, not measured MFU values. Third, the 512K-context LLaMA-13B finetune was limited by the available cloud compute budget rather than by the method. The method also needs a minimal sequence length per host (6K-10K typically; 149.5K over A100 InfiniBand at 12.5 GB/s), and the online-softmax rescaling adds numerical bookkeeping that must be kept exact.",
+  "impact": "Ring Attention turned context length into a linear function of hardware count: the 500x-range gains in Table 3 (8x on 8x A100, 32x on 32x A100, up to 512x on TPUv4-1024) made multi-million-token training runs a matter of adding devices instead of redesigning the model. Because it is exact — no approximation, no sparsity, no changing the architecture — it slotted into existing LLaMA-style training stacks alongside FSDP, and the same circulation trick carries over to inference by moving the KV cache. It is one of the standard references, together with memory-efficient attention, BPT, and Megatron-style parallelism, for anyone building long-context or long-sequence systems in speech, genomics, or RL.",
+  "reading_guide": "Read Section 3 first: the overlap derivation ($4dc^2/F \\geq 4cd/B$) and the $6bch$ memory accounting are the whole method, and Table 2 turns them into concrete hardware numbers. Then Table 3 for the headline context-size results — note the FSDP fair-comparison trick in the caption before comparing columns. Section 5.3's ExoRL results (Table 5) show the method on non-language sequences. Appendix A has the JAX implementation and the 512-device example; Appendix C covers inference with a circulated KV cache; Appendix D derives the FLOPs ratio for long-context training budgets.",
+  "discussion_questions": [
+    "Why does the overlap condition compare $4dc^2$ FLOPs against $4cd$ bytes, and what breaks if the interconnect is slower than $F/B$ implies?",
+    "Ring Attention circulates key-value blocks while BPT recomputes or stores them: when would the extra communication of circulation ever be worth it over recomputation?",
+    "The paper expects lower MFU than baselines because attention's FLOPs share rises — how would you measure whether that actually hurts wall-clock time at 4M-token contexts?",
+    "Why does the minimal sequence length on A100 InfiniBand jump to 149.5K, and what does that imply for training on documents shorter than that per host?",
+    "How does the online-softmax rescaling keep results exact in bfloat16, and where would numerical drift enter?"
+  ],
+  "glossary": [
+    {
+      "term": "Ring Attention",
+      "explanation": "Sequence-parallel attention where key-value blocks circulate around a ring of hosts while each host computes blockwise attention on the blocks it receives."
+    },
+    {
+      "term": "Block size $c$",
+      "explanation": "Number of consecutive tokens per host per block; must satisfy $c \\geq F/B$ for communication to hide behind computation."
+    },
+    {
+      "term": "Online softmax",
+      "explanation": "Streaming softmax accumulation with a running maximum and rescaled numerator/denominator, so blocks can be consumed in any order."
+    },
+    {
+      "term": "BPT",
+      "explanation": "Blockwise Parallel Transformers: blockwise processing of attention and feed-forward that cuts memory to $2bsh$ bytes per layer, still quadratic in sequence length."
+    },
+    {
+      "term": "FSDP",
+      "explanation": "Fully Sharded Data Parallel: shards model parameters, gradients and optimizer states across devices; used alongside Ring Attention for models too large for one shard group."
+    },
+    {
+      "term": "ppermute",
+      "explanation": "JAX collective that permutes values across devices — the primitive Ring Attention uses to rotate key-value blocks around the ring."
+    },
+    {
+      "term": "ExoRL",
+      "explanation": "Offline reinforcement-learning benchmark suite used in the paper; trajectories are 1000-step return-state-action-reward sequences fed to transformer policies."
+    },
+    {
+      "term": "MFU",
+      "explanation": "Model flops utilization: fraction of a device's peak FLOPS achieved by the training workload."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2310.01889",
+    "https://papers.nips.cc/paper_files/paper/2023/hash/1bfd87d2d92f0556819467dc08034f76-Abstract-Conference.html",
+    "https://doi.org/10.52202/075280-0386",
+    "https://github.com/lhao499/llm_large_context"
+  ],
+  "one_liner": "Circulate key-value blocks around a device ring while computing blockwise attention, so context grows linearly with device count at zero overhead.",
+  "keywords": [
+    {
+      "term": "sequence parallelism",
+      "meaning": "sharding the sequence dimension across devices, not just the model"
+    },
+    {
+      "term": "near-infinite context",
+      "meaning": "context limited only by device count, not one device's memory"
+    },
+    {
+      "term": "blockwise transformers",
+      "meaning": "processing attention and feed-forward in token blocks"
+    },
+    {
+      "term": "communication overlap",
+      "meaning": "hiding ring transfers behind block computation"
+    },
+    {
+      "term": "online softmax",
+      "meaning": "exact softmax accumulated block by block",
+      "foundation": "flashattention-neurips2022"
+    },
+    {
+      "term": "activation memory",
+      "meaning": "the per-layer memory wall that blocks long context"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 30
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "flashattention-neurips2022"
+  ],
+  "read_next": [
+    "retnet-arxiv2023",
+    "longformer-arxiv2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Split sequence into Nh blocks of c tokens] --> B[Each host computes local Q, K, V]\n  B --> C[Host sends K,V block to next host, receives from previous]\n  C --> D[Overlapped: blockwise memory-efficient attention with online softmax]\n  D --> E{All Nh hops done?}\n  E -- no --> C\n  E -- yes --> F[Blockwise feed-forward on local attention output]\n  F --> G[Next layer; context scales linearly with device count]"
+  },
+  "idea_in_5": "Attention's memory grows with the whole sequence, so context stops where one device's HBM stops. Ring Attention splits the sequence into blocks, one per host. Each host holds only its query block while key-value blocks travel around a ring. Transfers hide behind blockwise attention compute whenever the block exceeds FLOPS divided by bandwidth. The result is exact attention whose context grows linearly with device count.",
+  "analogy": "Imagine grading one stack of exam papers (your query block) while photocopies of the other stacks travel around a circular table. Each judge reads whatever copy just arrived and passes it on; grading never stops waiting for paper. One stack of papers per judge, no matter how many stacks exist.",
+  "toy_example": "Toy setup, tied to the real mechanism: 4 hosts, block size $c = 4$ tokens, sequence $s = 16$. Host 1 holds query tokens 1-4 and computes local K,V for them. Hop 1: hosts send K,V right and receive the previous block; host 1 now has K,V for tokens 5-8 and updates its online-softmax state (running max, rescaled numerator/denominator) with those 4 scores. Hop 2 brings tokens 9-12, hop 3 brings 13-16; after 3 hops host 1 has attended over all 16 keys — the exact row of the full attention matrix — then runs the feed-forward on those 4 outputs. Memory held: six block buffers, $6bch$ bytes, whether the sequence is 16 or 16 million tokens. Overlap decides whether this is free: A100 NVLink ($F = 312$ TFLOPS, $B = 300$ GB/s) needs $c \\geq F/B$ near 1K tokens; over 12.5 GB/s InfiniBand the block grows to 24.5K and Table 2's minimal sequence to 149.5K.",
+  "walkthrough": [
+    {
+      "title": "Shard the sequence across the ring",
+      "what": "Split the $s$-token sequence into $N_h$ blocks, one per host; each host computes Q, K, V only for its own block.",
+      "why": "Holding one query block per device is what makes activation memory independent of sequence length."
+    },
+    {
+      "title": "Blockwise attention on the local blocks",
+      "what": "Each host runs memory-efficient attention of its query block against its own local K, V first.",
+      "why": "Starting locally means useful compute exists before any communication arrives."
+    },
+    {
+      "title": "Send and receive at the same time",
+      "what": "While attention runs, each host sends its K, V block to the next host and receives the previous host's block.",
+      "why": "Concurrent point-to-point transfers hide behind blockwise attention when the block exceeds $F/B$."
+    },
+    {
+      "title": "Merge scores with online softmax",
+      "what": "Incoming score blocks are folded into a running max, numerator and denominator with rescaling (lax.scan).",
+      "why": "This keeps the result exactly equal to single-device attention — no approximation, one pass."
+    },
+    {
+      "title": "Repeat for $N_h - 1$ hops",
+      "what": "After $N_h - 1$ ring hops every query block has attended over all $s$ keys and values.",
+      "why": "Each hop adds one more K, V block; total work matches full attention while memory stays at six buffers."
+    },
+    {
+      "title": "Blockwise feed-forward, then compose with FSDP",
+      "what": "Memory-efficient feed-forward runs on the local attention output; the ring composes with FSDP weight sharding.",
+      "why": "Context scales as model shards times ring devices — 512 devices gave 32x to 512x longer contexts in the paper."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: shard the sequence — one query block per host, per layer\nq_loc, k_loc, v_loc = shard(Q, K, V, host_id)          # shapes c x d\nm, den, num = -inf, 0.0, 0.0          # online-softmax running state\n\nfor hop in range(num_hosts - 1):\n    # Step 2: blockwise attention on the blocks held locally right now\n    # Step 3: send k_loc, v_loc to the next host; receive the previous host's\n    k_prev = ppermute(k_loc, src=host_id - 1)          # ring neighbour\n    v_prev = ppermute(v_loc, src=host_id - 1)\n    # Step 4: fold the new score block into the running softmax state\n    scores = q_loc @ k_prev.T                          # c x c block\n    m_new = maximum(m, rowmax(scores))\n    scale_old, scale_new = exp(m - m_new), exp(scores_max - m_new)\n    den = den * scale_old + rowsum(exp(scores - m_new))\n    num = num * scale_old + exp(scores - m_new) @ v_prev\n    m = m_new\n# Step 5: after the last hop, num / den is the exact full attention row\nout = num / den\n# Step 6: blockwise feed-forward on the local output; combine with FSDP\nout = memory_efficient_ffn(out)"
+  },
+  "results_tables": [
+    {
+      "caption": "Minimal per-device footprint so ring communication stays fully hidden behind compute: minimal block size $c = F/B$ and minimal sequence length $s = 6c$. Interconnect bandwidth is unidirectional.",
+      "columns": [
+        "Spec",
+        "Per Host FLOPS (TF)",
+        "HBM (GB)",
+        "Interconnect Bandwidth (GB/s)",
+        "Minimal Blocksize (×1e3)",
+        "Minimal Sequence Len (×1e3)"
+      ],
+      "rows": [
+        [
+          "A100 NVLink",
+          "312",
+          "80",
+          "300",
+          "1.0",
+          "6.2"
+        ],
+        [
+          "A100 InfiniBand",
+          "312",
+          "80",
+          "12.5",
+          "24.5",
+          "149.5"
+        ],
+        [
+          "TPU v3",
+          "123",
+          "16",
+          "112",
+          "1.1",
+          "6.6"
+        ],
+        [
+          "TPU v4",
+          "275",
+          "32",
+          "268",
+          "1.0",
+          "6.2"
+        ],
+        [
+          "TPU v5e",
+          "196",
+          "16",
+          "186",
+          "1.1",
+          "6.3"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Maximum context length (tokens, ×1e3) for end-to-end training with FSDP, all full precision. Fair comparison: baselines get sequence $l$ on $n$ devices ($n \\cdot l$ total); Ring Attention extends to $n \\cdot l \\cdot m$ with $m$ sequences of length $l$, same total batch tokens.",
+      "columns": [
+        "Compute",
+        "Model",
+        "Vanilla",
+        "Mem Eff Attn",
+        "Mem Eff Attn + FFN",
+        "Ring Attention (Ours)",
+        "Ours vs SOTA"
+      ],
+      "rows": [
+        [
+          "8x A100 NVLink",
+          "3B",
+          "4",
+          "32",
+          "64",
+          "512",
+          "8x"
+        ],
+        [
+          "8x A100 NVLink",
+          "7B",
+          "2",
+          "16",
+          "32",
+          "256",
+          "8x"
+        ],
+        [
+          "8x A100 NVLink",
+          "13B",
+          "2",
+          "4",
+          "16",
+          "128",
+          "8x"
+        ],
+        [
+          "32x A100 InfiniBand",
+          "7B",
+          "4",
+          "64",
+          "128",
+          "4096",
+          "32x"
+        ],
+        [
+          "32x A100 InfiniBand",
+          "13B",
+          "4",
+          "32",
+          "64",
+          "2048",
+          "32x"
+        ],
+        [
+          "TPUv3-512",
+          "7B",
+          "1",
+          "4",
+          "8",
+          "2048",
+          "256x"
+        ],
+        [
+          "TPUv3-512",
+          "13B",
+          "1",
+          "2",
+          "8",
+          "1024",
+          "128x"
+        ],
+        [
+          "TPUv4-1024",
+          "3B",
+          "8",
+          "16",
+          "32",
+          "16384",
+          "512x"
+        ],
+        [
+          "TPUv4-1024",
+          "7B",
+          "4",
+          "8",
+          "16",
+          "8192",
+          "512x"
+        ],
+        [
+          "TPUv4-1024",
+          "13B",
+          "4",
+          "8",
+          "16",
+          "4096",
+          "256x"
+        ],
+        [
+          "TPUv4-1024",
+          "30B",
+          "2",
+          "4",
+          "8",
+          "2048",
+          "256x"
+        ],
+        [
+          "TPUv5e-256",
+          "3B",
+          "4",
+          "8",
+          "32",
+          "4096",
+          "128x"
+        ],
+        [
+          "TPUv5e-256",
+          "7B",
+          "2",
+          "8",
+          "16",
+          "2048",
+          "128x"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "ExoRL cumulative return. BC-10% and DT use vanilla attention with 32 trajectories; AT+ME and the second AT+BPT column attempt 128 trajectories and run out of memory (oom) at the modest 350M model size; the numeric AT+BPT column uses 32 trajectories. AT+RA runs 128 trajectories of length 1000×4 (return-state-action-reward). BC, DT and AT numbers come from the ExoRL and AT papers; AT+RA was run by the authors.",
+      "columns": [
+        "Task",
+        "BC-10% (32 traj)",
+        "DT (32 traj)",
+        "AT+ME (128)",
+        "AT+BPT (32 traj)",
+        "AT+BPT (128)",
+        "AT+RA (128 traj)"
+      ],
+      "rows": [
+        [
+          "Walker Stand",
+          "52.91",
+          "34.54",
+          "oom",
+          "95.45",
+          "oom",
+          "98.23"
+        ],
+        [
+          "Walker Run",
+          "34.81",
+          "49.82",
+          "oom",
+          "105.88",
+          "oom",
+          "110.45"
+        ],
+        [
+          "Walker Walk",
+          "13.53",
+          "34.94",
+          "oom",
+          "78.56",
+          "oom",
+          "78.95"
+        ],
+        [
+          "Cheetah Run",
+          "34.66",
+          "67.53",
+          "oom",
+          "178.75",
+          "oom",
+          "181.34"
+        ],
+        [
+          "Jaco Reach",
+          "23.95",
+          "18.64",
+          "oom",
+          "87.56",
+          "oom",
+          "89.51"
+        ],
+        [
+          "Cartpole Swingup",
+          "56.82",
+          "67.56",
+          "oom",
+          "120.56",
+          "oom",
+          "123.45"
+        ],
+        [
+          "Total Average",
+          "36.11",
+          "45.51",
+          "oom",
+          "111.13",
+          "oom",
+          "113.66"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "MFU training configurations: at matched model size and hardware, the context length (in thousands of tokens) trainable with memory-efficient attention+FFN (BPT) versus Ring Attention",
+      "columns": [
+        "Model",
+        "Compute",
+        "MEA+FFN Context (x1e3)",
+        "Ring Context (x1e3)"
+      ],
+      "rows": [
+        [
+          "7B",
+          "8x A100",
+          "32",
+          "256"
+        ],
+        [
+          "13B",
+          "8x A100",
+          "16",
+          "128"
+        ],
+        [
+          "13B",
+          "32x A100",
+          "64",
+          "2048"
+        ],
+        [
+          "30B",
+          "TPUv4-1024",
+          "16",
+          "2048"
+        ],
+        [
+          "65B",
+          "TPUv4-1024",
+          "8",
+          "1024"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Max trainable context (tokens)",
+      "meaning": "Longest sequence that fits end-to-end training for a model size and device count",
+      "better": "higher",
+      "context": "Table 3: up to 16384K tokens (3B on TPUv4-1024), 512x the best baseline"
+    },
+    {
+      "name": "Activation memory per layer (bytes)",
+      "meaning": "Peak activation storage per layer; under Ring it is $6bch$ — batch, block and hidden dims only, no $s$",
+      "better": "lower",
+      "context": "Table 1 bookkeeping: $6bch$ for Ring vs $2bsh$ for the blockwise transformer FFN and vanilla $2bns^2$ attention"
+    },
+    {
+      "name": "Minimal block size $c$",
+      "meaning": "Smallest block that hides ring communication behind compute: $c \\geq F/B$",
+      "better": "lower",
+      "context": "Table 2: about 1.0-1.1K tokens on NVLink and TPU interconnects, 24.5K over InfiniBand"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Ring Attention trains up to 512x longer contexts than memory-efficient attention plus blockwise feed-forward, exactly.",
+      "evidence": "Table 3: on TPUv4-1024 the 3B model reaches 16384K tokens vs 32K for mem-eff attention + FFN (512x column); on 32x A100 the 7B model reaches 4096K vs 128K (32x).",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Communication is free whenever the block size exceeds FLOPS divided by bandwidth.",
+      "evidence": "The overlap derivation $4dc^2/F \\geq 4cd/B$ gives $c \\geq F/B$; Table 2 puts the minimal block near 1.0-1.1K tokens on NVLink and TPU interconnects, 24.5K over InfiniBand.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "On offline RL, 128-trajectory Ring Attention beats 32-trajectory blockwise attention on all six tasks.",
+      "evidence": "Table 5: total average return 113.66 (AT+RA, 128 trajectories) vs 111.13 (AT+BPT, 32 trajectories); 128-trajectory BPT runs go oom.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Each host keeps one query block; key-value blocks circulate the ring.",
+    "Overlap is free once block size $c$ exceeds FLOPS divided by bandwidth.",
+    "Context grows linearly with device count — up to 512x, no approximation."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Ring Attention hold only six block-sized buffers per layer?",
+      "a": "One query block, the current K and V, the two incoming K and V buffers being received, and the attention output — six buffers, $6bch$ bytes, independent of sequence length."
+    },
+    {
+      "q": "When does the ring's communication become the bottleneck?",
+      "a": "When the block size $c$ falls below $F/B$. Over 12.5 GB/s InfiniBand that means blocks near 24.5K tokens and a minimal sequence of 149.5K (Table 2)."
+    },
+    {
+      "q": "Is Ring Attention an approximation like sparse or linear attention?",
+      "a": "No. Folding received score blocks through online-softmax rescaling reproduces the exact single-device attention output; the paper's claim is zero approximation and zero overhead once $c \\geq F/B$."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Scaled dot-product attention",
+      "one_line": "Attention as $\\mathrm{softmax}(QK^T/\\sqrt{d})V$ over the whole sequence.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Memory-efficient attention",
+      "one_line": "Exact attention that never materializes the $s \\times s$ score matrix.",
+      "learn": "flashattention-neurips2022"
+    },
+    {
+      "concept": "Online softmax",
+      "one_line": "Streaming max and sum rescaling that keeps softmax exact in one pass.",
+      "learn": null
+    },
+    {
+      "concept": "FSDP and model sharding",
+      "one_line": "Shard weights, gradients and optimizer state; composes with the sequence ring.",
+      "learn": null
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/ring-attention-neurips2023.js",
+    "caption": "A ring of devices, each holding one query block while key-value blocks hop to the next host. Blockwise attention and feed-forward compute while blocks travel, so fast interconnects hide the hops entirely. The softmax stays exact through running rescaling, and context grows linearly with device count: up to 512x, with no approximation."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/ring-attention-neurips2023/fig2.png",
+      "label": "Ring Attention mechanism",
+      "section": "method",
+      "what_to_see": "Top (a): two neighbouring devices in the ring; each holds one query block and runs blockwise attention then blockwise feed-forward, while key-value blocks enter from one side and leave toward the next device. Bottom (b): one transformer layer unrolled — the query outer loop steps through Query1-Query4 while key-value blocks rotate horizontally; each blockwise attention output feeds a blockwise feed-forward.",
+      "caption": "Figure 2: Top (a): We use the same model architecture as the original Transformer but reorganize the compute. In the diagram, we explain this by showing that in a ring of hosts, each host holds one query block, and key-value blocks traverse through a ring of hosts for attention and feedforward computations in a block-by-block fashion. As we compute attention, each host sends key-value blocks to the next host while receives key-value blocks from the preceding host. The communication is overlapped with the computation of blockwise attention and feedforward. Bottom (b): We compute the original Transformer block-by-block. Each host is responsible for one iteration of the query’s outer loop, while the key-value blocks rotate among the hosts. As visualized, a device starts with the first query block on the left; then we iterate over the key-value blocks sequence positioned horizontally. The query block, combined with the key-value blocks, are used to compute self-attention (yellow box), whose output is pass to feedforward network (cyan box)."
+    },
+    {
+      "file": "assets/figs/ring-attention-neurips2023/fig1.png",
+      "label": "Maximum context size vs model size",
+      "section": "results",
+      "what_to_see": "Log-scale bar chart of the maximum trainable context size on TPUv4-1024 for 3B, 7B, 13B and 30B models. The three baselines (vanilla, memory efficient attention, memory efficient attention + feed-forward) stay near the 10K-100K band, while the Ring Attention bars sit one to two orders of magnitude higher, matching the 3B-30B rows of Table 3.",
+      "caption": "Figure 1: Maximum context length under end-to-end large-scale training on TPUv4-1024. Baselines are vanilla transformers [37], memory efficient transformers [30], and memory efficient attention and feedforward (blockwise parallel transformers) [23]. Our proposed approach Ring Attention allows training up to device count times longer sequence than baselines and enables the training of sequences that exceed millions in length without making approximations nor adding any overheads to communication and computation."
+    },
+    {
+      "file": "assets/figs/ring-attention-neurips2023/fig3.png",
+      "label": "Long-range line retrieval accuracy",
+      "section": "results",
+      "what_to_see": "Accuracy versus context length on a line retrieval test. Vicuna-13B(16K) holds up to 8K then collapses by 16K; GPT-3.5-turbo-16K and Claude-2-100K are competitive on short contexts but cannot be pushed further, while Ring Attention-13B(512K) is the only curve that extends to 500K with accuracy still near the top of the chart.",
+      "caption": "Figure 3: Comparison of different models on the long-range line retrieval task."
+    },
+    {
+      "file": "assets/figs/ring-attention-neurips2023/fig5.png",
+      "label": "Training FLOPs ratio across model sizes",
+      "section": "results",
+      "what_to_see": "Heatmap of the per-dataset training FLOPs cost ratio relative to a 4k context, for models from 7B to 1TB and contexts from 2x (8K) to 32768x (100M). The ratio grows with context length and shrinks with model size: the 7B row reaches the printed value 4682.0 at 32768x (100M), while the 1TB row reaches only 596.8 at the same context length.",
+      "caption": "Figure 5: The per dataset trainig FLOPs cost ratio relative to a 4k context size, considering different model dimensions. On the x-axis, you’ll find the context length, where, for example, 32x(128k) denotes a context length of 128k, 32x the size of the same model’s 4k context length."
+    }
+  ],
+  "figure_anim": {
+   "figure": "assets/figs/ring-attention-neurips2023/fig2.png",
+   "source": "Figure 2 of the paper",
+   "steps": [
+    {"caption": "The whole ring in one picture: on top, neighbouring devices pass key-value blocks along; below, one transformer layer unrolled into its query and key-value loops."},
+    {"caption": "Each device holds a single query block and processes it locally with blockwise attention, then blockwise feed-forward — the outputs flow up and out of the layer.", "focus": [[0.15, 0.0, 0.45, 0.46]]},
+    {"caption": "Meanwhile key-value blocks hop around the ring: at each step a device receives the next key-value block from its neighbour.", "focus": [[0.01, 0.19, 0.15, 0.34]]},
+    {"caption": "The bottom panel unrolls one layer: the query outer loop steps the query block down through Query1 to Query4.", "focus": [[0.10, 0.62, 0.30, 0.91]]},
+    {"caption": "Key-value blocks rotate through: Key2/Value2 are computed here and sent to the next device, while Key3/Value3 arrive from the previous device — each pair feeds the current query's attention.", "focus": [[0.30, 0.72, 0.72, 0.94]]},
+    {"caption": "Every blockwise attention output flows straight into blockwise feed-forward, so computation keeps working while the next key-value block is in flight — communication hides behind compute.", "focus": [[0.30, 0.53, 0.83, 0.70]]},
+    {"caption": "Takeaway: memory no longer grows with sequence length — exact attention over contexts more than 500x longer, with zero communication overhead."}
+   ]
+  }
+}

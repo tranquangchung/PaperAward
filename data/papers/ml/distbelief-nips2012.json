@@ -1,0 +1,561 @@
+{
+  "id": "distbelief-nips2012",
+  "title": "Large Scale Distributed Deep Networks",
+  "authors": [
+    "Jeffrey Dean",
+    "Greg S. Corrado",
+    "Rajat Monga",
+    "Kai Chen",
+    "Matthieu Devin",
+    "Quoc V. Le",
+    "Mark Z. Mao",
+    "Marc'Aurelio Ranzato",
+    "Andrew Senior",
+    "Paul Tucker",
+    "Ke Yang",
+    "Andrew Y. Ng"
+  ],
+  "year": 2012,
+  "conference": "NeurIPS",
+  "venue": "NIPS 2012",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "distributed-training",
+    "parameter-server",
+    "async-sgd",
+    "deep-learning",
+    "infrastructure"
+  ],
+  "difficulty": 2,
+  "arxiv_id": null,
+  "pdf_url": "https://proceedings.neurips.cc/paper/2012/file/6aca97005c68f1206823815f66102863-Paper.pdf",
+  "code_url": null,
+  "tldr": "DistBelief trains deep networks on clusters of thousands of commodity machines. Downpour SGD - asynchronous data-parallel SGD through a sharded parameter server with Adagrad - beats GPU training on wall-clock time for a 42M-parameter speech model.",
+  "why_it_matters": "This is the paper that made 'train big models on many cheap machines' a discipline: the sharded parameter server, async SGD, adaptive learning rates for stability, and model parallelism for billion-parameter nets. TensorFlow, Parameter Server and modern LLM training stacks all descend from this design.",
+  "prerequisites": "SGD and mini-batches; basic map-reduce style thinking; no distributed-systems background needed.",
+  "problem": "In 2012, deep nets that helped most had tens of millions of parameters, and the best hardware answer was GPUs - but a model bigger than GPU memory simply does not fit. Single-machine training also leaves most CPU cores idle. The question: can a cluster of thousands of commodity machines train one model faster than a high-end GPU, and can it train models that no single machine even holds?",
+  "method": "DistBelief is a software framework, not just an algorithm: it manages computation, communication, synchronization and data transfer for models whose nodes are partitioned across machines. A model is described as a graph of nodes; the framework assigns nodes to machines (model parallelism, up to 144 partitions in their experiments), threads nodes within a machine across CPU cores, and hides all cross-machine state transfer. Only nodes with edges crossing a partition boundary need their state sent - once per boundary - which is why locally-connected image models parallelize far better than fully-connected ones.\n\nOn top of the framework sit two optimizers. The first and headline one is Downpour SGD, an asynchronous data-parallel variant of SGD. The training data is divided into subsets and a full model replica runs on each subset. All replicas communicate through a centralized parameter server that is itself sharded - with 10 shards, each shard stores and updates one tenth of the parameters. The loop is simple: before a mini-batch, a replica fetches the current parameters $w$ from the shards relevant to its partition; it processes the mini-batch, computes a gradient $\\Delta w$, and pushes it back; each shard applies the update $w' = w - \\eta \\Delta w$ to its slice. Fetching, pushing and computing run in weakly synchronized threads, and the paper's experiments use fetch/push every step. The design is asynchronous twice over - replicas do not wait for each other, and shards do not wait for each other - so a replica almost always computes gradients from slightly stale parameters, shards may apply updates in different orders, and the authors frankly admit there is 'little theoretical grounding' for this on nonconvex problems. What they found empirically: it works remarkably well, and it is far more failure-robust than synchronous SGD, where one dead machine stalls everyone.\n\nThe stability recipe matters as much as the asynchrony. A single fixed learning rate eventually destabilizes many concurrent replicas; Adagrad instead maintains a per-parameter adaptive rate $\\eta_{i,K} = \\gamma / \\sqrt{\\sum_{j=1}^{K} \\Delta w_{i,j}^2}$, computable locally inside each shard from that parameter's summed squared gradients. Because Adagrad's scale factor $\\gamma$ can be an order of magnitude larger than the best fixed rate, many more replicas can work productively at once. The second stabilizer is warmstarting: train with a single replica first (their runs use a roughly 10-hour simple-SGD warmstart), then unleash the rest. Together these 'virtually eliminated stability concerns.'\n\nThe second optimizer is Sandblaster L-BFGS, for problems where batch methods make sense. Its core idea is distributed parameter storage: the L-BFGS algorithm lives in a lightweight coordinator that never touches parameter values. Instead the coordinator issues small commands - dot product, scaling, coefficient-wise addition, multiplication - that each parameter-server shard executes locally on the data it holds, keeping L-BFGS's history cache on the shard where it was computed. Billions of parameters never travel to one central server. Slow-replica problems are handled MapReduce-style: the coordinator hands out work portions much smaller than 1/N of a batch, gives new portions to replicas as they free up, and schedules backup copies of outstanding portions, taking whichever finishes first.\n\nTwo workloads validate the system. Speech: a five-layer net (four 2560-node sigmoid hidden layers plus an 8192-node softmax) classifying the central frame of short audio snippets into several thousand acoustic states - 42 million parameters, trained on 1.1 billion weakly labeled examples. Vision: locally-connected ImageNet nets over 16 million 100x100 images with 21-thousand-way one-vs-all output, scaled up to 1.7 billion parameters. The model-parallel benchmarks show why size matters: the 42M speech model peaks at 2.2x speedup on 8 machines and then slows down as network overhead dominates, while the 1.7B-parameter image model gains more than 12x from 81 machines and keeps improving, with diminishing returns, toward 144 partitions. On the optimization race, Downpour SGD with Adagrad and 200 replicas is the fastest curve of all - faster than Sandblaster with 2000 replicas and faster than a high-end CUDA GPU - and to a fixed 16% test accuracy it sits closest to the origin on both the machines and cores axes. The closing ImageNet result: the 1.7B model exceeds 15% cross-validated accuracy on the 21k-category task, a relative improvement over 60% - evidence that cluster-scale training reaches model sizes GPUs of the era could not hold.",
+  "key_equations": [
+    {
+      "latex": "w' = w - \\eta\\, \\Delta w",
+      "explanation": "Each parameter-server shard applies every incoming gradient with this SGD update to its slice of the parameters. Replicas never see a consistent snapshot: they fetch a slightly stale w, so gradients arrive out of order and from slightly different points - the price of asynchrony that Adagrad and warmstarting pay off.",
+      "intuition": "Every shard is a tiny SGD engine: take the gradient a replica pushed, step the parameters it owns, send nothing back until asked.",
+      "symbols": [
+        {
+          "symbol": "w",
+          "meaning": "current parameter values on a shard"
+        },
+        {
+          "symbol": "\\Delta w",
+          "meaning": "gradient pushed by a model replica for its data subset"
+        },
+        {
+          "symbol": "\\eta",
+          "meaning": "learning rate (fixed, or adaptive under Adagrad)"
+        }
+      ]
+    },
+    {
+      "latex": "\\eta_{i,K} = \\frac{\\gamma}{\\sqrt{\\sum_{j=1}^{K} \\Delta w_{i,j}^{2}}}",
+      "explanation": "Adagrad gives every parameter i its own learning rate that shrinks with the summed squared gradients seen so far (K = update count). Since the sum lives on the shard that owns parameter i, it is computed locally with no extra communication, and gamma can be roughly an order of magnitude larger than a fixed rate before instability.",
+      "intuition": "Parameters that keep receiving big gradients slow down automatically, which is what lets hundreds of stale-gradient replicas stay stable.",
+      "symbols": [
+        {
+          "symbol": "\\eta_{i,K}",
+          "meaning": "adaptive learning rate of parameter i at update K"
+        },
+        {
+          "symbol": "\\Delta w_{i,j}",
+          "meaning": "the j-th gradient received by parameter i"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "global scale factor, larger than the best fixed rate"
+        },
+        {
+          "symbol": "K",
+          "meaning": "number of updates applied so far"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{speedup}(N) = \\frac{\\mathrm{time}(1\\ \\mathrm{machine})}{\\mathrm{time}(N\\ \\mathrm{machines})}",
+      "explanation": "The paper's model-parallel metric: the ratio of single-machine time to time on a single model instance spread over N partitions (machines). Measured this way, the 42M speech model peaks at 2.2x on 8 machines, while the 1.7B image model exceeds 12x at 81 machines.",
+      "intuition": "Speedup answers 'is splitting one model over N machines worth it?' - and the answer grows with model size, not machine count.",
+      "symbols": [
+        {
+          "symbol": "N",
+          "meaning": "number of machines partitioning one model instance"
+        },
+        {
+          "symbol": "\\mathrm{time}(\\cdot)",
+          "meaning": "mean time to process one mini-batch"
+        }
+      ]
+    },
+    {
+      "latex": "n_{\\mathrm{fetch}},\\; n_{\\mathrm{push}} = 1",
+      "explanation": "Communication knobs of Downpour SGD: a replica refreshes parameters every n_fetch steps and pushes gradients every n_push steps, in weakly synchronized threads. Their experiments fixed both at 1 (fetch and push every mini-batch) for clean comparability with vanilla SGD; raising them trades freshness for bandwidth.",
+      "intuition": "How often does a replica check in? Every step here - the cheapest setting, and the one that beat the GPU.",
+      "symbols": [
+        {
+          "symbol": "n_{\\mathrm{fetch}}",
+          "meaning": "steps between parameter refreshes from the server"
+        },
+        {
+          "symbol": "n_{\\mathrm{push}}",
+          "meaning": "steps between gradient pushes to the server"
+        }
+      ]
+    }
+  ],
+  "experiments": "Model-parallel scaling on four nets from 42M to 1.7B parameters (Figure 3): the speech model peaks at 2.2x on 8 machines then slows; the 1.7B image model exceeds 12x at 81 machines with gains up to 144 partitions. An optimizer race on the speech task (Figures 4-5): single-replica SGD vs a CUDA GPU vs Downpour SGD (20 and 200 replicas, with and without Adagrad) vs Sandblaster L-BFGS (2000 replicas), all warmstarted ~10 hours with simple SGD, compared by accuracy-vs-time and by time-to-16%-test-accuracy versus machines and cores. Closing application: Downpour SGD trains the 1.7B image model on ImageNet to over 15% cross-validated accuracy on 21k categories.",
+  "limitations": "Asynchronous SGD has, in the authors' words, little theoretical grounding for nonconvex problems - stability comes from Adagrad plus warmstarting, not guarantees. Model parallelism only pays for large models: the 42M speech net is slower beyond 8 partitions because network overhead dominates. Results are on 2012-era clusters and tasks (speech frames, 21k-way ImageNet), and the paper reports no open-source release - its influence ran through the internal systems it inspired.",
+  "impact": "The parameter-server-plus-adaptive-rate recipe became the dominant pattern for distributed deep learning: it directly shaped Google's Parameter Server, TensorFlow's distributed runtime, and the async data-parallel training used for billion-scale models. It also established the 'models that do not fit on a GPU should be split across a cluster' framing that billion-parameter training lives on today.",
+  "reading_guide": "Read the abstract and Section 3 for the framework and model parallelism, then Section 4 for the two optimizers - Downpour SGD first (Figure 2 left), Sandblaster second (Figure 2 right). Section 5 holds all the evidence: Figure 3 for scaling, Figures 4-5 for the optimizer race, and the ImageNet paragraph for the headline 1.7B result.",
+  "discussion_questions": [
+    "Why does async SGD tolerate stale gradients on nonconvex problems when theory says little - and what would break it at extreme replica counts?",
+    "Why do locally-connected image models scale to 144 partitions while the fully-connected speech model slows past 8?",
+    "Adagrad's per-parameter rates are computed locally on each shard; what consistency guarantees would a synchronous scheme buy instead?",
+    "Sandblaster moves optimizer commands to shards instead of parameters to a server - when is that inversion the better design?"
+  ],
+  "glossary": [
+    {
+      "term": "parameter server",
+      "explanation": "Central store of model parameters, sharded across machines, applying gradient updates."
+    },
+    {
+      "term": "model parallelism",
+      "explanation": "Splitting one model's nodes across several machines so it can exceed one machine's memory."
+    },
+    {
+      "term": "Downpour SGD",
+      "explanation": "DistBelief's asynchronous data-parallel SGD using many model replicas and the parameter server."
+    },
+    {
+      "term": "Sandblaster",
+      "explanation": "DistBelief's batch-optimization framework; an L-BFGS implementation with command-based distributed parameters."
+    },
+    {
+      "term": "stale gradient",
+      "explanation": "A gradient computed from parameters that other replicas have since updated."
+    },
+    {
+      "term": "warmstart",
+      "explanation": "Training briefly with a single replica before unleashing all replicas, for stability."
+    },
+    {
+      "term": "backup tasks",
+      "explanation": "MapReduce-style duplicate scheduling of outstanding work, taking the first result."
+    },
+    {
+      "term": "Adagrad",
+      "explanation": "Per-parameter adaptive learning rate shrinking with summed squared gradients."
+    }
+  ],
+  "sources": [
+    "https://proceedings.neurips.cc/paper/2012/hash/6aca97005c68f1206823815f66102863-Abstract.html"
+  ],
+  "verified": true,
+  "one_liner": "Async SGD through a sharded parameter server, plus adaptive rates and warmstarting: DistBelief made thousand-machine training - and billion-parameter models - practical.",
+  "keywords": [
+    {
+      "term": "parameter-server",
+      "meaning": "Sharded central store applying gradients from many replicas",
+      "foundation": null
+    },
+    {
+      "term": "distributed-training",
+      "meaning": "Splitting data or model across a cluster of machines",
+      "foundation": null
+    },
+    {
+      "term": "async-sgd",
+      "meaning": "SGD where replicas never wait for each other's updates",
+      "foundation": null
+    },
+    {
+      "term": "adagrad",
+      "meaning": "Per-parameter learning rates from summed squared gradients",
+      "foundation": null
+    },
+    {
+      "term": "model-parallelism",
+      "meaning": "Partitioning one model's nodes across machines",
+      "foundation": null
+    },
+    {
+      "term": "transformer",
+      "meaning": "Attention architecture whose training later rode this infrastructure",
+      "foundation": "transformer"
+    }
+  ],
+  "time_to_read": {
+    "quick": 7,
+    "full": 20
+  },
+  "read_first": [
+    "word2vec-nips2013"
+  ],
+  "read_next": [
+    "gptq-iclr2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  D[Training data subsets] --> R1[Model replica 1]\n  D --> R2[Model replica 2]\n  D --> RN[... replica N]\n  R1 -->|fetch w, push grad| PS[Parameter server: 10 shards]\n  R2 -->|fetch w, push grad| PS\n  RN -->|fetch w, push grad| PS\n  PS -->|w' = w - eta dw| PS\n  CO[Coordinator: small commands] -.-> PS\n  CO -.-> R1"
+  },
+  "animation": {
+    "src": "assets/anim/distbelief-nips2012.js",
+    "caption": "Inside DistBelief: a sharded parameter server, replicas pushing stale gradients asynchronously, Adagrad keeping 200 replicas stable, and why the 1.7B model gains 12x while beating the GPU."
+  },
+  "idea_in_5": "Big models no longer fit on one GPU, so DistBelief spreads training over thousands of cheap machines. Downpour SGD runs many model replicas that asynchronously push gradients to a sharded parameter server. Stale gradients would normally destabilize training. Adagrad rates plus a single-replica warmstart fix that. Result: a 42M speech model beats a GPU, and a 1.7B ImageNet net becomes trainable at all.",
+  "analogy": "Think of a newsroom where one master story (the parameters) sits on a rack of filing cabinets. Writers (replicas) grab the latest draft, add paragraphs, and shove it back - never waiting for each other. An editor's rule of thumb (Adagrad) damps late, loud corrections based on old drafts.",
+  "toy_example": "Take 4 replicas and a parameter server sharded into 2 pieces. Replica 3 fetches w = [0.5, 0.2], computes gradients [0.9, -0.1] on its data shard, and pushes them while replica 1 is still mid-batch. Shard A applies 0.5 - eta*0.9 with Adagrad's shrunken rate for that parameter - while shard B applies 0.2 + eta*0.1 using its own local history. Nobody synchronized; the model still moves downhill.",
+  "walkthrough": [
+    {
+      "title": "Partition the model",
+      "what": "Describe the net as a node graph; assign nodes to machines (up to 144 partitions), threads across cores within a machine.",
+      "why": "Only cross-boundary edges ship state, so big locally-connected models parallelize cheaply."
+    },
+    {
+      "title": "Shard the parameter server",
+      "what": "Split all parameters across ~10 server machines; each shard owns and updates 1/10 of them.",
+      "why": "No single machine ever holds or moves the full parameter vector."
+    },
+    {
+      "title": "Divide the data",
+      "what": "Cut the training set into subsets, one per model replica running on its own machine.",
+      "why": "Data parallelism: every replica sees different examples from the same 1.1B-example pool."
+    },
+    {
+      "title": "Fetch stale parameters",
+      "what": "Before each mini-batch, a replica pulls w from just the shards holding its partition's parameters.",
+      "why": "Async fetching means gradients will be computed from slightly out-of-date weights."
+    },
+    {
+      "title": "Compute and push gradients",
+      "what": "Process the mini-batch, compute Delta w, push it to the server; fetching, pushing and computing run in weakly synchronized threads.",
+      "why": "One push per step (n_push = 1) keeps freshness high with minimal communication."
+    },
+    {
+      "title": "Shards apply SGD locally",
+      "what": "Each shard updates its slice: w' = w - eta Delta w, independently of other shards.",
+      "why": "Updates may arrive out of order or be stale - shards just apply what comes."
+    },
+    {
+      "title": "Stabilize with Adagrad + warmstart",
+      "what": "Use per-parameter rates gamma / sqrt(sum of squared gradients), computed on-shard; warmstart ~10 hours with one replica first.",
+      "why": "This combination 'virtually eliminated stability concerns' at 200 replicas."
+    },
+    {
+      "title": "Scale to the GPU-beating regime",
+      "what": "Run 200 Downpour replicas with Adagrad; compare accuracy-vs-time against Sandblaster (2000 replicas) and a CUDA GPU.",
+      "why": "Fastest curve of the race - and closest to the origin at fixed 16% test accuracy."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: partition model graph across machines (<= 144 partitions)\npartitions = assign_nodes_to_machines(model_graph, n_machines)\n\n# Step 2: shard parameters - each shard owns 1/n of the parameters\nshards = [ParameterShard(params[i::n]) for i in range(n)]   # n = 10\n\n# Step 3: divide training data into one subset per replica\nsubsets = split(dataset, n_replicas)\n\ndef replica(subset, my_partition):\n    while not done:\n        # Step 4: fetch stale params for my partition only\n        w = [sh.fetch(part) for part in my_partition]\n        # Step 5: mini-batch gradient (thread runs alongside fetch/push)\n        dw = gradient(subset.next_batch(), w)\n        # Step 6: push; each shard applies w' = w - eta*dw locally\n        [sh.push(part, dw_part) for part, dw_part in zip(my_partition, dw)]\n\n# Step 7: Adagrad per parameter, computed inside each shard\nclass ParameterShard:\n    def push(self, part, dw):\n        for p in part:                       # eta_i = gamma / sqrt(sum dw^2)\n            p.eta = gamma / sqrt(p.sum_sq + dw**2)\n            p.value -= p.eta * dw\n\nwarmstart(replicas=1, hours=10)              # single replica first\nrun(replicas=200)                            # then unleash the downpour\n\n# Step 8: Sandblaster alternative - coordinator sends commands, not data\ncoordinator.send('dot_product', shard_a, shard_b)   # params never leave shards\n"
+  },
+  "results_tables": [
+    {
+      "caption": "Model-parallel speedup vs machines (Figure 3)",
+      "columns": [
+        "Model",
+        "Machines",
+        "Speedup",
+        "Note"
+      ],
+      "rows": [
+        [
+          "Speech model (42M params)",
+          "8",
+          "2.2x",
+          "peak; <= 20 cores per machine"
+        ],
+        [
+          "Larger locally-connected nets",
+          "up to 144",
+          "still rising",
+          "diminishing returns past peak"
+        ],
+        [
+          "Image model (1.7B params)",
+          "81",
+          "> 12x",
+          "benefits most from many machines"
+        ]
+      ],
+      "source": "Figure 3"
+    },
+    {
+      "caption": "Optimizer race on the speech model (Figure 4)",
+      "columns": [
+        "Method",
+        "Replicas",
+        "Result"
+      ],
+      "rows": [
+        [
+          "SGD, single replica (8 partitions)",
+          "1",
+          "slowest baseline"
+        ],
+        [
+          "Downpour SGD",
+          "20",
+          "clearly faster than single replica"
+        ],
+        [
+          "Sandblaster L-BFGS",
+          "2000",
+          "considerably faster than Downpour-SGD variants"
+        ],
+        [
+          "Downpour SGD + Adagrad",
+          "200",
+          "FASTEST of all; also beats high-performance GPU"
+        ]
+      ],
+      "source": "Figure 4"
+    },
+    {
+      "caption": "Time to reach 16% test accuracy (Figure 5)",
+      "columns": [
+        "Method",
+        "Budget trend",
+        "Verdict"
+      ],
+      "rows": [
+        [
+          "Downpour SGD + Adagrad",
+          "least time for any machine/core budget",
+          "best trade-off (closest to origin)"
+        ],
+        [
+          "Downpour SGD, fixed rate",
+          "slower; often misses the deadline",
+          "too slow to reach target"
+        ],
+        [
+          "Sandblaster L-BFGS",
+          "reaches target but uses more resources",
+          "promising, costlier"
+        ]
+      ],
+      "source": "Figure 5"
+    },
+    {
+      "caption": "Scaling to a model too big for one machine (Section 5)",
+      "columns": [
+        "Setting",
+        "Result"
+      ],
+      "rows": [
+        [
+          "1.7B-param image model, Downpour SGD, ImageNet 21k",
+          "> 15% cross-validated accuracy"
+        ],
+        [
+          "vs best prior 21k result known to authors",
+          "> 60% relative improvement"
+        ]
+      ],
+      "source": "Section 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "training speedup",
+      "meaning": "time on 1 machine divided by time on N machines for one model instance",
+      "better": "higher",
+      "context": "2.2x at 8 machines (42M speech model); > 12x at 81 machines (1.7B image model)"
+    },
+    {
+      "name": "time to fixed accuracy",
+      "meaning": "wall-clock hours to reach 16% test accuracy, per machine/core budget",
+      "better": "lower",
+      "context": "Downpour + Adagrad closest to origin in Figure 5; beats GPU with enough CPUs"
+    },
+    {
+      "name": "cross-validated accuracy",
+      "meaning": "classification accuracy on the held-out ImageNet 21k test set",
+      "better": "higher",
+      "context": "> 15% for the 1.7B model, a > 60% relative improvement over prior best"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Bigger models gain more from more machines.",
+      "evidence": "2.2x at 8 machines for the 42M speech model vs > 12x at 81 for the 1.7B image model.",
+      "source": "Figure 3"
+    },
+    {
+      "claim": "Async + Adagrad beats synchronous and GPU baselines.",
+      "evidence": "200-replica Downpour with Adagrad is the fastest optimizer race curve and the best 16%-accuracy trade-off.",
+      "source": "Figures 4-5"
+    },
+    {
+      "claim": "Clustering enables models that cannot fit on one machine.",
+      "evidence": "The 1.7B ImageNet net reaches > 15% accuracy, > 60% relative over prior best on 21k.",
+      "source": "Section 5"
+    }
+  ],
+  "remember": [
+    "Parameters live on a sharded server, not on workers.",
+    "Async replicas + Adagrad tolerate stale gradients.",
+    "Cluster scale enabled the first 1B+ deep nets."
+  ],
+  "self_check": [
+    {
+      "q": "Why does asynchronous SGD tolerate stale gradients here?",
+      "a": "Because each parameter shard applies updates locally with Adagrad rates that shrink over time, and experiments used only one fetch and one push per step, keeping staleness mild."
+    },
+    {
+      "q": "When does model parallelism pay off most?",
+      "a": "For large locally-connected models: the 1.7B image model gains > 12x from 81 machines, while the modest 42M speech model peaks at 2.2x on 8."
+    },
+    {
+      "q": "What problem does the warmstart solve?",
+      "a": "Starting 200 replicas from scratch destabilizes training; a ~10-hour single-replica SGD warmstart gives a good starting point so the downpour stays stable."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "stochastic gradient descent",
+      "one_line": "Update weights by subtracting a learning rate times the mini-batch gradient.",
+      "learn": null
+    },
+    {
+      "concept": "Adagrad",
+      "one_line": "Per-parameter learning rates that shrink as accumulated gradient history grows.",
+      "learn": null
+    },
+    {
+      "concept": "data parallelism",
+      "one_line": "Split the training data across replicas that share one model.",
+      "learn": null
+    },
+    {
+      "concept": "MapReduce",
+      "one_line": "Bulk-synchronous map/reduce jobs over clusters - the synchronous alternative DistBelief improves on.",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/distbelief-nips2012/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: replicas pull w and push Delta-w to the sharded server with no synchronization. Right: the coordinator sends tiny commands instead of moving parameters.",
+      "caption": "Figure 2: Left: Downpour SGD. Model replicas asynchronously fetch parameters w and push gradients Delta-w to the parameter server. Right: Sandblaster L-BFGS. A single 'coordinator' sends small messages to replicas and the parameter server to orchestrate batch optimization."
+    },
+    {
+      "file": "assets/figs/distbelief-nips2012/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Speedup vs machine count for four nets: small models plateau early (8 machines), the 1.7B image model keeps climbing past 81.",
+      "caption": "Figure 3: Training speed-up for four different deep networks as a function of machines allocated to a single DistBelief model instance. Models with more parameters benefit more from the use of additional machines than do models with fewer parameters."
+    },
+    {
+      "file": "assets/figs/distbelief-nips2012/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Left: training-accuracy curves per optimizer; right: holdout accuracy vs time. Downpour+Adagrad and Sandblaster end ahead of single-replica SGD and the GPU.",
+      "caption": "Figure 4: Left: Training accuracy (on a portion of the training set) for different optimization methods. Right: Classification accuracy on the hold out test set as a function of training time. Downpour and Sandblaster experiments initialized using the same ~10 hour warmstart of simple SGD."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/distbelief-nips2012/fig2.png",
+    "source": "Figure 2: Left: Downpour SGD. Model replicas asynchronously fetch parameters w and push gradients Delta-w to the parameter server. Right: Sandblaster L-BFGS. A single 'coordinator' sends small messages to replicas and the parameter server to orchestrate batch optimization.",
+    "steps": [
+      {
+        "caption": "One figure, two schemes for scaling deep networks. Left: Downpour SGD — model replicas asynchronously fetch parameters $w$ and push gradients to a parameter server. Right: Sandblaster L-BFGS — a coordinator sends small messages to orchestrate batch optimization.",
+        "focus": null
+      },
+      {
+        "caption": "Left panel first. The parameter server — a row of green squares — stores the shared parameters $w$. Gradients flow back to it, and it applies the update rule $w' = w - \\eta\\Delta w$ written above the box.",
+        "focus": [
+          [
+            0.115,
+            0.095,
+            0.475,
+            0.295
+          ],
+          [
+            0.33,
+            0.02,
+            0.485,
+            0.18
+          ]
+        ]
+      },
+      {
+        "caption": "The arrows carry two messages: parameters $w$ flow down to a replica, gradients $\\Delta w$ flow up, simultaneously in both directions. Nothing synchronizes anyone — each replica keeps computing while others lag behind.",
+        "focus": [
+          [
+            0.094,
+            0.254,
+            0.475,
+            0.714
+          ]
+        ]
+      },
+      {
+        "caption": "Each replica trains on its own slice of the corpus — the data shards at the bottom. Sharding lets replicas work in parallel; occasional stale gradients are the accepted price.",
+        "focus": [
+          [
+            0.015,
+            0.47,
+            0.5,
+            0.94
+          ]
+        ]
+      },
+      {
+        "caption": "Cross to the right panel. The yellow box is Sandblaster's coordinator: instead of gradients it exchanges small control messages, steering batch L-BFGS optimization across the cluster.",
+        "focus": [
+          [
+            0.533,
+            0.085,
+            0.652,
+            0.365
+          ]
+        ]
+      },
+      {
+        "caption": "Messages from the coordinator reach the parameter server and every model replica, so one small node can schedule the whole batch. Below, a single shared data cylinder feeds all three replicas the same corpus.",
+        "focus": [
+          [
+            0.53,
+            0.1,
+            0.65,
+            0.375
+          ],
+          [
+            0.645,
+            0.14,
+            0.965,
+            0.285
+          ],
+          [
+            0.55,
+            0.46,
+            1.0,
+            0.715
+          ],
+          [
+            0.68,
+            0.77,
+            0.86,
+            0.975
+          ]
+        ]
+      },
+      {
+        "caption": "Two answers to one question. Downpour SGD accepts stale gradients and sharded data for pure asynchrony; Sandblaster pays a coordinator's orchestration to keep batch L-BFGS exact. Both train one model across many machines.",
+        "focus": null
+      }
+    ]
+  }
+}

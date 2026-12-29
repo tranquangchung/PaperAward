@@ -1,0 +1,213 @@
+{
+  "id": "mixed-precision",
+  "title": "Mixed Precision (fp16 / bf16)",
+  "group": "Efficiency",
+  "one_liner": "Half-precision math with a fp32 safety net: scale, guard, unscale, update.",
+  "keywords": [
+    {
+      "term": "mixed precision",
+      "meaning": "running network math in 16-bit floats while keeping fp32 master weights"
+    },
+    {
+      "term": "loss scaling",
+      "meaning": "multiplying the loss so tiny gradients survive fp16's minimum normal"
+    },
+    {
+      "term": "master weights",
+      "meaning": "the fp32 copy of parameters that actually receives updates"
+    },
+    {
+      "term": "overflow guard",
+      "meaning": "skip any optimizer step whose gradients contain inf or nan"
+    },
+    {
+      "term": "bfloat16",
+      "meaning": "16-bit format with fp32's exponent range and only 7 mantissa bits"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"fp32 master weights\"] --> B[\"cast to fp16\"]\n  B --> C[\"forward + loss × S\"]\n  C --> D[\"fp16 backward\"]\n  D --> E{\"inf or nan?\"}\n  E -- yes --> F[\"skip step, S halved\"]\n  E -- no --> G[\"unscale by S\"]\n  G --> H[\"fp32 update\"]",
+    "caption": "One scaled backward pass; the guard and the unscale protect the fp32 masters."
+  },
+  "key_idea": "Train with fp32 master weights but run the heavy math in 16-bit floats: activations and gradients become fp16 or bf16, halving memory traffic and doubling tensor-core speed. fp16's tiny range underflows small gradients and overflows large ones, so the loss is multiplied by a scale S, gradients are checked for inf/nan, and unscaled before the fp32 update. bf16 keeps fp32's exponent range and mostly skips the scaling machinery.",
+  "toy_example": "(toy numbers) Toy: a gradient of $g = 2\\times10^{-7}$. fp16's smallest subnormal is $2^{-24} \\approx 5.96\\times10^{-8}$, so it stores $1.788\\times10^{-7}$ — a 10.6% error. Scale by $S = 1024$: $g' = 2.048\\times10^{-4}$ is a normal fp16 number, stored with 0.00076% error; dividing by $S$ recovers $2.0000152\\times10^{-7}$. bf16 stores the raw value as $2.0023\\times10^{-7}$ (0.12% error) because its exponent range reaches $10^{-38}$. Conversely an activation of $70000$ exceeds fp16's max $65504$ and becomes $\\infty$, while bf16's max $3.4\\times10^{38}$ absorbs it.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: fp32 master weights live on the optimizer; autocast runs forward in fp16\nfor it, batch in enumerate(loader):\n    with autocast(dtype=torch.float16):\n        loss = crit(model(batch))\n    # Step 2: scaler.scale multiplies the loss by S; backward gives scaled fp16 grads\n    scaler.scale(loss).backward()\n    # Step 3: unscale to true magnitude, then clip before the update\n    scaler.unscale_(opt)\n    torch.nn.utils.clip_grad_norm_(params, 1.0)\n    # Step 4: scaler.step skips the update if any gradient is inf or nan\n    scaler.step(opt); opt.zero_grad(set_to_none=True)\n    # Step 5: double S after 2000 clean steps, halve after overflow\n    scaler.update()",
+    "caption": "Six commented stages: cast, scale, backward, guard, unscale, update."
+  },
+  "key_equations": [
+    {
+      "latex": "x = (-1)^s \\cdot 2^{e-15} \\cdot \\left(1 + \\frac{m}{1024}\\right)",
+      "intuition": "A normal fp16 number: 1 sign bit, 5 exponent bits (bias 15), 10 mantissa bits — 16 bits total.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "sign bit, 0 for positive and 1 for negative"
+        },
+        {
+          "symbol": "e",
+          "meaning": "5-bit exponent field, 1 to 30 for normals"
+        },
+        {
+          "symbol": "m",
+          "meaning": "10-bit mantissa, stored as 0 to 1023"
+        },
+        {
+          "symbol": "15",
+          "meaning": "exponent bias turning the field into a signed power"
+        },
+        {
+          "symbol": "1024",
+          "meaning": "2¹⁰, the number of mantissa steps"
+        }
+      ]
+    },
+    {
+      "latex": "x = (-1)^s \\cdot 2^{e-127} \\cdot \\left(1 + \\frac{m}{128}\\right)",
+      "intuition": "bfloat16 trades 3 mantissa bits for 3 extra exponent bits, so its range equals fp32's.",
+      "symbols": [
+        {
+          "symbol": "s",
+          "meaning": "sign bit"
+        },
+        {
+          "symbol": "e",
+          "meaning": "8-bit exponent field, same width as fp32"
+        },
+        {
+          "symbol": "m",
+          "meaning": "7-bit mantissa, stored as 0 to 127"
+        },
+        {
+          "symbol": "127",
+          "meaning": "exponent bias, shared with fp32"
+        },
+        {
+          "symbol": "128",
+          "meaning": "2⁷, the number of mantissa steps"
+        }
+      ]
+    },
+    {
+      "latex": "u = 2^{-(p+1)}",
+      "intuition": "Worst-case relative rounding error of a p-bit mantissa: 4.9×10⁻⁴ for fp16, 3.9×10⁻³ for bf16.",
+      "symbols": [
+        {
+          "symbol": "u",
+          "meaning": "unit roundoff, half of one stored ulp"
+        },
+        {
+          "symbol": "p",
+          "meaning": "stored mantissa bits: 10 in fp16, 7 in bf16"
+        }
+      ]
+    },
+    {
+      "latex": "\\nabla_\\theta\\, (S \\cdot L) = S \\cdot \\nabla_\\theta L",
+      "intuition": "Multiplying the loss by S multiplies every gradient by S, lifting tiny values into fp16's normal range.",
+      "symbols": [
+        {
+          "symbol": "S",
+          "meaning": "loss scale, always a power of two"
+        },
+        {
+          "symbol": "L",
+          "meaning": "the original loss"
+        },
+        {
+          "symbol": "\\nabla_\\theta L",
+          "meaning": "the true gradient the optimizer wants"
+        }
+      ]
+    },
+    {
+      "latex": "\\theta^{(32)} \\leftarrow \\theta^{(32)} - \\eta\\, \\frac{g'}{S}",
+      "intuition": "The fp32 master weight absorbs the unscaled gradient; all accumulation noise stays in fp32.",
+      "symbols": [
+        {
+          "symbol": "\\theta^{(32)}",
+          "meaning": "fp32 master weights, the source of truth"
+        },
+        {
+          "symbol": "\\eta",
+          "meaning": "learning rate"
+        },
+        {
+          "symbol": "g'",
+          "meaning": "scaled gradient computed in fp16"
+        },
+        {
+          "symbol": "S",
+          "meaning": "loss scale removed before the update"
+        }
+      ]
+    },
+    {
+      "latex": "S_k = S_0 \\cdot 2^{k}",
+      "intuition": "Dynamic loss scaling: double S every 2000 overflow-free steps and halve it on overflow, so S tracks gradient magnitude.",
+      "symbols": [
+        {
+          "symbol": "S_k",
+          "meaning": "loss scale after k doublings"
+        },
+        {
+          "symbol": "S_0",
+          "meaning": "initial scale, 128 in the original paper"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of clean 2000-step intervals"
+        }
+      ]
+    },
+    {
+      "latex": "x_{\\max}^{fp16} = (2 - 2^{-10}) \\cdot 2^{15} = 65504",
+      "intuition": "The largest finite fp16 value; anything above it, like a 70000 activation, becomes infinity.",
+      "symbols": [
+        {
+          "symbol": "x_{\\max}^{fp16}",
+          "meaning": "largest finite fp16 magnitude"
+        },
+        {
+          "symbol": "2 - 2^{-10}",
+          "meaning": "all mantissa bits set to one"
+        },
+        {
+          "symbol": "2^{15}",
+          "meaning": "largest normal exponent power"
+        }
+      ]
+    }
+  ],
+  "remember": [
+    "fp16 for speed and memory, fp32 masters for stability.",
+    "Scale the loss, check for inf, unscale before updating.",
+    "bf16 buys fp32's range at the price of precision."
+  ],
+  "pitfalls": [
+    "Unscaled small gradients flush to zero and the model silently stalls.",
+    "Skipping the overflow check lets one inf poison every weight.",
+    "bf16's 7-bit mantissa rounds weights coarsely; keep masters in fp32."
+  ],
+  "origin": {
+    "paper": "Micikevicius et al., 'Mixed Precision Training' (ICLR 2018)",
+    "url": "https://arxiv.org/abs/1710.03740"
+  },
+  "learn_more": [
+    {
+      "title": "Zamirai et al., 'Revisiting BFloat16 Training' (2020)",
+      "url": "https://arxiv.org/abs/2010.06192",
+      "type": "article"
+    },
+    {
+      "title": "PyTorch docs, 'Autocast: AMP recipe'",
+      "url": "https://docs.pytorch.org/tutorials/recipes/recipes/amp_recipe.html",
+      "type": "article"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/f-mixed-precision.js",
+    "caption": "Bit layouts show why fp16 is precise but narrow; loss scaling lifts tiny gradients into range; the guard and fp32 masters keep updates honest."
+  }
+}

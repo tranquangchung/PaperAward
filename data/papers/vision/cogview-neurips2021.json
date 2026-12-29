@@ -1,0 +1,584 @@
+{
+  "id": "cogview-neurips2021",
+  "title": "CogView: Mastering Text-to-Image Generation via Transformers",
+  "authors": [
+    "Ming Ding",
+    "Zhuoyi Yang",
+    "Wenyi Hong",
+    "Wendi Zheng",
+    "Chang Zhou",
+    "Da Yin",
+    "Junyang Lin",
+    "Xu Zou",
+    "Zhou Shao",
+    "Hongxia Yang",
+    "Jie Tang"
+  ],
+  "year": 2021,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2021",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "text-to-image",
+    "autoregressive-transformer",
+    "vq-vae",
+    "tokenization",
+    "training-stability",
+    "finetuning",
+    "chinese"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2105.13290",
+  "pdf_url": "https://arxiv.org/pdf/2105.13290",
+  "code_url": "https://github.com/THUDM/CogView",
+  "tldr": "CogView turns text-to-image generation into token prediction: a VQ-VAE tokenizer compresses a $256 \\times 256$ image into a $32 \\times 32$ code sequence, and a 4-billion-parameter GPT learns text and image tokens on 30M Chinese pairs. It beat DALL-E and GANs on blurred COCO FID.",
+  "one_liner": "The first open-source 4-billion-parameter text-to-image Transformer, pretrained on 30M Chinese text-image pairs.",
+  "keywords": [
+    {
+      "term": "VQ-VAE tokenizer",
+      "meaning": "compresses a $256\\times256$ image into $32\\times32$ discrete codes from an 8192-entry codebook"
+    },
+    {
+      "term": "autoregressive Transformer",
+      "meaning": "a unidirectional GPT-style model that predicts text and image tokens left to right"
+    },
+    {
+      "term": "FID-k",
+      "meaning": "Frechet Inception Distance computed after blurring images with a Gaussian filter of radius $k$"
+    },
+    {
+      "term": "CapLoss",
+      "meaning": "caption cross-entropy that scores how well an image matches its text, used for self-reranking"
+    },
+    {
+      "term": "PB-relax",
+      "meaning": "dividing values by their maximum before overflow-prone LayerNorm and attention ops"
+    },
+    {
+      "term": "Sandwich-LN",
+      "meaning": "extra LayerNorm at the end of each residual branch to stop value explosion"
+    },
+    {
+      "term": "self-reranking",
+      "meaning": "picking the best generated image with the model itself instead of a separate CLIP"
+    }
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 30
+  },
+  "why_it_matters": "CogView proved that one Transformer can generate images from open-domain text at scale, independently and nearly simultaneously with DALL-E, and it was the first to open-source a multi-billion-parameter text-to-image model. Beyond generation quality, the paper contributed two things the field reused for years: a recipe for stabilizing FP16 pretraining of huge Transformers (PB-relax and Sandwich-LN, later applied to an 8.3B CogView-large and even a 10B GLM), and a finetuning story showing one pretrained model adapts to super-resolution, captioning, self-reranking and style transfer without new architectures. Its evaluation ideas - CapLoss and self-reranking - removed the dependency on a separately trained CLIP for picking good images.",
+  "prerequisites": "## Background needed\n\n- **Transformers / GPT-style language modeling**: CogView's backbone is a plain unidirectional Transformer that predicts tokens left to right; you should know attention, residual branches and LayerNorm placement (pre-LN vs post-LN).\n- **VAE and VQ-VAE basics**: the model is derived from the ELBO of a variational autoencoder; you need to know what a latent code, a reconstruction loss and a KL term are.\n- **Image tokenization / codebooks**: the idea that an image becomes a grid of discrete indices chosen from a learned codebook.\n- **FID and Inception Score**: distribution-level image-quality metrics; FID compares Gaussian fits of deep features of real vs generated images, lower is better.\n- **Mixed-precision training**: why FP16 can overflow or underflow, and what NaN losses mean.",
+  "problem": "General-domain text-to-image generation had long been out of reach for GANs: on complex scenes like MS COCO the images were blurry and ignored most of the caption, because a GAN must map a fixed noise vector to one image and cannot easily cover the diversity of open-domain text. Two ingredients seemed necessary: a generative model powerful enough to represent the joint distribution of arbitrary scenes, and a way to describe images with language at a fine granularity. A second, practical problem appeared as soon as you scale: pretraining a model above 2B parameters in FP16 on heterogeneous text-image data is extremely unstable - the paper reports an ordinary pre-LN 4B Transformer hits NaN loss within 1,000 iterations. CogView sets out to do three things at once: scale a Transformer to 4 billion parameters over 30M Chinese text-image pairs, stabilize that training in nearly pure FP16, and show the pretrained model can be finetuned for downstream tasks such as super-resolution, captioning, reranking and style learning.",
+  "method": "CogView is derived from a variational-autoencoder view of joint image-text generation and then split into two concrete stages: an image tokenizer and a GPT-style Transformer.\n\n**Theory: from ELBO to two losses.** Suppose each sample is an image $x$ and its caption $t$, generated by first drawing the text from a prior $p(t;\\theta)$, then a latent $z$ from $p(z|t;\\theta)$, then the image from $p(x|z;\\psi)$. Writing the log-likelihood lower bound with an encoder $q(z|x;\\phi)$ gives three terms: the text negative-log-likelihood, the reconstruction loss, and a KL term between encoder posterior and the text-conditional prior. Traditional VAEs fix the prior and learn the encoder, which risks posterior collapse; VQ-VAE does the opposite - it fixes the encoder and lets a separate model fit the prior, which eliminates collapse but demands a very powerful prior model. CogView makes the latent discrete: $z \\in \\{0,\\dots,|V|-1\\}^{h \\times w}$ is a grid of codebook indices, and instead of sampling it takes the argmax, so the posterior becomes a one-point distribution. The objective then collapses to negative log-likelihoods, and the learning process divides into two stages: first the encoder and decoder learn to reconstruct, becoming a pure discrete autoencoder - the image tokenizer; then a single GPT optimizes the text and image-token likelihoods by treating the caption and the image tokens as one concatenated sequence.\n\n**Image tokenizer.** The tokenizer is a discrete autoencoder with a learnable codebook $\\{v_0,\\dots,v_{|V|-1}\\}$, $v_k \\in \\mathbb{R}^{d}$. CogView uses $|V| = 8192$, $d = 256$, mapping a $256 \\times 256$ image to a $32 \\times 32$ grid of codes ($h = w = 32$). The encoder is a 4-layer CNN with 512 hidden units and ReLU per layer; the first three layers halve width and height (receptive field 4, stride 2), and the last $1 \\times 1$ convolution produces the 256-dim embeddings; the decoder mirrors it with deconvolutions. The paper compares four training strategies for the discrete bottleneck: straight-through estimation (original VQVAE), Gumbel sampling with a temperature schedule (DALL-E's choice), nearest-neighbor with a moving-average codebook, and a fixed codebook. All four converge to a similar L2 loss on the same data and seed, so the codebook update rule barely matters once initialization is proper; CogView uses the moving-average variant for pretraining.\n\n**Autoregressive backbone.** The backbone is a unidirectional Transformer with 48 layers, hidden size 2560, 40 attention heads and 4 billion parameters. Every sequence is decorated with four separator tokens - [ROI1] (reference text of image), [BASE], [BOI1] (beginning of image), [EOI1] (end of image) - and clipped or padded to length 1088. The pretext task is left-to-right token prediction over text and image tokens equally. Contrary to DALL-E, which down-weights text tokens, CogView finds text modeling is the key: zeroing the text-token loss weight makes the model generate images unrelated to the input, because text modeling apparently abstracts knowledge in the hidden layers that image modeling later exploits. Training uses batch size 6,144 sequences (6.7M tokens per batch) for 144,000 steps on 512 V100 32GB GPUs, Adam with max lr $3 \\times 10^{-4}$, $\\beta_1 = 0.9$, $\\beta_2 = 0.95$, weight decay $4 \\times 10^{-2}$, 2% warmup and cosine decay. Training loss depends mostly on total trained tokens, so a large batch mainly buys parallelism; a three-region sparse attention further cuts compute and memory.\n\n**Stabilizing FP16 pretraining.** An ordinary pre-LN 4B Transformer overflows to NaN loss within 1,000 iterations on this data. DALL-E's fix tolerates the problem with per-resblock loss scaling and FP32 storage for gains, biases and embeddings; CogView instead regularizes the values with two simple tricks. *PB-relax* targets the two overflow bottlenecks: deep-layer outputs explode to $10^4$-$10^5$ before the final LayerNorm, so the input is divided by its maximum first (LayerNorm is scale-invariant); and attention scores $Q^TK/\\sqrt{d}$ are rescaled by recomputing them as $Q^T(K/\\sqrt{d})$ or, with a big constant $\\alpha$ (e.g. $\\alpha = 32$), subtracting the max before softmax and multiplying back. *Sandwich-LN* notes that LayerNorm output is proportional to $\\sqrt{d} \\approx 50$ here, so large input dimensions stay large ($10^1$-$10^2$) and get magnified through residual branches, exploding in deep layers; adding a LayerNorm at the end of each residual branch keeps every layer input in range, with negligible effect on convergence on a 500M model. Toy experiments (64 layers, hidden 1024, lr 0.1 or 0.01, batch 4) show neither trick alone suffices - PB-relax plus Sandwich-LN together stabilize training. A third trick, shrinking token-embedding gradients by $\\alpha = 0.1$ ($\\mathrm{emb} = 0.1\\,\\mathrm{emb} + 0.9\\,\\mathrm{emb.detach}$), raises the dynamic loss scale against underflow. These techniques stabilized CogView, an 8.3B CogView-large, and reportedly eliminated overflow when training a 10B GLM.\n\n**Finetuning downstream.** Super-resolution: finetune from $16 \\times 16$ conditional tokens to $32 \\times 32$ on about 2M cropped-and-downsampled images, then magnify $32 \\times 32$ to $64 \\times 64$ tokens (512 pixels) with a center-continuous sliding window so important regions are generated while attending to the whole image; position indices are recounted from 0 at [ROI2] because the sequence exceeds the 1088 position embeddings. Captioning: swap text and image token order. Self-reranking: score each candidate image with CapLoss, the cross-entropy of the caption under the finetuned captioning model, and keep the lowest - no separate CLIP needed. Style learning: finetune 1,000 scraped images per style (Chinese traditional drawing, oil painting, sketch, cartoon). Fashion design: a 3B model on about 10M fashion-caption pairs with $50 \\times 50$ VQGAN tokens decoded to $800 \\times 800$ pixels, deployed at Alibaba Rhino.",
+  "key_equations": [
+    {
+      "latex": "\\log p(x, t; \\theta, \\phi, \\psi) \\geq \\mathbb{E}_{q_\\phi(z|x)}\\big[\\log p_\\psi(x|z)\\big] + \\mathbb{E}_{p_\\theta(t)}\\,\\mathbb{E}_{q_\\phi(z|x)}\\big[\\log p_\\theta(t)\\big] - D_{\\mathrm{KL}}\\big(q_\\phi(z|x)\\,\\|\\,p_\\theta(z|t)\\big)",
+      "explanation": "The ELBO (Eq. 2) for joint image-text generation: reconstruct the image from latent $z$, model the caption under a text prior, and pay a KL penalty when the encoder posterior $q(z|x)$ drifts from the text-conditional prior $p(z|t)$. CogView discretizes $z$ and takes its argmax, so the KL term vanishes and the bound reduces to plain negative log-likelihoods.",
+      "intuition": "A bridge you can cross in two steps: first teach encoder+decoder to rebuild images, then let one GPT memorize the text-to-codes mapping.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "the target image, $256 \\times 256$ pixels"
+        },
+        {
+          "symbol": "t",
+          "meaning": "the caption text sequence"
+        },
+        {
+          "symbol": "z",
+          "meaning": "discrete latent: a $32 \\times 32$ grid of codebook indices"
+        },
+        {
+          "symbol": "q_\\phi(z|x)",
+          "meaning": "encoder posterior, parameterized by $\\phi$"
+        },
+        {
+          "symbol": "p_\\\\theta(t),\\\\, p_\\\\theta(z|t)",
+          "meaning": "text prior and text-conditional prior, both the GPT with parameters $\\theta$"
+        },
+        {
+          "symbol": "p_\\\\psi(x|z)",
+          "meaning": "decoder (VQ-VAE decoder), parameters $\\psi$"
+        },
+        {
+          "symbol": "D_{\\\\mathrm{KL}}",
+          "meaning": "KL divergence between posterior and prior"
+        }
+      ]
+    },
+    {
+      "latex": "\\min\\; \\mathbb{E}\\big[-\\log p_\\theta(t_i)\\big] + \\mathbb{E}\\big[-\\log p_\\theta(z_i \\mid t_i)\\big], \\qquad z_i = \\arg\\max_k q_\\phi(z_i = k \\mid x, t_i)",
+      "explanation": "Equation (3): with the one-point posterior, the ELBO collapses to two negative log-likelihoods - predict the caption tokens, then predict each image-code $z_i$ given the caption and earlier codes. CogView trains both losses with equal weight on one concatenated GPT sequence; zeroing the text loss makes images unrelated to the input.",
+      "intuition": "One Transformer speaks two languages in one stream: first write the caption, then paint the image one code at a time, each looking left.",
+      "symbols": [
+        {
+          "symbol": "t_i",
+          "meaning": "the $i$-th text token in the sequence"
+        },
+        {
+          "symbol": "z_i",
+          "meaning": "the $i$-th image code, chosen as the argmax of the encoder posterior"
+        },
+        {
+          "symbol": "p_\\\\theta(\\\\cdot)",
+          "meaning": "the 4B-parameter GPT giving token probabilities"
+        },
+        {
+          "symbol": "q_\\\\phi(\\\\cdot \\\\mid x, t_i)",
+          "meaning": "encoder posterior for code $i$ given image $x$ and caption so far"
+        }
+      ]
+    },
+    {
+      "latex": "\\operatorname{softmax}\\!\\Big(\\frac{Q^{T}K}{\\sqrt{d}}\\Big) = \\operatorname{softmax}\\!\\Big(\\frac{Q^{T}}{\\alpha\\sqrt{d}}K - \\max\\big(\\tfrac{Q^{T}}{\\alpha\\sqrt{d}}K\\big)\\Big) \\times \\alpha",
+      "explanation": "PB-relax (Eq. 4) with $\\alpha = 32$: divide $Q^T$ by $\\alpha\\sqrt{d}$, subtract the max (at least per head) inside softmax, then multiply the result back by $\\alpha$. The algebra is exact, but intermediate values stay small enough for FP16; combined with Sandwich-LN it stopped the 4B model from overflowing to NaN within 1,000 iterations.",
+      "intuition": "Do the division before the matmul, shift scores by their max, and scale the answer back - same math, numbers that fit in half precision.",
+      "symbols": [
+        {
+          "symbol": "Q,\\, K",
+          "meaning": "query and key projections of the attention head"
+        },
+        {
+          "symbol": "d",
+          "meaning": "head dimension"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "large constant, $\\alpha = 32$ in the paper"
+        },
+        {
+          "symbol": "\\max(\\cdot)",
+          "meaning": "running maximum, taken at least per attention head"
+        }
+      ]
+    },
+    {
+      "latex": "\\operatorname{CapLoss}(x, t) = \\frac{1}{|t|}\\sum_{i=1}^{|t|} -\\log p\\big(t_i \\mid x, t_{0:i-1}\\big)",
+      "explanation": "Self-reranking score: the average cross-entropy of caption $t$ given the generated image $x$ (tokens order swapped to a captioning pass). CogView samples 60 candidates and keeps the lowest-CapLoss one; the paper reports this beats CLIP-based selection on FID (Fig. 9) and needs no extra model.",
+      "intuition": "The model grades its own drawings: show each candidate back to itself and ask how well the caption reads - best match wins.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "a generated candidate image, converted to tokens"
+        },
+        {
+          "symbol": "t",
+          "meaning": "the input caption, $|t|$ tokens"
+        },
+        {
+          "symbol": "p(t_i \\mid x, t_{0:i-1})",
+          "meaning": "probability the captioning pass assigns to token $i$"
+        },
+        {
+          "symbol": "|t|",
+          "meaning": "caption length in tokens"
+        }
+      ]
+    },
+    {
+      "latex": "z_{i \\times w + j} = \\arg\\max_k \\Big( g_k - \\frac{\\|v_k - \\mathrm{Enc}_\\phi(x)_{ij}\\|^2}{\\tau} \\Big), \\qquad g_k \\sim \\mathrm{Gumbel}(0, 1)",
+      "explanation": "Gumbel-sampling tokenization (DALL-E's variant, one of four compared): add a Gumbel-noise-perturbed distance to pick the code for patch $(i,j)$ at temperature $\\tau$. CogView found all four strategies - straight-through, Gumbel, moving average, fixed codebook - converge to similar L2 loss (Fig. 2) and uses the moving-average codebook for pretraining.",
+      "intuition": "Softly random patch-to-codebook matching; the noise term makes exploration fair early on, but any reasonable schedule lands in the same basin.",
+      "symbols": [
+        {
+          "symbol": "z_{i \\times w + j}",
+          "meaning": "codebook index chosen for patch $(i,j)$"
+        },
+        {
+          "symbol": "v_k",
+          "meaning": "the $k$-th codebook vector in $\\mathbb{R}^{256}$"
+        },
+        {
+          "symbol": "\\mathrm{Enc}_\\phi(x)_{ij}",
+          "meaning": "encoder output at patch $(i,j)$"
+        },
+        {
+          "symbol": "g_k",
+          "meaning": "i.i.d. Gumbel(0,1) noise per code"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "temperature of the Gumbel relaxation"
+        },
+        {
+          "symbol": "\\| \\cdot \\|",
+          "meaning": "Euclidean distance in embedding space"
+        }
+      ]
+    }
+  ],
+  "experiments": "The evaluation is built around text-to-image generation on a blurred-MS-COCO protocol that several prior generators also report. The authors build a 30,000-caption subset of MS COCO (outside CogView's training distribution), generate candidates, and report FID at several Gaussian blur radii (FID-0 through FID-8), Inception Score, and CapLoss. For fairness, CogView samples 60 candidates per caption and picks the best by CapLoss, while the reported DALL-E numbers come from picking the best of 512 candidates with a CLIP-like selector (about 15B tokens); GAN and DALL-E statistics are extracted from the original papers' figures. Ablations cover: the four tokenizer training strategies (straight-through, Gumbel sampling, moving average, fixed codebook - L2 curves in Fig. 2), the text-loss weight (zeroing it breaks text-image alignment), PB-relax and Sandwich-LN stabilization (toy 64-layer models, plus 500M-parameter convergence checks), self-ranking by CapLoss versus CLIP (Fig. 9), and center-continuous versus raster-scan order in sliding-window super-resolution. Human evaluation runs 2,950 comparison groups where annotators pick the best of CogView's candidates, the ground truth, and baselines, with a recovered-ground-truth control (encode then decode the real image) as the tokenizer's upper bound.",
+  "results_tables": [
+    {
+      "caption": "Metrics for machine evaluation. Statistics about DALL-E and GANs are extracted from their figures. FID-k means that all the images are blurred by a Gaussian Filter with radius k.",
+      "source": "Table 1",
+      "columns": [
+        "Method",
+        "FID-0",
+        "FID-1",
+        "FID-2",
+        "FID-4",
+        "FID-8",
+        "IS",
+        "CapLoss"
+      ],
+      "rows": [
+        [
+          "AttnGAN",
+          "35.2",
+          "44.0",
+          "72.0",
+          "108.0",
+          "100.0",
+          "23.3",
+          "3.01"
+        ],
+        [
+          "DM-GAN",
+          "26.5",
+          "39.0",
+          "73.0",
+          "119.0",
+          "112.3",
+          "32.2",
+          "2.87"
+        ],
+        [
+          "DF-GAN",
+          "26.5",
+          "33.8",
+          "55.9",
+          "91.0",
+          "97.0",
+          "18.7",
+          "3.09"
+        ],
+        [
+          "DALL-E",
+          "27.5",
+          "28.0",
+          "45.5",
+          "83.5",
+          "85.0",
+          "17.9",
+          "-"
+        ],
+        [
+          "CogView",
+          "27.1",
+          "19.4",
+          "13.9",
+          "19.4",
+          "23.6",
+          "18.2",
+          "2.43"
+        ]
+      ]
+    },
+    {
+      "caption": "Human Evaluation results. The recovered ground truth is obtained by first encoding the ground truth image and then decoding it, which is theoretically the upper bound of CogView.",
+      "source": "Figure 10",
+      "columns": [
+        "Statistic",
+        "Value"
+      ],
+      "rows": [
+        [
+          "Comparison groups",
+          "2,950"
+        ],
+        [
+          "CogView chosen best (share of comparisons)",
+          "37.02%"
+        ],
+        [
+          "Recovered ground truth rate",
+          "59.53%"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "FID-k",
+      "meaning": "Frechet Inception Distance between generated and reference images after blurring all images with a Gaussian filter of radius k ($k \\in \\{0,1,2,4,8\\}$); lower is better and blur-tolerant comparison is the point of the k suffix.",
+      "better": "lower",
+      "context": "Table 1; CogView gets 27.1/19.4/13.9/19.4/23.6 at k = 0/1/2/4/8, beating DALL-E (27.5/28.0/45.5/83.5/85.0) on every k >= 1."
+    },
+    {
+      "name": "CapLoss",
+      "meaning": "Average cross-entropy of the caption conditioned on the generated image, computed by swapping token order; measures text-image alignment, lower is better.",
+      "better": "lower",
+      "context": "Table 1; CogView 2.43 vs DM-GAN 2.87 and AttnGAN 3.01; also the self-reranking criterion (Fig. 9)."
+    },
+    {
+      "name": "Human preference",
+      "meaning": "Share of 2,950 comparison groups where annotators pick CogView's candidate as the best image; higher is better.",
+      "better": "higher",
+      "context": "Figure 10; CogView chosen best 37.02%, with the recovered-ground-truth control at 59.53%."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "CogView beats DALL-E and GAN baselines on every blurred FID from k=1 to k=8.",
+      "evidence": "FID-1 19.4 vs 28.0 (DALL-E), FID-2 13.9 vs 45.5, FID-4 19.4 vs 83.5, FID-8 23.6 vs 85.0.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "PB-relax plus Sandwich-LN keep a 4B FP16 Transformer training; neither trick alone suffices.",
+      "evidence": "Ordinary pre-LN 4B hits NaN loss within 1,000 iterations; toy 64-layer models overflow with only one trick, and a 500M check shows negligible convergence cost.",
+      "source": "Section 3.3, Figures 3-4"
+    },
+    {
+      "claim": "Self-ranking by CapLoss beats CLIP-based candidate selection; humans prefer CogView in 37.02% of comparisons.",
+      "evidence": "CapLoss selection gets better FID-0 than CLIP selection (Fig. 9), though CLIP scores higher on IS; 2,950 human comparison groups, with the recovered-ground-truth control at 59.53%.",
+      "source": "Figures 9-10"
+    }
+  ],
+  "limitations": "The authors are explicit about several limits. Generation is autoregressive and token-by-token, which is slow compared to single-pass or GAN synthesis. The VQ-VAE tokenizer blurs fine texture (visible even against the recovered-ground-truth control, though super-resolution finetuning adds new local structures rather than merely sharpening). Evaluation uses a blurred-COCO protocol with candidate statistics extracted from other papers' figures for DALL-E and the GANs, and CogView's own advantage partly comes from picking the best of 60 by CapLoss while DALL-E picked the best of 512 via a CLIP-like selector. Captioning order-swapping was not benchmarked because no authoritative Chinese captioning benchmark existed. Finally the paper flags deepfake misuse risk, proposing a 'word replacing' mitigation for biased generated content in Appendix D.",
+  "impact": "CogView was the first billion-parameter Chinese-language text-to-image generator and the first autoregressive Transformer to publicly beat DALL-E on the blurred-COCO protocol, showing that discrete VQ tokens plus a plain GPT is a viable recipe for open-vocabulary image synthesis outside the GAN world. Its PB-relax and Sandwich-LN tricks became practical tools for FP16/BF16 training of very deep Transformers - the paper reports them removing overflow while training a 10B GLM - and its finding that text-loss weight controls text-image alignment shaped later Chinese multimodal systems such as ERNIE-ViLG. The self-reranking idea (using the model's own captioning pass to pick samples) prefigures later best-of-N selection with reward models, and the fashion finetune shipped into Alibaba Rhino's production workflow.",
+  "reading_guide": "Read Sections 2 and 3 first: the ELBO-to-two-stages derivation (Section 2) explains why CogView is a GPT over discrete codes, and Section 3 gives the tokenizer, backbone and the stabilization tricks (PB-relax, Sandwich-LN) that make 4B FP16 training possible. Table 1 is the headline result - focus on the FID-k columns, not just FID-0. Figures 2, 4 and 9 are worth a close look: tokenizer convergence, the LayerNorm ablation, and self-ranking versus CLIP. Appendix B covers the three-region sparse attention; Appendix D covers the fairness discussion. If you only care about training stability, Sections 3.3 and 3.4 plus Figure 4 stand alone.",
+  "discussion_questions": [
+    "Why does zeroing the text-token loss weight destroy text-image alignment, and what does that imply about where cross-modal knowledge lives in an autoregressive multimodal Transformer?",
+    "PB-relax rescales attention exactly while Sandwich-LN changes the architecture; which of the two would transfer to modern BF16 training with flash-attention, and why?",
+    "CogView selects the best of 60 by CapLoss while DALL-E selected the best of 512 with a CLIP-like selector - how much of the FID gap in Table 1 is selection quality versus base model quality?",
+    "All four tokenizer strategies converge to similar L2 loss, yet the downstream FID of VQ-based generators varies widely; does tokenizer choice matter more for reconstruction fidelity than for generation?",
+    "What would a continuous-latent diffusion alternative need to beat here, given that CogView already outperforms DALL-E at every blur radius but generates slowly?"
+  ],
+  "glossary": [
+    {
+      "term": "VQ-VAE tokenizer",
+      "explanation": "A discrete autoencoder mapping each image patch to the index of its nearest codebook vector, so an image becomes a small grid of categorical tokens a GPT can predict."
+    },
+    {
+      "term": "codebook",
+      "explanation": "The learnable set of 8,192 embedding vectors ($d = 256$) that discrete image codes are matched against."
+    },
+    {
+      "term": "PB-relax",
+      "explanation": "CogView's numerical-stability trick: divide by the input maximum before the final LayerNorm and rescale attention scores by a large constant ($\\alpha = 32$) with a max-subtraction inside softmax."
+    },
+    {
+      "term": "Sandwich-LN",
+      "explanation": "An extra LayerNorm at the end of every residual branch that keeps deep-layer inputs bounded, preventing value explosion in very deep Transformers."
+    },
+    {
+      "term": "CapLoss",
+      "explanation": "Caption-conditioned-on-image cross-entropy, used both as an alignment metric and as a self-ranking criterion to pick the best generated sample."
+    },
+    {
+      "term": "posterior collapse",
+      "explanation": "VAE failure mode where the decoder ignores the latent and the KL term goes to zero; avoided here because VQ-VAE fixes the encoder and fits the prior separately."
+    },
+    {
+      "term": "sliding-window super-resolution",
+      "explanation": "Finetuned decoding of $32 \\times 32$ tokens into $64 \\times 64$ tokens (512 pixels) in a center-continuous order so important regions attend to the whole image."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2105.13290"
+  ],
+  "verified": true,
+  "remember": [
+    "CogView = VQ-VAE tokenizer (8,192 codes) plus a 4B GPT predicting text and image codes.",
+    "PB-relax + Sandwich-LN stop FP16 overflow; plain pre-LN NaN'd within 1,000 iterations.",
+    "Table 1: best blurred FID (k >= 1) and lowest CapLoss (2.43) vs DALL-E."
+  ],
+  "self_check": [
+    {
+      "q": "Why does CogView take the argmax of the encoder posterior instead of sampling, as a VAE would?",
+      "a": "The argmax makes the posterior one-point, killing the KL term and collapsing the ELBO to two negative log-likelihoods - so the tokenizer and the GPT prior can be trained as separate stages without posterior collapse."
+    },
+    {
+      "q": "What exactly do PB-relax and Sandwich-LN fix, and why is one not enough?",
+      "a": "PB-relax bounds attention scores and deep-layer outputs before the final LayerNorm; Sandwich-LN stops residual-branch values from growing with depth. Toy 64-layer experiments show overflows persist when only one is used."
+    },
+    {
+      "q": "How does CogView pick among its 60 samples without a CLIP model?",
+      "a": "Self-ranking: it runs a captioning pass (swapped token order) on each candidate and keeps the lowest CapLoss; the paper shows self-ranking gets better FID than CLIP selection, though CLIP scores better on IS."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "GPT / causal Transformer",
+      "one_line": "Left-to-right token prediction with masked self-attention - CogView's backbone."
+    },
+    {
+      "concept": "VQ-VAE",
+      "one_line": "Discrete autoencoder that maps image patches to codebook indices."
+    },
+    {
+      "concept": "VAE and the ELBO",
+      "one_line": "Latent-variable training with a reconstruction term and a KL regularizer."
+    },
+    {
+      "concept": "LayerNorm and FP16 overflow",
+      "one_line": "Why deep Transformers in half precision produce NaN losses, and what scale-invariance buys you."
+    },
+    {
+      "concept": "FID and Inception Score",
+      "one_line": "Standard image-distribution metrics; blur-radius FID (FID-k) is the paper's main protocol."
+    }
+  ],
+  "idea_in_5": "CogView treats image generation as language modeling over discrete tokens. A VQ-VAE tokenizer turns each $256 \\times 256$ image into a $32 \\times 32$ grid of codes. A 4-billion-parameter GPT then predicts caption and image codes left-to-right in one sequence. Two tricks - PB-relax and Sandwich-LN - keep that giant FP16 model from overflowing to NaN. The result beat DALL-E on COCO FID at every blur radius, k=0 included.",
+  "analogy": "Think of a mosaic artist. First you invent a palette of 8,192 tiles and a rule for snapping every photo patch to its closest tile. Then a very patient painter, the GPT, recreates any picture tile by tile while reading the caption - and never lets the paint tubes explode.",
+  "toy_example": "Toy walkthrough with made-up numbers: a $64 \\times 64$ red-square image enters the encoder; patch (3,5) yields the vector closest to codebook entry #4096, so the $8 \\times 8$ token grid gets 4096 there. The GPT stream becomes [BOI1] 4096 712 4096 ... [EOI1]: after seeing 'a red square', it assigns highest probability to 4096 at every grid position, and the decoder stamps red patches back out. Now stress it: at layer 60 with hidden 1024 and lr 0.1, plain pre-LN attention scores reach $10^4$ and FP16 overflows to NaN within ~1,000 steps. Add PB-relax ($\\alpha = 32$, divide before softmax, subtract the max) and Sandwich-LN, and the same toy trains cleanly - exactly the configuration in the paper's Figure 4.",
+  "diagram": {
+    "mermaid": "flowchart LR\n  IMG[Image 256x256] --> ENC[CNN Encoder]\n  ENC --> VQ[Codebook lookup 8192 codes]\n  VQ --> TOK[32x32 discrete tokens]\n  TXT[Chinese caption] --> SEQ[One sequence with separators ROI1 BASE BOI1 EOI1]\n  TOK --> SEQ\n  SEQ --> GPT[4B GPT: 48 layers, hidden 2560, 40 heads]\n  GPT --> STAB[PB-relax + Sandwich-LN for FP16]\n  GPT --> DEC[VQ Decoder] --> OUT[Generated image]\n  GPT --> RANK[Self-rerank by CapLoss, best of 60]"
+  },
+  "walkthrough": [
+    {
+      "title": "Collect the data",
+      "what": "Gather ~30M Chinese text-image pairs (2.5TB): pro image sites, Conceptual Captions/ImageNet, news pictures, an Alibaba subset, and search-engine queries.",
+      "why": "CogView is the first billion-scale Chinese text-to-image model; data scale is the precondition."
+    },
+    {
+      "title": "Train the tokenizer",
+      "what": "Fit the VQ-VAE discrete autoencoder ($|V| = 8192$, $d = 256$, moving-average codebook) so each $256 \\times 256$ image becomes $32 \\times 32$ codes.",
+      "why": "GPT can only model symbols; the tokenizer makes images predictable like words."
+    },
+    {
+      "title": "Build sequences",
+      "what": "Concatenate caption and image tokens with [ROI1]/[BASE]/[BOI1]/[EOI1] separators, then clip or pad every sequence to length 1088.",
+      "why": "One uniform stream lets a single GPT model both text and image likelihoods."
+    },
+    {
+      "title": "Pretrain the 4B GPT",
+      "what": "Train 144,000 steps, batch 6,144 (6.7M tokens), on 512 V100s with PB-relax and Sandwich-LN; text and image losses equally weighted.",
+      "why": "Without the stability tricks, FP16 loss hits NaN within 1,000 iterations."
+    },
+    {
+      "title": "Self-rerank samples",
+      "what": "Generate 60 candidates per prompt, run the swapped-order captioning pass on each, and keep the lowest-CapLoss image.",
+      "why": "Beats CLIP-based selection and needs no extra model or training."
+    },
+    {
+      "title": "Super-resolve",
+      "what": "Finetune $16 \\times 16 \\to 32 \\times 32$ tokens on ~2M images, then sliding-window magnify to $64 \\times 64$ tokens (512px) center-continuously.",
+      "why": "Raises output resolution while faces and key regions still attend to the whole image."
+    },
+    {
+      "title": "Finetune styles",
+      "what": "Finetune on 1,000 scraped images per style - Chinese traditional drawing, oil painting, sketch, cartoon - prompted 'A {object} of {style} style'.",
+      "why": "Shows one pretrained backbone adapts to aesthetics with tiny per-style data."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "caption": "CogView training and sampling, condensed to the paper's real pipeline.",
+    "code": "# Step 1: collect ~30M Chinese text-image pairs; tokenize text\n# Step 2: train VQ-VAE tokenizer (moving-average codebook, |V|=8192, d=256)\ndef encode(image):\n    feats = cnn_encoder(image)              # 4 layers, stride-2 x3\n    codes = argmin(||feats - codebook||)    # -> 32x32 indices\n    return codes\n\n# Step 3: assemble one sequence\nseq = [ROI1] + text_tokens + [BASE] + [BOI1] + codes + [EOI1]\nseq = pad_or_clip(seq, length=1088)\n\n# Step 4: pretrain GPT (48 layers, hidden 2560, 40 heads, 4B params)\nfor step in range(144000):\n    attn = softmax((Q.T/(32*sqrt(d))) @ K - max) * 32   # PB-relax\n    out = x + LN(residual_branch(x))                    # Sandwich-LN\n    loss = nll(text_tokens) + nll(image_codes)          # equal weight\n    optimizer.step(loss, lr=cosine(step, 3e-4))\n\n# Step 5: sample and self-rerank\ncands = [gpt.sample(prompt) for _ in range(60)]\nbest = min(cands, key=lambda x: CapLoss(x, prompt))\n\n# Step 6: finetune super-resolution 32x32 -> 64x64 tokens (512px),\n#         sliding window, center-continuous order\n# Step 7: finetune each style on 1,000 scraped images"
+  },
+  "read_first": [
+    "dalle-icml2021"
+  ],
+  "read_next": [
+    "dalle2-arxiv2022"
+  ],
+  "animation": {
+    "src": "assets/anim/cogview-neurips2021.js",
+    "caption": "CogView in six scenes: the two-stage recipe, the VQ tokenizer, the 4B GPT sequence, the FP16 overflow fix, Table 1 blur-radius FID, and the human-evaluation headline."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/cogview-neurips2021/fig3-framework.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "Raw inputs: a Chinese caption and a 256x256 image enter CogView.",
+        "focus": "left inputs",
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The VQ-VAE tokenizer snaps every image patch to one of 8,192 codes, giving a 32x32 grid.",
+        "focus": "tokenizer",
+        "arrows": [
+          "image to codes"
+        ],
+        "labels": [
+          "8192 codes"
+        ]
+      },
+      {
+        "caption": "Caption tokens and image codes are joined with separator tokens [ROI1] [BASE] [BOI1] [EOI1] into one sequence.",
+        "focus": "sequence",
+        "arrows": [
+          "concatenate"
+        ],
+        "labels": [
+          "length 1088"
+        ]
+      },
+      {
+        "caption": "The 4B GPT predicts the whole sequence left-to-right; at inference the image part is generated then decoded back to pixels.",
+        "focus": "GPT",
+        "arrows": [
+          "predict",
+          "decode"
+        ],
+        "labels": [
+          "48 layers"
+        ]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/cogview-neurips2021/fig1-samples.png",
+      "label": "CogView samples",
+      "section": "results",
+      "what_to_see": "Generated images from MS COCO captions and user queries (first line), plus finetuned styles and super-resolution results (second line).",
+      "caption": "Samples generated by CogView. The text in the first line is either from MS COCO (outside our training set) or user queries on our demo website. The images in the second line are finetuned results for different styles or super-resolution. The actual input text is in Chinese, which is translated into English here for better understanding. More samples for captions from MS COCO are included in Appendix F."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig2-tokenizer.png",
+      "label": "Tokenizer convergence",
+      "section": "method",
+      "what_to_see": "L2 loss curves for the four codebook-update strategies; all converge to a similar level.",
+      "caption": "L2 loss curves during training image tokenizers. All the above methods finally converge to a similar loss level."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig3-framework.png",
+      "label": "CogView framework",
+      "section": "method",
+      "what_to_see": "The two-stage pipeline: text and image tokens, separator tokens, the GPT backbone and the decoder.",
+      "caption": "The framework of CogView. [ROI1], [BASE1], etc., are seperator tokens."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig4-layernorm.png",
+      "label": "LayerNorm structures and overflow",
+      "section": "method",
+      "what_to_see": "Post-LN, Pre-LN and Sandwich-LN side by side, plus numerical scales in the 64-layer toy experiment showing which combinations overflow.",
+      "caption": "(a) Illustration of different LayerNorm structures in Transformers. Post-LN is from the original paper; Pre-LN is the most popular structure currently; Sandwich-LN is our proposed structure to stabilize training. (b) The numerical scales in our toy experiments with 64 layers and a large learning rate. Trainings without Sandwich-LN overflow in main branch; trainings without PB-relax overflow in attention; Only the training with both can continue."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig5-superres.png",
+      "label": "Sliding-window super-resolution",
+      "section": "results",
+      "what_to_see": "Patch-by-patch 64x64-token generation in numerical order, and new local structures (open mouth, tail) created by the finetuned model.",
+      "caption": "(a) A 64 × 64-token image are generated patch-by-patch in the numerical order. The overlapping positions will not be overwritten. The key idea is to make the tokens in the 2nd and 4th regions – usually regions of faces or other important parts – generated when attending to the whole region. (b) The finetuned super-resolution model does not barely transform the textures, but generates new local structures, e.g. the open mouth or tail in the example."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig6-caploss.png",
+      "label": "CapLoss-ranked samples",
+      "section": "results",
+      "what_to_see": "60 generated images for one caption displayed in CapLoss order; bad cases sink to the bottom while diversity is preserved.",
+      "caption": "60 generated images for \"A man in red shirt is playing video games\" (selected at random from COCO), displayed in the order of CapLoss. Most bad cases are ranked in last places. The diversity also eases the concern that CogView might be overfitting a similar image in the training set."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig9-selfrank.png",
+      "label": "Self-ranking vs CLIP",
+      "section": "results",
+      "what_to_see": "IS and FID-0 curves for CLIP-based and CapLoss-based candidate selection.",
+      "caption": "IS and FID-0 for CLIP and self-ranking."
+    },
+    {
+      "file": "assets/figs/cogview-neurips2021/fig10-human.png",
+      "label": "Human evaluation",
+      "section": "results",
+      "what_to_see": "Human preference shares over 2,950 comparison groups, with the recovered-ground-truth ceiling marked.",
+      "caption": "Human Evaluation results. The recovered ground truth is obtained by first encoding the ground truth image and then decoding it, which is theoretically the upper bound of CogView."
+    }
+  ]
+}

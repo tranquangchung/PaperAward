@@ -1,0 +1,763 @@
+{
+  "id": "awq-mlsys2024",
+  "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+  "authors": [
+    "Ji Lin",
+    "Jiaming Tang",
+    "Haotian Tang",
+    "Shang Yang",
+    "Wei-Ming Chen",
+    "Wei-Chen Wang",
+    "Guangxuan Xiao",
+    "Xingyu Dang",
+    "Chuang Gan",
+    "Song Han"
+  ],
+  "year": 2024,
+  "conference": "MLSys",
+  "venue": "MLSys 2024",
+  "domain": "nlp",
+  "arxiv_id": "2306.00978",
+  "pdf_url": "https://arxiv.org/pdf/2306.00978",
+  "code_url": "https://github.com/mit-han-lab/llm-awq",
+  "tldr": "Only 0.1%-1% of LLM weights are salient — identified by activation magnitude. AWQ protects them by rescaling channels, an equivalent transform that shrinks their quantization error. No backpropagation, near-lossless, up to 3.9x faster.",
+  "one_liner": "Rescale the 1% of weights that matter — guided by activations — so 4-bit LLMs lose almost nothing and run 3x faster.",
+  "idea_in_5": "LLM weights are not equally important. A tiny 0.1%-1% of weight channels are salient, and quantizing them ruins the model. Salience is revealed by activation magnitudes, not weight magnitudes. AWQ multiplies salient input channels by $s>1$ and divides their activations by $s$ — mathematically equivalent output, but smaller relative quantization error on the salient weights. A one-hyperparameter grid search over $\\alpha$ finds the scale per layer, with no backpropagation and no overfitting to the calibration set.",
+  "analogy": "Protecting a museum's fragile artifacts is cheaper than wrapping the whole collection: shrink the fragile items relatively by making everything else bigger — like photographing a dark room with the flash aimed at the exhibits, not the walls.",
+  "toy_example": "Take a weight group where the max absolute weight sets the quantization step $\\Delta = \\max(|\\mathbf{w}|)/(2^{N-1})$. A salient channel with weight $w$ suffers error about $\\Delta \\cdot 0.25 \\cdot x$ (rounding error averages 0.25). Multiply $w$ by $s=2$ and divide its input activation by 2: the output is unchanged, but the salient weight's error ratio becomes $\\frac{\\Delta'}{\\Delta}\\cdot\\frac{1}{s} \\approx \\frac{1}{2}$ — its relative error halves, while $\\Delta$ barely moves because one large element rarely changes a group maximum.",
+  "prerequisites": "## Background needed\n\n- **Neural networks**: linear layers, weights and activations\n- **Number formats**: FP16 vs INT4/INT3\n- **Quantization**: round-to-nearest and rounding error\n\n## Helpful\n\n- **Transformer LLMs** such as LLaMA\n- **GPU memory bandwidth vs compute** (roofline intuition)",
+  "problem": "Large language models are too big to run where users are. GPT-3 175B needs 350GB in FP16 — more than a single top-tier GPU holds — and on edge devices the generation stage is memory-bound: an RTX 4090 spends its time streaming weights, not computing. Weight-only quantization to 4 bits cuts memory traffic 4x, but naive round-to-nearest destroys quality (OPT-6.7B WikiText-2 perplexity explodes from 10.86 in FP16 to 23.54 at INT3). The best-known fixes have their own costs: mixed-precision (keeping 1% of weights in FP16) breaks hardware efficiency, and reconstruction methods like GPTQ need backpropagation over the whole model and overfit to their calibration set. AWQ asks: can we protect the weights that actually matter using only a mathematical rescaling — no gradients, no extra bits?",
+  "method": "AWQ rests on a measured fact: LLM weights are not equally important. Keeping just 0.1%-1% of channels in FP16 — chosen by activation magnitude — recovers most of the quantization loss (OPT-6.7B INT3-g128 perplexity drops from 43.2 to 13.0 in the paper's motivating experiment; from 23.54 to 11.39 in Table 1), while selecting by weight magnitude does almost nothing and random selection is no better than round-to-nearest. The key insight is that activation magnitude, not weight magnitude, identifies salient channels: features with larger activation magnitudes carry more information, so their weights must stay precise.\n\nKeeping those channels in FP16 is hardware-hostile (mixed-precision kernels), so AWQ replaces them with an equivalent transformation. For a weight element $w$ with input $x$, quantize $Q(w) = \\Delta\\cdot\\text{Round}(w/\\Delta)$ with step $\\Delta = \\max(|\\mathbf{w}|)/(2^{N-1})$. Multiply $w$ by $s>1$ and divide $x$ by $s$: the product $Q(w\\cdot s)\\cdot x/s$ is mathematically the same output, but the rounding error of Round is roughly uniform with average 0.25 regardless of scale, and scaling one element rarely changes the group maximum, so $\\Delta'\\approx\\Delta$. The relative error of the salient weight becomes $\\frac{\\Delta'}{\\Delta}\\cdot\\frac{1}{s} < 1$: protected for free, in pure INT4. The full objective searches a per-input-channel scale vector $\\mathbf{s}$ minimizing the output difference $\\|Q(\\mathbf{W}\\cdot\\text{diag}(\\mathbf{s}))(\\text{diag}(\\mathbf{s})^{-1}\\mathbf{X}) - \\mathbf{W}\\mathbf{X}\\|$ over a small calibration set of cached activations.\n\nSince Round is non-differentiable and approximate gradients converge unstably, AWQ shrinks the search to one scalar: $\\mathbf{s} = \\mathbf{s_X}^{\\alpha}$, where $\\mathbf{s_X}$ is the per-channel average activation magnitude. A single hyperparameter $\\alpha\\in[0,1]$ (found by grid search with 20 grid points) balances protecting salient channels against inflating the error of non-salient ones — Table 2 shows the sweet spot at fixed $s=2$ scaling because larger $s$ starts amplifying errors elsewhere. Weight clipping minimizes quantization MSE on top. The inverse scaling $\\text{diag}(\\mathbf{s})^{-1}$ fuses into the preceding operator, so deployment cost is zero.\n\nBecause AWQ only measures average activation magnitudes — no regression, no backpropagation — it needs a 10x smaller calibration set than GPTQ (16 vs 192 sequences) and degrades by only 0.5-0.6 perplexity when calibration and evaluation domains differ, versus 2.3-4.9 for GPTQ. It therefore transfers to instruction-tuned models (Vicuna), code and math (CodeLlama, Llama-2 on GSM8K), and multimodal models (OpenFlamingo-9B, VILA) that were never in the calibration data. The TinyChat system then converts the 4x memory reduction into measured speed: fused dequantization kernels, SIMD-aware weight packing (3 instructions per 32 weights on ARM NEON), and aggressive kernel fusion deliver 2.7-3.9x over HuggingFace FP16 on desktop GPUs and 3.2-3.3x average speedups across desktop and mobile.\n\nThe quantizer itself is group-wise. Consecutive weights share a single 16-bit scale, so a group of 128 amortizes its metadata: the shared scale plus group maximum cost at most a quarter of a bit per weight, keeping the INT4 payload close to 4 bits in practice. Before searching scales, AWQ clips outlier weight values to minimize quantization MSE, because a single unclipped outlier inflates the group maximum and degrades every other weight sharing that scale. The clip candidates are ranked by their MSE impact and the best clipping factor is kept, which is why AWQ-on-top-of-GPTQ remains the strongest INT2 recipe even though AWQ alone already dominates INT3/INT4.\n\nDeployment is treated as part of the method, not an afterthought. TinyChat streams 4-bit weights from DRAM and dequantizes them in registers, feeding fused FP16 kernels that never round-trip intermediate results through global memory; on ARM CPUs, SIMD-aware packing places three 4-bit weights per 32-lane NEON register, so dequantization costs three instructions instead of twelve. These engineering details matter because INT4 GEMM shifts the bottleneck from memory bandwidth to kernel launch and format conversion: the same bit-width in a naive runtime loses most of its theoretical 4x to dequantization overhead. This is why the measured end-to-end numbers, not the bit-width alone, are the honest currency — and why the TinyChat figures in Table 6 and Figure 9 accompany every perplexity table in the paper.",
+  "why_it_matters": "AWQ became the default recipe for shipping open-weight LLMs. It fits Llama-2-70B on a single Jetson Orin 64GB module and Llama-2-13B at 30 tokens/s on an 8GB laptop GPU, and it is the quantization format of choice in HuggingFace Transformers, NVIDIA TensorRT-LLM, vLLM, Microsoft DirectML, Google Vertex AI, AWS SageMaker, Intel, and AMD. Its philosophy — activations, not weights, tell you what matters; a 1-D search beats gradient-based reconstruction — has been reused across the compression literature and won the MLSys 2024 Best Paper Award.",
+  "experiments": "Perplexity first: on LLaMA and Llama-2 (7B-70B), AWQ beats RTN and GPTQ (with and without reordering) at INT3 and INT4 with group size 128 (e.g., Llama-2-7B INT3: AWQ 6.24 vs GPTQ-R 6.42 vs RTN 6.66 against FP16 5.47; Llama-2-70B INT3: AWQ 3.74 vs GPTQ-R 3.86 against FP16 3.32). It holds on GQA and MoE architectures (Mistral-7B, Mixtral-8x7B) and at extreme INT2-g64, where RTN collapses (perplexity in the thousands) and AWQ-on-top-of-GPTQ is the only viable option. Downstream: INT4 AWQ beats FP16 on MBPP coding for CodeLlama-7B (40.64 vs 38.53 pass@1) and nearly matches it on GSM8K math (13.57 vs 13.87 on Llama-2-7B). Multimodal: OpenFlamingo-9B COCO captioning degradation at 32-shot falls from 4.57 (RTN) to 1.17 CIDEr at INT4, and VILA-7B/13B are lossless on 11 benchmarks. System: TinyChat gives 2.7-3.9x over HuggingFace FP16 on RTX 4090, 3.5x on Jetson Orin, up to 1.7x over llama.cpp, 0.7 tokens/s for 7B models on a Raspberry Pi 4B.",
+  "limitations": "AWQ protects weights through a scale-only search — it can underperform when a layer's optimal transformation needs per-weight corrections (GPTQ's regime), though the two compose (AWQ+GPTQ is best at INT2). A single scalar $\\alpha$ per layer may leave per-channel headroom on the table. The method still needs a calibration set (albeit tiny) and one forward pass per layer to collect activation statistics. And the speedups depend on TinyChat-style fused kernels; in naive runtimes the INT4 dequantization overhead can eat the theoretical 4x. Quantizing activations too (W4A4, e.g. SmoothQuant territory) is out of scope.",
+  "impact": "MLSys 2024 Best Paper Award. AWQ is the most-deployed LLM quantization format in open-source ecosystems: a native format in HuggingFace Transformers, TensorRT-LLM, vLLM, DirectML, SageMaker, Vertex AI, Neural Compressor, LMDeploy, and FastChat; the llm-awq repository anchors quantization for most major open models (Llama, Mistral, Qwen, Falcon-180B on a single H200). It established activation-aware salience as a lasting principle and made consumer-grade and edge LLM deployment routine — Llama-2-70B on one Orin module, 13B on an 8GB laptop GPU.",
+  "reading_guide": "Read the abstract and Figure 2 first — the salient-weight observation is the whole paper in one picture. Section 3.1 (Table 1) shows why activation-based selection beats weight-based; Section 3.2 derives the scaling trick (Equations 1-2) and the one-parameter search (Equation 5). If you only care about results, Table 4 (LLaMA perplexity) and Figure 9 (TinyChat speedups) are the headlines; Table 6 (multimodal) and Table 9 (INT2) show generality. Skim Section 4 for system tricks if you deploy.",
+  "verified": true,
+  "difficulty": 3,
+  "time_to_read": {
+    "quick": 15,
+    "full": 45
+  },
+  "tags": [
+    "quantization",
+    "model compression",
+    "efficiency",
+    "edge deployment",
+    "LLM inference",
+    "weight-only quantization"
+  ],
+  "award": "MLSys 2024 Best Paper Award",
+  "keywords": [
+    {
+      "term": "weight-only quantization",
+      "meaning": "Store weights in INT4/INT3, compute in FP16 activations",
+      "foundation": null
+    },
+    {
+      "term": "salient weights",
+      "meaning": "The 0.1%-1% of channels whose quantization dominates model loss",
+      "foundation": null
+    },
+    {
+      "term": "activation-aware scaling",
+      "meaning": "Scale salient input channels up, activations down — error shrinks",
+      "foundation": null
+    },
+    {
+      "term": "group quantization",
+      "meaning": "Share one quantization step Δ per 128-weight group",
+      "foundation": null
+    },
+    {
+      "term": "grid search over α",
+      "meaning": "Find one per-layer scalar balancing salient vs non-salient error",
+      "foundation": null
+    },
+    {
+      "term": "TinyChat",
+      "meaning": "Fused-kernel inference system turning 4-bit weights into 3x speed",
+      "foundation": null
+    },
+    {
+      "term": "calibration set",
+      "meaning": "Tiny sample of activations used to measure channel importance",
+      "foundation": null
+    }
+  ],
+  "read_first": ["llama2-arxiv2023"],
+  "read_next": ["vllm-sosp2023"],
+  "walkthrough": [
+    {
+      "title": "Quantize naively and measure the damage",
+      "what": "Round each weight group to INT3/INT4 with step $\\Delta=\\max(|\\mathbf{w}|)/2^{N-1}$ and check perplexity.",
+      "why": "RTN alone collapses on LLMs: OPT-6.7B goes 10.86 -> 23.54 at INT3-g128, so something must be fixed."
+    },
+    {
+      "title": "Find which weights actually matter",
+      "what": "Keep 0.1%-1% of channels in FP16, selecting by activation magnitude vs weight magnitude vs random.",
+      "why": "Only activation-based selection helps (23.54 -> 11.39); weight-magnitude and random picks barely beat RTN."
+    },
+    {
+      "title": "Notice mixed-precision is unshippable",
+      "what": "Mixed FP16/INT4 formats force hardware-inefficient kernels and scattered memory access.",
+      "why": "The protection must be expressible in pure integers before it is useful for deployment."
+    },
+    {
+      "title": "Derive the equivalent scaling trick",
+      "what": "Multiply salient weight $w$ by $s>1$, divide input $x$ by $s$; output is unchanged but salient relative error becomes $\\frac{\\Delta'}{\\Delta s}$.",
+      "why": "Rounding error is scale-invariant (~0.25) and one element rarely changes the group max, so $\\Delta'\\approx\\Delta$."
+    },
+    {
+      "title": "Write the exact objective",
+      "what": "Search per-channel scale $\\mathbf{s}$ minimizing $\\|Q(\\mathbf{W}\\,\\text{diag}(\\mathbf{s}))\\,\\text{diag}(\\mathbf{s})^{-1}\\mathbf{X} - \\mathbf{W}\\mathbf{X}\\|$ on cached activations.",
+      "why": "The inverse scaling fuses into the previous operator, so the transform is free at inference time."
+    },
+    {
+      "title": "Collapse the search to one scalar",
+      "what": "Set $\\mathbf{s}=\\mathbf{s_X}^{\\alpha}$ from per-channel average activation magnitude; grid-search $\\alpha\\in[0,1]$ with 20 points.",
+      "why": "Round is non-differentiable; gradients converge unstably, but a 1-D grid search is fast and stable."
+    },
+    {
+      "title": "Clip and finish each layer",
+      "what": "Apply weight clipping to minimize quantization MSE after scaling, then quantize to INT4/INT3 group 128.",
+      "why": "Clipping trims outlier-induced error; the layer is now pure-integer and hardware-friendly."
+    },
+    {
+      "title": "Validate across models, domains, modalities",
+      "what": "Run perplexity on LLaMA/Llama-2/Mistral/Mixtral, then Vicuna, MBPP, GSM8K, OpenFlamingo, VILA without recalibration.",
+      "why": "No regression means no overfitting: INT4 AWQ is near-lossless on code, math, and vision tasks."
+    },
+    {
+      "title": "Turn memory savings into speed",
+      "what": "TinyChat fuses dequantization into matmul kernels, packs weights for SIMD, and fuses attention and layernorm.",
+      "why": "Generation is memory-bound (arithmetic intensity ~1 on a 4090), so 4-bit weights give 2.7-3.9x real speedup."
+    }
+  ],
+  "pseudocode": "# AWQ: activation-aware weight quantization (per linear layer)\n# Input: FP16 weights W, calibration activations X, bits N, group size g=128\n# Step 1: cache per-channel average activation magnitudes s_X from a tiny calibration set\n# Step 2: grid-search scalar alpha in [0,1] (20 points) with weight clipping\n#         s = s_X^alpha;  minimize  L(s) = || Q(W diag(s)) diag(s)^-1 X - W X ||\n# Step 3: fuse diag(s)^-1 into the previous operator (zero runtime cost)\n# Step 4: quantize W diag(s) with RTN-style grouped rounding, step Delta = max|w| / 2^(N-1)\n# Output: INT4 weights + FP16 per-channel scales; run with TinyChat fused kernels\n# Step 5: benchmark: 3.2-3.3x avg speedup vs HuggingFace FP16 on desktop + mobile GPUs",
+  "key_equations": [
+    {
+      "latex": "Q(\\mathbf{w}) = \\Delta \\cdot \\text{Round}\\left(\\frac{\\mathbf{w}}{\\Delta}\\right), \\quad \\Delta = \\frac{\\max(|\\mathbf{w}|)}{2^{N-1}}",
+      "explanation": "Grouped round-to-nearest quantization: each group of 128 weights shares one step size $\\Delta$ set by the group's largest absolute weight, and every weight snaps to the nearest multiple of $\\Delta$.",
+      "intuition": "One shared ruler for the group: the outlier weight stretches the ruler, and everyone else pays in precision.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{w}",
+          "meaning": "a weight group (128 weights in practice)"
+        },
+        {
+          "symbol": "Q",
+          "meaning": "quantization function (round to the integer grid)"
+        },
+        {
+          "symbol": "\\Delta",
+          "meaning": "quantization step size shared within the group"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of bits (3 or 4), giving 2ᴺ⁻¹ levels per side"
+        },
+        {
+          "symbol": "\\text{Round}(\\cdot)",
+          "meaning": "round-to-nearest-integer; error averages ~0.25 steps"
+        }
+      ]
+    },
+    {
+      "latex": "Q(w\\cdot s)\\cdot\\frac{x}{s} = \\Delta'\\cdot\\text{Round}\\left(\\frac{ws}{\\Delta'}\\right)\\cdot x\\cdot\\frac{1}{s}",
+      "explanation": "The core trick of AWQ. Multiplying a salient weight by $s>1$ and its input activation by $1/s$ leaves the output mathematically unchanged, but re-expresses the weight on a finer effective grid relative to its activation.",
+      "intuition": "Same product, smaller relative error: the salient weight gets 'room' on the integer grid without any extra bits.",
+      "symbols": [
+        {
+          "symbol": "w",
+          "meaning": "one salient weight element"
+        },
+        {
+          "symbol": "x",
+          "meaning": "its input activation"
+        },
+        {
+          "symbol": "s",
+          "meaning": "per-channel scale factor, s>1 for salient channels"
+        },
+        {
+          "symbol": "\\Delta'",
+          "meaning": "new group step after scaling; Δ'≈Δ since one element rarely changes the max"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{\\texttt{Err}(Q(w\\cdot s)\\,x/s)}{\\texttt{Err}(Q(w)\\,x)} = \\frac{\\Delta'}{\\Delta}\\cdot\\frac{1}{s}",
+      "explanation": "Ratio of scaled to unscaled quantization error. Because the Round error is scale-invariant (~0.25 on average) and $\\Delta'\\approx\\Delta$, any $s>1$ strictly shrinks the salient weight's relative error by factor $1/s$.",
+      "intuition": "Protection comes for free: error ratio ≈ 1/s with s=2 halves the salient weight's noise.",
+      "symbols": [
+        {
+          "symbol": "\\texttt{Err}",
+          "meaning": "quantization error of the layer output contribution"
+        },
+        {
+          "symbol": "\\texttt{RoundErr}",
+          "meaning": "rounding error, roughly uniform on [0, 0.5], average 0.25"
+        },
+        {
+          "symbol": "\\Delta', \\Delta",
+          "meaning": "group step before/after scaling; nearly equal"
+        },
+        {
+          "symbol": "s",
+          "meaning": "scale-up factor for the salient channel"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathbf{s}^{*} = \\mathop{\\arg\\min}_{\\mathbf{s}} \\mathcal{L}(\\mathbf{s}), \\quad \\mathcal{L}(\\mathbf{s}) = \\lVert Q(\\mathbf{W}\\cdot\\text{diag}(\\mathbf{s}))(\\text{diag}(\\mathbf{s})^{-1}\\cdot\\mathbf{X}) - \\mathbf{W}\\mathbf{X}\\rVert",
+      "explanation": "The exact objective: find the per-input-channel scale vector $\\mathbf{s}$ whose quantized-and-compensated layer output stays closest to the original FP16 output on cached calibration activations $\\mathbf{X}$.",
+      "intuition": "Measure success by the output the user sees, not by weight fidelity — and diag(s)⁻¹ folds into the previous layer for free.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{s}",
+          "meaning": "per-(input)-channel scaling vector"
+        },
+        {
+          "symbol": "\\mathbf{W}",
+          "meaning": "original FP16 weights of the layer"
+        },
+        {
+          "symbol": "\\mathbf{X}",
+          "meaning": "cached calibration input features"
+        },
+        {
+          "symbol": "Q",
+          "meaning": "grouped INT3/INT4 quantization function"
+        },
+        {
+          "symbol": "\\text{diag}(\\cdot)",
+          "meaning": "diagonal matrix built from a vector"
+        },
+        {
+          "symbol": "\\lVert\\cdot\\rVert",
+          "meaning": "norm measuring output difference"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathbf{s} = \\mathbf{s_X}^{\\alpha}, \\quad \\alpha^{*} = \\mathop{\\arg\\min}_{\\alpha} \\mathcal{L}(\\mathbf{s_X}^{\\alpha})",
+      "explanation": "The practical parameterization: scale each channel by its average activation magnitude $\\mathbf{s_X}$ raised to one shared exponent $\\alpha$, found by grid search over $[0,1]$ with 20 grid points. $\\alpha=0$ means no scaling; $\\alpha=1$ is the most aggressive protection in the search space.",
+      "intuition": "Activation size IS salience; one knob per layer balances protecting big channels against hurting small ones.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{s_X}",
+          "meaning": "per-channel average activation magnitude from calibration"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "single scalar hyperparameter in [0,1]"
+        },
+        {
+          "symbol": "\\mathcal{L}",
+          "meaning": "output-error objective from the exact formulation"
+        }
+      ]
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Keeping 0.1%-1% of channels in FP16 helps only when chosen by activation magnitude (OPT, INT3-g128, WikiText-2 PPL)",
+      "columns": [
+        "Model",
+        "FP16",
+        "RTN",
+        "0.1% FP16 (act.)",
+        "1% FP16 (act.)",
+        "1% FP16 (weight)",
+        "1% FP16 (random)"
+      ],
+      "rows": [
+        [
+          "OPT-1.3B",
+          "14.62",
+          "119.00",
+          "25.03",
+          "16.91",
+          "16.68",
+          "119.76"
+        ],
+        [
+          "OPT-6.7B",
+          "10.86",
+          "23.54",
+          "11.58",
+          "11.39",
+          "22.37",
+          "23.54"
+        ],
+        [
+          "OPT-13B",
+          "10.13",
+          "46.04",
+          "10.51",
+          "10.43",
+          "46.07",
+          "44.87"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Scaling the 1% salient channels of OPT-6.7B by s: perplexity improves sharply, best at s=2 (INT3-g128)",
+      "columns": [
+        "Statistic",
+        "s=1",
+        "s=1.25",
+        "s=1.5",
+        "s=2",
+        "s=4"
+      ],
+      "rows": [["proportion of changed Δ", "0%", "2.8%", "4.4%", "8.2%", "21.2%"], ["Wiki-2 PPL", "23.54", "12.87", "12.48", "11.92", "12.36"]],
+      "source": "Table 2"
+    },
+    {
+      "caption": "AWQ vs RTN vs mixed-precision vs fixed scaling on OPT (3-bit, group size 128, WikiText-2 PPL)",
+      "columns": [
+        "Method",
+        "1.3B",
+        "2.7B",
+        "6.7B",
+        "13B",
+        "30B"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "14.62",
+          "12.47",
+          "10.86",
+          "10.13",
+          "9.56"
+        ],
+        [
+          "RTN",
+          "119.47",
+          "298.00",
+          "23.54",
+          "46.04",
+          "18.80"
+        ],
+        [
+          "1% FP16",
+          "16.91",
+          "13.69",
+          "11.39",
+          "10.43",
+          "9.85"
+        ],
+        [
+          "s=2",
+          "18.63",
+          "14.94",
+          "11.92",
+          "10.80",
+          "10.32"
+        ],
+        [
+          "AWQ",
+          "16.32",
+          "13.58",
+          "11.39",
+          "10.56",
+          "9.77"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "WikiText-2 perplexity on LLaMA and Llama-2 (7B-70B) at INT3 and INT4, group 128",
+      "columns": [
+        "Method",
+        "Llama-2 7B",
+        "Llama-2 13B",
+        "Llama-2 70B",
+        "LLaMA 7B",
+        "LLaMA 13B",
+        "LLaMA 30B",
+        "LLaMA 65B"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "5.47",
+          "4.88",
+          "3.32",
+          "5.68",
+          "5.09",
+          "4.10",
+          "3.53"
+        ],
+        [
+          "INT3 RTN",
+          "6.66",
+          "5.52",
+          "3.98",
+          "7.01",
+          "5.88",
+          "4.88",
+          "4.24"
+        ],
+        [
+          "INT3 GPTQ",
+          "6.43",
+          "5.48",
+          "3.88",
+          "8.81",
+          "5.66",
+          "4.88",
+          "4.17"
+        ],
+        [
+          "INT3 AWQ",
+          "6.24",
+          "5.32",
+          "3.74",
+          "6.35",
+          "5.52",
+          "4.61",
+          "3.95"
+        ],
+        [
+          "INT4 RTN",
+          "5.73",
+          "4.98",
+          "3.46",
+          "5.96",
+          "5.25",
+          "4.23",
+          "3.67"
+        ],
+        [
+          "INT4 AWQ",
+          "5.60",
+          "4.97",
+          "3.41",
+          "5.78",
+          "5.19",
+          "4.21",
+          "3.62"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "OpenFlamingo-9B COCO captioning CIDEr (0- to 32-shot) — AWQ shrinks INT4 degradation from 4.57 to 1.17",
+      "columns": [
+        "Method",
+        "0-shot",
+        "4-shot",
+        "8-shot",
+        "16-shot",
+        "32-shot",
+        "Δ (32-shot)"
+      ],
+      "rows": [
+        [
+          "FP16",
+          "-",
+          "63.73",
+          "72.18",
+          "76.95",
+          "79.74",
+          "-"
+        ],
+        [
+          "INT4 RTN",
+          "60.24",
+          "68.07",
+          "72.46",
+          "74.09",
+          "77.13",
+          "-4.57"
+        ],
+        [
+          "INT4 GPTQ",
+          "59.72",
+          "67.68",
+          "72.53",
+          "74.98",
+          "74.98",
+          "-6.72"
+        ],
+        [
+          "INT4 AWQ",
+          "62.57",
+          "71.02",
+          "74.75",
+          "78.23",
+          "80.53",
+          "-1.17"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "TinyChat throughput (tokens/s) for the VILA visual-language models; AWQ also fits VILA-13B on an 8GB 4090 where FP16 runs out of memory",
+      "columns": [
+        "Model",
+        "Precision",
+        "A100",
+        "RTX 4090",
+        "Jetson Orin"
+      ],
+      "rows": [
+        [
+          "VILA-7B",
+          "FP16",
+          "81.6",
+          "58.5",
+          "11.5"
+        ],
+        [
+          "VILA-7B-AWQ",
+          "W4A16",
+          "155.3",
+          "168.1",
+          "35.6"
+        ],
+        [
+          "VILA-13B",
+          "FP16",
+          "48.5",
+          "OOM",
+          "6.1"
+        ],
+        [
+          "VILA-13B-AWQ",
+          "W4A16",
+          "102.1",
+          "99.0",
+          "17.5"
+        ]
+      ],
+      "source": "Table 10"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "WikiText-2 perplexity",
+      "meaning": "Language-model quality after quantization; lower is better",
+      "better": "lower",
+      "context": "Primary quality metric across all tables"
+    },
+    {
+      "name": "Tokens per second",
+      "meaning": "Generation throughput at batch size 1 vs HuggingFace FP16",
+      "better": "higher",
+      "context": "TinyChat: 2.7-3.9x on RTX 4090, 3.2-3.3x average desktop+mobile"
+    },
+    {
+      "name": "Few-shot task accuracy",
+      "meaning": "CIDEr (captioning), pass@1 (MBPP), GSM8K accuracy after quantization",
+      "better": "higher",
+      "context": "Downstream generality: near-FP16 on code, math, and vision"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "AWQ beats RTN and GPTQ at INT3 and INT4 on every LLaMA/Llama-2 size and stays close to FP16",
+      "evidence": "Llama-2-7B INT3: AWQ 6.24 vs GPTQ-R 6.42 vs RTN 6.66 (FP16 5.47); Llama-2-70B INT3: AWQ 3.74 vs GPTQ-R 3.86 (FP16 3.32)",
+      "source": "Table 4"
+    },
+    {
+      "claim": "Activation-aware selection is the whole ballgame — random picks change nothing and weight-magnitude picks barely help",
+      "evidence": "OPT-6.7B INT3-g128: 1% FP16 by activation 11.39 vs by weight 22.37 vs random 23.54 (RTN 23.54)",
+      "source": "Table 1"
+    },
+    {
+      "claim": "The scaling trick plus TinyChat turns compression into 3x+ real speedups on consumer hardware",
+      "evidence": "2.7-3.9x over HuggingFace FP16 on RTX 4090; Llama-2-13B at 33 tokens/s on an 8GB laptop 4070 where FP16 cannot fit 7B",
+      "source": "Figure 9"
+    }
+  ],
+  "remember": [
+    "Salience lives in activations, not weight magnitudes.",
+    "Scale salient channels up, divide activations by $s$ — same output, less error.",
+    "One scalar $\\alpha$ per layer, grid-searched — no backprop, no overfitting."
+  ],
+  "self_check": [
+    {
+      "q": "Why does scaling a salient weight by $s>1$ reduce its quantization error if the output is unchanged?",
+      "a": "Rounding error is scale-invariant (~0.25) and $\\Delta'\\approx\\Delta$, so the relative error ratio becomes $\\frac{\\Delta'}{\\Delta}\\cdot\\frac{1}{s} < 1$ — the same output precision for the important weight, for free."
+    },
+    {
+      "q": "Why does AWQ search over $\\mathbf{s}=\\mathbf{s_X}^{\\alpha}$ instead of optimizing $\\mathbf{s}$ directly?",
+      "a": "The Round function is non-differentiable; approximate gradients converge unstably. Activation magnitude already identifies salience, so one scalar per layer suffices and a 20-point grid search over [0,1] is fast and stable."
+    },
+    {
+      "q": "Why does AWQ generalize to modalities and tasks it never saw during calibration?",
+      "a": "It only measures average activation magnitudes — no regression or backpropagation — so there is almost nothing to overfit; domain-mismatched calibration costs AWQ 0.5-0.6 perplexity versus 2.3-4.9 for GPTQ."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "weight-only quantization (W4A16)",
+      "explanation": "Weights stored as 4-bit integers while activations stay FP16; cuts memory traffic 4x since generation is memory-bound."
+    },
+    {
+      "term": "group quantization",
+      "explanation": "Weights split into groups (here 128) that share one quantization step $\\Delta$, bounding each outlier's damage."
+    },
+    {
+      "term": "salient channel",
+      "explanation": "An input channel with large average activation magnitude; its weights dominate the quantized model's quality loss."
+    },
+    {
+      "term": "arithmetic intensity",
+      "explanation": "FLOPs per byte of memory traffic; below the hardware ratio (165 on a 4090) a kernel is memory-bound — FP16 LLM generation sits near 1."
+    },
+    {
+      "term": "RTN",
+      "explanation": "Round-to-nearest quantization: snap each weight to the nearest grid point with no calibration or search."
+    },
+    {
+      "term": "calibration set",
+      "explanation": "A small sample of inputs (16 sequences here, from the Pile) used to measure per-channel activation statistics."
+    },
+    {
+      "term": "TinyChat",
+      "explanation": "The authors' inference engine: fused dequantization+matmul kernels, SIMD-aware weight packing, aggressive kernel fusion."
+    },
+    {
+      "term": "mixed-precision",
+      "explanation": "Storing some weights in FP16 and others in INT4; accurate but hardware-inefficient because kernels must handle two formats."
+    }
+  ],
+  "discussion_questions": [
+    "Why does Table 2's fixed $s=2$ scaling beat $s=4$, and how does the $\\alpha$ search generalize that trade-off per layer?",
+    "GPTQ uses curvature-aware weight corrections and AWQ uses activation-aware rescaling — why do they compose well at INT2 (Table 9)?",
+    "Would a per-channel $\\alpha$ (instead of per-layer) help, and what would it cost in search time and stored metadata?",
+    "Why is weight-only quantization the right target for batch-size-1 edge inference, but not necessarily for high-throughput cloud serving?",
+    "How would AWQ interact with activation quantization (W4A4) or with KV-cache quantization on long-context workloads?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2306.00978",
+    "https://ar5iv.labs.arxiv.org/html/2306.00978",
+    "https://github.com/mit-han-lab/llm-awq",
+    "https://mlsys.org/2024/awards"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Linear layers and activations",
+      "one_line": "Every transformer block multiplies weight matrices by activation vectors",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Numerical precision",
+      "one_line": "FP16 uses 16 bits per weight; INT4 uses 4 — a 4x memory cut",
+      "learn": null
+    },
+    {
+      "concept": "Quantization error",
+      "one_line": "Rounding weights to an integer grid adds bounded error per element",
+      "learn": null
+    },
+    {
+      "concept": "LLM inference bottleneck",
+      "one_line": "Token generation streams all weights from memory; compute idles",
+      "learn": "llama2-arxiv2023"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[FP16 weights W] --> B[Cache calibration activations X]\n  B --> C[Per-channel magnitude s_X]\n  C --> D[Grid-search alpha in 0..1]\n  D --> E[Scale: s = s_X^alpha]\n  E --> F[Quantize W diag s to INT4 groups of 128]\n  F --> G[Fuse diag s^-1 into previous layer]\n  G --> H[TinyChat fused kernels: 3x+ faster, 4x smaller]"
+  },
+  "animation": {
+    "src": "assets/anim/awq-mlsys2024.js",
+    "caption": "AWQ in six scenes: the memory problem, the 1% salient weights, activation vs weight salience, the rescaling trick, quality results, and TinyChat speedups."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/awq-mlsys2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Three panels trace AWQ's logic: naive INT3 rounding wrecks accuracy, keeping 1% activation-salient weights in FP16 fixes it but is hardware-inefficient, and scaling weights before quantization gets the same quality with plain INT3.",
+        "focus": [[0.0, 0.12, 0.30, 1.0], [0.30, 0.12, 0.62, 1.0], [0.62, 0.12, 1.0, 1.0]]
+      },
+      {
+        "caption": "Panel (a): round-to-nearest quantization of the FP16 weight matrix to INT3 loses too much — perplexity (PPL) rises to 43.2.",
+        "focus": [[0.0, 0.13, 0.30, 1.0]]
+      },
+      {
+        "caption": "Panel (b): identify salient weights by activation magnitude and keep that 1% in FP16 (orange row); perplexity drops from 43.2 to 13.0.",
+        "focus": [[0.29, 0.22, 0.68, 1.0]]
+      },
+      {
+        "caption": "But the mixed-precision weight table is a non-starter in practice: the paper flags its bad hardware efficiency on real devices.",
+        "focus": [[0.47, 0.13, 0.68, 0.95]]
+      },
+      {
+        "caption": "AWQ's fix: per-channel average activation magnitudes (red columns of $X$) give scale factors; the weights are scaled before quantization, shown as the strip with $\\alpha$.",
+        "focus": [[0.66, 0.27, 0.89, 0.52], [0.65, 0.46, 0.87, 0.95]]
+      },
+      {
+        "caption": "Takeaway: after scaling, plain INT3 quantization reaches the same 13.0 perplexity as mixed precision — full quality with a hardware-friendly uniform INT3 table.",
+        "focus": [[0.61, 0.16, 1.0, 1.0]]
+      }
+    ]
+  },
+  "paper_figures": [
+  {
+    "file": "assets/figs/awq-mlsys2024/fig1.png",
+    "label": "Figure 1",
+    "section": "idea",
+    "what_to_see": "Left: TinyChat devices (Jetson Orin Nano computer, Raspberry Pi); middle: fp16 to int4 weights shrink through AWQ; right: deployments on MacBook, AI PC.",
+    "caption": "Figure 1. We introduce AWQ, a versatile weight quantization method for LLM. To implement AWQ, we developed TinyChat to deploy 4-bit quantized LLMs into various edge platforms, achieving a 3-4× performance boost compared to FP16. Notably, we’ve also manufactured a TinyChat computer, powered by TinyChat, which contains an NVIDIA Jetson Orin Nano with only 8GB of memory and 15W power consumption. Demo: https://youtu.be/z91a8DrfgEw."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig2.png",
+    "label": "Figure 2",
+    "section": "method",
+    "what_to_see": "Left: naive INT3 gives PPL 43.2; middle: keeping 1% activation-salient weights in FP16 drops PPL to 13.0 but is hardware-inefficient; right: AWQ per-channel scaling matches 13.0 at INT3.",
+    "caption": "Figure 2. We observe that we can find 1% of the salient weights in LLMs based on the activation distribution (middle). Keeping the salient weights in FP16 can significantly improve the quantized performance (PPL from 43.2 (left) to 13.0 (middle)), but the mixed-precision format is not hardware-efficient. We follow the activation-awareness principle and propose AWQ (right). AWQ performs per-channel scaling to protect the salient weights and reduce quantization error. We measure the perplexity of OPT-6.7B under INT3-g128 quantization."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig3.png",
+    "label": "Figure 3",
+    "section": "idea",
+    "what_to_see": "Left: pie shows generation takes 310 ms vs 10 ms context; middle: generation sits at arithmetic intensity near zero, memory-bound; right: weights load 79×/1700× more than activations.",
+    "caption": "Figure 3. Bottleneck analysis for Llama-2-7B on NVIDIA RTX 4090. Left: In on-device LLM applications, generation stage is much slower than the context stage. Middle: The generation stage is memory bound and has low arithmetic intensity. W4A16 quantization can effectively improve the arithmetic intensity by 4×. Right: The amount of weight access is orders of magnitude larger than the amount of activation access. Thus, weight-only quantization is more effective for on-device LLMs."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig4.png",
+    "label": "Figure 4",
+    "section": "method",
+    "what_to_see": "128-bit mask 0x0F…0F unpacks packed 4-bit weights into bytes with AND/shift; latency bars show packing cuts cost, e.g. 2482→1172 and 1172→954.",
+    "caption": "Figure 4. SIMD-aware weight packing for ARM NEON with 128-bit SIMD units. Original weights are reordered and packed to align with the bit width so that the weights can be unpacked into bytes at runtime using AND and shift bitwise operations with a 128-bit mask."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig5.png",
+    "label": "Figure 5",
+    "section": "results",
+    "what_to_see": "Blue win bars: AWQ wins 23 on Vicuna-7B and 22 on 13B, versus 6 and 14 for RTN and 4 and 17 for GPTQ; red loss bars shrink accordingly.",
+    "caption": "Figure 5. Comparing INT3-g128 quantized Vicuna models with FP16 counterparts under GPT-4 evaluation protocol (Chiang et al., 2023). More winning cases (in blue) indicate better performance. AWQ consistently improves the quantized performance compared to RTN and GPTQ (Frantar et al., 2022), showing generalization to instruction-tuned models."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig8.png",
+    "label": "Figure 8",
+    "section": "results",
+    "what_to_see": "Left: perplexity vs calibration size — AWQ (orange) beats GPTQ (green) with far fewer sequences. Right: table shows AWQ's cross-distribution perplexity rise is only 0.5-0.6.",
+    "caption": "Figure 8. Left: AWQ needs a much smaller calibration set to reach a good quantized performance. It can achieve better perplexity using 10× smaller calibration set compared to GPTQ. Right: Our method is more robust to the calibration set distribution. Overall, using the same calibration and evaluation distribution works the best (PubMed-PubMed, Enron-Enron). But when using a different calibration distribution (PubMed-Enron, Enron-PubMed), AWQ only increases the perplexity by 0.5-0.6, while GPTQ has 2.3-4.9 worse perplexity. All experiments are done with the OPT-6.7B model under INT3-g128 quantization."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig9.png",
+    "label": "Figure 9",
+    "section": "results",
+    "what_to_see": "Tokens/sec bars: AWQ W4A16 (dark red) lifts Llama-2-13B from FP16-OOM to 110 on the 4090 and makes 13B fit on the 8GB 4070 laptop.",
+    "caption": "Figure 9. TinyChat provides a turn-key solution to transform the theoretical memory footprint reduction into a quantifiable speedup. As a result, TinyChat is up to 3.9× and 3.5× faster than the FP16 implementation from Huggingface on 4090 (desktop GPU) and Orin (mobile GPU), respectively. AWQ also democratizes Llama-2-13B deployment on laptop GPUs (4070) with merely 8GB memory."
+  },
+  {
+    "file": "assets/figs/awq-mlsys2024/fig10.png",
+    "label": "Figure 10",
+    "section": "results",
+    "what_to_see": "Tokens/sec on Jetson Orin: TinyChat (dark red) tops every model — 39.1 on Llama-2-7B vs 22.5 AutoGPTQ; right: even Raspberry Pi runs OPT-1.3B at 3.0 tokens/sec.",
+    "caption": "Figure 10. TinyChat offers 1.2-3.0× speedup over existing systems when running 4-bit quantized Llama models on NVIDIA Jetson Orin. It also supports a diverse range of general-purpose and coding-specific LLMs with at least 2.6× speedup over AutoGPTQ, which also supports all these workloads. Moreover, TinyChat seamlessly operates on Raspberry Pi and enables the deployment of LLMs with up to 7 billion parameters on extremely resource-constrained IoT devices."
+  }
+],
+  "article": "### Why 4-bit LLMs needed a new idea\n\n[[fig:3]]\n\nServing a 175B-parameter model in FP16 costs 350GB — more than one GPU holds. On the devices people actually own, token generation is not compute-bound at all: an RTX 4090 generates 20 tokens in 310ms while chewing through a 200-token prompt takes only 10ms, because the hardware must stream every weight from memory. The roofline math is blunt — FP16 generation runs at arithmetic intensity near 1 on a GPU whose memory-bound threshold is 165 FLOPs/byte. Cut weights to 4 bits and intensity quadruples; the model gets ~4x cheaper to read. The catch is quality: naive round-to-nearest at INT3 sends OPT-6.7B's WikiText-2 perplexity from 10.86 to 23.54.\n\n### The 1% that matters\n\n[[fig:2]]\n\nNot all weights are equal. When the authors keep just 0.1%-1% of channels in FP16 and choose them by **activation** magnitude, OPT-6.7B's INT3 perplexity falls from 43.2 to 13.0 in the motivating experiment (23.54 to 11.39 in the systematic Table 1 sweep). Choose by weight magnitude instead and nothing improves — large-norm weights are not the ones breaking the model. Large activation magnitudes mean the model actually *uses* those input features, so their weights must stay precise. That single observation is what makes AWQ 'activation-aware'.\n\n### Protecting salience without extra bits\n\nMixed-precision (some weights FP16, some INT4) would fix quality but wrecks kernel efficiency. AWQ's replacement is pure algebra. With the grouped quantizer $Q(\\mathbf{w}) = \\Delta\\cdot\\text{Round}(\\mathbf{w}/\\Delta)$ and step $\\Delta = \\max(|\\mathbf{w}|)/2^{N-1}$, multiply a salient weight by $s>1$ and its input by $1/s$. The product is unchanged, but rounding error is scale-invariant (average ~0.25 grid steps) and scaling one element rarely moves the group maximum, so the salient weight's relative error shrinks by $\\frac{1}{s}$. Table 2 shows the effect on real models: fixed scaling of the top 1% channels takes OPT-6.7B from 23.54 to 11.92 perplexity at $s=2$.\n\nThe exact objective searches a per-channel vector $\\mathbf{s}$ minimizing $\\lVert Q(\\mathbf{W}\\,\\text{diag}(\\mathbf{s}))\\,\\text{diag}(\\mathbf{s})^{-1}\\mathbf{X} - \\mathbf{W}\\mathbf{X}\\rVert$ on cached calibration activations. Because Round is non-differentiable, AWQ collapses the search to $\\mathbf{s}=\\mathbf{s_X}^{\\alpha}$ — activation magnitudes raised to one scalar $\\alpha\\in[0,1]$, grid-searched with 20 points — plus weight clipping. The inverse scaling fuses into the previous operator, so deployment pays nothing.\n\n### Quality that transfers\n\n[[fig:8]]\n\nBecause AWQ only measures average activation magnitudes, there is almost nothing to overfit: it needs 16 calibration sequences where GPTQ needs 192, and a mismatched calibration domain costs 0.5-0.6 perplexity versus GPTQ's 2.3-4.9. The payoff shows up everywhere the calibration data never went — INT4 AWQ exceeds FP16 on MBPP coding (40.64 vs 38.53 pass@1) and nearly matches it on GSM8K math (13.57 vs 13.87 for Llama-2-7B); OpenFlamingo-9B's 32-shot captioning degradation shrinks from 4.57 to 1.17 CIDEr; VILA-7B/13B stay lossless across 11 vision-language benchmarks. On LLaMA and Llama-2 at INT4-g128, AWQ beats RTN and GPTQ at every size from 7B to 70B, and at INT2 it is the only method standing where RTN reports perplexities in the thousands.\n\n### From memory savings to real speed\n\n[[fig:9]]\n\nTinyChat converts the 4x memory cut into wall-clock speed with fused dequantization kernels (INT4 is unpacked inside the matmul loop, never written to DRAM), SIMD-aware weight packing (3 instructions unpack 32 weights on ARM NEON), and fused layernorm/attention.\n\n[[fig:4]]\n\nResult: 2.7-3.9x over HuggingFace FP16 on desktop GPUs, 3.2-3.3x averaged across desktop and mobile, up to 1.7x over llama.cpp on Jetson Orin. Llama-2-70B runs on a single Orin 64GB; Llama-2-13B hits 30 tokens/s on an 8GB laptop GPU that cannot even fit a 7B model in FP16; even a Raspberry Pi 4B generates 0.7 tokens/s for 7B models. The MLSys 2024 Best Paper Award recognized both halves — the algorithmic insight and the systems that ship it."
+}

@@ -1,0 +1,520 @@
+{
+  "id": "lift-splat-shoot-eccv2020",
+  "title": "Lift, Splat, Shoot: Encoding Images from Arbitrary Camera Rigs by Implicitly Unprojecting to 3D",
+  "authors": [
+    "Jonah Philion",
+    "Sanja Fidler"
+  ],
+  "year": 2020,
+  "venue": "ECCV 2020",
+  "conference": "ECCV",
+  "domain": "vision",
+  "difficulty": 3,
+  "arxiv_id": "2008.05711",
+  "code_url": "https://nv-tlabs.github.io/lift-splat-shoot",
+  "pdf_url": "https://arxiv.org/pdf/2008.05711",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "bird's-eye-view",
+    "autonomous driving",
+    "multi-camera",
+    "BEV perception",
+    "camera-only 3D"
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 35
+  },
+  "tldr": "Lift-Splat-Shoot turns any number of cameras into one BEV feature grid: each image is lifted into a frustum via a predicted depth distribution, splatted into a shared grid, and a BEV CNN reads it.",
+  "one_liner": "Predict a per-pixel depth distribution, lift each image into a frustum, splat all cameras into one BEV grid - the ancestor of modern driving stacks.",
+  "why_it_matters": "Self-driving planners think in bird's-eye-view: where are the cars, lanes, and drivable road around me? Before this paper, getting there from cameras meant either explicit depth estimation, lidar, or brittle projection tricks. Lift-Splat-Shoot showed a third way - let the network learn an implicit depth distribution supervised only by BEV labels - and made camera-only BEV perception practical. Every major production driving stack (and its open-source descendants) builds on this lift-splat pattern, so understanding it means understanding a large slice of how cars see.",
+  "problem": "Autonomous vehicles run six or more cameras, but planning happens in a single top-down coordinate frame. Turning $n$ perspective images into one bird's-eye-view (BEV) representation is hard: each camera sees the world at a different angle, calibration drifts between vehicles, and depth is not directly observable from a single image. The two standard answers - estimate depth first, then unproject (pseudo-lidar), or use lidar itself - both fail here. Explicit depth estimation from one image is unreliable at the accuracy BEV segmentation needs, and lidar is expensive and has its own blind spots (many painted lanes never appear in a point cloud). The paper wants an end-to-end architecture that takes images from an arbitrary number of cameras, fuses them into one BEV grid, tolerates calibration noise and even dead cameras, and needs no depth ground truth at training time.",
+  "idea_in_5": "Rebuild perception around an implicit depth distribution. Each pixel predicts a context vector and a probability over 42 depth bins; their outer product lifts the image into a 3D frustum of features. Splatted into a shared grid, all cameras sum into one bird's-eye-view pseudo-image that a CNN segments. Training on BEV labels alone teaches the depth distribution. The same grid feeds a cost map for trajectory planning.",
+  "analogy": "Older pipelines photograph a room, guess each object's position, then assemble a floor plan - one bad guess ruins it. Lift-Splat-Shoot instead lets every pixel blur into a column of possibilities, drops all columns into one shared tray, and lets the painter sort out overlaps.",
+  "sources": [
+    "https://arxiv.org/abs/2008.05711",
+    "https://doi.org/10.1007/978-3-030-58568-6_12",
+    "https://nv-tlabs.github.io/lift-splat-shoot"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[6 camera images] --> B[EfficientNet-B0 per image]\n  B --> C[per-pixel context c + depth dist alpha]\n  C --> D[lift: outer product = frustum features]\n  D --> E[splat: sum pooling into 200x200 BEV grid]\n  E --> F[BEV CNN: PointPillars-style ResNet]\n  F --> G[segmentation: car, vehicle, lanes, drivable]\n  F --> H[shoot: cost map scores 1000 trajectory templates]",
+    "caption": "The three L's: per-image features are lifted along each pixel's depth distribution, splatted into a shared bird's-eye-view grid, and shot out as either segmentation or planning costs."
+  },
+  "toy_example": "Imagine standing at an intersection with six cameras. The front camera sees a car's hood at roughly 8 meters; the pixel's depth distribution puts most mass on the 8-meter bin, so its color and texture land near the 8-meter ring of the bird's-eye grid. A distant pedestrian is ambiguous - bright sky behind her, thin edges - so her depth distribution spreads across 20 to 40 meters and her features smear into a column, faint but present at every depth. Now the side camera sees her back at 15 meters: its distribution concentrates there, and sum pooling stacks both contributions in one grid cell, sharpening the estimate. Hand the network a broken side camera and the front camera's column still fills the cell - fuzzier, but complete. Depth is a probability, fusion is addition, and missing sensors degrade gracefully.",
+  "method": "## Setup: what the network must produce\n\nThe target representation is a bird's-eye-view (BEV) pseudo-image: a $C \\times H \\times W$ tensor in the ego-vehicle frame where each cell summarizes what is happening on that patch of road. In the paper's experiments the grid spans $-50$ to $+50$ meters in both axes with $0.5$-meter cells, giving a $200 \\times 200$ grid. Inputs are the $n$ images from the camera rig - six on nuScenes and Lyft, front, front-left, front-right, back-left, back-right, back - each accompanied by its intrinsic and extrinsic calibration. The extrinsics and intrinsics shift over time on real vehicles, so the architecture consumes calibration as an input rather than baking it in.\n\n## Lift: every pixel becomes a ray of possibilities\n\nA per-image convolutional backbone - EfficientNet-B0, pretrained on ImageNet - processes each image independently and, at every pixel $p$, predicts two things: a context vector $c \\in \\mathbb{R}^C$ (what the network wants to say about that part of the image) and a categorical depth distribution $\\alpha \\in \\Delta^{|D|-1}$ over a fixed set of discrete depths $D$ spaced from $4.0$ to $45.0$ meters in $1.0$-meter steps - $42$ bins. The feature assigned to the 3D point at depth $d$ along that pixel's ray is the scaled context $c_d = \\alpha_d c$ (Eq. 1). This one equation covers the previous approaches as special cases: if $\\alpha$ were one-hot, the feature would live only at a single depth, exactly like pseudo-lidar; if $\\alpha$ were uniform, the feature would spread evenly along the whole ray, exactly like the orthographic feature transform (OFT). The network learns where on that spectrum to sit - sharp for well-textured nearby objects, smeared for ambiguous distant ones - and it never sees a depth label. Stacking all pixels of one image produces a frustum-shaped point cloud of features, because the region of space a camera sees is a frustum.\n\n## Splat: frustums become one grid\n\nThe frustums from all $n$ cameras are transformed into the ego frame with the calibration parameters and pooled into pillars - voxels of infinite height - by sum pooling into the $C \\times H \\times W$ BEV grid. Sum pooling over thousands of points per camera would normally force padding each pillar and backpropagating through a huge tensor, so the paper introduces a cumulative-sum trick: sort points by bin id, take a running cumulative sum of features, and subtract the cumulative values at bin boundaries. The analytic gradient of the whole layer can be computed directly instead of through autograd, which the paper measures at a 2x training speedup. The resulting \"frustum pooling\" layer maps the frustums of any number of cameras to a fixed-size tensor, which is precisely why the model handles arbitrary rigs - adding or dropping a camera changes nothing about the grid.\n\n## The BEV backbone and training\n\nOn top of the grid sits a PointPillars-style CNN: a kernel-7 stride-2 convolution, then the first three ResNet-18 meta-layers to get three BEV feature maps at different resolutions, upsample the finest by 4, concatenate with the coarsest, one more ResNet block, and upsample by 2 back to full resolution. Total trainable parameters are 14.3M for the whole network. Images are resized and cropped to $128 \\times 352$ with calibration adjusted accordingly. Training uses binary cross-entropy for object segmentation (positive weight 1.0), positive weight 5.0 for lanes and 1.0 for drivable area, Adam at learning rate $10^{-3}$ with weight decay $10^{-7}$ for 300k steps. A forward pass runs at 35 Hz on a Titan V GPU. Robustness is trained in, not fixed afterwards: during training the model randomly drops one camera per sample or adds noise to the extrinsics, which teaches the BEV CNN the cross-camera correlations and the ability to distrust bad calibration.\n\n## Shoot: from segmentation to planning\n\nThe same BEV representation can serve as a cost map. Planning is framed as classification over $K = 1000$ template trajectories obtained by K-Means over expert ego trajectories; trajectories are 5 seconds long, spaced by 0.25 seconds. The predicted cost map $c_o$ is turned into a distribution over templates with a Boltzmann form (Eq. 2): a template's probability is the exponential of minus the sum of costs along its cells, normalized over all templates. Training is cross-entropy against the nearest template to the ground-truth trajectory in $L2$. Unlike the hard-margin loss of the Neural Motion Planner, this form yields an interpretable spatial cost function, and at test time the network simply picks the argmax template - \"shooting\" candidates onto the cost map.",
+  "keywords": [
+    {
+      "term": "bird's-eye-view (BEV)",
+      "meaning": "Top-down ego-centric grid where driving perception and planning happen.",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "implicit depth distribution",
+      "meaning": "Per-pixel categorical over 42 depths, learned from BEV labels alone.",
+      "foundation": "softmax"
+    },
+    {
+      "term": "lift",
+      "meaning": "Turning one image into a frustum point cloud of features via outer product.",
+      "foundation": "camera-geometry"
+    },
+    {
+      "term": "splat / frustum pooling",
+      "meaning": "Sum-pooling all frustums into one fixed BEV tensor; cumsum trick doubles speed.",
+      "foundation": "convolution"
+    },
+    {
+      "term": "shoot",
+      "meaning": "Scoring 1000 template trajectories on the BEV cost map to plan.",
+      "foundation": "cross-entropy"
+    },
+    {
+      "term": "BEV segmentation",
+      "meaning": "Predicting cars, lanes, drivable area in the top-down frame.",
+      "foundation": "segmentation"
+    },
+    {
+      "term": "camera dropout",
+      "meaning": "Training-time sensor loss that makes fusion robust to dead cameras.",
+      "foundation": "classification-metrics"
+    }
+  ],
+  "experiments": "The paper evaluates on nuScenes (1k scenes of 20 seconds, six cameras) and Lyft Level 5, with two object segmentation tasks (car, vehicle - BEV ground truth from projected 3D boxes) and two map tasks (lane boundaries, drivable area). On the standard benchmark (Table 1) Lift-Splat beats every baseline: 32.06 car / 32.07 vehicle IoU on nuScenes versus 29.72 / 30.05 for OFT, and 43.09 / 44.64 on Lyft versus 39.48 / 40.43. A vanilla CNN collapses (22.78) and even a frozen-encoder variant only reaches 25.51, showing that the 3D structure in the architecture - not just capacity - drives the gains. Map segmentation (Table 2) shows the same ordering: 72.94 drivable / 19.96 lanes versus OFT's 71.69 / 18.07. Concurrent works PON and FISHING report lower or non-comparable scores using different BEV grids and validation splits.\n\nRobustness is the paper's signature result. Training with one randomly dropped camera per sample produces the best model when all six cameras are present at test time, and both extrinsic-noise and camera-dropout training measurably improve test-time resilience (Fig. 6). Removing any single camera at test time strictly hurts, with the wide-FOV back camera the most important (Fig. 7), and the network inpaints the missing regions - extrapolating lanes and car bodies when the front camera dies (Fig. 8).\n\nZero-shot rig transfer tests generalization twice (Tables 3-4). Trained on only 4 of 6 nuScenes cameras, adding unseen cameras at test time strictly improves car IoU: 26.53 with 4 cameras, 27.94 with all 6 - the model never saw the extra cameras yet benefits from them. Trained on nuScenes only, the model transfers to the entirely different Lyft rig at 21.35 car / 22.59 vehicle IoU, versus 16.25 / 16.27 for OFT and 7.00 / 8.06 for a CNN: the gap actually widens versus the same-rig benchmark.\n\nAgainst oracle depth (Table 5), PointPillars fed true lidar depth still wins - 40.26 car IoU on nuScenes versus 32.06 - but the paper notes drivable-area segmentation nearly approaches lidar (70.81 vs 74.91) and that some lanes never appear in a lidar scan. On planning (Table 6), classification accuracy among 1000 templates is 15.52 / 19.94 / 27.99 at top-5/10/20 versus lidar single-scan 19.27 / 28.88 / 41.93; qualitatively the model stops behind brake lights and near crosswalks despite never seeing vehicle speed. Error analysis (Fig. 10) shows expected weaknesses: night scenes and long distances.",
+  "limitations": "Camera-only depth is the ceiling: against PointPillars with true lidar depth, Lift-Splat trails on every task in Tables 5-6 - 32.06 vs 40.26 car IoU, and planning accuracy 27.99 vs 41.93 at top-20 - and the authors attribute this to single-timestamp input, arguing that video (multiple timesteps) is likely necessary to surpass lidar. Night performance degrades sharply relative to lidar (Fig. 10). The implicit depth is only as good as the depth-bin grid (4-45 m): anything beyond 45 meters is unrepresentable. Robustness was demonstrated for two simple noise models - extrinsic bias and full camera dropout - not for lens contamination, vibration, or rolling-shutter distortions. Finally, the Lyft transfer comparison uses a self-made split (48 held-out scenes) since Lyft ships no canonical one, and concurrent-work comparisons (PON, FISHING) are explicitly flagged as not apples-to-apples due to different BEV grids and validation splits.",
+  "impact": "This is the paper that made camera-only BEV perception the default research direction in autonomous driving. The lift-splat pattern - learn an implicit view transformation instead of hand-engineering one - directly seeded BEVDepth, BEVFormer, and the BEV modules in production stacks at Waymo-class companies; the cumulative-sum frustum pooling trick became standard in open-source implementations. The robustness results (train with camera dropout and extrinsic noise) changed how driving teams think about sensor failure, and the shoot module's cost-map planning is an ancestor of today's learned planners. Its honest negative results - lidar oracle still wins, night still hurts - gave the field its roadmap: temporal input, better depth supervision, and multi-task BEV backbones.",
+  "reading_guide": "Read the abstract and Fig. 1 for the shape of the problem, then Sec. 3 with Fig. 4 - the lift-splat diagram is the whole paper in one picture. Eq. 1 is the conceptual core: one equation that contains pseudo-lidar and OFT as special cases. Skip the frustum-pooling derivation on first pass unless you care about training speed; Sec. 4.2's cumsum trick is an engineering gem worth a second read. The experiments split cleanly: Tables 1-2 for the benchmark, Sec. 5.3-5.4 with Figs. 6-9 for the robustness and transfer story that actually made the paper famous, Tables 5-6 for the honest comparison against lidar. If you only have fifteen minutes, read Sec. 1, Fig. 4, Table 1, Table 4, and the conclusion's future-work paragraph.",
+  "discussion_questions": [
+    "Why does sum pooling let frustums from any number of cameras land in one fixed-size grid, and what would break if the pooling were max instead of sum (beyond the cumsum trick)?",
+    "Eq. 1 contains pseudo-lidar (one-hot depth) and OFT (uniform depth) as special cases. Where do you think the learned distributions actually sit for a night scene versus a bright highway?",
+    "Training with one camera randomly dropped produces the best all-six-cameras model. What does that say about what the BEV CNN learns from redundant sensors?",
+    "The model transfers to an unseen camera rig but still trails lidar-oracle PointPillars. Which gap do you think temporal input closes, and which one needs better sensors?",
+    "Planning is framed as classification over 1000 K-Means templates rather than regression. What are the safety and interpretability trade-offs of that choice?"
+  ],
+  "walkthrough": [
+    {
+      "title": "Featurize each camera separately",
+      "what": "All $n$ images, resized to $128 \\times 352$, pass through one shared EfficientNet-B0 backbone, producing per-pixel feature maps for each camera in isolation.",
+      "why": "Per-image features keep the expensive convolution cheap and camera-count-independent; fusion is deferred to the grid."
+    },
+    {
+      "title": "Predict context and depth distribution",
+      "what": "Two small heads on the features output, at every pixel, a context vector $c$ and a 42-bin categorical $\\alpha$ over depths from 4 to 45 meters.",
+      "why": "This is where depth becomes a learned probability instead of a measurement - no depth labels are ever needed."
+    },
+    {
+      "title": "Lift into frustums",
+      "what": "Each pixel's context is scaled by its depth probabilities, $c_d = \\alpha_d c$, stamping features onto points along the pixel's ray - a frustum-shaped point cloud per camera.",
+      "why": "Calibration turns each pixel ray into 3D geometry; ambiguous depth simply smears features along the ray instead of committing."
+    },
+    {
+      "title": "Splat into the BEV grid",
+      "what": "All frustums are summed into pillars on a $200 \\times 200$ grid ($0.5$-m cells over $\\pm 50$ m) using the cumulative-sum pooling trick with an analytic gradient.",
+      "why": "Sum pooling is the fusion operator: overlapping cameras add evidence, dead cameras remove it, and the grid size never changes with camera count."
+    },
+    {
+      "title": "Segment the bird's-eye-view",
+      "what": "A PointPillars-style BEV CNN (ResNet-18 blocks with multi-resolution upsampling, 14.3M parameters total) reads the grid and predicts car, vehicle, lane, and drivable-area maps.",
+      "why": "The grid is already a top-down pseudo-image, so off-the-shelf 2D CNN machinery does the semantic work."
+    },
+    {
+      "title": "Shoot planning candidates",
+      "what": "For planning, the grid acts as a cost map; 1000 K-Means template trajectories are scored with the Boltzmann form (Eq. 2) and the lowest-cost template is selected.",
+      "why": "Framing planning as classification over templates yields an interpretable cost function trained by plain cross-entropy."
+    }
+  ],
+  "pseudocode": "# Lift-Splat-Shoot forward pass\n# Step 1: Featurize each camera independently\nfor each camera i in rig:                       # n images + calibrations\n    F_i = EfficientNetB0(image_i)               # per-image features, 128x352\n# Step 2: Predict context and depth distribution per pixel\n    c_i, alpha_i = heads(F_i)                   # context R^C, depth dist over 42 bins\n# Step 3: Lift into frustums via outer product of alpha and c\n    for each pixel p, depth bin d:\n        points += frustum(p, calib_i) * (alpha_i[p,d] * c_i[p])   # Eq. 1\n# Step 4: Splat every frustum into the shared BEV grid\ngrid = zeros(C, 200, 200)                       # 0.5m cells, +/-50m\ngrid = frustum_pool_sum(points, grid)           # cumsum trick, analytic grad\n# Step 5: Segment the bird's-eye-view with the BEV CNN\nBEV = BEV_CNN(grid)                             # PointPillars-style ResNet\nif task == segmentation:\n    return decode(BEV)                          # car / vehicle / lane / drivable\n# Step 6: Shoot planning candidates against the cost map\nif task == planning:\n    costs = cost_head(BEV)\n    for t in templates_1000:                    # K-Means expert trajectories\n        score[t] = -sum(costs[x,y] for (x,y) in t)\n    return argmax(softmax(score))               # Eq. 2: Boltzmann over templates",
+  "key_equations": [
+    {
+      "latex": "c_d = \\alpha_d \\, c",
+      "name": "Lift: context scaled by depth probability",
+      "explanation": "The single most load-bearing equation in the paper. Every pixel contributes its feature vector to every 3D point along its viewing ray, weighted by the probability that the point sits at that depth. One-hot $\\alpha$ reproduces pseudo-lidar (feature at one depth only); uniform $\\alpha$ reproduces OFT (feature smeared evenly along the ray). Training with only BEV labels teaches the network where to sit on that spectrum, per pixel, with no depth supervision.",
+      "symbols": [
+        {
+          "symbol": "$c_d$",
+          "meaning": "the $C$-dimensional feature vector stamped at the 3D point at depth $d$ along the pixel's ray"
+        },
+        {
+          "symbol": "$\\alpha_d$",
+          "meaning": "the network's predicted probability (softmax over 42 depth bins) that this pixel's content lies at depth $d$"
+        },
+        {
+          "symbol": "$c$",
+          "meaning": "the per-pixel context vector predicted by the image backbone - 'what to say' about this pixel"
+        },
+        {
+          "symbol": "$D$",
+          "meaning": "the discrete depth set, 4.0 to 45.0 meters spaced by 1.0 meter ($|D| = 42$)"
+        }
+      ]
+    },
+    {
+      "latex": "p(\\tau_i \\mid o) = \\frac{\\exp\\left(-\\sum_{x,y \\in \\tau_i} c_o(x,y)\\right)}{\\sum_{\\tau \\in T} \\exp\\left(-\\sum_{x,y \\in \\tau} c_o(x,y)\\right)}",
+      "name": "Shoot: Boltzmann distribution over trajectory templates",
+      "explanation": "Planning as classification. The BEV cost map is summed along each of $K = 1000$ template trajectories; templates with low total cost get high probability via the Boltzmann (negative-exponent) form. Training is cross-entropy toward the template nearest the expert trajectory in $L2$, so the network learns an interpretable spatial cost function without NMP's hard-margin loss. At test time the argmax template is executed.",
+      "symbols": [
+        {
+          "symbol": "$p(\\tau_i \\mid o)$",
+          "meaning": "probability of template trajectory $\\tau_i$ given observations $o$"
+        },
+        {
+          "symbol": "$T$",
+          "meaning": "the set of $K = 1000$ template trajectories from K-Means over expert ego trajectories (5 s, 0.25 s spacing)"
+        },
+        {
+          "symbol": "$\\tau_i$",
+          "meaning": "one template trajectory: a sequence of cells $(x, y, t)$"
+        },
+        {
+          "symbol": "$c_o(x,y)$",
+          "meaning": "the predicted cost at grid cell $(x,y)$ - higher cost means less desirable to drive through"
+        },
+        {
+          "symbol": "$o$",
+          "meaning": "the sensor observations (camera images plus calibration)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{pool}(B) = \\mathrm{cumsum}(P)\\big|_{\\mathrm{end}(B)} - \\mathrm{cumsum}(P)\\big|_{\\mathrm{start}(B)}",
+      "name": "Splat: cumulative-sum frustum pooling",
+      "explanation": "Sum pooling all frustum points into pillars naively needs padded per-pillar tensors and huge autograd graphs. Instead: sort all points by grid-bin id, run one cumulative sum of features, and subtract the cumulative value at each bin's boundary. The analytic gradient of the whole operation avoids autograd through the sort entirely - the paper measures a 2x training speedup, and the output size is independent of camera count $n$.",
+      "symbols": [
+        {
+          "symbol": "$\\mathrm{pool}(B)$",
+          "meaning": "the summed feature vector for grid bin (pillar) $B$"
+        },
+        {
+          "symbol": "$P$",
+          "meaning": "all frustum points sorted by their destination bin id"
+        },
+        {
+          "symbol": "$\\mathrm{cumsum}(P)$",
+          "meaning": "running prefix sum of features over the sorted points"
+        },
+        {
+          "symbol": "$\\mathrm{end}(B), \\mathrm{start}(B)$",
+          "meaning": "positions in the sorted list where bin $B$'s points begin and end"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "BEV IoU",
+      "meaning": "Intersection-over-union of predicted vs ground-truth BEV masks (3D boxes projected top-down).",
+      "better": "higher",
+      "context": "car/vehicle on nuScenes and Lyft; lane and drivable area on nuScenes maps"
+    },
+    {
+      "name": "Top-k planning accuracy",
+      "meaning": "Fraction of scenes whose expert trajectory is among the top-$k$ scored templates ($k = 5, 10, 20$).",
+      "better": "higher",
+      "context": "1000 K-Means templates, 5-second horizon"
+    },
+    {
+      "name": "Test-time robustness curves",
+      "meaning": "IoU under increasing extrinsic noise or as cameras are dropped at test time.",
+      "better": "higher / flatter",
+      "context": "nuScenes rig; measures graceful degradation rather than a single number"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 1: segmentation IoU in BEV frame - Lift-Splat beats every baseline on both datasets.",
+      "columns": [
+        "Model",
+        "nuScenes Car",
+        "nuScenes Vehicles",
+        "Lyft Car",
+        "Lyft Vehicles"
+      ],
+      "rows": [
+        [
+          "CNN (MonoLayout-style)",
+          "22.78",
+          "24.25",
+          "30.71",
+          "31.91"
+        ],
+        [
+          "Frozen encoder",
+          "25.51",
+          "26.83",
+          "35.28",
+          "32.42"
+        ],
+        [
+          "OFT",
+          "29.72",
+          "30.05",
+          "39.48",
+          "40.43"
+        ],
+        [
+          "Lift-Splat (this paper)",
+          "32.06",
+          "32.07",
+          "43.09",
+          "44.64"
+        ],
+        [
+          "PON (concurrent)",
+          "24.7",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "FISHING (concurrent)",
+          "-",
+          "30.0",
+          "-",
+          "56.0"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 5: benchmarking against PointPillars with oracle lidar depth - cameras still trail, but approach on drivable area.",
+      "columns": [
+        "Model",
+        "Drivable Area",
+        "Lane Boundary",
+        "Car",
+        "Vehicle"
+      ],
+      "rows": [
+        [
+          "Oracle depth, 1 scan",
+          "74.91",
+          "25.12",
+          "40.26",
+          "44.48"
+        ],
+        [
+          "Oracle depth, >1 scan",
+          "76.96",
+          "26.80",
+          "45.36",
+          "49.51"
+        ],
+        [
+          "Lift-Splat (this paper)",
+          "70.81",
+          "19.58",
+          "32.06",
+          "32.07"
+        ]
+      ]
+    },
+    {
+      "caption": "Table 6: motion planning - classification accuracy over 1000 template trajectories, top-5/10/20.",
+      "columns": [
+        "Model",
+        "Top 5",
+        "Top 10",
+        "Top 20"
+      ],
+      "rows": [
+        [
+          "Lidar, 1 scan",
+          "19.27",
+          "28.88",
+          "41.93"
+        ],
+        [
+          "Lidar, 10 scans",
+          "24.99",
+          "35.39",
+          "49.84"
+        ],
+        [
+          "Lift-Splat (this paper)",
+          "15.52",
+          "19.94",
+          "27.99"
+        ]
+      ]
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Implicit depth beats explicit projection and no geometry: on Lyft, 43.09 vs OFT's 39.48 car IoU.",
+      "evidence": "32.06/32.07 nuScenes car/vehicle IoU vs OFT 29.72/30.05; CNN baseline collapses to 22.78, showing the 3D structure itself carries the gain.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "The model is robust to sensor failure and transfers to unseen rigs zero-shot.",
+      "evidence": "Car IoU rises 26.53 to 27.94 when cameras unseen during training are added at test time; on the entirely different Lyft rig it scores 21.35/22.59 vs OFT's 16.25/16.27; camera-dropout training yields the best full-rig model.",
+      "source": "Tables 3, 4; Fig. 6"
+    },
+    {
+      "claim": "Camera-only still trails lidar oracle depth - the honest gap that defined the field's next five years.",
+      "evidence": "32.06 vs 40.26 car IoU against single-scan oracle depth, and 27.99 vs 41.93 top-20 planning accuracy; drivable area (70.81 vs 74.91) is closest, and the authors point to multi-timestep input as the fix.",
+      "source": "Tables 5, 6"
+    }
+  ],
+  "remember": [
+    "Depth as a softmax over bins, not a measurement - BEV labels alone teach it.",
+    "Sum pooling is the fusion: add cameras, add evidence; drop one, degrade softly.",
+    "Lift-splat-shoot became the template every camera-only BEV driving stack follows."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't the network just predict one depth per pixel and unproject?",
+      "a": "Because monocular depth is ambiguous - a small dark blob could be a near pebble or a distant car - and a wrong hard commitment puts the feature in the wrong grid cell with no recovery. The categorical depth distribution lets ambiguous pixels spread their features along the whole ray, so downstream layers (and other cameras) can still use them. Eq. 1 makes the spectrum explicit: one-hot is pseudo-lidar, uniform is OFT, and learning lands in between."
+    },
+    {
+      "q": "What exactly does the cumulative-sum trick replace, and why is it 2x faster?",
+      "a": "It replaces padding every pillar to a common length and letting autograd backprop through the padded sum pooling. Sorting points by bin id, one cumsum, and boundary subtraction computes the same sums without materializing padded tensors; the layer's analytic gradient skips autograd through the sort entirely, halving training time."
+    },
+    {
+      "q": "Why is 'train with one camera dropped' the recipe for the best full-rig model?",
+      "a": "Dropping a camera forces every sample to be predictable from fewer views, so the BEV CNN learns the correlation structure between cameras - the same regularization logic as dropout. At test time the network no longer trusts any single camera absolutely, so losing one degrades gracefully (Fig. 8 shows inpainted lanes and car bodies) instead of leaving a hole."
+    }
+  ],
+  "prerequisites": "## Background needed\n- Semantic segmentation and IoU: what a mask, precision/recall trade-offs, and intersection-over-union mean\n- Camera models: intrinsics, extrinsics, and what a viewing frustum is\n- Convolutional backbones and feature maps (ResNet/EfficientNet at the level of \"extracts per-pixel features\")\n\n## Helpful but not required\n- Pseudo-lidar and the orthographic feature transform (OFT) - the two prior view-transform approaches Eq. 1 subsumes\n- PointPillars: pillar pooling for lidar point clouds, which the BEV backbone borrows\n- nuScenes / Lyft Level 5 driving datasets and why planners want top-down maps",
+  "prerequisites_v2": [
+    {
+      "concept": "Camera geometry",
+      "one_line": "Intrinsics and extrinsics turn pixels into rays in the vehicle frame.",
+      "learn": "camera-geometry"
+    },
+    {
+      "concept": "Softmax",
+      "one_line": "Turns the 42 depth scores per pixel into a probability distribution.",
+      "learn": "softmax"
+    },
+    {
+      "concept": "Cross-entropy",
+      "one_line": "Trains both the segmentation heads and the 1000-way trajectory classification.",
+      "learn": "cross-entropy"
+    },
+    {
+      "concept": "Convolution",
+      "one_line": "The per-image backbone and the BEV CNN are both convolutional stacks.",
+      "learn": "convolution"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/lift-splat-shoot-eccv2020/fig-teaser.png",
+      "label": "Figure 1",
+      "section": "story",
+      "what_to_see": "Six camera images on the left with blue/orange/green overlays projected back onto them; the same scene as one clean top-down raster on the right - input rig in, single BEV frame out.",
+      "caption": "Fig. 1: We propose a model that, given multi-view camera data (left), infers semantics directly in the bird's-eye-view (BEV) coordinate frame (right). We show vehicle segmentation (blue), drivable area (orange), and lane segmentation (green). These BEV predictions are then projected back onto input images (dots on the left)."
+    },
+    {
+      "file": "assets/figs/lift-splat-shoot-eccv2020/fig-lift.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "The lift step: rays fan from the camera through the image; each pixel carries a depth distribution (blue bars) and a feature vector; the outer product fills a D-by-C grid - one column of possibilities per pixel.",
+      "caption": "Fig. 3: We visualize the 'lift' step of our model. For each pixel, we predict a categorical distribution over depth alpha in $Delta^{|D|-1}$ (left) and a context vector c in mathbb{R$}^{C}$ (top left). Features at each point along the ray are determined by the outer product of alpha and c (right)."
+    },
+    {
+      "file": "assets/figs/lift-splat-shoot-eccv2020/fig-architecture.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "The full pipeline left to right: n images to per-image CNN, each lifted into a frustum (the xN wedge), frustums splatted around the ego car into stacked BEV feature maps, then the bird's-eye-view CNN.",
+      "caption": "Fig. 4: Lift-Splat-Shoot Outline. Our model takes as input n images (left) and their corresponding extrinsic and intrinsic parameters. In the 'lift' step, a frustum-shaped point cloud is generated for each individual image (center-left). The extrinsics and intrinsics are then used to splat each frustum onto the bird's-eye-view plane (center-right). Finally, a bird's-eye-view CNN processes the bird's-eye-view representation for BEV semantic segmentation or planning (right)."
+    },
+    {
+      "file": "assets/figs/lift-splat-shoot-eccv2020/fig-camera-dropout.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Three columns of camera images with their BEV predictions: as each camera is removed the matching region gets fuzzier but stays filled - with the front camera gone, lanes and a car body are extrapolated from the side cameras.",
+      "caption": "Fig. 8: For a single time stamp, we remove each of the cameras and visualize how the loss the cameras effects the prediction of the network. Region covered by the missing camera becomes fuzzier in every case. When the front camera is removed (top middle), the network extrapolates the lane and drivable area in front of the ego and extrapolates the body of a car for which only a corner can be seen in the top right camera."
+    },
+    {
+      "file": "assets/figs/lift-splat-shoot-eccv2020/fig-rig-transfer.png",
+      "label": "Figure 9",
+      "section": "results",
+      "what_to_see": "Four Lyft scenes the model never saw during training (trained on nuScenes only): orange road, green lane, and blue vehicle predictions still line up with an entirely different camera rig.",
+      "caption": "Fig. 9: We qualitatively show how our model performs given an entirely new camera rig at test time. Road segmentation is shown in orange, lane segmentation is shown in green, and vehicle segmentation is shown in blue."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/lift-splat-shoot-eccv2020/fig-architecture.png",
+    "source": "Figure 4 of the paper",
+    "steps": [
+      {
+        "caption": "This is Figure 4 of the paper: the whole model, read left to right. Each camera image gets its own CNN, is lifted into a frustum of features, splatted around the ego car into a shared bird's-eye-view grid, and read out by one BEV CNN that segments the scene or scores planned trajectories.",
+        "focus": []
+      },
+      {
+        "caption": "The rig enters as $n$ images - here six. Each is processed independently by a shared image backbone into per-pixel features. No cross-camera exchange happens at this stage, so the same weights work for any number of cameras.",
+        "focus": [[0.0, 0.15, 0.30, 0.95]]
+      },
+      {
+        "caption": "The lift step (the wedge, repeated xN): every pixel predicts a context vector and a depth distribution over 42 bins from 4 to 45 m; the outer product $\\alpha_d c$ places features along the pixel's ray, turning one image into a frustum of possibilities.",
+        "focus": [[0.22, 0.10, 0.40, 0.95]]
+      },
+      {
+        "caption": "Splat: camera calibration moves every frustum into the ego frame, and the six overlapping clouds are sum-pooled into one top-down $200 \\times 200$ grid around the car. Adding or removing a camera changes nothing about the grid's shape.",
+        "focus": [[0.39, 0.0, 0.67, 1.0]]
+      },
+      {
+        "caption": "A PointPillars-style CNN then works on the stack of BEV feature maps at right: it segments vehicles, lanes and drivable area, or outputs a cost map used to pick among template trajectories. One backbone, many camera rigs.",
+        "focus": [[0.72, 0.0, 1.0, 0.95]]
+      },
+      {
+        "caption": "Read left to right, this is the paper's whole contract: images in, one bird's-eye-view frame out. Because depth is a learned distribution rather than an estimate, the model tolerates calibration noise and even dead cameras - a property that made camera-only BEV perception practical.",
+        "focus": []
+      }
+    ]
+  },
+  "glossary": [
+    {
+      "term": "bird's-eye-view (BEV)",
+      "explanation": "A top-down grid anchored to the ego vehicle - the frame motion planning actually uses."
+    },
+    {
+      "term": "lift",
+      "explanation": "Converting one image into a frustum-shaped point cloud of features by scaling per-pixel contexts by a depth distribution."
+    },
+    {
+      "term": "splat",
+      "explanation": "Pooling all cameras' frustums into a single fixed-size BEV tensor by summing into pillars."
+    },
+    {
+      "term": "frustum pooling",
+      "explanation": "The layer that turns n frustums into a C-by-H-by-W grid regardless of camera count, accelerated by a cumsum trick."
+    },
+    {
+      "term": "pillars",
+      "explanation": "Voxels with infinite height - BEV grid cells that accumulate every feature stamped into that column of space."
+    },
+    {
+      "term": "implicit depth",
+      "explanation": "Depth learned as a categorical distribution from BEV supervision, never observed directly."
+    },
+    {
+      "term": "pseudo-lidar",
+      "explanation": "Prior approach that estimates one depth per pixel and unprojects it into a point cloud - the one-hot special case of Eq. 1."
+    },
+    {
+      "term": "OFT (orthographic feature transform)",
+      "explanation": "Prior approach smearing each pixel's features uniformly along its ray - the uniform special case of Eq. 1."
+    },
+    {
+      "term": "shoot",
+      "explanation": "Scoring 1000 template trajectories against the BEV cost map and executing the best one."
+    },
+    {
+      "term": "camera dropout",
+      "explanation": "Training-time random removal of cameras that makes the fused representation robust to sensor failure."
+    }
+  ],
+  "read_first": [
+    "pointpillars-cvpr2019",
+    "efficientnet-icml2019"
+  ],
+  "read_next": [
+    "centerpoint-cvpr2020",
+    "monodepth2017"
+  ],
+  "animation": {
+    "src": "assets/anim/lift-splat-shoot-eccv2020.js",
+    "caption": "Six cameras in, one bird's-eye-view grid out: lift each image along a learned depth distribution, splat all frustums into the shared grid, then shoot planning candidates."
+  }
+}

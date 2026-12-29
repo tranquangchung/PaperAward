@@ -1,0 +1,1067 @@
+{
+  "id": "eva-cvpr2023",
+  "title": "EVA: Exploring the Limits of Masked Visual Representation Learning at Scale",
+  "authors": [
+    "Yuxin Fang",
+    "Wen Wang",
+    "Binhui Xie",
+    "Quan Sun",
+    "Ledell Wu",
+    "Xinggang Wang",
+    "Tiejun Huang",
+    "Xinlong Wang",
+    "Yue Cao"
+  ],
+  "year": 2023,
+  "conference": "CVPR",
+  "venue": "CVPR 2023",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "masked-image-modeling",
+    "vision-foundation-model",
+    "ViT",
+    "CLIP",
+    "representation-learning",
+    "scaling"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2211.07636",
+  "pdf_url": "https://arxiv.org/pdf/2211.07636",
+  "code_url": "https://github.com/baaivision/EVA",
+  "tldr": "EVA pre-trains a vanilla ViT up to 1.0B parameters by regressing masked-out CLIP visual features from visible patches — no tokenizer, no text data — then sets records on ImageNet-1K, LVIS, COCO, ADE20K, Kinetics, and bootstraps a 1.1B EVA-CLIP.",
+  "one_liner": "Masked image modeling against frozen CLIP features is all a vanilla ViT needs to scale to 1B parameters and top vision benchmarks.",
+  "why_it_matters": "Shows the ceiling of MIM scales with data and compute, and that a vision-only teacher bootstraps multimodal CLIP training cheaply.",
+  "prerequisites": "Comfortable with Vision Transformers (patch embedding, self-attention), the basic masked-image-modeling idea of MAE/BEiT, and CLIP-style contrastive image-text pre-training.",
+  "problem": "Masked image modeling (MIM) had scaled to hundreds of millions of parameters, but two questions were open: does it keep improving when both model size and pre-training data grow, and is its usual recipe — semantic tokenizers (BEiT-v2) or giant language towers (BEiT-3) — actually necessary? EVA attacks this by stripping MIM down to its simplest form and pushing it to 1.0B parameters on 29.6M public images.",
+  "impact": "EVA became the standard billion-scale vision backbone for the BAAI ecosystem: it set ImageNet-1K, LVIS, COCO, ADE20K, and Kinetics records with public data, and its weights initialize the vision tower of EVA-CLIP, showing that interleaved MIM and contrastive pre-training is a cheaper path to billion-scale CLIP models.",
+  "method": "EVA's design philosophy is subtraction: keep the vanilla ViT architecture and the plainest possible MIM objective, then spend the budget on scale. The pretext task is masked feature regression. A frozen OpenAI CLIP-L/14 vision tower (430M parameters, itself trained on a 400M image-text dataset) acts as the teacher: it encodes the full 224x224 image and provides the CLIP features at every patch. The student is a vanilla ViT whose input has 40% of its patches removed block-wise and replaced with [MASK] tokens. Conditioned only on the visible patches, the student must produce, at each masked position, a feature that matches the teacher's CLIP feature. Concretely, the encoder output at a masked patch is L2-normalized and passed through one linear layer to reach the CLIP feature dimension, and training minimizes the negative cosine similarity between this prediction and the teacher feature (Eq. 3). No discrete visual tokenizer is vector-quantized, and no captions are consumed: the only extra labeled data anywhere in the pipeline is the ImageNet-21K image-tag data used for the optional supervised intermediate fine-tune.\n\nThe scaling evidence comes in two deliberate phases. First, pilot ViT-B experiments (Table 2) test what MIM actually needs: adding BEiT-style semantic tokenization does not beat plain CLIP-feature regression, and adding feature distillation gives no consistent gain as pre-training gets longer. The default recipe — regress masked CLIP features directly, no tokenizer, no distillation — is therefore the one that scales. Second, EVA-G (ViT-G sized: patch 14, 40 layers, hidden dim 1408, MLP dim 6144, 16 heads, 1011M parameters, and deliberately no relative position embeddings and no layer-scale) is pre-trained for 150 epochs on a merged 29.6M-image corpus (ImageNet-21K, CC12M, CC3M, Object365, COCO train, ADE20K train — all publicly accessible). Training uses AdamW with decoupled weight decay 0.05, peak lr 1e-3 cosine-decayed, batch 4096, stochastic depth 0.1, RandResizeCrop(0.2, 1) and no color jitter. fp16 with dynamic loss scaling proved stable for the entire run (bfloat16 was unnecessary), enabling 128 A100-40GB GPUs at roughly 3150 samples/sec, about 26.5GB peak memory, and around 14.5 days of pre-training with DeepSpeed ZeRO stage-1.\n\nTransfer is deliberately canonical. ImageNet-1K classification uses 60 epochs of intermediate fine-tuning on ImageNet-21K followed by 10 epochs on ImageNet-1K and a single linear classifier — no attention pooling (ViT-g/CoCa) and no language tower (BEiT-3); the supervised stage costs about 1/5 of the MIM pre-training compute. Detection and instance segmentation attach the encoder to a standard CMask R-CNN (1074M total); semantic segmentation follows the ViT-Adapter plus Mask2Former pipeline with adaptations weakened for 40GB VRAM (no relative position biases, 8x decoders, head dimension about 0.6x the encoder); video uses spatial-temporal attention with a Kinetics-722 intermediate fine-tune. Finally, EVA doubles as a multimodal pivot: initializing only the vision tower of a 1.1B CLIP (language tower from CLIP-L) makes fp16 contrastive training stable and lets a batch of 41k run on 256 A100s on LAION-400M — roughly a third of the GPUs Open CLIP-g used — with the paper arguing that interleaved MIM and image-text contrastive pre-training is an efficient scaling route. One caveat the paper states itself: because the CLIP teacher was trained on 400M image-text pairs, EVA implicitly borrows knowledge from that dataset even though its own pre-training data is public. Transfer recipes matter for reproducibility: the paper fixes every fine-tuning setting in appendix Tables 12-19, including the 60-epoch ImageNet-21K intermediate stage at 224x224, the 10-epoch ImageNet-1K stage, and the weakened Mask2Former adaptation (no relative position biases, 8x decoders, head dimension about 0.6x the encoder) that the authors blame for EVA trailing BEiT-3 on ADE20K. For video, spatial-temporal attention replaces neither architecture nor objective: the same encoder is fine-tuned after a 40-epoch Kinetics-722 intermediate stage at 8 frames and 224x224, with 16x3x4 frame-crop-clip sampling at evaluation. Finally, the EVA-CLIP result closes the loop between the two pre-training worlds: because the MIM teacher was itself a CLIP, initializing both towers from the CLIP-L family and contrastively fine-tuning on LAION-400M is a smooth progressive scale-up rather than a cold start.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Freeze the CLIP teacher",
+      "what": "Run the frozen OpenAI CLIP-L/14 vision tower (430M params) over each full 224x224 image to extract its per-patch CLIP features; these are the regression targets only.",
+      "why": "CLIP features are semantic and image-text aligned, so regressing them imports web-scale knowledge without ever touching text during EVA's pre-training."
+    },
+    {
+      "step": 2,
+      "title": "Mask 40% of patches block-wise",
+      "what": "Remove 40% of the image's patches in contiguous blocks (BEiT-style) and replace them with [MASK] tokens, following BEiT/BEiT-v2 masking.",
+      "why": "Block masking forces the model to infer large coherent regions rather than interpolate single pixels, matching what BEiT-3 and BEiT-v2 used."
+    },
+    {
+      "step": 3,
+      "title": "Encode visible patches with a vanilla ViT-G",
+      "what": "Feed only the visible patches through a ViT-G-sized vanilla ViT: patch 14, 40 layers, hidden 1408, MLP 6144, 16 heads, 1011M params, no relative positions, no layer-scale.",
+      "why": "A vanilla architecture isolates the objective as the only variable — gains must come from the CLIP target and scale, not tricks."
+    },
+    {
+      "step": 4,
+      "title": "Normalize and project each prediction",
+      "what": "At every masked position, L2-normalize the encoder's output feature and pass it through a single linear layer to match the CLIP feature dimension.",
+      "why": "The linear head is the only adapter between student and teacher space; the paper shows nothing fancier is needed."
+    },
+    {
+      "step": 5,
+      "title": "Regress the teacher features",
+      "what": "Minimize the negative cosine similarity between the projected predictions and the frozen CLIP-L features at the masked patches.",
+      "why": "Cosine loss matches direction of the semantic feature, which is what downstream probes care about, and it kept fp16 training stable."
+    },
+    {
+      "step": 6,
+      "title": "Pre-train at billion scale",
+      "what": "Train 150 epochs on 29.6M merged public images, batch 4096, AdamW lr 1e-3 cosine, fp16 dynamic loss scaling, 128 A100-40GB GPUs, ~14.5 days.",
+      "why": "The paper's central claim: with enough images and epochs this simplest objective keeps improving — the limit is data and compute, not the objective."
+    },
+    {
+      "step": 7,
+      "title": "Transfer with canonical heads",
+      "what": "Fine-tune per task: IN-21K intermediate (60 ep) + IN-1K (10 ep) with one linear layer; COCO/LVIS via CMask R-CNN; ADE20K via ViT-Adapter + Mask2Former; video via spatial-temporal attention after K-722.",
+      "why": "Standard heads prove the representations themselves are the contribution — no bespoke task architecture carries the result."
+    },
+    {
+      "step": 8,
+      "title": "Bootstrap EVA-CLIP",
+      "what": "Initialize only the vision tower of a 1.1B CLIP from EVA (language tower from CLIP-L) and contrastively train on LAION-400M with batch 41k on 256 A100s in fp16.",
+      "why": "MIM pre-training stabilizes fp16 contrastive training, so the same encoder becomes a cheap on-ramp to billion-scale multimodal models."
+    }
+  ],
+  "key_equations": [
+    {
+      "name": "Block-wise masking (masking ratio 40%)",
+      "latex": "$$\\mathcal{P} = \\mathcal{V} \\sqcup \\mathcal{M}, \\qquad \\frac{|\\mathcal{M}|}{|\\mathcal{P}|} = 0.4$$",
+      "intuition": "The input corruption: the patch set is split into visible patches the encoder sees and masked patches it must invent, with 40% removed in contiguous blocks.",
+      "explanation": "EVA corrupts the input patches with [MASK] tokens using block-wise masking at a 40% ratio, following BEiT, BEiT-v2 and BEiT-3. Blocks (not random patches) make the reconstruction task harder and force semantic prediction of whole regions.",
+      "symbols": [
+        {
+          "meaning": "all image patches from the 14x14-patch ViT",
+          "symbol": "$\\mathcal{P}$"
+        },
+        {
+          "meaning": "visible patches fed to the encoder",
+          "symbol": "$\\mathcal{V}$"
+        },
+        {
+          "meaning": "masked patches replaced by [MASK] tokens",
+          "symbol": "$\\mathcal{M}$"
+        },
+        {
+          "meaning": "masking ratio, following BEiT-style block-wise masking",
+          "symbol": "$0.4$"
+        }
+      ],
+      "source": "Section 2.2 Pre-training objective: 'block-wise masking with a masking ratio of 40% following [5, 70, 104]'."
+    },
+    {
+      "name": "Normalized + projected prediction head",
+      "latex": "$$\\hat{\\mathbf{t}}_i = W_p\\, \\frac{\\mathbf{h}_i}{\\lVert \\mathbf{h}_i \\rVert_2}$$",
+      "intuition": "One linear layer after L2-normalization turns the student's raw hidden state at a masked patch into a prediction in the teacher's CLIP feature space.",
+      "explanation": "The paper states the output feature of EVA is first normalized and then projected to the same dimension as the CLIP feature via a linear layer. Normalizing before projecting keeps the prediction scale-free so the cosine loss depends only on direction.",
+      "symbols": [
+        {
+          "meaning": "EVA encoder output at masked patch $i$",
+          "symbol": "$\\mathbf{h}_i$"
+        },
+        {
+          "meaning": "L2 norm used for normalization",
+          "symbol": "$\\lVert \\cdot \\rVert_2$"
+        },
+        {
+          "meaning": "single linear projection layer",
+          "symbol": "$W_p$"
+        },
+        {
+          "meaning": "predicted CLIP-aligned feature at patch $i$",
+          "symbol": "$\\hat{\\mathbf{t}}_i$"
+        },
+        {
+          "meaning": "index over the $N$ masked patches",
+          "symbol": "$i$"
+        }
+      ],
+      "source": "Section 2.2: 'The output feature of EVA is first normalized [3] and then projected to the same dimension as the CLIP feature via a linear layer.'"
+    },
+    {
+      "name": "MIM loss: negative cosine similarity",
+      "latex": "$$\\mathcal{L}_{\\mathrm{MIM}} = -\\frac{1}{N}\\sum_{i=1}^{N} \\frac{\\hat{\\mathbf{t}}_i \\cdot \\mathbf{t}_i}{\\lVert \\hat{\\mathbf{t}}_i \\rVert\\, \\lVert \\mathbf{t}_i \\rVert}$$",
+      "intuition": "The entire pre-training objective in one line: pull the direction of each predicted feature toward the frozen CLIP teacher's feature at the same masked patch.",
+      "explanation": "EVA uses negative cosine similarity between the projected predictions and the CLIP-L/14 teacher features at masked positions. Because the loss is cosine-based, magnitudes cancel and training stayed stable in fp16 with dynamic loss scaling — the property that later also stabilized EVA-CLIP contrastive training.",
+      "symbols": [
+        {
+          "meaning": "masked-image-modeling loss to minimize",
+          "symbol": "$\\mathcal{L}_{\\mathrm{MIM}}$"
+        },
+        {
+          "meaning": "number of masked patches per image",
+          "symbol": "$N$"
+        },
+        {
+          "meaning": "student prediction at masked patch $i$ (Eq. 2)",
+          "symbol": "$\\hat{\\mathbf{t}}_i$"
+        },
+        {
+          "meaning": "frozen CLIP-L/14 teacher feature at patch $i$",
+          "symbol": "$\\mathbf{t}_i$"
+        },
+        {
+          "meaning": "dot product",
+          "symbol": "$\\cdot$"
+        },
+        {
+          "meaning": "vector L2 norm",
+          "symbol": "$\\lVert \\cdot \\rVert$"
+        }
+      ],
+      "source": "Section 2.2: 'We use negative cosine similarity as the loss function.' Teacher defined in the same section: OpenAI CLIP-L/14 vision tower trained on 224x224 pixel images."
+    }
+  ],
+  "results_tables": [
+    {
+      "title": "Pilot ablation: tokenization and distillation are unnecessary (Table 2, ViT-B)",
+      "columns": [
+        "Variant",
+        "Tokenize?",
+        "Distill?",
+        "Pre-train epochs",
+        "ImageNet-1K top-1",
+        "ADE20K mIoUss"
+      ],
+      "rows": [
+        [
+          "CLIP vision encoder fine-tuned directly",
+          "—",
+          "—",
+          "—",
+          "85.0",
+          "52.6"
+        ],
+        [
+          "MIM with semantic tokenization",
+          "yes",
+          "no",
+          "300",
+          "85.0",
+          "52.7"
+        ],
+        [
+          "MIM with semantic tokenization",
+          "yes",
+          "no",
+          "1600",
+          "85.5",
+          "53.1"
+        ],
+        [
+          "MIM with tokenization + distillation",
+          "yes",
+          "yes",
+          "300",
+          "85.1",
+          "52.5"
+        ],
+        [
+          "MIM with tokenization + distillation",
+          "yes",
+          "yes",
+          "800",
+          "85.1",
+          "52.7"
+        ],
+        [
+          "EVA default: regress CLIP features directly",
+          "no",
+          "no",
+          "800",
+          "85.5",
+          "53.3"
+        ]
+      ],
+      "source": "Table 2 (gray rows = directly fine-tuning the CLIP vision encoder; purple default = directly regressing masked-out CLIP vision features)"
+    },
+    {
+      "title": "ImageNet-1K classification: state of the art with public data and a linear classifier (Table 4)",
+      "columns": [
+        "Model",
+        "#Params",
+        "Extra labeled data",
+        "Image size",
+        "Top-1 acc."
+      ],
+      "rows": [
+        [
+          "SwinV2-G (private data)",
+          "3.0B",
+          "IN-21K-ext-70M",
+          "640²",
+          "90.2"
+        ],
+        [
+          "ViT-G (private data)",
+          "1.8B",
+          "JFT-3B",
+          "518²",
+          "90.5"
+        ],
+        [
+          "ViT-g (CoCa) (private data)",
+          "1.0B",
+          "JFT-3B+ALIGN",
+          "576²",
+          "91.0"
+        ],
+        [
+          "CoAtNet-4",
+          "275M",
+          "IN-21K (14M)",
+          "512²",
+          "88.6"
+        ],
+        [
+          "MaxViT-XL",
+          "475M",
+          "IN-21K (14M)",
+          "512²",
+          "88.7"
+        ],
+        [
+          "MViTv2-H",
+          "667M",
+          "IN-21K (14M)",
+          "512²",
+          "88.8"
+        ],
+        [
+          "FD-CLIP-L",
+          "304M",
+          "IN-21K (14M)",
+          "336²",
+          "89.0"
+        ],
+        [
+          "BEiT-3",
+          "2.0B",
+          "35M img-txt pairs",
+          "336²",
+          "89.6"
+        ],
+        [
+          "EVA",
+          "1.0B",
+          "IN-21K (14M)",
+          "336²",
+          "89.6"
+        ],
+        [
+          "EVA",
+          "1.0B",
+          "IN-21K (14M)",
+          "560²",
+          "89.7"
+        ]
+      ],
+      "source": "Table 4 (top block = private labeled data, bottom block = public labeled data)"
+    },
+    {
+      "title": "Robustness on six ImageNet-1K validation variants (Table 5)",
+      "columns": [
+        "Model",
+        "IN-1K",
+        "IN-V2",
+        "IN-ReaL",
+        "IN-Adv.",
+        "IN-Ren.",
+        "IN-Ske.",
+        "avg.",
+        "Δ↓"
+      ],
+      "rows": [
+        [
+          "ConvNeXt",
+          "87.5",
+          "77.7",
+          "90.5",
+          "70.8",
+          "67.0",
+          "53.7",
+          "74.5",
+          "13.0"
+        ],
+        [
+          "SwinV2",
+          "87.5",
+          "77.3",
+          "90.2",
+          "73.9",
+          "67.7",
+          "52.3",
+          "74.8",
+          "12.7"
+        ],
+        [
+          "MAE",
+          "87.8",
+          "79.2",
+          "90.3",
+          "76.7",
+          "66.5",
+          "50.9",
+          "75.2",
+          "12.6"
+        ],
+        [
+          "DeiT3",
+          "87.7",
+          "79.1",
+          "90.2",
+          "79.2",
+          "70.6",
+          "54.9",
+          "77.0",
+          "10.7"
+        ],
+        [
+          "Eff-L2-NS",
+          "88.4",
+          "80.5",
+          "90.6",
+          "84.8",
+          "74.7",
+          "47.6",
+          "77.8",
+          "10.6"
+        ],
+        [
+          "BEiTv2",
+          "88.4",
+          "80.1",
+          "90.3",
+          "76.2",
+          "76.4",
+          "58.3",
+          "78.3",
+          "10.1"
+        ],
+        [
+          "BEiT",
+          "88.6",
+          "79.9",
+          "90.7",
+          "81.7",
+          "73.2",
+          "56.8",
+          "78.5",
+          "10.1"
+        ],
+        [
+          "EVA",
+          "89.6",
+          "81.6",
+          "90.8",
+          "86.2",
+          "88.3",
+          "67.7",
+          "84.0",
+          "5.6"
+        ]
+      ],
+      "source": "Table 5 (Δ↓ = gap between averaged top-1 on the 6 variants and original IN-1K top-1, lower is better)"
+    },
+    {
+      "title": "Video action recognition top-1 accuracy (Table 6)",
+      "columns": [
+        "Model",
+        "Kinetics-400",
+        "Kinetics-600",
+        "Kinetics-700"
+      ],
+      "rows": [
+        [
+          "MAE",
+          "86.8",
+          "-",
+          "-"
+        ],
+        [
+          "SwinV2-G",
+          "86.8",
+          "-",
+          "-"
+        ],
+        [
+          "Florence",
+          "86.8",
+          "88.0",
+          "-"
+        ],
+        [
+          "MaskFeat",
+          "87.0",
+          "88.3",
+          "80.4"
+        ],
+        [
+          "VideoMAE",
+          "87.4",
+          "-",
+          "-"
+        ],
+        [
+          "X-CLIP",
+          "87.7",
+          "88.3",
+          "-"
+        ],
+        [
+          "CoVeR",
+          "87.2",
+          "87.9",
+          "78.5"
+        ],
+        [
+          "CoCa (frozen)",
+          "88.0",
+          "88.5",
+          "81.1"
+        ],
+        [
+          "CoCa (finetuned)",
+          "88.9",
+          "89.4",
+          "82.7"
+        ],
+        [
+          "EVA",
+          "89.7",
+          "89.8",
+          "82.9"
+        ]
+      ],
+      "source": "Table 6 (EVA trained 40 epochs on Kinetics-722 then 1-2 epoch fine-tunes per dataset)"
+    },
+    {
+      "title": "COCO object detection and instance segmentation (Table 7)",
+      "columns": [
+        "Model",
+        "#Params",
+        "Pre-train data",
+        "TTA",
+        "APbox val",
+        "APmask val",
+        "APbox test-dev",
+        "APmask test-dev"
+      ],
+      "rows": [
+        [
+          "Mask DINO",
+          "223M",
+          "IN-21K (14M) + O365",
+          "yes",
+          "-",
+          "54.5",
+          "-",
+          "54.7"
+        ],
+        [
+          "BEiT-3 (CMask R-CNN)",
+          "1074M",
+          "merged data (IN-21K + img-txt + text)",
+          "yes",
+          "-",
+          "-",
+          "63.7",
+          "54.8"
+        ],
+        [
+          "FD-SwinV2-G (HTC++)",
+          "≥3000M",
+          "IN-21K-ext-70M + O365",
+          "yes",
+          "-",
+          "-",
+          "64.2",
+          "55.4"
+        ],
+        [
+          "FocalNet (DINO)",
+          "746M",
+          "IN-21K (14M) + O365",
+          "yes",
+          "64.2",
+          "-",
+          "64.4",
+          "-"
+        ],
+        [
+          "Group DETRv2 (DINO)",
+          "629M",
+          "IN-1K (1M) + O365",
+          "yes",
+          "-",
+          "-",
+          "64.5",
+          "-"
+        ],
+        [
+          "EVA (CMask R-CNN)",
+          "1074M",
+          "merged-30M + O365",
+          "no",
+          "64.2",
+          "55.0",
+          "64.4",
+          "55.5"
+        ],
+        [
+          "EVA (CMask R-CNN)",
+          "1074M",
+          "merged-30M + O365",
+          "yes",
+          "64.5",
+          "-",
+          "64.7",
+          "-"
+        ]
+      ],
+      "source": "Table 7 (canonical R-CNN framework; TTA = test-time augmentation)"
+    },
+    {
+      "title": "LVISv1.0 detection and the LVIS-COCO gap (Tables 8a, 8b)",
+      "columns": [
+        "Model",
+        "APbox",
+        "APmask",
+        "APrare mask",
+        "APboundary"
+      ],
+      "rows": [
+        [
+          "2020 competition 1st (LVISval)",
+          "-",
+          "41.5",
+          "-",
+          "-"
+        ],
+        [
+          "2021 competition 1st (LVISval)",
+          "-",
+          "49.2",
+          "45.4",
+          "44.1"
+        ],
+        [
+          "ViTDet-H",
+          "53.4",
+          "48.1",
+          "36.9",
+          "-"
+        ],
+        [
+          "EVA (single-scale test)",
+          "62.2",
+          "55.0",
+          "48.3",
+          "48.3"
+        ]
+      ],
+      "source": "Table 8a (LVISv1.0 val; APrare mask and APboundary per the LVIS 2021 challenge). Table 8b gap column: EVA's LVIS-minus-COCO Δ is 1.9 APbox and 0.0 APmask vs 9.8/5.3 for the previous best"
+    },
+    {
+      "title": "Semantic segmentation on ADE20K and COCO-Stuff-164K (Table 9)",
+      "columns": [
+        "Model",
+        "Crop size",
+        "ADE20K mIoUss",
+        "ADE20K mIoUms",
+        "COCO-Stuff mIoUss"
+      ],
+      "rows": [
+        [
+          "HorNet",
+          "640²",
+          "57.5",
+          "57.9",
+          "-"
+        ],
+        [
+          "SeMask",
+          "640²",
+          "57.0",
+          "58.3",
+          "-"
+        ],
+        [
+          "SwinV2-G",
+          "896²",
+          "59.3",
+          "59.9",
+          "-"
+        ],
+        [
+          "Mask DINO",
+          "896²",
+          "59.5",
+          "60.8",
+          "-"
+        ],
+        [
+          "FD-SwinV2-G",
+          "896²",
+          "-",
+          "61.4",
+          "-"
+        ],
+        [
+          "ViT-Adapter",
+          "896²",
+          "61.2",
+          "61.5",
+          "52.3"
+        ],
+        [
+          "BEiT-3",
+          "896²",
+          "62.0",
+          "62.8",
+          "-"
+        ],
+        [
+          "EVA",
+          "896²",
+          "61.5",
+          "62.3",
+          "53.4"
+        ]
+      ],
+      "source": "Table 9 (ViT-Adapter + Mask2Former pipeline with weakened adaptation due to 40GB VRAM)"
+    },
+    {
+      "title": "EVA-CLIP zero-shot classification across 12 benchmarks (Table 10b)",
+      "columns": [
+        "Model",
+        "IN-1K",
+        "IN-V2",
+        "IN-Adv.",
+        "IN-Ren.",
+        "IN-Ske.",
+        "ObjectNet",
+        "CIFAR-10",
+        "CIFAR-100",
+        "Δ↓",
+        "UCF-101",
+        "K-400",
+        "K-600",
+        "K-700",
+        "avg. all"
+      ],
+      "rows": [
+        [
+          "OpenAI CLIP-L",
+          "75.5",
+          "69.9",
+          "70.8",
+          "87.8",
+          "59.6",
+          "69.0",
+          "95.6",
+          "75.9",
+          "3.4",
+          "76.4",
+          "64.5",
+          "64.2",
+          "57.7",
+          "72.2"
+        ],
+        [
+          "ALIGN",
+          "76.4",
+          "70.1",
+          "75.8",
+          "92.2",
+          "64.8",
+          "72.2",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-",
+          "-"
+        ],
+        [
+          "Open CLIP-H",
+          "78.0",
+          "70.9",
+          "59.3",
+          "89.3",
+          "66.6",
+          "69.7",
+          "97.5",
+          "84.7",
+          "5.7",
+          "78.2",
+          "63.1",
+          "63.6",
+          "56.1",
+          "73.1"
+        ],
+        [
+          "Open CLIP-g",
+          "76.6",
+          "69.6",
+          "57.2",
+          "88.7",
+          "65.2",
+          "67.5",
+          "97.1",
+          "83.9",
+          "5.8",
+          "77.7",
+          "61.7",
+          "62.2",
+          "55.0",
+          "71.9"
+        ],
+        [
+          "EVA CLIP-g",
+          "78.5",
+          "71.5",
+          "73.6",
+          "92.5",
+          "67.3",
+          "72.3",
+          "98.3",
+          "88.7",
+          "2.5",
+          "76.1",
+          "65.2",
+          "64.4",
+          "58.4",
+          "75.7"
+        ]
+      ],
+      "source": "Table 10b (Δ↓ = gap between averaged performance on ImageNet-{1K,V2,Adv.,Ren.,Ske.} & ObjectNet and original IN-1K; avg. all = mean over all 12 benchmarks)"
+    },
+    {
+      "title": "EVA-CLIP on ImageNet-1K: best self-supervised result (Table 11)",
+      "columns": [
+        "Method",
+        "Zero-shot",
+        "Linear probing",
+        "Fine-tuning"
+      ],
+      "rows": [
+        [
+          "Previous best (Open CLIP-H / iBOT / dBOT)",
+          "78.0",
+          "82.3",
+          "89.1"
+        ],
+        [
+          "EVA-CLIP",
+          "78.5",
+          "86.5",
+          "89.4"
+        ]
+      ],
+      "source": "Table 11 (zero-shot/linear/fine-tune from the EVA-CLIP vision encoder; refs a: Open CLIP-H, b: iBOT, c: dBOT)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "The simplest MIM objective scales: regress masked CLIP features and nothing else.",
+      "evidence": "ViT-B pilots show tokenization and distillation add no consistent gain (85.0/52.6 CLIP-FT baseline vs 85.5/53.3 for direct regression), and 1.0B EVA reaches 89.7 top-1 on IN-1K with a linear classifier.",
+      "source": "Table 2, Table 4"
+    },
+    {
+      "claim": "EVA generalizes better than every compared model on ImageNet variants.",
+      "evidence": "EVA's averaged top-1 over the six IN-1K variants is 84.0 with a Δ of only 5.6, versus 78.5/10.1 for BEiT and 75.2/12.6 for MAE.",
+      "source": "Table 5"
+    },
+    {
+      "claim": "One encoder tops detection, segmentation and video with canonical heads.",
+      "evidence": "COCO 64.5/64.7 APbox with TTA, LVIS 62.2 APbox (gap to COCO only 1.9 vs 9.8 before), ADE20K 62.3 mIoUms, Kinetics-400 89.7 top-1.",
+      "source": "Tables 7, 8, 9, 6"
+    },
+    {
+      "claim": "MIM initialization makes billion-scale CLIP training cheaper and more stable.",
+      "evidence": "EVA-CLIP-g trains in stable fp16 at batch 41k on 256 A100s (~1/3 of Open CLIP-g's GPUs) and tops 11 of 12 zero-shot benchmarks with avg. all 75.7 vs 73.1 (Open CLIP-H).",
+      "source": "Table 10b, Section 2.3.5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-1 accuracy",
+      "meaning": "Fraction of images whose highest-scoring predicted class is correct; used for ImageNet-1K classification, Kinetics video action recognition, and CLIP zero-shot evaluation.",
+      "better": "higher",
+      "context": "IN-1K val after IN-21K intermediate + 10-epoch fine-tune; Kinetics after K-722 intermediate; zero-shot without any labels"
+    },
+    {
+      "name": "APbox",
+      "meaning": "COCO-style average precision for bounding-box detection averaged over IoU thresholds.",
+      "better": "higher",
+      "context": "COCO val/test-dev and LVISv1.0 val with CMask R-CNN"
+    },
+    {
+      "name": "APmask",
+      "meaning": "Average precision for instance segmentation masks over IoU thresholds.",
+      "better": "higher",
+      "context": "COCO val/test-dev and LVISv1.0 val"
+    },
+    {
+      "name": "APrare mask",
+      "meaning": "LVIS-defined average precision restricted to rare categories (< 10 instances per image region).",
+      "better": "higher",
+      "context": "LVISv1.0 val only"
+    },
+    {
+      "name": "mIoUss / mIoUms",
+      "meaning": "Mean intersection-over-union for semantic segmentation under single-scale (ss) or multi-scale (ms) evaluation.",
+      "better": "higher",
+      "context": "ADE20K (150 classes) and COCO-Stuff-164K (172 classes)"
+    },
+    {
+      "name": "Δ (variant gap)",
+      "meaning": "Gap between averaged accuracy on shifted ImageNet variants and original IN-1K top-1; measures bias toward the original validation set.",
+      "better": "lower",
+      "context": "Table 5 (six IN-1K variants) and Table 10b (ImageNet-{1K,V2,Adv.,Ren.,Ske.} & ObjectNet)"
+    }
+  ],
+  "experiments": "Pilot ViT-B ablations on tokenization and distillation (Table 2); 1.0B pre-training on 29.6M public images for 150 epochs (Table 3); ImageNet-1K classification and robustness on six variants (Tables 4-5); Kinetics-400/600/700 video action recognition (Table 6); COCO and LVISv1.0 detection + instance segmentation (Tables 7-8); ADE20K and COCO-Stuff-164K semantic segmentation (Table 9); and EVA-CLIP-g zero-shot evaluation on 12 image/video benchmarks plus IN-1K zero-shot/linear/fine-tune (Tables 10-11).",
+  "limitations": "The paper's own caveats: (1) EVA trails BEiT-3 on ADE20K (61.5/62.3 vs 62.0/62.8 mIoUss/ms), which the authors suspect is partially due to their weakened architectural configurations forced by 40GB VRAM; (2) the 'public data only' claim carries a footnote — the CLIP teacher itself was trained on a 400M image-text dataset, so EVA implicitly borrows knowledge from it; (3) fp16 with dynamic loss scaling was needed (bfloat16 deemed unnecessary but fp16 still requires care at this scale); (4) evaluation timestamps are from Nov 10, 2022, so some 'state of the art' claims are already superseded.",
+  "glossary": [
+    {
+      "term": "MIM (masked image modeling)",
+      "explanation": "Pre-training by corrupting input patches and asking the model to reconstruct the missing content; EVA reconstructs CLIP features instead of pixels or token IDs."
+    },
+    {
+      "term": "CLIP features (as teacher)",
+      "explanation": "Per-patch features from OpenAI's CLIP-L/14 vision tower — image-text aligned embeddings trained on 400M pairs, used frozen as regression targets."
+    },
+    {
+      "term": "Block-wise masking",
+      "explanation": "Removing contiguous rectangular blocks of patches (here 40%) rather than isolated patches, making reconstruction a semantic task."
+    },
+    {
+      "term": "ViT-G / EVA-G",
+      "explanation": "Giant vanilla ViT configuration (patch 14, 40 layers, hidden 1408, MLP 6144, 16 heads, 1011M params); EVA-G drops relative position embeddings and layer-scale."
+    },
+    {
+      "term": "Intermediate fine-tuning",
+      "explanation": "A supervised middle stage (e.g., ImageNet-21K, 60 epochs) between pre-training and the final small-dataset fine-tune; costs ~1/5 of EVA's MIM pre-training."
+    },
+    {
+      "term": "Linear probing",
+      "explanation": "Freezing the encoder and training only a linear classifier on top; EVA-CLIP scores 86.5 top-1 on IN-1K this way."
+    },
+    {
+      "term": "LVISv1.0",
+      "explanation": "Long-tail instance segmentation benchmark with 1,200+ categories and ~2M masks; nearly the same images as COCO but 15x more categories."
+    },
+    {
+      "term": "EVA-CLIP",
+      "explanation": "A 1.1B CLIP whose vision tower is initialized from EVA and language tower from CLIP-L, contrastively trained on LAION-400M."
+    },
+    {
+      "term": "Kinetics-722 (K-722)",
+      "explanation": "Merged, de-duplicated set of K-400 + K-600 + K-700 videos (0.63M train videos, 722 classes) used for EVA's video intermediate fine-tune."
+    },
+    {
+      "term": "fp16 dynamic loss scaling",
+      "explanation": "Half-precision training with automatic gradient rescaling; stable for all of EVA's pre-training and for EVA-CLIP contrastive training."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "masked image modeling",
+      "meaning": "Reconstruct corrupted image content; EVA reconstructs CLIP features, not pixels.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "vanilla ViT",
+      "meaning": "Plain transformer encoder with no relative positions or layer-scale tricks.",
+      "foundation": "transformer"
+    },
+    {
+      "term": "CLIP features",
+      "meaning": "Image-text aligned embeddings from a frozen CLIP teacher used as MIM targets.",
+      "foundation": "vision-language"
+    },
+    {
+      "term": "masked feature regression",
+      "meaning": "EVA's pretext: predict frozen CLIP features at masked patches via cosine loss.",
+      "foundation": null
+    },
+    {
+      "term": "progressive scale-up",
+      "meaning": "Grow CLIP from CLIP-L 430M to EVA CLIP-g 1.1B via MIM-initialized vision tower.",
+      "foundation": "contrastive-learning"
+    },
+    {
+      "term": "state of the art",
+      "meaning": "Best reported result; EVA set IN-1K, LVIS, COCO, ADE20K, Kinetics records with public data.",
+      "foundation": null
+    },
+    {
+      "term": "long-tail recognition",
+      "meaning": "LVIS-style benchmarks where rare categories dominate; EVA's COCO-LVIS gap is 1.9 AP.",
+      "foundation": "iou-map"
+    },
+    {
+      "term": "zero-shot classification",
+      "meaning": "Predict unseen classes from text prompts; EVA-CLIP reaches 78.5 top-1 on IN-1K.",
+      "foundation": "vision-language"
+    }
+  ],
+  "discussion_questions": [
+    "Why does regressing frozen CLIP features beat both pixel reconstruction (MAE) and discrete-token reconstruction (BEiT-v2) at billion scale?",
+    "The CLIP teacher saw 400M image-text pairs — in what sense is EVA's 'public data only' pre-training independent of that corpus?",
+    "EVA-CLIP trains more cheaply from an EVA initialization; would interleaving MIM and contrastive stages beat both one-shot recipes at 10B scale?"
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vision Transformer (ViT)",
+      "one_line": "Split an image into patches and process them with a plain transformer encoder.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Masked image modeling",
+      "one_line": "Pre-train by predicting masked-out image content from visible context.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "CLIP",
+      "one_line": "Contrastively align image and text embeddings so either can query the other.",
+      "learn": "contrastive-learning"
+    },
+    {
+      "concept": "Cosine similarity loss",
+      "one_line": "Compare feature directions only, ignoring magnitudes.",
+      "learn": "embeddings"
+    }
+  ],
+  "reading_guide": "Read Section 2.2 first — the pretext task, data merge, and hyper-parameters are all there, and Table 3 packs the whole training recipe. Table 2's pilot ablation is the intellectual core: it justifies every simplification. Sections 2.3.1-2.3.4 are downstream evidence (one table each); Section 2.3.5 plus Table 10 is the EVA-CLIP story and the paper's most consequential result. The appendix Tables 12-19 hold every fine-tuning setting you would need to reproduce.",
+  "read_first": [
+    "vit-iclr2021",
+    "clip-icml2021",
+    "mae-cvpr2022"
+  ],
+  "read_next": [
+    "dinov2-tmlr2024",
+    "beit3-cvpr2023"
+  ],
+  "remember": [
+    "Simplest MIM wins at scale: regress frozen CLIP features, no tokenizer, no text.",
+    "1.0B params, 29.6M public images, 150 epochs → 89.7 IN-1K with a linear head.",
+    "EVA initializes EVA-CLIP-g: stable fp16 contrastive training on 1/3 the GPUs."
+  ],
+  "self_check": [
+    {
+      "q": "What exactly is EVA's pre-training target and how is it computed?",
+      "a": "Frozen OpenAI CLIP-L/14 vision-tower features at masked patches; EVA's normalized output is projected by one linear layer and matched with negative cosine similarity."
+    },
+    {
+      "q": "Which two components did the pilot experiments show are unnecessary?",
+      "a": "Semantic feature tokenization (BEiT-style) and feature distillation — neither gave consistent gains over direct CLIP-feature regression."
+    },
+    {
+      "q": "Why can EVA-CLIP train in fp16 while Open CLIP-H/g needed bfloat16?",
+      "a": "Initializing the vision tower from MIM-pre-trained EVA stabilized the contrastive training, letting a batch of 41k run on 256 A100s without bfloat16."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Full 224x224 image] --> B[Frozen CLIP-L/14 teacher: per-patch CLIP features]\n  A --> C[Block-wise mask 40% of patches with MASK]\n  C --> D[Vanilla ViT-G 1011M: encode visible patches]\n  D --> E[Normalize + linear projection at masked positions]\n  B --> F[Negative cosine similarity loss]\n  E --> F\n  F --> G[EVA 1.0B weights]\n  G --> H[Linear/finetune heads: IN-1K 89.7, COCO, LVIS, ADE20K, Kinetics]\n  G --> I[Init vision tower of 1.1B EVA-CLIP on LAION-400M]"
+  },
+  "figure_anim": {
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"focus": [], "caption": "The whole story in one picture: EVA is grown from CLIP by masked pre-training on a large image corpus, and the resulting giant model then transfers to a long list of downstream vision tasks without any text-based training."},
+      {"focus": [[0.05, 0.0, 0.40, 0.30]], "caption": "The recipe label on the left: scaling up via MIM pre-training, meaning masked image modeling, using 30 million images and 150 epochs of training, with the data size and epoch count highlighted in red as the two ingredients that make the scale-up work."},
+      {"focus": [[0.0, 0.32, 0.19, 0.66]], "caption": "The starting point is the frozen CLIP vision tower, the image-text aligned model shown as the gray block. EVA does not train from scratch; it keeps CLIP as the teacher whose features the student must reproduce at masked patches."},
+      {"focus": [[0.27, 0.30, 0.53, 1.0]], "caption": "After masked pre-training, the student grows into EVA, the purple block, with 1.0 billion parameters. Regressing CLIP features at masked spots scales cleanly to this size, which is the paper's central finding."},
+      {"focus": [[0.40, 0.10, 0.68, 0.30]], "caption": "The arrow in the middle marks downstream transfer: the pre-trained EVA weights are reused as initialization for other vision models and tasks, instead of being used directly as a classifier."},
+      {"focus": [[0.57, 0.30, 1.0, 1.0]], "caption": "The transfer list on the right: image classification, video action classification, object detection, instance segmentation, semantic segmentation, and scaling up an even larger CLIP model, showing that one pre-trained EVA serves many downstream needs."}
+    ]
+  },  "pseudocode": "# EVA pre-training (one iteration)\nload image, resize to 224x224\n# Step 1: frozen CLIP-L/14 teacher extracts per-patch features\nT = clip_teacher(image)                # targets, no gradients\n# Step 2: block-wise masking, ratio 0.4\nvisible, masked = block_mask(patches, ratio=0.4)\n# Step 3: vanilla ViT-G encodes visible patches only\nH = evit(visible)                      # 1011M params\n# Step 4: normalize + linear projection at masked positions\nZ = linear(normalize(H[masked]))       # Eq. 2\n# Step 5: negative cosine similarity to teacher features\nloss = -cos_sim(Z, T[masked])          # Eq. 3\nloss.backward(); optimizer.step()      # AdamW lr 1e-3, batch 4096, 150 epochs\n# Step 6: billion-scale pre-training — this loop repeats over 29.6M images on 128 A100s\n# Step 7: downstream — intermediate FT on IN-21K, then per-task heads\n# Step 8: EVA-CLIP — init vision tower from EVA, contrastive train on LAION-400M",
+  "analogy": "EVA is a student copying a master palette instead of painting from scratch: CLIP saw 400M captioned images, so EVA just reproduces CLIP colors at masked spots. No text enters the lessons, yet the student speaks the master language — which is why it initializes a giant CLIP so smoothly.",
+  "toy_example": "Toy illustration (toy numbers, not from the paper): pretend CLIP features live in 4 dimensions. A masked patch's true teacher feature is [3, 4, 0, 0]; a fresh student outputs [1, 1, 1, 1] after normalization+projection. Cosine similarity between them is 0.70, so the loss is -0.70; after gradient steps the student's output drifts toward [3, 4, 0, 0]'s direction and the loss approaches -1. EVA scales this tiny exercise to 1.0B parameters and 29.6M images.",
+  "paper_figures": [
+    {
+      "file": "assets/figs/eva-cvpr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: a frozen CLIP block feeds MIM pre-training (30M image data, 150 epochs) to grow EVA to 1.0B parameters (purple block). Right: the same EVA transfers to image classification, video action, detection, instance and semantic segmentation, and scaling up a larger CLIP. This is the paper's only figure — every other result is a table.",
+      "caption": "Figure 1. An illustration of this work. We find with sufficient image data (30M) and compute (150 epochs), simply regressing the masked out image-text aligned vision features (i.e., CLIP features) scales up well (to 1.0B parameters) and transfers well to various downstream tasks."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/eva-cvpr2023.js",
+    "caption": "Five-scene walkthrough: the CLIP teacher as target extractor, block-wise 40% masking, normalize-and-project regression with cosine loss, the 29.6M-image 150-epoch scale-up, and the headline results (IN-1K 89.7, LVIS 62.2 AP, EVA-CLIP-g 75.7 avg zero-shot)."
+  },
+  "sources": [
+    "https://arxiv.org/abs/2211.07636",
+    "https://github.com/baaivision/EVA",
+    "https://doi.org/10.1109/cvpr52729.2023.01855"
+  ],
+  "verified": true
+}

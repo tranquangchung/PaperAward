@@ -1,0 +1,741 @@
+{
+  "id": "llmint8-neurips2022",
+  "title": "LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale",
+  "authors": [
+    "Tim Dettmers",
+    "Mike Lewis",
+    "Younes Belkada",
+    "Luke Zettlemoyer"
+  ],
+  "year": 2022,
+  "venue": "NeurIPS 2022",
+  "conference": "NeurIPS",
+  "domain": "nlp",
+  "difficulty": 3,
+  "arxiv_id": "2208.07339",
+  "pdf_url": "https://arxiv.org/pdf/2208.07339",
+  "code_url": "https://github.com/TimDettmers/bitsandbytes",
+  "award": null,
+  "verified": true,
+  "tags": [
+    "quantization",
+    "int8",
+    "inference",
+    "outlier-features",
+    "efficiency"
+  ],
+  "one_liner": "Int8 inference for 175B transformers: quantize everything except the handful of outlier feature dimensions, which stay in 16-bit.",
+  "tldr": "LLM.int8() halves LLM inference memory with near-zero degradation: vector-wise int8 quantization handles 99.9% of matrix multiply values, while mixed-precision decomposition keeps the sparse, critical outlier feature dimensions in 16-bit.",
+  "keywords": [
+    {
+      "term": "int8 quantization",
+      "meaning": "mapping fp16 tensors into the integer range [-127, 127] via scaling constants",
+      "foundation": "mixed-precision"
+    },
+    {
+      "term": "vector-wise quantization",
+      "meaning": "separate scaling constant per row and per column instead of one per tensor",
+      "foundation": "mixed-precision"
+    },
+    {
+      "term": "mixed-precision decomposition",
+      "meaning": "split matmul into 16-bit outlier columns plus an int8 remainder",
+      "foundation": "mixed-precision"
+    },
+    {
+      "term": "outlier features",
+      "meaning": "few hidden dimensions with activation magnitudes 3-20x larger than the rest",
+      "foundation": "normalization"
+    },
+    {
+      "term": "dequantization",
+      "meaning": "rescaling the int32 accumulator back to fp16 by constant outer product",
+      "foundation": "mixed-precision"
+    },
+    {
+      "term": "phase shift",
+      "meaning": "sudden onset of outliers in all layers near 6.7B parameters",
+      "foundation": "scaling-laws"
+    },
+    {
+      "term": "zero-shot evaluation",
+      "meaning": "task accuracy without fine-tuning, used to track quality across scales",
+      "foundation": "llm-evaluation"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"X fp16 (s x h)\"] --> SPLIT{\"feature dim in outlier set O?\"}\n  W[\"W fp16 (h x o)\"] --> SPLIT\n  SPLIT --> |\"outlier columns O\"| FP[\"16-bit matmul\"]\n  SPLIT --> |\"99.9% remainder\"| VQ[\"vector-wise absmax: row Cx, column Cw\"]\n  VQ --> Q[\"int8 matmul -> int32\"]\n  Q --> DQ[\"dequantize: outer product Cx Cw / (127*127)\"]\n  FP --> ADD[\"accumulate fp16\"]\n  DQ --> ADD\n  ADD --> OUT[\"Out fp16\"]"
+  },
+  "idea_in_5": "Past ~6.7B parameters, transformers develop a handful of hidden dimensions with huge activation magnitudes, breaking int8 quantization. These outlier features are sparse: at most 7 dimensions holding 0.1% of values. Yet zeroing them raises perplexity by 600-1000%. So LLM.int8() multiplies them in 16-bit via mixed-precision decomposition. Everything else is multiplied in int8 with per-row and per-column scaling constants, halving memory with no accuracy loss up to 175B.",
+  "analogy": "Moving house: most boxes ship by cheap freight (int8), but the few fragile heirlooms (outlier columns) travel by armored truck (16-bit). One giant fragile item ruins a single-price shipment, so you separate it first.",
+  "toy_example": "Toy numbers: one token vector $X = [8, 1, 0.03]$ times weight column $W = [1, -2, 3]$. True product $8 - 2 + 0.09 = 6.09$. Naive absmax scales $X$ by $127/8 = 15.875$, giving $[127, 16, 0]$ — the 0.03 vanishes. With $W$ scaled by $127/3 = 42.33$: int32 dot $= 127 \\cdot 42 + 16 \\cdot (-85) = 3974$; dequantized $3974 / (15.875 \\cdot 42.33) = 5.91$, off by 0.18. Decomposition sends column 0 (magnitude 8 ≥ 6) to the 16-bit branch: $8 \\cdot 1 = 8$. Remaining $[1, 0.03]$ scaled by 127 gives $[127, 4]$; int32 $= 127 \\cdot (-85) + 4 \\cdot 127 = -10287$; dequantized $-10287 / (127 \\cdot 42.33) = -1.913$. Total $8 - 1.913 = 6.087$, error 0.003 — about 60x smaller than the 0.18 of naive absmax.",
+  "walkthrough": [
+    {
+      "title": "Detect outlier feature dimensions",
+      "what": "In each matrix multiply, collect the feature dimensions of the input that contain any value with magnitude ≥ 6.",
+      "input": "fp16 input X of the matrix multiply",
+      "output": "set O of outlier feature dimensions (at most 7 observed up to 13B)",
+      "why": "Only these dimensions destroy quantization precision; isolating them confines the damage."
+    },
+    {
+      "title": "Split the matrices",
+      "what": "Separate X and W into outlier submatrices (columns/rows in O) and a regular remainder containing everything else.",
+      "input": "X (s x h) and W (h x o) in fp16",
+      "output": "outlier blocks and remainder blocks",
+      "why": "Separation lets each branch use the precision its values need."
+    },
+    {
+      "title": "Vector-wise absmax constants",
+      "what": "Compute the absolute maximum of each remainder row of X and each remainder column of W; these are the per-vector scaling constants Cx and Cw.",
+      "input": "remainder blocks of X and W",
+      "output": "row constants Cx and column constants Cw",
+      "why": "Per-vector constants keep one large value from crushing the precision of the whole tensor."
+    },
+    {
+      "title": "Quantize the remainder to int8",
+      "what": "Multiply X and W by 127/Cx and 127/Cw and round to nearest integer, storing the remainder in 8-bit integers.",
+      "input": "remainder blocks and constants Cx, Cw",
+      "output": "int8 matrices Xi8 and Wi8",
+      "why": "int8 halves memory versus fp16 and runs on int8 tensor cores."
+    },
+    {
+      "title": "int8 matmul and dequantize",
+      "what": "Multiply the int8 matrices into an int32 accumulator, then rescale by the outer product of Cx and Cw divided by 127*127.",
+      "input": "Xi8, Wi8, constants Cx, Cw",
+      "output": "fp16 regular output block",
+      "why": "The integer product must be rescaled back to fp16 magnitude before combining."
+    },
+    {
+      "title": "16-bit outlier matmul",
+      "what": "Multiply the outlier columns of X and the matching rows of W in fp16 as a separate small matrix product.",
+      "input": "outlier blocks of X and W",
+      "output": "fp16 outlier output block",
+      "why": "Outliers need full precision; they are few, so this branch is cheap."
+    },
+    {
+      "title": "Accumulate and deploy",
+      "what": "Add both branch outputs in fp16; apply to every FFN and attention projection at load time, with no retraining.",
+      "input": "both fp16 output blocks",
+      "output": "final fp16 layer output",
+      "why": "Post-hoc application keeps existing checkpoints reusable and avoids quantization-aware training."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: detect outlier dimensions (per matmul)\nO = {h : max(abs(X[:,h])) >= 6}\n# Step 2: split into outlier and remainder blocks\nX_out, X_reg = split_columns(X, O); W_out, W_reg = split_rows(W, O)\n# Step 3: vector-wise absmax constants\nCx = max(abs(X_reg), axis=1); Cw = max(abs(W_reg), axis=0)\n# Step 4: quantize remainder to int8\nXi8 = round(X_reg * (127 / Cx)); Wi8 = round(W_reg * (127 / Cw))\n# Step 5: int8 matmul, int32 accumulate, dequantize\nOut32 = matmul(Xi8, Wi8); Out_reg = Out32 * outer(Cx, Cw) / (127 * 127)\n# Step 6: 16-bit matmul for outlier dimensions\nOut_out = matmul(X_out, W_out)\n# Step 7: accumulate branches in fp16\nOut = Out_out + Out_reg"
+  },
+  "key_equations": [
+    {
+      "latex": "X^{i8} = \\left\\lfloor \\frac{127}{\\max_{ij}(|X^{f16}_{ij}|)} X^{f16} \\right\\rceil",
+      "intuition": "Divide by the tensor's largest absolute value and scale into [-127, 127]; one global constant per tensor, the default quantizer.",
+      "symbols": [
+        {
+          "symbol": "X^{f16}",
+          "meaning": "input tensor in 16-bit floating point"
+        },
+        {
+          "symbol": "X^{i8}",
+          "meaning": "quantized tensor stored in 8-bit integers"
+        },
+        {
+          "symbol": "\\max_{ij}(|X^{f16}_{ij}|)",
+          "meaning": "largest absolute value in the whole tensor (infinity norm)"
+        },
+        {
+          "symbol": "\\lfloor \\cdot \\rceil",
+          "meaning": "rounding to the nearest integer"
+        }
+      ],
+      "explanation": "The scale $127/\\max$ maps the tensor's extreme value to 127; a single outlier anywhere in the tensor shrinks this scale and crushes the resolution available to every other value."
+    },
+    {
+      "latex": "nd_x = \\frac{2 \\cdot 127}{\\max_{ij}(X_{ij}) - \\min_{ij}(X_{ij})}, \\quad X^{i8} = \\lfloor nd_x X^{f16} \\rceil",
+      "intuition": "Asymmetric (zeropoint) quantization stretches the observed range onto the full [-127, 127] window instead of a symmetric one.",
+      "symbols": [
+        {
+          "symbol": "nd_x",
+          "meaning": "normalized dynamic range scale factor"
+        },
+        {
+          "symbol": "\\max_{ij}, \\min_{ij}",
+          "meaning": "tensor-wide largest and smallest value"
+        },
+        {
+          "symbol": "z_{px}",
+          "meaning": "zeropoint shift that recenters the distribution"
+        },
+        {
+          "symbol": "X^{i8}",
+          "meaning": "quantized int8 tensor"
+        }
+      ],
+      "explanation": "For asymmetric distributions such as one-sided outliers, absmax leaves half the codes unused; zeropoint uses all of them, which is why it beats absmax in Table 1 before decomposition."
+    },
+    {
+      "latex": "C^{f16} \\approx \\frac{1}{c_x c_w} C^{i32} \\approx S^{f16} \\cdot A^{i8} B^{i8}",
+      "intuition": "Tensor-wise int8 matmul: quantize both operands with one constant each, multiply into an int32 accumulator, rescale once.",
+      "symbols": [
+        {
+          "symbol": "C^{f16}",
+          "meaning": "fp16 output of the matrix multiplication"
+        },
+        {
+          "symbol": "A^{i8}, B^{i8}",
+          "meaning": "quantized int8 operand matrices"
+        },
+        {
+          "symbol": "C^{i32}",
+          "meaning": "32-bit integer accumulator of the int8 product"
+        },
+        {
+          "symbol": "c_x, c_w",
+          "meaning": "tensor-wise scaling constants of the two operands"
+        },
+        {
+          "symbol": "S^{f16}",
+          "meaning": "combined fp16 dequantization scale"
+        }
+      ],
+      "explanation": "This is equation 6 of the paper; the single constants $c_x, c_w$ are exactly what outlier features destroy, motivating finer granularity next."
+    },
+    {
+      "latex": "C^{f16} \\approx \\frac{1}{c_x \\otimes c_w} C^{i32} = S \\cdot A^{i8} B^{i8}",
+      "intuition": "Vector-wise quantization: every row of the activation and every column of the weight gets its own scaling constant.",
+      "symbols": [
+        {
+          "symbol": "c_x",
+          "meaning": "per-row scaling constants of X (127 / row absmax), in $R^{s}$"
+        },
+        {
+          "symbol": "c_w",
+          "meaning": "per-column scaling constants of W (127 / column absmax), in $R^{o}$"
+        },
+        {
+          "symbol": "\\otimes",
+          "meaning": "outer product combining the two constant vectors"
+        },
+        {
+          "symbol": "C^{i32}",
+          "meaning": "int32 accumulator of the int8 matmul"
+        }
+      ],
+      "explanation": "Equation 7. Each inner product is denormalized by $1/(c_{x,i} c_{w,j})$, equivalently the whole product by the outer product $c_x \\otimes c_w$; this holds up to 2.7B parameters but not past outlier emergence."
+    },
+    {
+      "latex": "C^{f16} \\approx \\sum_{h \\in O} X^{h}_{f16} W^{h}_{f16} + S^{f16} \\sum_{h \\notin O} X^{h}_{i8} W^{h}_{i8}",
+      "intuition": "Mixed-precision decomposition: outlier feature dimensions multiply in fp16, the remaining 99.9% of dimensions multiply in int8.",
+      "symbols": [
+        {
+          "symbol": "O",
+          "meaning": "set of outlier feature dimensions with magnitude above threshold 6"
+        },
+        {
+          "symbol": "h",
+          "meaning": "a feature (hidden) dimension, the contraction index"
+        },
+        {
+          "symbol": "X^{h}_{f16}, W^{h}_{f16}",
+          "meaning": "outlier column of X and row of W kept in fp16"
+        },
+        {
+          "symbol": "X^{h}_{i8}, W^{h}_{i8}",
+          "meaning": "remainder column and row quantized to int8"
+        },
+        {
+          "symbol": "S^{f16}",
+          "meaning": "dequantization scale of the int8 branch"
+        }
+      ],
+      "explanation": "Equation 8, the core of LLM.int8(). Because $|O| \\leq 7$, the fp16 branch costs about 0.1% extra memory while the memory-hungry 99.9% of values stay in int8."
+    }
+  ],
+  "metrics": [
+    {
+      "name": "C4 validation perplexity",
+      "meaning": "language-model perplexity on C4 validation, a sensitive gauge of quantization damage",
+      "better": "lower",
+      "context": "Table 1 scales 125M-13B models; LLM.int8() stays within 0.2 of 32-bit at every size."
+    },
+    {
+      "name": "mean zero-shot accuracy",
+      "meaning": "average accuracy on WinoGrande, HellaSwag, PIQA and LAMBADA across OPT sizes",
+      "better": "higher",
+      "context": "Figure 1: 8-bit absmax collapses from 6.7B (near random from 13B) while LLM.int8() tracks the 16-bit curve to 175B."
+    },
+    {
+      "name": "per-token generation latency",
+      "meaning": "end-to-end milliseconds per generated token for BLOOM-176B on A100s",
+      "better": "lower",
+      "context": "Table 6: 239 ms for 16-bit on 8 GPUs versus 246-253 ms for int8 on 8 or even 3-4 GPUs."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "C4 validation perplexity of quantization methods across transformer sizes",
+      "columns": [
+        "Method",
+        "125M",
+        "1.3B",
+        "2.7B",
+        "6.7B",
+        "13B"
+      ],
+      "rows": [
+        [
+          "32-bit float",
+          "25.65",
+          "15.91",
+          "14.43",
+          "13.30",
+          "12.45"
+        ],
+        [
+          "Int8 absmax",
+          "87.76",
+          "16.55",
+          "15.11",
+          "14.59",
+          "19.08"
+        ],
+        [
+          "Int8 zeropoint",
+          "56.66",
+          "16.24",
+          "14.76",
+          "13.49",
+          "13.94"
+        ],
+        [
+          "Int8 absmax row-wise",
+          "30.93",
+          "17.08",
+          "15.24",
+          "14.13",
+          "16.49"
+        ],
+        [
+          "Int8 absmax vector-wise",
+          "35.84",
+          "16.82",
+          "14.98",
+          "14.13",
+          "16.48"
+        ],
+        [
+          "Int8 zeropoint vector-wise",
+          "25.72",
+          "15.94",
+          "14.36",
+          "13.38",
+          "13.47"
+        ],
+        [
+          "Int8 absmax row-wise + decomp",
+          "30.76",
+          "16.19",
+          "14.65",
+          "13.25",
+          "12.46"
+        ],
+        [
+          "Absmax LLM.int8() (vec-wise + decomp)",
+          "25.83",
+          "15.93",
+          "14.44",
+          "13.24",
+          "12.45"
+        ],
+        [
+          "Zeropoint LLM.int8() (vec-wise + decomp)",
+          "25.69",
+          "15.92",
+          "14.43",
+          "13.24",
+          "12.45"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Outlier feature statistics: count, spread and top-1 softmax mass with and without outliers",
+      "columns": [
+        "Model",
+        "PPL",
+        "Params",
+        "Outliers",
+        "1-sided",
+        "Layers",
+        "SDims",
+        "Quartiles",
+        "Top-1 w/",
+        "Top-1 wo"
+      ],
+      "rows": [
+        [
+          "GPT2",
+          "33.5",
+          "117M",
+          "1",
+          "1",
+          "25%",
+          "6%",
+          "(-8, -7, -6)",
+          "45%",
+          "19%"
+        ],
+        [
+          "FSEQ",
+          "15.9",
+          "1.3B",
+          "4",
+          "3",
+          "64%",
+          "47%",
+          "(-33, -21, -11)",
+          "39%",
+          "15%"
+        ],
+        [
+          "FSEQ",
+          "14.4",
+          "2.7B",
+          "5",
+          "5",
+          "52%",
+          "18%",
+          "(-25, -16, -9)",
+          "45%",
+          "13%"
+        ],
+        [
+          "GPT-J",
+          "13.8",
+          "6.0B",
+          "6",
+          "6",
+          "62%",
+          "28%",
+          "(-21, -17, -14)",
+          "55%",
+          "10%"
+        ],
+        [
+          "FSEQ",
+          "13.3",
+          "6.7B",
+          "6",
+          "6",
+          "100%",
+          "75%",
+          "(-44, -40, -35)",
+          "35%",
+          "13%"
+        ],
+        [
+          "FSEQ",
+          "12.5",
+          "13B",
+          "7",
+          "6",
+          "100%",
+          "73%",
+          "(-63, -58, -45)",
+          "37%",
+          "16%"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Largest model each hardware setup can run in 8-bit versus 16-bit precision",
+      "columns": [
+        "Class",
+        "Hardware",
+        "GPU memory",
+        "Largest 8-bit",
+        "Largest 16-bit"
+      ],
+      "rows": [
+        [
+          "Enterprise",
+          "8x A100",
+          "80 GB",
+          "OPT-175B / BLOOM",
+          "OPT-175B / BLOOM"
+        ],
+        [
+          "Enterprise",
+          "8x A100",
+          "40 GB",
+          "OPT-175B / BLOOM",
+          "OPT-66B"
+        ],
+        [
+          "Academic server",
+          "8x RTX 3090",
+          "24 GB",
+          "OPT-175B / BLOOM",
+          "OPT-66B"
+        ],
+        [
+          "Academic desktop",
+          "4x RTX 3090",
+          "24 GB",
+          "OPT-66B",
+          "OPT-30B"
+        ],
+        [
+          "Paid cloud",
+          "Colab Pro",
+          "15 GB",
+          "OPT-13B",
+          "GPT-J-6B"
+        ],
+        [
+          "Free cloud",
+          "Colab",
+          "12 GB",
+          "T0/T5-11B",
+          "GPT-2 1.3B"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Inference speedup versus 16-bit matmul for the GPT-3 FFN hidden layer",
+      "columns": [
+        "Method",
+        "2.7B",
+        "6.7B",
+        "13B",
+        "175B"
+      ],
+      "rows": [
+        [
+          "FP16 baseline",
+          "1.00x",
+          "1.00x",
+          "1.00x",
+          "1.00x"
+        ],
+        [
+          "Int8 without overhead",
+          "1.63x",
+          "1.67x",
+          "2.13x",
+          "2.29x"
+        ],
+        [
+          "Vector-wise PyTorch+NVIDIA", "0.50x", "0.65x", "0.91x", "1.50x"
+        ],
+        [
+          "LLM.int8() (vector-wise + decomp)", "0.64x", "0.86x", "1.22x", "1.81x"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "GLUE mean score with 8-bit feed-forward layers (no decomposition)",
+      "columns": [
+        "Method",
+        "GLUE mean"
+      ],
+      "rows": [
+        [
+          "32-bit baseline",
+          "88.61"
+        ],
+        [
+          "32-bit replication",
+          "88.83"
+        ],
+        [
+          "Q-BERT",
+          "86.91"
+        ],
+        [
+          "Q8BERT",
+          "86.75"
+        ],
+        [
+          "PSQ",
+          "88.65"
+        ],
+        [
+          "Vector-wise",
+          "88.81"
+        ]
+      ],
+      "source": "Table 9"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "LLM.int8() is the only quantization scheme that preserves full-precision quality at multi-billion scale.",
+      "evidence": "Table 1: at 13B, LLM.int8() perplexity 12.45 equals the 32-bit 12.45 while int8 absmax degrades to 19.08; Figure 1 shows 16-bit-parity zero-shot accuracy up to 175B.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "A handful of systematic outlier features, not model size per se, determine whether int8 works.",
+      "evidence": "Table 4: at most 7 dimensions (0.1% of features) hold the outlier values (over 35 in the median from 6.7B); zeroing them drops top-1 softmax from ~40% to ~20% and raises perplexity 600-1000%, versus 0.1% for random dimensions.",
+      "source": "Table 4"
+    },
+    {
+      "claim": "int8 inference halves memory, putting 175B models on consumer-GPU servers, with speedups only at large matmul sizes.",
+      "evidence": "Table 3: OPT-175B fits on 8x RTX 3090 in 8-bit but needs 16-bit beyond OPT-66B there; Table 5: LLM.int8() matmuls reach 1.81x speedup at 175B but 0.64x at 2.7B.",
+      "source": "Table 3"
+    }
+  ],
+  "remember": [
+    "Outlier features: ≤7 hidden dims, 0.1% of values, yet they decide whether int8 works.",
+    "Vector-wise quantization gives every row and column its own constant, dequantized by their outer product.",
+    "Mixed-precision decomposition: 16-bit for outlier columns, int8 for the rest; memory halves, accuracy nearly unchanged."
+  ],
+  "self_check": [
+    {
+      "q": "Why does naive tensor-wise int8 quantization collapse at the 6.7B scale?",
+      "a": "Outlier features with magnitudes up to ~60 appear in all layers; one global scale makes almost every quantization bin empty and rounds small values to zero."
+    },
+    {
+      "q": "Why can row-wise or vector-wise quantization not fix the outliers?",
+      "a": "Outliers live in feature (column) dimensions shared by every token's inner product; scaling rows of X or columns of W still lets one huge column dominate a vector's constant."
+    },
+    {
+      "q": "What does mixed-precision decomposition cost?",
+      "a": "About 0.1% extra memory, since at most 7 columns run in fp16; more than 99.9% of values still multiply in int8."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer architecture",
+      "one_line": "stacked attention and feed-forward blocks whose projections dominate parameters and compute",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Layer normalization",
+      "one_line": "per-token normalization whose interaction with training dynamics relates to outlier emergence",
+      "learn": "normalization"
+    },
+    {
+      "concept": "Mixed precision (fp16 / bf16)",
+      "one_line": "using 16-bit floats instead of 32-bit to halve memory and speed up math",
+      "learn": "mixed-precision"
+    },
+    {
+      "concept": "Perplexity",
+      "one_line": "exponentiated cross-entropy loss; the sensitive yardstick for quantization damage",
+      "learn": "perplexity"
+    }
+  ],
+  "read_first": [
+    "transformer",
+    "mixed-precision"
+  ],
+  "read_next": [
+    "normalization",
+    "scaling-laws",
+    "llm-evaluation"
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/llmint8-neurips2022/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "The orange 8-bit baseline starts collapsing at the 6.7B outlier-emergence line (near random from 13B), while LLM.int8() stays on top of the 16-bit curve.",
+      "caption": "Figure 1: OPT model mean zeroshot accuracy for WinoGrande, HellaSwag, PIQA, and LAMBADA datasets. Shown is the 16-bit baseline, the most precise previous 8-bit quantization method as a baseline, and our new 8-bit quantization method, LLM.int8(). We can see once systematic outliers occur at a scale of 6.7B parameters, regular quantization methods fail, while LLM.int8() maintains 16-bit accuracy."
+    },
+    {
+      "file": "assets/figs/llmint8-neurips2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: outlier columns peeled off into an fp16 matmul; right: vector-wise constants Cx and Cw scale, an int8 matmul accumulates in int32, then dequantizes by the outer product.",
+      "caption": "Figure 2: Schematic of LLM.int8(). Given 16-bit ﬂoating-point inputs Xf16 and weights Wf16, the features and weights are decomposed into sub-matrices of large magnitude features and other values. The outlier feature matrices are multiplied in 16-bit. All other values are multiplied in 8-bit. We perform 8-bit vector-wise multiplication by scaling by row and column-wise absolute maximum of Cx and Cw and then quantizing the outputs to Int8. The Int32 matrix multiplication outputs Outi32 are dequantization by the outer product of the normalization constants Cx ⊗Cw. Finally, both outlier and regular outputs are accumulated in 16-bit ﬂoating point outputs."
+    },
+    {
+      "file": "assets/figs/llmint8-neurips2022/fig3.png",
+      "label": "Figure 3",
+      "section": "story",
+      "what_to_see": "Both curves jump at the dashed line: affected layers go from 65% to 100% and tokens from 35% to 75%; panel (b) ties the shift to perplexity rather than size.",
+      "caption": "Figure 3: Percentage of layers and all sequence dimensions affected by large magnitude outlier features across the transformer by (a) model size or (b) C4 perplexity. Lines are B-spline interpolations of 4 and 9 linear segments for (a) and (b). Once the phase shift occurs, outliers are present in all layers and in about 75% of all sequence dimensions. While (a) suggest a sudden phase shift in parameter size, (b) suggests a gradual exponential phase shift as perplexity decreases. The stark shift in (a) co-occurs with the sudden degradation of performance in quantization methods."
+    },
+    {
+      "file": "assets/figs/llmint8-neurips2022/fig4.png",
+      "label": "Figure 4",
+      "section": "story",
+      "what_to_see": "Panel (a): median outlier magnitude explodes past the emergence line; panel (b): outlier count rises monotonically as perplexity falls.",
+      "caption": "Figure 4: The median magnitude of the largest outlier feature in (a) indicates a sudden shift in outlier size. This appears to be the prime reason why quantization methods fail after emergence. While the number of outlier feature dimensions is only roughly proportional to model size, (b) shows that the number of outliers is strictly monotonic with respect to perplexity across all models analyzed. Lines are B-spline interpolations of 9 linear segments."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/llmint8-neurips2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "LLM.int8() splits each matrix product into two parts: 8-bit vector-wise quantization for regular values, and 16-bit decomposition for outliers. The two partial products are summed into the final output with no loss of accuracy.",
+        "focus": []
+      },
+      {
+        "caption": "A few activations and weights are outliers - values far larger than the rest. Those columns are peeled off and multiplied in full 16-bit precision, so the extremes never contaminate the 8-bit path.",
+        "focus": [[0.18, 0.54, 0.62, 1.0], [0.0, 0.3, 0.18, 1.0]]
+      },
+      {
+        "caption": "Regular values are quantized with one scale per vector: each row of $X$ and each column of $W$ is divided by its own constant so entries fit in 8 bits, then the integer matrix product accumulates in 32 bits.",
+        "focus": [[0.18, 0.0, 0.72, 0.54]]
+      },
+      {
+        "caption": "The integer result is then dequantized by scaling with the outer product of the two constant vectors, restoring the original magnitude of the output.",
+        "focus": [[0.55, 0.0, 1.0, 0.54]]
+      },
+      {
+        "caption": "Adding the 8-bit and 16-bit partial products reconstructs the full-precision result. Because outliers are isolated, this mixed-precision scheme keeps 16-bit accuracy at 175B scale, where naive 8-bit inference collapses to chance.",
+        "focus": []
+      }
+    ]
+  },
+  "glossary": [
+    {
+      "term": "outlier feature",
+      "explanation": "a hidden dimension whose activations reach magnitudes 3-20x larger than other dimensions; sparse (≤7 dims) but critical for attention and perplexity"
+    },
+    {
+      "term": "absmax quantization",
+      "explanation": "symmetric quantization scaling by the tensor-wide maximum absolute value into [-127, 127]"
+    },
+    {
+      "term": "zeropoint quantization",
+      "explanation": "asymmetric quantization using normalized dynamic range plus a zeropoint shift so the full int8 range is used"
+    },
+    {
+      "term": "vector-wise quantization",
+      "explanation": "per-row and per-column scaling constants for a matmul, dequantized by the outer product of the two constant vectors"
+    },
+    {
+      "term": "mixed-precision decomposition",
+      "explanation": "splitting a matmul into an fp16 branch for outlier feature dimensions and an int8 branch for the rest"
+    },
+    {
+      "term": "phase shift",
+      "explanation": "the sudden onset, between 6B and 6.7B parameters, of outliers in all layers and ~75% of sequence positions"
+    }
+  ],
+  "why_it_matters": "Halving inference memory makes 175B-class models runnable on a single consumer-GPU server, and the outlier analysis explains a central mystery of scaling: quantization breaks exactly where capability emerges. The bitsandbytes release and Hugging Face integration turned int8 into a default tool for serving open LLMs.",
+  "problem": "8-bit quantization of transformers previously required tuning, degraded performance, and was only validated below 350M parameters. At multi-billion scale, emergent outlier features with extreme magnitudes destroy quantization precision, and no prior method preserved full performance up to 175B parameters.",
+  "method": "Feed-forward and attention projection layers account for about 95% of a transformer's parameters and 65-85% of its computation, and they perform matrix multiplications between hidden states $X^{f16} \\in \\mathbb{R}^{s \\times h}$ and weights $W^{f16} \\in \\mathbb{R}^{h \\times o}$, where $s$ is the sequence length, $h$ the hidden dimension and $o$ the output dimension. Quantizing these products to int8 halves the memory footprint, but the paper shows naive schemes collapse with scale: by 13B parameters, tensor-wise int8 perplexity is worse than at 6.7B. The cause is a sparse but systematic set of outlier features. LLM.int8() therefore combines two components: vector-wise quantization, which assigns a scaling constant to each row and each column, and mixed-precision decomposition, which routes outlier feature dimensions to a separate 16-bit matrix product. The background section formalizes the two scalar quantizers studied. Absolute maximum (absmax) quantization divides by the largest absolute value in the tensor and scales by 127: $X^{i8} = \\lfloor \\frac{127}{\\max_{ij}(|X^{f16}_{ij}|)} X^{f16} \\rceil$. Zeropoint quantization is asymmetric: it scales by the normalized dynamic range $nd_x = \\frac{2 \\cdot 127}{\\max_{ij}(X_{ij}) - \\min_{ij}(X_{ij})}$ and shifts by a zeropoint, so distributions like ReLU outputs use the full $[-127, 127]$ window. With one constant per tensor, the int8 product is $C^{f16} \\approx \\frac{1}{c_x c_w} C^{i32} \\approx S^{f16} A^{i8} B^{i8}$, where int8 operands accumulate into a 32-bit integer before a single rescale. Vector-wise quantization refines this: a matrix multiplication is a sequence of independent inner products, so each row $i$ of $X$ receives its own constant $c_{x,i}$ and each column $j$ of $W$ its own $c_{w,j}$, and dequantization divides each inner product by $c_{x,i} c_{w,j}$, equivalently the whole product by the outer product $c_x \\otimes c_w$: $C^{f16} \\approx \\frac{1}{c_x \\otimes c_w} C^{i32}$. This holds performance up to 2.7B parameters but cannot fix outliers, because outliers live in the feature dimension $h$, the contraction index shared by every inner product: scaling a row of $X$ does not protect the other entries of that row when one column is huge. The outlier analysis defines outliers precisely: a feature dimension $h_i$ counts when it holds values of magnitude $\\alpha \\geq 6$ in at least 25% of layers and at least 6% of sequence positions. Outliers first appear in about 25% of layers and spread gradually up to 6B parameters, then a phase shift occurs between 6B and 6.7B: 100% of layers and 75% of sequence positions are affected. At 6.7B there are about 150k outliers per 2048-token sequence, concentrated in only 6 hidden dimensions. They matter: zeroing them halves the mean top-1 softmax probability, from 40% to 20%, and inflates C4 perplexity by 600-1000%, while zeroing 7 random dimensions costs 0.1%. Their median magnitude explodes past the phase shift, with quartiles reaching $(-63, -58, -45)$ at 13B, and they are mostly one-sided, which is exactly why zeropoint quantization beats absmax before decomposition but not after. Mixed-precision decomposition exploits the sparsity. Let $O$ be the set of outlier feature dimensions; the product splits as $C^{f16} \\approx \\sum_{h \\in O} X^{h}_{f16} W^{h}_{f16} + S^{f16} \\sum_{h \\notin O} X^{h}_{i8} W^{h}_{i8}$: outlier columns of $X$ and matching rows of $W$ multiply in fp16, everything else in int8 with vector-wise constants $S^{f16}$ for dequantization. Since $|O| \\leq 7$ up to 13B parameters, the fp16 branch adds about 0.1% memory while more than 99.9% of all values multiply in int8; for BLOOM-176B the footprint shrinks 1.96x. In practice LLM.int8() is applied post-hoc at load time to every FFN and attention projection of a fp16 checkpoint, with no retraining or calibration data. The attention function itself stays in 16-bit because it has no parameters. The runtime profile is honest: with default PyTorch and NVIDIA kernels, quantization overhead makes models below 13B slower than fp16, while raw int8 matmuls reach about 2x speedup only for the large matmuls of 175B models; the method ships through bitsandbytes and is integrated into Hugging Face Transformers. The decomposition threshold is empirical: treating any feature with magnitude 6 or larger as an outlier removes nearly all perplexity degradation, applied per matrix multiply; the 25%-layer and 6%-sequence criteria belong to the outlier analysis, not to the inference algorithm.",
+  "experiments": "The evaluation scales quantization study across model sizes rather than testing one model. Language modeling uses fairseq-pretrained transformers from 125M to 13B parameters, evaluated on C4 validation perplexity (Table 1): absmax, row-wise and vector-wise quantization degrade with scale and 13B 8-bit perplexity becomes worse than 6.7B, while LLM.int8() essentially matches the 32-bit perplexity at every size. Zero-shot accuracy on OPT models from 125M to 175B on the EleutherAI harness (Figure 1) shows the 8-bit absmax baseline degenerating to random performance past 6.7B while LLM.int8() stays on the 16-bit curve. The outlier analysis (Table 4, Figures 3-4) tabulates outlier count, one-sidedness, affected layers and sequence dimensions, quartiles of magnitudes, and top-1 softmax probability with and without outliers across ten models and three training frameworks. Memory accessibility is quantified in Table 3: 8-bit inference lets OPT-175B and BLOOM-176B run on a single 8x RTX 3090 node where 16-bit reaches only OPT-66B. Runtime behavior (Tables 5-6) shows int8 matmul speedups only for large GPT-3 sizes, 1.81x at 175B, and end-to-end BLOOM-176B latency within a few percent of 16-bit while fitting on fewer GPUs. Appendices E-F add training and fine-tuning results: 8-bit FFN layers fine-tune cleanly on GLUE (Table 9), while 8-bit attention projections degrade.",
+  "limitations": "The study covers only the int8 data type, not 8-bit floating point (FP8), which GPUs and TPUs did not support at the time. Models beyond 175B parameters were not tested, and further emergent properties could disrupt the method. The attention function (softmax scores) is not quantized, only the projection layers, and the authors note that 8-bit attention would need additional techniques. Training and fine-tuning are out of scope: appendix experiments show 8-bit attention in training degrades performance and mixed-precision decomposition does not fully recover it.",
+  "impact": "LLM.int8() made 175B-class open models accessible on consumer-GPU servers and established int8 inference as a standard serving technique through bitsandbytes and Hugging Face Transformers. Its outlier analysis became a reference point for later quantization work: GLM-130B used the insight for zero-degradation 8-bit weight quantization, and the follow-up line of methods (vector-wise granularity, outlier handling) descends from this decomposition. It also shifted how the community talks about emergence, linking a quantization failure boundary to a measurable feature-level phase shift.",
+  "reading_guide": "Read Section 2 for the quantizer background, Section 3 for vector-wise quantization and mixed-precision decomposition with Figure 2, and Section 4 with Table 4 and Figures 3-4 for the outlier analysis. Table 1 is the core scaling result; Appendix D covers runtime trade-offs and Appendices E-F the training and fine-tuning limits.",
+  "prerequisites": "Transformers and their attention/FFN projections; fp16 versus int8 arithmetic and matrix multiplication; layer normalization; basic perplexity evaluation.",
+  "discussion_questions": [
+    "Why do outlier features emerge around 6.7B parameters instead of growing gradually from 125M?",
+    "Would FP8 data types remove the need for the 16-bit outlier branch?",
+    "How would you extend mixed-precision decomposition to the attention softmax itself?",
+    "Why does int8 inference slow down models below 13B yet speed up 175B matmuls?"
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2208.07339",
+    "https://github.com/TimDettmers/bitsandbytes",
+    "https://arxiv.org/abs/2205.14135",
+    "https://github.com/EleutherAI/lm-evaluation-harness"
+  ]
+}

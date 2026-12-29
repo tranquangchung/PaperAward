@@ -1,0 +1,698 @@
+{
+  "id": "raft-eccv2020",
+  "title": "RAFT: Recurrent All-Pairs Field Transforms for Optical Flow",
+  "authors": [
+    "Zachary Teed",
+    "Jia Deng"
+  ],
+  "year": 2020,
+  "conference": "ECCV",
+  "venue": "ECCV 2020",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "optical-flow",
+    "correlation",
+    "recurrent-networks",
+    "dense-correspondence",
+    "benchmark-sota",
+    "matching"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2003.12039",
+  "pdf_url": "https://arxiv.org/pdf/2003.12039",
+  "code_url": "https://github.com/princeton-vl/RAFT",
+  "why_it_matters": "RAFT ended the coarse-to-fine era of optical flow. Instead of warping features from one frame onto the other at successive scales and refining through that lossy ladder, RAFT computes the similarity of every pixel in frame one with every pixel in frame two - one 4D correlation volume - and then lets a recurrent unit iteratively refine a single flow field by looking up that volume around its current guess. The architecture is simple enough to fit in one page, trains with an order of magnitude fewer iterations than its predecessors, and set state-of-the-art records on both Sintel and KITTI while being trained almost entirely on synthetic data. Because the all-pairs volume and the lookup-based refinement are cheap, general primitives, they were reused far beyond flow: dense matching, stereo, tracking, and multi-view reconstruction pipelines adopted the same 'correlate once, refine by lookup' pattern. RAFT is also the reference implementation every later flow paper is compared against.",
+  "prerequisites": "- **Optical flow basics**: the task is a per-pixel displacement field between two frames; you should know what endpoint error (EPE) and the KITTI F1-all outlier metric mean.\n- **Convolutions and residual networks**: the feature encoder is six residual blocks at three resolutions; multi-scale conv nets are assumed.\n- **Recurrent networks and GRU cells**: the update operator is a convolutional GRU with gated activations; know what update/reset gates and hidden states do.\n- **Correlation and inner products**: the all-pairs volume is a dot product between feature vectors; matrix-multiply formulation is assumed.\n- **Bilinear interpolation and grid sampling**: lookups sample the correlation volume at real-valued coordinates (differentiable sampling).\n- **Coarse-to-fine flow pipelines (for contrast)**: PWC-Net-style warping and pyramids help you see what RAFT replaces.\n- **Fine-tuning on benchmark data**: the leaderboard numbers come from dataset-specific finetuning; know the synthetic-pretrain then finetune recipe.",
+  "problem": "By 2020, deep optical flow was dominated by coarse-to-fine designs: predict flow at low resolution, warp features from one image onto the other, refine, repeat up the pyramid. Warping is a commitment - a wrong warp discards information - and stacking warps and pyramids made models slow, delicate, and hard to train. Accuracy had plateaued: the best published KITTI F1-all was 6.10 and Sintel final EPE 4.098, and models were trained with huge iteration budgets. RAFT asks a different question: what if the network keeps all pixel pairs comparable and *searches* for the flow, the way an optimization algorithm probes a landscape, instead of committing to one warp per scale?",
+  "method": "RAFT is a three-stage pipeline: features once, correlation once, then a recurrent update loop.\n\nPrior deep flow nets refined flow coarse-to-fine: warp features from one frame to the other at successive scales and repeat. Warping is a hard commitment - if the warp is wrong, information is lost - and the pyramid of warps is what makes those models slow and finicky. RAFT's bet: keep every pixel pair comparable (all-pairs correlation), and let a recurrent unit search that volume around its current estimate, exactly like an optimizer probing a landscape.\n\n**Feature encoder and context network.** A convolutional encoder $g$ maps each frame to dense features at 1/8 resolution with $D = 256$ channels: six residual blocks, two at 1/2 resolution, two at 1/4, two at 1/8. A second network $h$ with identical architecture reads only the first frame $I_1$ and produces context features. Both run once per frame pair; everything downstream reuses them.\n\n**All-pairs correlation (Eq 1).** RAFT computes the dot product between every feature vector in $I_1$ and every feature vector in $I_2$, a 4D $W \\times H \\times W \\times H$ volume $C_{ijkl} = \\sum_h g(I_1)_{ijh} g(I_2)_{klh}$. Because it is a pure inner product over channels, it is a single matrix multiply on the GPU. The volume is pooled over its last two dimensions with kernels $\\{1, 2, 4, 8\\}$ and equivalent stride into a 4-level pyramid; level $k$ has size $H \\times W \\times H/2^k \\times W/2^k$. Keeping the $I_1$ dimensions at full resolution while pooling the $I_2$ dimensions covers large displacements at coarse levels without losing small fast-moving objects at fine levels (Figure 2).\n\n**Lookup (Eq 2).** The update operator never reads the whole volume. Given the current flow estimate $(f_1, f_2)$, pixel $x$ in $I_1$ maps to its predicted correspondence $x'$ in $I_2$; a local grid $N(x')_r$ of integer offsets within L1 radius $r$ is sampled with bilinear interpolation at every pyramid level (level $k$ is indexed at $N(x'/2^k)_r$). A constant radius therefore means a constant pixel range at each level: at $k = 4$, radius 4 spans 256 pixels at full resolution. Values from all levels are concatenated into one feature map. An equivalent $O(NM)$ implementation computes correlations on demand from pooled image features, exploiting linearity; the paper keeps the precomputed version because the all-pairs volume costs only 17% of inference time even at 1088x1920.\n\n**Update operator: a ConvGRU (Eqs 3-6).** The loop input $x_t$ concatenates three things: two convolutions on the looked-up correlation features, two convolutions on the current flow estimate, and directly injected context features. A gated activation unit based on the GRU cell, with convolutions replacing fully connected layers, updates a hidden state through update gate $z_t$, reset gate $r_t$, and candidate state $\\tilde{h}_t$, combined as $h_t = (1 - z_t) \\odot h_{t-1} + z_t \\odot \\tilde{h}_t$. Weights are tied across all iterations and activations are bounded, so the sequence of flow estimates behaves like an optimization algorithm converging to a fixed point: $f_{k+1} = f_k + \\Delta f$. Flow starts at $f_0 = 0$ by default; for video, a warm-start variant forward-projects the previous flow field and fills occlusions with nearest neighbors. The GRU hidden state passes through two convolutions to predict $\\Delta f$; the full model uses separable ConvGRU blocks with 1x5 and 5x1 filters, the small model a single 3x3 GRU.\n\n**Upsampling.** Flow is predicted at 1/8 resolution. Full-resolution flow comes from a convex combination: two convolutions predict an $H/8 \\times W/8 \\times (8 \\times 8 \\times 9)$ mask, a softmax runs over the 9 neighbors of a 3x3 coarse grid, and each full-resolution pixel is the weighted average of its coarse neighborhood (implemented with unfold).\n\n**Supervision (Eq 7).** Every intermediate flow in the sequence $\\{f_1, ..., f_N\\}$ is supervised with an L1 loss to ground truth, with exponentially increasing weights $\\gamma^{N-i}$, $\\gamma = 0.8$, so late iterations carry most weight but early ones are not ignored.\n\n**Training.** AdamW, gradients clipped to $[-1, 1]$, two 2080Ti GPUs: 100k iterations FlyingChairs batch 12, 100k FlyingThings3D batch 6, then 100k finetuning on Sintel+KITTI-2015+HD1K, then +50k on KITTI-2015. Evaluation uses 32 updates on Sintel and 24 on KITTI; gradients backpropagate only through the $\\Delta f$ branch.",
+  "experiments": "**Synthetic-only generalization (Table 1).** Trained only on FlyingChairs + FlyingThings and evaluated on Sintel(train)/KITTI-15(train) without any real-data finetuning, RAFT beats every prior method: Sintel clean/final 1.43/2.71 (FlowNet2: 2.02/3.54) and KITTI F1-epe/F1-all 5.04/17.4 (VCN: 8.36/25.1, a 40% EPE reduction). Even the small 1/5-parameter version (2.21/3.35/7.51/26.9) matches prior state of the art.\n\n**Leaderboards (Table 1, bottom).** After dataset-specific finetuning RAFT ranks 1st on Sintel clean and final and 1st among flow approaches on KITTI: the 2-view model reaches 1.94/3.18 with KITTI F1-all 5.10 (MaskFlowNet 6.10, a 16% reduction); the warm-start variant reaches 1.61/2.86. The abstract's headline numbers - 5.10% on KITTI and 2.855 px on Sintel final versus 6.10 and 4.098 - are these leaderboard runs.\n\n**Ablations (Table 2).** Against the reference model (1.63/2.83), every component is load-bearing: a lookup radius of 0 (point sample, no grid) collapses to 3.41/4.53 while radius 1 already gives 1.80/2.99; limiting correlation range to 32 px gives 2.91/4.48 versus all-pairs 1.63/2.83; plain convolutions instead of ConvGRU give 2.04/3.21; untied weights give 1.96/3.20 at 32.5M parameters versus 4.8M tied; removing the context network gives 1.93/3.06; warping-based refinement features give 2.27/3.73 versus correlation features 1.63/2.83; multi-scale features give 2.08/3.12 versus single-scale 1.63/2.83. Convex upsampling improves on bilinear (Sintel final 2.71 vs 2.79, KITTI F1-all 17.4 vs 19.2).\n\n**Iterations and efficiency (Table 2, Figures 5-6).** Accuracy rises fast and plateaus: Sintel final 5.45 after 1 update, 3.52 after 3, 2.88 after 8, 2.71 after 32, and essentially unchanged at 200 updates (2.73). Inference runs 1088x436 video at 10 frames per second on a 1080Ti; the all-pairs volume is 17% of inference time at 1088x1920; training uses 10x fewer iterations than comparable architectures; 1080p DAVIS video runs at 550 ms per frame (Figure 6).",
+  "limitations": "(1) The all-pairs volume scales $O(N^2)$ in pixel count; the precomputed version is memory-hungry at high resolution, mitigated by an equivalent $O(NM)$ on-demand implementation and by correlating only 17% of inference time at 1088x1920. (2) Iterative refinement is sequential: 24-32 updates per frame pair, and the loop cannot be parallelized across iterations. (3) Flow is predicted at 1/8 resolution, so fine sub-pixel detail depends on the convex upsampling head; the layer itself is only lightly ablated. (4) The best leaderboard numbers (KITTI 5.10, Sintel 2.86) come from real-data finetuning on Sintel+KITTI+HD1K; the synthetic-only model, although state of the art on the train splits, is not the leaderboard entry. (5) The method handles a frame pair at a time; video uses warm-start initialization as an add-on, with no temporal modeling inside the network. (6) Gradients are zeroed through the $f_k$ branch during training (following prior work), an implementation trick whose interaction with very long update sequences is not studied.",
+  "impact": "RAFT's recipe - correlate all pairs once, then refine by recurrent lookup - became the standard dense-matching block of 3D vision. It is the default comparison in every subsequent optical-flow paper and the matching engine reused by stereo, tracking, and multi-view reconstruction systems that need dense correspondences between images or feature maps; the same 'build a correlation volume, search it iteratively' pattern appears in feature matching and geometry pipelines well beyond flow. Because the design is small (5.3M parameters), trains on two GPUs, and generalizes from synthetic data, it is also a common backbone and initialization point in applied systems. Conceptually, RAFT popularized the view of a refinement network as a learned optimizer over a fixed landscape - the correlation volume - which reframed how the community thinks about matching architectures.",
+  "reading_guide": "Read Figure 1 first: the whole paper is that diagram - two encoders, one 4D correlation volume, and an update operator looped 10+ times over a zero-initialized flow. Section 3.1-3.2 give the two one-time stages (features, then Eq 1 and the pyramid of Figure 2); the sentence to internalize is why pooling keeps the $I_1$ dimensions unpooled. Section 3.3 is the heart: Eqs 3-6, the ConvGRU whose tied weights and bounded activations make the flow sequence converge like an optimizer; its input, Eq 2's lookup grid, closes Sec. 3.2. Eq 7 explains why every intermediate flow is supervised. Table 1 separates two claims - synthetic-only generalization (top) and leaderboard records (bottom two sections) - so read its section headers before its numbers. Table 2 is the ablation ledger: each block removes one design choice and prices it. Figures 3-4 are qualitative; Figure 5 plots the parameter/time/iterations efficiency story; Figure 6 shows 1080p video.",
+  "discussion_questions": [
+    "The lookup radius costs almost nothing (4.8M parameters at radius 4 versus 4.7M at radius 0) yet radius 0 loses 1.8 points of Sintel clean EPE. What does that say about the difference between having a representation (the correlation volume) and being able to search it?",
+    "All-pairs correlation is $O(N^2)$ in pixels but the paper keeps it because it is only 17% of inference time. At what resolution or batch size would the $O(NM)$ on-demand implementation win, and what would that change about architectures built on RAFT?",
+    "Tied weights across iterations beat untied weights by 0.37 Sintel final EPE at one seventh the parameters. Is the gain from regularization, from acting like a repeated optimizer step, or from sharing statistics across scales of motion - and how would you separate them?",
+    "The update rule $f_{k+1} = f_k + \\Delta f$ with zero initialization and bounded activations is presented as an optimizer converging to a fixed point. Would an explicit line search or step size in $\\Delta f$ beat the learned gating, or break the fixed-point argument?",
+    "RAFT generalizes from synthetic data to real benchmarks better than any predecessor, yet the leaderboard entries still finetune on real data. What property of the architecture makes synthetic-only training sufficient for the train splits but not quite enough for the leaderboards?"
+  ],
+  "glossary": [
+    {
+      "term": "optical flow",
+      "explanation": "The per-pixel displacement field between two frames: for each pixel in frame one, the 2D vector to where that content moved in frame two. Measured by endpoint error (EPE) or outlier metrics like KITTI F1-all."
+    },
+    {
+      "term": "all-pairs correlation",
+      "explanation": "The 4D volume of dot products between every feature vector of frame one and every feature vector of frame two (Eq 1). One matrix multiply; computed once per frame pair and reused by every update."
+    },
+    {
+      "term": "correlation pyramid",
+      "explanation": "Four pooled copies of the correlation volume with kernel sizes 1, 2, 4, 8 over the frame-two dimensions. Coarse levels see large displacements; the unpooled frame-one dimensions keep small fast objects resolvable."
+    },
+    {
+      "term": "lookup",
+      "explanation": "Reading correlation values around the current flow estimate: pixel x maps to predicted correspondence x-prime, and an L1-radius grid of offsets is bilinearly sampled at every pyramid level (Eq 2)."
+    },
+    {
+      "term": "update operator",
+      "explanation": "The recurrent block applied once per iteration: it reads correlation, flow, and context features, updates a hidden state, and outputs the flow increment delta-f. Weights are tied across all iterations."
+    },
+    {
+      "term": "ConvGRU",
+      "explanation": "A GRU cell with convolutions replacing fully connected layers (Eqs 3-6): update gate, reset gate, and candidate hidden state combined convexly. Gated activations help the flow sequence converge."
+    },
+    {
+      "term": "context network",
+      "explanation": "A copy of the feature encoder applied only to frame one; its features are injected directly into every update's input so the operator sees scene context, not just local correlations."
+    },
+    {
+      "term": "convex upsampling",
+      "explanation": "Full-resolution flow obtained as a softmax-weighted convex combination of the 3x3 coarse-flow neighborhood of each pixel, predicted by a two-convolution mask head."
+    },
+    {
+      "term": "warm start",
+      "explanation": "Video variant that initializes the flow of a frame pair from the previous pair's flow, forward-projected, with occlusion gaps filled by nearest-neighbor interpolation."
+    },
+    {
+      "term": "deep supervision of the flow sequence",
+      "explanation": "Loss Eq 7: L1 distance from ground truth computed for every intermediate flow in the sequence, with exponentially increasing weights $\\gamma^(N-i), \\gamma =$ 0.8."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2003.12039",
+    "https://doi.org/10.1007/978-3-030-58536-5_23",
+    "https://www.ecva.net/papers/eccv_2020/papers_ECCV/html/3526_ECCV_2020_paper.php",
+    "https://github.com/princeton-vl/RAFT"
+  ],
+  "verified": true,
+  "one_liner": "Compare every pixel pair once, then refine one flow field by recurrent lookups into a 4D correlation volume.",
+  "keywords": [
+    {
+      "term": "optical flow",
+      "meaning": "how every pixel moves between two frames",
+      "foundation": "optical-flow"
+    },
+    {
+      "term": "all-pairs correlation",
+      "meaning": "dot-product similarity of every pixel pair, computed once",
+      "foundation": "cosine-similarity"
+    },
+    {
+      "term": "correlation pyramid",
+      "meaning": "pooled copies of the volume at four scales",
+      "foundation": "pooling"
+    },
+    {
+      "term": "lookup",
+      "meaning": "read the volume around the current flow guess, like an embedding lookup",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "ConvGRU update",
+      "meaning": "gated recurrent cell refines the flow estimate",
+      "foundation": "rnn-lstm"
+    },
+    {
+      "term": "iterative refinement",
+      "meaning": "repeat one small update until the flow stops changing",
+      "foundation": "gradient-descent"
+    },
+    {
+      "term": "benchmark finetuning",
+      "meaning": "adapt the synthetic-pretrained model to Sintel and KITTI",
+      "foundation": "fine-tuning"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "optflow-secrets-cvpr2010",
+    "otb-cvpr2013"
+  ],
+  "read_next": [
+    "superglue-cvpr2020",
+    "megasam-cvpr2025"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[\"Frame 1 + Frame 2\"] --> B[\"Feature encoder (1/8 res, D=256) on both frames\"]\n  A --> C[\"Context encoder on Frame 1 only\"]\n  B --> D[\"All-pairs correlation: one 4D volume (Eq 1)\"]\n  D --> E[\"Pyramid: pool frame-2 dims with kernels 1,2,4,8\"]\n  F[\"Flow starts at 0\"] --> G[\"Lookup grid around current guess (Eq 2), all levels\"]\n  E --> G\n  G --> H[\"ConvGRU update (Eqs 3-6) outputs delta-f\"]\n  C --> H\n  H --> I[\"f = f + delta-f; repeat 10-32 times\"]\n  I --> G\n  I --> J[\"Convex upsampling to full resolution\"]",
+    "caption": "Read left to right: the two one-time stages on top, the recurrent search loop in the middle, upsampling at the end."
+  },
+  "idea_in_5": "Optical flow asks how every pixel moves between two frames. RAFT compares every pixel in frame one with every pixel in frame two, building a full correlation volume. A recurrent unit then refines one flow estimate, looking up that volume around its current guess. Iterating this update converges to accurate motion. The result set new records on Sintel and KITTI.",
+  "analogy": "Like solving a jigsaw with the full picture taped to the table: instead of guessing each piece's spot once, you compare every piece against every candidate spot, then nudge the whole layout a few times, each nudge checking the board again.",
+  "toy_example": "## One lookup, one update\n\nToy pair: an 8x8 grid; flow starts everywhere at 0.\n\n1. **Correlate once.** Dot-product every frame-1 pixel with every frame-2 pixel (Eq 1). A rock patch in frame 1 produces a peak exactly where it moved in frame 2.\n2. **Look up.** The guess f = 0 maps pixel (u, v) to itself; sample the L1 diamond of radius r around it at all four pyramid levels (Eq 2), bilinearly.\n3. **Update.** The ConvGRU reads correlation + flow + context features and outputs delta-f; the flow becomes delta-f (Eqs 3-6).\n4. **Repeat.** The paper's own curve (Table 2, Sintel final): 1 update 5.45, 3 updates 3.52, 8 updates 2.88, 32 updates 2.71.\n\n(Toy grid is illustrative; every number and equation is from the paper.)",
+  "walkthrough": [
+    {
+      "title": "Encode features once",
+      "what": "Run the residual feature encoder on both frames at 1/8 resolution (D = 256) and the identical context network on frame one only.",
+      "why": "Both stages are one-time; the update loop reuses these features for all iterations."
+    },
+    {
+      "title": "Build the all-pairs volume",
+      "what": "One matrix multiply gives the 4D correlation volume (Eq 1); pool its frame-two dimensions with kernels 1, 2, 4, 8 into a four-level pyramid.",
+      "why": "Every pixel pair is compared exactly once; coarse levels cover large motion, fine levels keep small fast objects."
+    },
+    {
+      "title": "Look up around the current guess",
+      "what": "Map each pixel to its predicted correspondence, sample an L1-radius grid (radius 4) bilinearly at every pyramid level, concatenate (Eq 2).",
+      "why": "Constant radius means constant pixel range per level: radius 4 at level 4 spans 256 full-resolution pixels."
+    },
+    {
+      "title": "Run one ConvGRU update",
+      "what": "Concatenate correlation, flow, and context features; update the gated hidden state (Eqs 3-6); predict delta-f from the hidden state.",
+      "why": "Tied weights and bounded activations make the flow sequence behave like an optimizer converging."
+    },
+    {
+      "title": "Iterate until converged",
+      "what": "Apply f = f + delta-f and repeat: 32 updates on Sintel, 24 on KITTI at evaluation; accuracy plateaus after ~32.",
+      "why": "Each update is cheap and reuses the volume; Table 2 shows 5.45 -> 2.71 Sintel final from 1 to 32 updates."
+    },
+    {
+      "title": "Upsample and supervise",
+      "what": "Convex-combine the 3x3 coarse neighborhood with a softmax mask to reach full resolution; train with Eq 7 over every intermediate flow (gamma = 0.8).",
+      "why": "Full-resolution output without a coarse-to-fine warp ladder; every iteration gets graded."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def raft(I1, I2, updates=32):\n    # Step 1 - encode features once (encoder on both frames, context on I1)\n    f1 = encoder(I1); f2 = encoder(I2); ctx = context_net(I1)\n    # Step 2 - all-pairs correlation volume + pooled pyramid (Eq 1)\n    C = correlate_all_pairs(f1, f2)              # 4D WxHxWxH, one matmul\n    pyr = pool_pyramid(C, kernels=[1, 2, 4, 8])  # level k: HxWxH/2^k xW/2^k\n    # Step 3..5 - recurrent search: lookup, ConvGRU update, repeat\n    flow = zeros_like(f1[:, :, :2])              # f0 = 0\n    for k in range(updates):\n        # Step 3 - lookup grid around current guess, all levels (Eq 2)\n        x = [bilinear_sample(pyr[m], grid(flow / 2**m, radius=4)) for m in levels]\n        # Step 4 - ConvGRU update with tied weights (Eqs 3-6)\n        h = convgru_update(h, concat(conv2(x), conv2(flow), ctx))\n        # Step 5 - apply the increment\n        flow = flow + predict_delta_f(h)\n    # Step 6 - convex upsampling to full resolution\n    return convex_upsample(flow, softmax_mask(flow))",
+    "caption": "Steps 3-5 are the loop body; each '# Step N' comment matches walkthrough step N."
+  },
+  "results_tables": [
+    {
+      "caption": "Generalization: trained on FlyingChairs + FlyingThings only, evaluated on the train splits. RAFT beats every prior method without real-data finetuning.",
+      "columns": [
+        "Method",
+        "Sintel clean",
+        "Sintel final",
+        "KITTI F1-epe",
+        "KITTI F1-all"
+      ],
+      "rows": [
+        [
+          "FlowNet2",
+          "2.02",
+          "3.54",
+          "10.08",
+          "30.0"
+        ],
+        [
+          "LiteFlowNet2",
+          "2.24",
+          "3.78",
+          "8.97",
+          "25.9"
+        ],
+        [
+          "VCN",
+          "2.21",
+          "3.68",
+          "8.36",
+          "25.1"
+        ],
+        [
+          "MaskFlowNet",
+          "2.25",
+          "3.61",
+          "-",
+          "23.1"
+        ],
+        [
+          "Ours (small)",
+          "2.21",
+          "3.35",
+          "7.51",
+          "26.9"
+        ],
+        [
+          "Ours (2-view)",
+          "1.43",
+          "2.71",
+          "5.04",
+          "17.4"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Leaderboards after dataset-specific finetuning (Sintel: +S+K+H finetuning). RAFT ranks 1st on Sintel clean/final and 1st among flow methods on KITTI.",
+      "columns": [
+        "Method",
+        "Sintel clean",
+        "Sintel final",
+        "KITTI F1-all"
+      ],
+      "rows": [
+        [
+          "PWC-Net+",
+          "3.45",
+          "4.60",
+          "7.72"
+        ],
+        [
+          "LiteFlowNet2-2",
+          "3.48",
+          "4.69",
+          "7.74"
+        ],
+        [
+          "MaskFlowNet",
+          "2.52",
+          "4.17",
+          "6.10"
+        ],
+        [
+          "Ours (2-view)",
+          "1.94",
+          "3.18",
+          "5.10"
+        ],
+        [
+          "Ours (warm-start)",
+          "1.61",
+          "2.86",
+          "-"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Ablations (reference model: ConvGRU, tied, context, radius 4, all-pairs, single-scale, correlation features = 1.63 / 2.83). Each block removes one design choice.",
+      "columns": [
+        "Variant",
+        "Sintel clean",
+        "Sintel final"
+      ],
+      "rows": [
+        [
+          "Lookup radius 0",
+          "3.41",
+          "4.53"
+        ],
+        [
+          "Lookup radius 1",
+          "1.80",
+          "2.99"
+        ],
+        [
+          "Correlation range 32px",
+          "2.91",
+          "4.48"
+        ],
+        [
+          "Conv (not ConvGRU)",
+          "2.04",
+          "3.21"
+        ],
+        [
+          "Untied weights (32.5M)",
+          "1.96",
+          "3.20"
+        ],
+        [
+          "No context network",
+          "1.93",
+          "3.06"
+        ],
+        [
+          "Warping refinement features",
+          "2.27",
+          "3.73"
+        ],
+        [
+          "Final model (underlined)",
+          "1.63",
+          "2.83"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Inference updates (Table 2): accuracy rises fast, then plateaus. Sintel(train), C+T training, convex upsampling model.",
+      "columns": [
+        "Updates",
+        "Sintel clean",
+        "Sintel final"
+      ],
+      "rows": [
+        [
+          "1",
+          "4.04",
+          "5.45"
+        ],
+        [
+          "3",
+          "2.14",
+          "3.52"
+        ],
+        [
+          "8",
+          "1.61",
+          "2.88"
+        ],
+        [
+          "32",
+          "1.43",
+          "2.71"
+        ],
+        [
+          "200",
+          "1.40",
+          "2.73"
+        ]
+      ],
+      "source": "Table 2"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "KITTI F1-all",
+      "meaning": "share of flow endpoints above the outlier threshold, on the KITTI test set",
+      "better": "lower",
+      "context": "5.10%, a 16% error reduction from the best published result (6.10%, MaskFlowNet); synthetic-only training already gives 17.4 on KITTI-15(train)."
+    },
+    {
+      "name": "Sintel final EPE",
+      "meaning": "endpoint error in pixels on the Sintel final pass (blur, lighting, motion)",
+      "better": "lower",
+      "context": "2.855 px, a 30% error reduction from the best published result (4.098 px); warm-start variant reaches 2.86 on the leaderboard split."
+    },
+    {
+      "name": "Inference speed",
+      "meaning": "frames per second at 1088x436 resolution on a GTX 1080Ti",
+      "better": "higher",
+      "context": "10 FPS (timed at 10 updates); the all-pairs volume costs only 17% of that time even at 1088x1920; training uses 10x fewer iterations than comparable architectures."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "All-pairs correlation plus recurrent lookup beats coarse-to-fine warping.",
+      "evidence": "Trained on synthetic data only, RAFT scores Sintel clean/final 1.43/2.71 and KITTI F1-epe 5.04, versus 2.02/3.54 and 10.08 for FlowNet2 and 8.36 for VCN; on the leaderboards it takes 1st on Sintel and 5.10 F1-all on KITTI.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Every ingredient is load-bearing, and the cheap ones matter most.",
+      "evidence": "Dropping the lookup grid (radius 0) costs 1.8 clean EPE; a 32px correlation range costs 1.65 final EPE; Conv instead of ConvGRU costs 0.38; untied weights cost 0.37 at 7x the parameters; the context network adds 0.23 final EPE and warping-based refinement features cost 0.90 more than correlation features.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The design is efficient enough to matter in practice.",
+      "evidence": "10 FPS at 1088x436 on a 1080Ti, 550 ms per 1080p DAVIS frame, 4.8-5.3M parameters, and a 10x smaller training budget than contemporaries (Figure 5).",
+      "source": "Section 4, Figure 5, Figure 6"
+    }
+  ],
+  "remember": [
+    "Correlate all pixels once; then look up, never re-correlate.",
+    "A gated ConvGRU refines flow like an optimizer converging.",
+    "Synthetic-only training still wins; finetuning adds the records."
+  ],
+  "self_check": [
+    {
+      "q": "Why does RAFT compute correlations for all pixel pairs instead of warping features like coarse-to-fine methods?",
+      "a": "Warping commits to one displacement per pixel per scale and discards information when the warp is wrong. All-pairs correlation keeps every possible match visible, so the update operator can search; the volume is one matrix multiply computed once and reused by all iterations, and pooling its frame-two dimensions gives multi-scale coverage without a warp pyramid."
+    },
+    {
+      "q": "What makes the update operator converge instead of drifting?",
+      "a": "Tied weights across iterations, bounded activations, and GRU-style gating: the flow sequence is trained to converge to a fixed point $f_k -> f*$, and every intermediate flow is supervised with exponentially increasing weights (Eq 7), so early iterations are correct too. Table 2 shows Sintel final falling 5.45 -> 2.71 from 1 to 32 updates, then flat."
+    },
+    {
+      "q": "Why is a constant lookup radius the same thing as a constant pixel range?",
+      "a": "Level k of the pyramid is indexed at N(x'/$2^{k}$)_r: the same grid is sampled on a progressively pooled volume, so one grid step covers more original pixels at coarser levels. As the paper puts it, radius 4 at the lowest level (k = 4) corresponds to a range of 256 pixels at the original resolution, while fine levels keep sub-pixel detail - large motion stays reachable without blurring small fast objects."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Optical flow",
+      "one_line": "Per-pixel motion between two frames, measured as endpoint error.",
+      "learn": "optical-flow"
+    },
+    {
+      "concept": "Recurrent networks",
+      "one_line": "A cell applied repeatedly, carrying a hidden state between steps.",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "Convolutions",
+      "one_line": "Sliding filters that build features and, here, search volumes.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Gradient descent",
+      "one_line": "Iteratively nudging an estimate downhill; RAFT's update mimics it.",
+      "learn": "gradient-descent"
+    }
+  ],
+  "tldr": "RAFT builds one 4D all-pairs correlation volume per frame pair, then refines a single flow field with a tied ConvGRU that looks up that volume around its current guess. Synthetic-trained, it set Sintel and KITTI records at 10 FPS.",
+  "key_equations": [
+    {
+      "latex": "C_{ijkl} = \\sum_h g_\\theta(I_1)_{ijh} \\cdot g_\\theta(I_2)_{klh}",
+      "explanation": "The all-pairs correlation (Eq 1): entry (i, j, k, l) is the dot product of the feature vector at pixel (i, j) of frame one with the feature vector at pixel (k, l) of frame two. As a pure channel-wise inner product it is a single matrix multiply, computed once per frame pair.",
+      "intuition": "Score every pixel of frame one against every pixel of frame two in one shot; matches become peaks.",
+      "symbols": [
+        {
+          "symbol": "C_{ijkl}",
+          "meaning": "correlation value between pixel (i,j) of I1 and (k,l) of I2"
+        },
+        {
+          "symbol": "g_\\theta",
+          "meaning": "feature encoder producing D = 256 channels at 1/8 resolution"
+        },
+        {
+          "symbol": "I_1, I_2",
+          "meaning": "the two input frames"
+        },
+        {
+          "symbol": "h",
+          "meaning": "feature-channel index being summed over"
+        },
+        {
+          "symbol": "i, j, k, l",
+          "meaning": "pixel coordinates in each frame"
+        }
+      ]
+    },
+    {
+      "latex": "N(x')_r = \\{x' + dx \\mid dx \\in \\mathbb{Z}^2, \\|dx\\|_1 \\le r\\}",
+      "explanation": "The lookup grid (Eq 2): around the predicted correspondence x' of the current flow estimate, take all integer offsets within L1 radius r - a diamond - and sample the correlation volume there with bilinear interpolation, at every pyramid level (level k indexed at N(x'/$2^{k}$)_r).",
+      "intuition": "Around your current guess, sample a small diamond of candidate positions; bilinear makes it work on real coordinates.",
+      "symbols": [
+        {
+          "symbol": "x'",
+          "meaning": "predicted correspondence of pixel x under the current flow"
+        },
+        {
+          "symbol": "N(x')_r",
+          "meaning": "set of grid points sampled around x'"
+        },
+        {
+          "symbol": "dx",
+          "meaning": "integer offset on the grid"
+        },
+        {
+          "symbol": "r",
+          "meaning": "lookup radius (4 in the final model)"
+        },
+        {
+          "symbol": "\\|\\cdot\\|_1",
+          "meaning": "L1 norm; the diamond shape of the grid"
+        }
+      ]
+    },
+    {
+      "latex": "\\begin{aligned} z_t &= \\sigma(\\mathrm{Conv}_{3\\times3}([h_{t-1}, x_t], W_z)) \\\\ r_t &= \\sigma(\\mathrm{Conv}_{3\\times3}([h_{t-1}, x_t], W_r)) \\\\ \\tilde{h}_t &= \\tanh(\\mathrm{Conv}_{3\\times3}([r_t \\odot h_{t-1}, x_t], W_h)) \\\\ h_t &= (1 - z_t) \\odot h_{t-1} + z_t \\odot \\tilde{h}_t \\end{aligned}",
+      "explanation": "The ConvGRU update (Eqs 3-6), the heart of the update operator: a gated activation unit with convolutions instead of fully connected layers. $x_t$ is the concatenation of correlation, flow, and context features; weights are tied across all iterations so the recurrence acts like repeated optimizer steps.",
+      "intuition": "Gated memory decides what to keep from the last flow estimate and what the new evidence says.",
+      "symbols": [
+        {
+          "symbol": "z_t",
+          "meaning": "update gate: how much of the new state to adopt"
+        },
+        {
+          "symbol": "r_t",
+          "meaning": "reset gate: how much old hidden state to forget"
+        },
+        {
+          "symbol": "h_t",
+          "meaning": "hidden state after update t"
+        },
+        {
+          "symbol": "\\tilde{h}_t",
+          "meaning": "candidate hidden state from the reset gate"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "element-wise product"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid gate activation"
+        },
+        {
+          "symbol": "x_t",
+          "meaning": "concatenated correlation + flow + context features"
+        },
+        {
+          "symbol": "W_z, W_r, W_h",
+          "meaning": "convolutional weights of the three gates"
+        }
+      ]
+    },
+    {
+      "latex": "f_{k+1} = f_k + \\Delta f",
+      "explanation": "The recurrent flow update: each iteration adds the predicted increment delta-f (two convolutions on the GRU hidden state) to the current estimate, starting from $f_0 = 0$. With tied weights and bounded activations the sequence is trained to converge to a fixed point, like an optimization algorithm.",
+      "intuition": "Start at zero flow and keep adding corrections until nothing changes.",
+      "symbols": [
+        {
+          "symbol": "f_k",
+          "meaning": "flow estimate after k updates (1/8 resolution)"
+        },
+        {
+          "symbol": "\\Delta f",
+          "meaning": "increment predicted by the update operator"
+        },
+        {
+          "symbol": "f^*",
+          "meaning": "the fixed point the sequence converges to"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\sum_{i=1}^{N} \\gamma^{N-i} \\| f_{gt} - f_i \\|_1",
+      "explanation": "The supervision loss (Eq 7): L1 distance to ground-truth flow computed for every intermediate prediction in the sequence, with exponentially increasing weights (gamma = 0.8), so later iterations dominate but early ones are still trained.",
+      "intuition": "Grade every intermediate flow guess, weighting later guesses more, so early iterations learn too.",
+      "symbols": [
+        {
+          "symbol": "f_i",
+          "meaning": "flow prediction after i updates"
+        },
+        {
+          "symbol": "f_{gt}",
+          "meaning": "ground-truth flow"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "weight ratio 0.8 per step back from the last update"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of updates in the sequence"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{f}(x) = \\sum_{n=1}^{9} \\mathrm{softmax}(M)_n(x) \\cdot f_n(x)",
+      "explanation": "Convex upsampling: flow is predicted at 1/8 resolution, so each full-resolution pixel is a softmax-weighted convex combination of the 9 neighbors of its 3x3 coarse grid, with weights M predicted by two convolutions as an H/8 x W/8 x (8x8x9) mask. Implemented with PyTorch unfold.",
+      "intuition": "Each full-res pixel averages nine coarse neighbors with learned weights, keeping edges sharp.",
+      "symbols": [
+        {
+          "symbol": "\\hat{f}(x)",
+          "meaning": "full-resolution flow at pixel x"
+        },
+        {
+          "symbol": "f_n",
+          "meaning": "coarse flow at the n-th of 9 neighbors"
+        },
+        {
+          "symbol": "M",
+          "meaning": "H/8 x W/8 x 576 mask, softmax over the 9 weights"
+        }
+      ]
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/raft-eccv2020.js",
+    "caption": "Six scenes: the flow task on two frames, the all-pairs correlation volume and its pyramid, the lookup grid around a flow guess, the ConvGRU refinement loop and its convergence curve, the priced ablations, and the headline KITTI/Sintel scorecard."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/raft-eccv2020/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The whole pipeline: two encoders (context encoder reads only frame 1), one 4D correlation volume, and an update operator looped 10+ times over a zero-initialized flow until the optical flow appears.",
+      "caption": "Fig. 1: RAFT consists of 3 main components: (1) A feature encoder that extracts per-pixel features from both input images, along with a context encoder that extracts features from only I1. (2) A correlation layer which constructs a 4D W × H × W × H correlation volume by taking the inner product of all pairs of feature vectors. The last 2-dimensions of the 4D volume are pooled at multiple scales to construct a set of multi-scale volumes. (3) An update operator which recurrently updates optical flow by using the current estimate to look up values from the set of correlation volumes."
+    },
+    {
+      "file": "assets/figs/raft-eccv2020/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: patch points in Image 1 send arrows to one pixel of Image 2. Right: three dot grids C¹ (H×W×H×W), C² (H×W×H/2×W/2), C³ (H×W×H/4×W/4); dots thin out left to right.",
+      "caption": "Fig. 2: Building correlation volumes. Here we depict 2D slices of a full 4D volume. For a feature vector in I1, we take take the inner product with all pairs in I2, generating a 4D W × H × W × H volume (each pixel in I2 produces a 2D response map). The volume is pooled using average pooling with kernel sizes {1, 2, 4, 8}."
+    },
+    {
+      "file": "assets/figs/raft-eccv2020/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Qualitative Sintel test-set predictions: RAFT recovers fine motion (flags, hair, occlusions) where warping-based baselines smear or lose detail.",
+      "caption": "Fig. 3: Flow predictions on the Sintel test set."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/raft-eccv2020/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "RAFT estimates optical flow in 3 parts: two feature encoders, a 4D correlation volume computed once, and an update block repeated 10+ times starting from zero flow.",
+        "focus": [
+          [
+            0.005,
+            0.02,
+            0.49,
+            0.98
+          ],
+          [
+            0.5,
+            0.02,
+            0.995,
+            0.98
+          ]
+        ]
+      },
+      {
+        "caption": "The feature encoder processes both Frame 1 and Frame 2, while a second context encoder reads only Frame 1 to provide global context information.",
+        "focus": [
+          [
+            0.005,
+            0.02,
+            0.27,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Every pixel pair between the two feature maps is compared by an inner product, filling a 4D $W\\times H\\times W\\times H$ correlation volume, pooled at multiple scales.",
+        "focus": [
+          [
+            0.155,
+            0.02,
+            0.55,
+            0.62
+          ]
+        ]
+      },
+      {
+        "caption": "Each update block adds a correction to the current flow estimate - initially all zeros - after looking up matching features in the correlation volumes.",
+        "focus": [
+          [
+            0.36,
+            0.02,
+            0.6,
+            0.72
+          ]
+        ]
+      },
+      {
+        "caption": "The block repeats 10+ times, refining the flow at each pass, until the final dense optical flow is produced.",
+        "focus": [
+          [
+            0.6,
+            0.02,
+            0.995,
+            0.96
+          ]
+        ]
+      }
+    ]
+  }
+}

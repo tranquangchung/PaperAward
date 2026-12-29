@@ -1,0 +1,671 @@
+{
+  "id": "cotracker-eccv2024",
+  "title": "CoTracker: It is Better to Track Together",
+  "authors": [
+    "Nikita Karaev",
+    "Ignacio Rocco",
+    "Benjamin Graham",
+    "Natalia Neverova",
+    "Andrea Vedaldi",
+    "Christian Rupprecht"
+  ],
+  "year": 2024,
+  "conference": "ECCV",
+  "venue": "ECCV 2024",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "point tracking",
+    "video understanding",
+    "transformer",
+    "occlusion",
+    "motion"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2307.07635",
+  "pdf_url": "https://arxiv.org/abs/2307.07635",
+  "code_url": "https://github.com/facebookresearch/co-tracker",
+  "tldr": "CoTracker tracks thousands of points jointly instead of one by one: a transformer refines all tracks together over sliding windows, so occluded and off-screen points keep sensible trajectories. Proxy tokens let it run 70k points on one GPU.",
+  "why_it_matters": "Point tracking is the low-level glue of video understanding: camera motion, object motion, robot manipulation, video editing. Point trackers used to work on each point in isolation, which fails the moment an object occludes itself or leaves the frame. CoTracker shows that jointly tracking a whole cloud of points - sharing information through attention - fixes most of those failures and generalizes from purely synthetic training data to real video. It became the default tracker for 3D reconstruction pipelines and video analysis models.",
+  "prerequisites": "Optical flow and point tracking basics; transformers and attention; sliding-window inference.",
+  "problem": "Given a video and a set of 2D points (the 'target' points requested by a user or a benchmark), estimate where each point is in every frame, and whether it is visible. Two failure modes defeat traditional trackers: occlusion (the point is hidden behind an object for tens of frames) and leaving the camera view (the point is simply gone). Per-point trackers have no information with which to reason about those cases - each track is an independent matching problem. Meanwhile dense quasi-dense tracking (a full grid of points) is desirable for reconstruction, which means the method must scale to tens of thousands of tracks, not dozens.",
+  "method": "CoTracker formulates point tracking as the iterative refinement of a grid of tokens, processed by a transformer over a short sliding window of frames. The pieces are worth naming one by one.\n\nFeatures and correlations. A CNN (the same one PIPs uses, stride 4, 128 channels) extracts dense appearance features for every frame. Three extra downscaled versions are obtained by average pooling, giving $S = 4$ scales. For each track and time, spatial correlation features are computed RAFT-style: the inner product between the track's appearance feature and image features in a $(2\\Delta+1)^2$ neighborhood around the current position estimate, at all scales ($\\Delta = 3$, so 196 values). Correlation is what makes matching local and robust to appearance change.\n\nTokens. One token per (track, time) concatenates the track's displacement from its start position, its visibility flag, its appearance feature, its correlation vector, a sinusoidal encoding of the displacement, and separate encodings of the start location and time. The output token is a residual: $\\Delta\\hat{P}$ and $\\Delta Q$, added to the current estimates.\n\nIterated refinement. The transformer is applied $M$ times to the same window; each application moves all track positions and features a step closer to the answer. Visibility is not updated iteratively - it is read out once after the last update from the final track features through a sigmoid, because predicting visibility requires an accurate location first.\n\nFactorized attention and proxy tokens. Full attention over (track, time) tokens costs $O(N^2T^2)$. CoTracker factorizes it: time attention (points compare themselves across frames) and track attention (times compare themselves across points), costing $O(N^2 + T^2)$. Track attention is the joint-tracking magic - it is what lets an occluded point infer its position from other points on the same object. But $O(N^2)$ still caps $N$ at a few thousand. The fix: $K$ learnable proxy tokens that shadow the regular tracks. Regular tracks cross-attend to the proxies, never to each other, dropping the cost to $O(NK + K^2 + T^2)$; proxies are discarded at the output. With $K = 64$ proxies this tracks up to 69.2k points on one 80 GB GPU - 7.4x more than full attention - and is 7x faster at that scale.\n\nWindowed inference. Videos longer than the window $T$ (8 frames in the default config) are split into overlapping windows of $T$ frames with $T/2$ overlap. The second half of window $j$'s initialization is copied from window $j{-}1$'s predictions; unseen frames keep the last predicted position. The model therefore acts as a recurrent network over arbitrarily long videos.\n\nUnrolled training. Because inference is recurrent, training unrolls the windows and backpropagates through the chain: a discounted $L_1$ position loss summed over windows and refinement steps ($\\gamma = 0.8$ discounts early updates), plus a cross-entropy visibility loss. This is what buys tracking through occlusions and off-screen stretches longer than a single window - ablations show it is worth 18 AJ points on TAP-Vid-DAVIS.\n\nTraining and support points. The model trains on purely synthetic Kubric data (6,000 sequences of 24 frames, window $T = 8$, 50k iterations on 32 A100s, batches of 768 tracks sampled preferentially on objects) and generalizes to real video. At inference on single-point benchmarks, extra 'support points' (a local grid around the target plus a global grid over the image) give the joint mechanism context to exploit; local support matters more than global, and the combination is best.\n\nDesign choices that matter. The feature stride is 4, not 8 - doubling resolution takes TAP-Vid-DAVIS AJ from 52.5 to 62.2, because small occluders and thin structures need dense features. Windows are only 8 frames at training and 24 at inference for TAP-Vid. The whole model processes video natively at up to 384x512 resolution. Every design point above is ablated: joint tracking, proxy tokens, unrolled training, support points, and feature resolution each contribute measurable accuracy.",
+  "key_equations": [
+    {
+      "latex": "G^i_t = \\left( \\hat{P}^i_t - \\hat{P}^i_1,\\ \\hat{v}^i_t,\\ Q^i_t,\\ C^i_t,\\ \\eta(\\hat{P}^i_t - \\hat{P}^i_1) \\right) + \\eta'(P^i_1) + \\eta'(t)",
+      "explanation": "The input token for track $i$ at time $t$: everything the transformer needs about one point at one moment, plus three positional encodings.",
+      "intuition": "A point is described by where it moved to, whether it is visible, what it looks like, how well it matches the image around it - and where it started, so the model can reason about displacement separately from absolute location.",
+      "symbols": [
+        {
+          "symbol": "G^i_t",
+          "meaning": "input token for track $i$ at time $t$"
+        },
+        {
+          "symbol": "\\hat{P}^i_t",
+          "meaning": "current position estimate of track $i$ at time $t$"
+        },
+        {
+          "symbol": "\\hat{P}^i_1",
+          "meaning": "initial position of the track (frame 1)"
+        },
+        {
+          "symbol": "\\hat{v}^i_t",
+          "meaning": "current visibility estimate (1 = visible)"
+        },
+        {
+          "symbol": "Q^i_t",
+          "meaning": "appearance (track) feature vector at time $t$"
+        },
+        {
+          "symbol": "C^i_t",
+          "meaning": "correlation features vs image at all $S$ scales"
+        },
+        {
+          "symbol": "\\eta",
+          "meaning": "sinusoidal positional encoding"
+        },
+        {
+          "symbol": "\\eta'",
+          "meaning": "learned positional encoding for start location and time"
+        },
+        {
+          "symbol": "t,\\, i",
+          "meaning": "time index and track index"
+        }
+      ],
+      "source": "Eq. (1)"
+    },
+    {
+      "latex": "\\hat{P}^{(m+1)} = \\hat{P}^{(m)} + \\Delta\\hat{P}, \\qquad Q^{(m+1)} = Q^{(m)} + \\Delta Q, \\qquad \\hat{v}^{(M)} = \\sigma(W Q^{(M)})",
+      "explanation": "One refinement step: the transformer outputs residual updates to positions and features; after $M$ steps, visibility is read out once from the final features.",
+      "intuition": "Rather than predicting trajectories directly, the network repeatedly nudges all tracks toward consistency with the video - like iterative closest point, but learned and joint across tracks. Visibility waits until the geometry is right.",
+      "symbols": [
+        {
+          "symbol": "m",
+          "meaning": "refinement iteration index, $m = 0, \\ldots, M$"
+        },
+        {
+          "symbol": "\\Delta\\hat{P}",
+          "meaning": "position update predicted by the transformer"
+        },
+        {
+          "symbol": "\\Delta Q",
+          "meaning": "appearance-feature update"
+        },
+        {
+          "symbol": "\\hat{v}^{(M)}",
+          "meaning": "final visibility flags"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "sigmoid activation"
+        },
+        {
+          "symbol": "W",
+          "meaning": "learned output matrix"
+        }
+      ],
+      "source": "Sec. 3.1"
+    },
+    {
+      "latex": "\\mathcal{L}_1(\\hat{P}, P) = \\sum_{j=1}^{J} \\sum_{m=1}^{M} \\gamma^{M-m} \\left\\| \\hat{P}^{(m,j)} - P^{(j)} \\right\\|, \\qquad \\gamma = 0.8",
+      "explanation": "The training loss: position error summed over all $J$ unrolled windows and all $M$ refinement steps, with later (more refined) steps weighted more heavily.",
+      "intuition": "Training the network the same way it runs - windows feeding windows, updates feeding updates - teaches it to survive long occlusions. The discount $\\gamma$ tells early, crude updates not to dominate the gradient.",
+      "symbols": [
+        {
+          "symbol": "j",
+          "meaning": "sliding-window index, $j = 1, \\ldots, J$"
+        },
+        {
+          "symbol": "J",
+          "meaning": "number of unrolled windows during training"
+        },
+        {
+          "symbol": "M",
+          "meaning": "number of transformer refinement steps per window"
+        },
+        {
+          "symbol": "\\hat{P}^{(m,j)}",
+          "meaning": "predicted positions, step $m$ of window $j$"
+        },
+        {
+          "symbol": "P^{(j)}",
+          "meaning": "ground-truth trajectories within window $j$"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "discount factor 0.8 for earlier updates"
+        }
+      ],
+      "source": "Eq. (2)"
+    }
+  ],
+  "experiments": "Evaluated on TAP-Vid (DAVIS, RGB-Stacking, Kinetics), PointOdyssey (long, occlusion-heavy), and Dynamic Replica (novel synthetic benchmark). CoTracker sets state-of-the-art on all of them. Ablations isolate every design choice: joint tracking, unrolled training, proxy tokens, support points, and feature resolution.",
+  "limitations": "Trained purely on synthetic Kubric data, so it struggles with reflections and shadows - it often tracks shadows as if they were objects. It is slower than TAPIR (a per-window iterative design with fewer passes helps there), though faster than PIPs++. The proxy-token mechanism trades a small amount of accuracy at low track counts for massive scale; with fewer than ~1k tracks, plain full attention is competitive.",
+  "impact": "CoTracker made quasi-dense joint tracking practical - 70k points on one GPU in ~28 seconds - and it became the tracking engine inside 3D reconstruction pipelines (e.g. CUT3R, VizCoM-style camera models) and video-analysis stacks. The paper's core lesson - tracks are not independent, and attention across tracks fixes occlusion - is now standard in tracker design.",
+  "reading_guide": "Read Section 3 first: 3.1 defines tokens and iterative updates, 3.2 the proxy attention, 3.3 windowed unrolled training. Skip to Table 4 for the joint-vs-separate evidence and Table 6 for the scaling story. Appendix B has the efficiency numbers.",
+  "discussion_questions": [
+    "Why does joint tracking help most on occluded points (delta_occ +30.6%) rather than uniformly across all points?",
+    "The proxy tokens sacrifice a little accuracy (60.2 vs 62.2 AJ at K=32 vs K=64 is noisy) but buy 7x scale - when would you choose full attention over proxies?",
+    "Visibility is read out only after the last refinement pass. What would break if it were updated iteratively like positions?"
+  ],
+  "glossary": [
+    {
+      "term": "point tracking",
+      "explanation": "Following specified 2D image points across video frames; the TAP (tracking any point) formulation also asks when a point is visible."
+    },
+    {
+      "term": "TAP-Vid",
+      "explanation": "Benchmark suite (DAVIS, RGB-Stacking, Kinetics variants) for tracking any point in video, scored by average Jaccard (AJ) and visibility accuracy."
+    },
+    {
+      "term": "occlusion",
+      "explanation": "When a tracked point is hidden behind another object; the tracker must still estimate its (invisible) position."
+    },
+    {
+      "term": "proxy tokens",
+      "explanation": "A small set of learnable tokens (K=64) that regular tracks attend to, replacing all-pairs track attention and dropping cost from O($N^{2}$) to O(NK)."
+    },
+    {
+      "term": "factorized attention",
+      "explanation": "Splitting (track, time) attention into time attention (across frames) and track attention (across tracks) for O($N^{2}$ + $T^{2}$) instead of O($N^{2}$ $T^{2}$)."
+    },
+    {
+      "term": "sliding window",
+      "explanation": "Processing video in overlapping 8-frame chunks whose predictions seed the next chunk; the model acts recurrently over long videos."
+    },
+    {
+      "term": "unrolled training",
+      "explanation": "Training through the chain of windows with a discounted loss, so the model learns its own recurrent inference dynamics."
+    },
+    {
+      "term": "support points",
+      "explanation": "Extra tracks (local grid around the target plus a global image grid) added at inference to give joint attention context."
+    },
+    {
+      "term": "correlation features",
+      "explanation": "Inner products between a track's appearance feature and nearby image features at multiple scales - the classic RAFT matching signal."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2307.07635",
+    "https://co-tracker.github.io/",
+    "https://github.com/facebookresearch/co-tracker"
+  ],
+  "verified": true,
+  "one_liner": "A transformer refines thousands of point tracks jointly, so occluded and off-screen points keep correct trajectories.",
+  "figure_anim": {
+    "figure": "assets/figs/cotracker-eccv2024/architecture.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {
+        "caption": "Overview: CoTracker turns video frames into feature maps, then a transformer refines every point track jointly inside sliding windows.",
+        "focus": []
+      },
+      {
+        "caption": "The input frames $I_t$ arrive in order; pink and cyan points mark the tracks to follow across the frames.",
+        "focus": [[0.32, 0.0, 1.0, 0.42]]
+      },
+      {
+        "caption": "A convolutional network turns every frame into image features $\\phi(I_t)$, sampled later around each point.",
+        "focus": [[0.56, 0.40, 0.70, 0.52], [0.32, 0.47, 1.0, 0.90]]
+      },
+      {
+        "caption": "Each point starts from an image-feature token: locations $P$ and features $Q$ are broadcast across all window frames.",
+        "focus": [[0.0, 0.40, 0.31, 1.0]]
+      },
+      {
+        "caption": "Processing runs in overlapping sliding windows, so the model tracks long videos chunk by chunk.",
+        "focus": [[0.33, 0.84, 0.93, 1.0]]
+      },
+      {
+        "caption": "Takeaway: all points are estimated and refined jointly, so the estimated tracks $\\hat{P}$ stay correct even through occlusion.",
+        "focus": [[0.0, 0.26, 0.32, 0.44]]
+      }
+    ]
+  },
+  "keywords": [
+    {
+      "term": "joint point tracking",
+      "meaning": "tracking many points with shared information instead of one track at a time",
+      "foundation": ""
+    },
+    {
+      "term": "proxy tokens",
+      "meaning": "64 learnable tokens that let all tracks share information cheaply",
+      "foundation": "attention"
+    },
+    {
+      "term": "factorized attention",
+      "meaning": "time attention and track attention instead of full joint attention",
+      "foundation": "attention"
+    },
+    {
+      "term": "correlation features",
+      "meaning": "multi-scale image matching features, the RAFT-style signal",
+      "foundation": "optical-flow"
+    },
+    {
+      "term": "unrolled training",
+      "meaning": "training through the recurrent chain of sliding windows",
+      "foundation": "rnn-lstm"
+    },
+    {
+      "term": "occlusion handling",
+      "meaning": "keeping sensible tracks while points are hidden or off-screen",
+      "foundation": ""
+    },
+    {
+      "term": "TAP-Vid",
+      "meaning": "the benchmark suite for tracking any point in video",
+      "foundation": ""
+    }
+  ],
+  "time_to_read": {
+    "quick": 12,
+    "full": 28
+  },
+  "read_first": [
+    "raft-eccv2020",
+    "centertrack-eccv2020"
+  ],
+  "read_next": [
+    "dust3r-cvpr2024",
+    "bytetrack-eccv2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    A[Video frames] --> B[CNN features, stride 4, 4 scales]\n    B --> C[Token grid: displacement, visibility, Q, correlation C]\n    C --> D[M transformer passes in one 8-frame window]\n    D --> E[Time attention: tracks compare across frames]\n    E --> F[Track attention via 64 proxy tokens: times compare across tracks]\n    F --> G[Residual updates of positions and features]\n    G --> H[Visibility readout after last pass]\n    H --> I[Next overlapping window seeded from predictions]\n    I --> D"
+  },
+  "animation": {
+    "src": "assets/anim/cotracker-eccv2024.js",
+    "caption": "Six scenes: separate-vs-joint tracking, the token grid from CNN features, M refinement passes with proxy attention, sliding-window handoff, the ablation evidence, and 70k points on one GPU."
+  },
+  "idea_in_5": "Track many points together, not one by one. Occlusion and off-screen motion are shared problems, and attention across tracks shares the evidence. A transformer iteratively refines all track tokens inside short sliding windows, with learnable proxy tokens so tens of thousands of points fit on one GPU. Training unrolls the window chain on purely synthetic data, and it generalizes to real video. The result: state-of-the-art TAP-Vid tracking with clean occluded trajectories.",
+  "analogy": "Like a group of friends crossing a crowd who keep checking each other's positions: when one steps behind a pillar, everyone's shared motion still reveals where they are. Watching only yourself, like per-point trackers, you just lose them.",
+  "walkthrough": [
+    {
+      "title": "Dense CNN features",
+      "what": "A CNN with stride 4 extracts appearance features for every frame; three average-pooled copies give four scales for multi-scale matching.",
+      "why": "Correlations at several resolutions let the tracker match thin, small, or far-away structures."
+    },
+    {
+      "title": "Support points",
+      "what": "At inference, extra points are added around each target and on a coarse grid over the whole image, forming the joint track cloud.",
+      "why": "The joint mechanism needs context points to learn from; local support matters most."
+    },
+    {
+      "title": "Initialize tokens",
+      "what": "Track features Q are the image features sampled at each start location; positions start at the start points.",
+      "why": "One token per (track, time) carries appearance, position, visibility, and correlations."
+    },
+    {
+      "title": "Correlation features",
+      "what": "For every track and time, inner products between its feature and image features in a 7x7 neighborhood at all scales give 196 values.",
+      "why": "RAFL-style local matching is what makes positions robust to appearance changes."
+    },
+    {
+      "title": "M refinement passes",
+      "what": "The transformer runs M times on the window: time attention compares tracks across frames, track attention compares times across tracks via proxy tokens.",
+      "why": "Iterative residual updates converge to consistent trajectories; joint attention shares occlusion evidence."
+    },
+    {
+      "title": "Visibility readout",
+      "what": "After the final update, visibility flags are read once from the last track features through a sigmoid.",
+      "why": "Visibility prediction needs an accurate location first; iterating it early destabilizes matching."
+    },
+    {
+      "title": "Window handoff",
+      "what": "The next 8-frame window overlaps the previous by 4 frames and is seeded from the previous window's predictions; repeat to cover the video.",
+      "why": "A recurrent chain over windows tracks videos far longer than any single window."
+    }
+  ],
+  "pseudocode": "# Step 1: Dense CNN features for every frame\nphi[t] = CNN(I[t])                      # stride 4, 128 channels\nphi_s[t] = AvgPool(phi[t], s)           # S = 4 scales\n\n# Step 2: Build the joint track cloud (inference only)\ntracks = target_points + local_grid(target) + global_grid()\n\n# Step 3: Initialize tokens for one sliding window\nQ = Sample(phi[1], P_start)             # track features from start locations\nP_hat = P_start                         # position estimates at start\n\n# Step 4: Correlation features vs the image\nC[i, t] = [<Q[i,t], phi_s(I[t])[P_hat[i,t] + delta]>  for all s, |delta| <= 3]\n\n# Step 5: M refinement passes inside the window\nfor m in 1..M:\n    G = Token(P_hat, v_hat, Q, C, eta)  # Eq. (1): displacements + features\n    (dP, dQ) = Transformer(G)           # time attn -> track attn via K proxies\n    P_hat = P_hat + dP\n    Q = Q + dQ\n\n# Step 6: Visibility after the last update\nv_hat = sigmoid(W @ Q)\n\n# Step 7: Hand off and repeat\nP_hat_next_window = seed_from(P_hat[second half of window])\ngoto window 2..J                        # J = ceil(2 T' / T) - 1 windows",
+  "toy_example": "Imagine tracking a person's nose, badge, and doorknob as they walk through a doorway. The nose stays visible. The badge disappears behind the door for 10 frames and reappears on the other side. The doorknob's track ends when the person leaves the frame. A per-point tracker loses all three during occlusion. CoTracker initializes three token grids, runs 8-frame windows with M refinement passes, and uses 64 proxy tokens to share evidence across tracks. During the occlusion, track attention keeps the badge drifting linearly with the body instead of freezing or jumping. After the door passes, correlations snap it back and visibility flips to 1. The doorknob's window handoff carries its last estimate forward, no correlation matches, visibility goes to 0, and the track stays put - exactly what the dense grid in Fig. 7 shows.",
+  "results_tables": [
+    {
+      "title": "TAP-Vid results (Table 1)",
+      "source": "Table 1",
+      "columns": [
+        "Method",
+        "DAVIS AJ",
+        "DAVIS δvis",
+        "DAVIS OA",
+        "RGB-S AJ",
+        "RGB-S δvis",
+        "RGB-S OA"
+      ],
+      "rows": [
+        [
+          "TAPIR",
+          "56.2",
+          "70.0",
+          "86.5",
+          "60.3",
+          "74.1",
+          "85.5"
+        ],
+        [
+          "CoTracker",
+          "62.2",
+          "75.7",
+          "89.3",
+          "71.6",
+          "83.3",
+          "89.6"
+        ]
+      ]
+    },
+    {
+      "title": "Dynamic Replica results (Table 3)",
+      "source": "Table 3",
+      "columns": [
+        "Method",
+        "δavg",
+        "δvis",
+        "δocc"
+      ],
+      "rows": [
+        [
+          "TAP-Net",
+          "45.5",
+          "53.3",
+          "20.0"
+        ],
+        [
+          "PIPs",
+          "41.0",
+          "47.1",
+          "21.0"
+        ],
+        [
+          "PIPs++",
+          "55.5",
+          "64.0",
+          "28.5"
+        ],
+        [
+          "TAPIR",
+          "56.8",
+          "66.1",
+          "27.2"
+        ],
+        [
+          "CoTracker",
+          "61.6",
+          "68.9",
+          "37.6"
+        ]
+      ]
+    },
+    {
+      "title": "Joint vs separate tracking (Table 4)",
+      "source": "Table 4",
+      "columns": [
+        "Setting",
+        "DAVIS AJ",
+        "DAVIS δ",
+        "DAVIS OA",
+        "DynRep δavg",
+        "DynRep δvis",
+        "DynRep δocc"
+      ],
+      "rows": [
+        [
+          "No joint tracking",
+          "55.6",
+          "70.1",
+          "83.0",
+          "54.4",
+          "62.4",
+          "28.8"
+        ],
+        [
+          "Joint tracking",
+          "62.2",
+          "75.7",
+          "89.3",
+          "61.6",
+          "68.9",
+          "37.6"
+        ]
+      ]
+    },
+    {
+      "title": "Unrolled training ablation (Table 5)",
+      "source": "Table 5",
+      "columns": [
+        "Unrolled training",
+        "DAVIS AJ",
+        "DAVIS δ",
+        "DAVIS OA"
+      ],
+      "rows": [
+        [
+          "No",
+          "44.6",
+          "60.5",
+          "75.3"
+        ],
+        [
+          "Yes",
+          "62.2",
+          "75.7",
+          "89.3"
+        ]
+      ]
+    },
+    {
+      "title": "Proxy tokens: scale and speed (Table 6)",
+      "source": "Table 6",
+      "columns": [
+        "# proxies",
+        "DAVIS AJ",
+        "DAVIS δ",
+        "DAVIS OA",
+        "Max tracks (80GB)",
+        "Time (s)"
+      ],
+      "rows": [
+        [
+          "0 (full attn)",
+          "61.6",
+          "75.6",
+          "88.3",
+          "9.4k",
+          "207.3"
+        ],
+        [
+          "32",
+          "60.2",
+          "74.4",
+          "88.5",
+          "69.2k",
+          "26.8"
+        ],
+        [
+          "64",
+          "62.2",
+          "75.7",
+          "89.3",
+          "69.2k",
+          "27.9"
+        ],
+        [
+          "128",
+          "60.9",
+          "74.8",
+          "88.4",
+          "69.2k",
+          "30.1"
+        ]
+      ]
+    },
+    {
+      "title": "Support points ablation (Table 7)",
+      "source": "Table 7",
+      "columns": [
+        "Support points",
+        "DAVIS AJ",
+        "DAVIS δ",
+        "DAVIS OA"
+      ],
+      "rows": [
+        [
+          "None",
+          "55.6",
+          "70.1",
+          "83.0"
+        ],
+        [
+          "Global grid",
+          "56.8",
+          "71.2",
+          "85.8"
+        ],
+        [
+          "Local grid",
+          "60.4",
+          "75.4",
+          "87.3"
+        ],
+        [
+          "Local + global",
+          "62.2",
+          "75.7",
+          "89.3"
+        ]
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "AJ (average Jaccard)",
+      "meaning": "fraction of frames where the tracked point is within tolerance of ground truth while visible",
+      "better": "higher",
+      "context": "main TAP-Vid score"
+    },
+    {
+      "name": "δvis_avg",
+      "meaning": "fraction of visible points whose estimate is within the accuracy threshold",
+      "better": "higher",
+      "context": "localization accuracy on visible points"
+    },
+    {
+      "name": "δocc",
+      "meaning": "same threshold accuracy restricted to occluded points",
+      "better": "higher",
+      "context": "measures occlusion handling; CoTracker gains +30.6% relative here"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Joint tracking beats separate tracks by 6.6 AJ on TAP-Vid-DAVIS.",
+      "evidence": "55.6 to 62.2 AJ with equal model size; occlusion accuracy 28.8 to 37.6 on Dynamic Replica.",
+      "source": "Table 4"
+    },
+    {
+      "claim": "Proxy tokens track 7.4x more points, 7x faster, at equal accuracy.",
+      "evidence": "69.2k vs 9.4k tracks on one 80GB GPU; 27.9s vs 207.3s; 62.2 vs 61.6 AJ.",
+      "source": "Table 6"
+    },
+    {
+      "claim": "Unrolled window training is worth 17.6 AJ points.",
+      "evidence": "44.6 AJ without unrolling vs 62.2 with, on TAP-Vid-DAVIS First.",
+      "source": "Table 5"
+    }
+  ],
+  "remember": [
+    "Tracks share information: attention across tracks fixes occlusions.",
+    "64 proxy tokens make joint attention scale to 70k points.",
+    "Train by unrolling the sliding-window chain; synthetic data transfers."
+  ],
+  "self_check": [
+    {
+      "q": "Why does removing cross-track attention hurt occluded points most?",
+      "a": "Occluded points have no image evidence; their position can only be inferred from other points' motion on the same object."
+    },
+    {
+      "q": "What is the computational trick behind 70k-point tracking?",
+      "a": "Regular tracks cross-attend only to 64 learnable proxy tokens, cutting track attention from O($N^{2}$) to O(NK) plus O($T^{2}$) time attention."
+    },
+    {
+      "q": "How does the model track videos longer than its 8-frame window?",
+      "a": "Windows overlap by half; the next window is seeded with the previous window's position estimates, making the network act recurrently."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "attention",
+      "one_line": "weighted information sharing between tokens; here split across time and tracks",
+      "learn": ""
+    },
+    {
+      "concept": "optical-flow",
+      "one_line": "dense per-pixel motion estimation; point tracking is the sparse, long-horizon cousin",
+      "learn": ""
+    },
+    {
+      "concept": "convolution",
+      "one_line": "the stride-4 CNN that produces the multi-scale features correlations run on",
+      "learn": ""
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/cotracker-eccv2024/teaser.png",
+      "label": "Fig. 1",
+      "section": "idea",
+      "what_to_see": "70k points tracked jointly, including a driver's head that leaves the camera view.",
+      "caption": "Fig. 1: CoTracker is a new quasi-dense point tracker. It can track 70k points jointly on a single GPU, exploiting dependencies between different tracks to enhance performance. It has exceptional long-term tracking performance even in the presence of occlusions or when points leave the camera view (examples from DAVIS [46], top row displays object tracks, bottom row shows displacements on a dense regular grid. In frame 30, CoTracker successfully tracks the driver's head even when it exists the camera view)."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/joint-vs-separate.png",
+      "label": "Fig. 2",
+      "section": "idea",
+      "what_to_see": "Separate tracking drags background points onto the moving object; joint tracking keeps them put.",
+      "caption": "Fig. 2: Non-joint tracking (top row) vs. joint tracking (bottom). Background points are colored cyan while foreground points are magenta. Non-joint point tracking causes background points to follow object motion (cyan points in later frames), while tracking points together results in better tracks for foreground and background points."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/architecture.png",
+      "label": "Fig. 3",
+      "section": "method",
+      "what_to_see": "CNN features per frame, track features sampled at start points, sliding windows over the video.",
+      "caption": "Fig. 3: CoTracker architecture. We compute convolutional features ϕ(It) for every frame and process them with sliding windows. To initialize track features Q, we bilinearly sample from ϕ(It) with starting point locations P. Locations P also serve to initialize estimated tracks ˆP. See Fig. 4 for a visualization of one sliding window."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/iterative-updates.png",
+      "label": "Fig. 4",
+      "section": "method",
+      "what_to_see": "One 8-frame window with M refinement updates; positions and features are updated jointly, visibility read last.",
+      "caption": "Fig. 4: CoTracker architecture. Visualization of one sliding window with M updates. During one iteration, we update point tracks ˆP (m) and track features Q(m). Q(0) is initialized with the initially sampled features Q for all sliding windows, ˆP (0) with the starting locations for the first window. For other windows, ˆP (0) starts with predictions for frames processed in the preceding sliding window, and with the last predicted positions for the unseen frames. We compute visibility ˆv after the last update M."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/support-points.png",
+      "label": "Fig. 5",
+      "section": "method",
+      "what_to_see": "Four support-point configurations: single target, global grid, local grid, both.",
+      "caption": "Fig. 5: Tracked and support points. We visualize different configurations of points along with their tracks. Points represent the start of each track, which clearly illustrates grids of points in (b) and (c). (a) A single target point in a sequence from TAP-Vid-DAVIS. (b) A global grid of support points. (c) A local grid of support points. (d) Local and global support points. In Tab. 7 we evaluate CoTracker by combining different configurations of support points, as described in Sec. 3.4."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/qualitative.png",
+      "label": "Fig. 6",
+      "section": "results",
+      "what_to_see": "PIPs++ gets stuck on the car, TAPIR wanders during occlusion, CoTracker tracks stay clean and linear.",
+      "caption": "Fig. 6: Qualitative Results. For PIPs++ (top), many points are incorrectly tracked and end up being 'stuck' on the front of the car. TAPIR (middle) works well for visible points but fails to handle occluded points. As soon as a point becomes occluded, it starts moving chaotically around the image. Our CoTracker (bottom) produces cleaner tracks. The tracks are also more 'linear' than those of PIPs++ or TAPIR, which is accurate as the primary motion is a homography (the observer does not translate)."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/off-view.png",
+      "label": "Fig. 7",
+      "section": "story",
+      "what_to_see": "Background points stay put even after the camera moves past them - tracks survive off-screen.",
+      "caption": "Fig. 7: Qualitative Results. CoTracker can track points outside of the camera view. We visualize point displacements on a dense regular grid using an example from DAVIS [46]. In this example, the camera moves towards a group of people, while points in the background stay behind the camera view."
+    },
+    {
+      "file": "assets/figs/cotracker-eccv2024/efficiency.png",
+      "label": "Fig. 10",
+      "section": "results",
+      "what_to_see": "Runtime vs number of tracked points: CoTracker beats PIPs++, trails TAPIR, with better accuracy.",
+      "caption": "Fig. 10: Efficiency. We track N points sampled on the first frame of a 50-frame video of resolution 256 × 256 using a NVIDIA A40 48GB GPU, and report the time it takes the method to process the video."
+    }
+  ]
+}

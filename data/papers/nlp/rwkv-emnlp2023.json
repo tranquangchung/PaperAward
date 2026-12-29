@@ -1,0 +1,752 @@
+{
+  "id": "rwkv-emnlp2023",
+  "title": "RWKV: Reinventing RNNs for the Transformer Era",
+  "authors": [
+    "Bo Peng",
+    "Eric Alcaide",
+    "Quentin Anthony",
+    "Alon Albalak",
+    "Samuel Arcadinho",
+    "Stella Biderman",
+    "Huanqi Cao",
+    "Xin Cheng",
+    "Michael Chung",
+    "Matteo Grella",
+    "Kranthi Kiran GV",
+    "Xuzheng He",
+    "Haowen Hou",
+    "Jiaju Lin",
+    "Przemyslaw Kazienko",
+    "Jan Kocon",
+    "Jiaming Kong",
+    "Bartlomiej Koptyra",
+    "Hayden Lau",
+    "Krishna Sri Ipsit Mantri",
+    "Ferdinand Mom",
+    "Atsushi Saito",
+    "Guangyu Song",
+    "Xiangru Tang",
+    "Bolun Wang",
+    "Johan S. Wind",
+    "Stanislaw Wozniak",
+    "Ruichong Zhang",
+    "Zhenyuan Zhang",
+    "Qihang Zhao",
+    "Peng Zhou",
+    "Qinghua Zhou",
+    "Jian Zhu",
+    "Rui-Jie Zhu"
+  ],
+  "year": 2023,
+  "conference": "EMNLP",
+  "venue": "Findings of EMNLP 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "language-model",
+    "recurrent-neural-network",
+    "linear-attention",
+    "scaling-laws",
+    "open-source"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2305.13048",
+  "pdf_url": "https://arxiv.org/pdf/2305.13048",
+  "code_url": "https://github.com/BlinkDL/RWKV-LM",
+  "tldr": "RWKV turns attention into a recurrence: a linear-attention WKV operator that trains in parallel like a Transformer but decodes in O(1) per token like an RNN, scaled to 14B parameters — the largest dense RNN — matching similarly sized Transformers.",
+  "why_it_matters": "Quadratic attention is the hidden tax of every large language model: at decode time each new token must re-attend to the entire past, so memory and latency grow with context length. RWKV shows you do not have to pay it. By rewriting linear attention as a two-vector recurrence with a learned, per-channel time decay, it keeps the Transformer's parallel training while decoding with constant state — and it proves the recipe scales: 45 trained models of varied size and data fit a log-log scaling law with $r^2 = 0.994$, and six checkpoints up to 14B parameters were released. The open weights made it a practical option for CPU and edge inference, and it seeded an entire family of follow-up RNN language models.",
+  "prerequisites": "Transformers and softmax attention, RNN hidden states, basic linear algebra (matrix products, exponentials, element-wise operations).",
+  "problem": "Softmax attention is what makes modern language models work, but it is also their biggest inference cost: the attention scores form a $T \\times T$ matrix per layer, so generating token $t$ means re-scoring every previous token. A classic RNN avoids this entirely — it carries a fixed-size hidden state and costs $O(1)$ per token — but plain RNNs train poorly over long sequences and have consistently underperformed Transformers on language modeling. The paper asks whether the two worlds can be merged: keep the recurrent inference story of RNNs while keeping the parallel, scalable training story of Transformers. Prior work pointed the way — linear attention removes the softmax so the $T \\times T$ matrix factorizes, and the Attention Free Transformer replaces query-key scores with position-dependent weights — but nobody had built a complete, train-at-scale block around the idea.",
+  "method": "The RWKV block is a Transformer-style residual block in which softmax attention is replaced by two learned operators: a time-mixing block (the WKV operator) and a channel-mixing block (a gated MLP). Everything else — residual connections, layer normalization, the stack of identical blocks, the language-modeling head — stays exactly as in a GPT-style Transformer, which is why the same training recipe carries over. The design goal is stated as three requirements: the block must be (1) token-parallel during training so a GPU can process a whole sequence in one pass, (2) recurrent at inference so state size is constant in the sequence length, and (3) expressible with the same FLOP budget as a Transformer block.\n\nStarting point: decomposed attention. Softmax attention computes $o_t = \\sum_i \\mathrm{softmax}_i(q_t^T k_i) v_i$. If you drop the softmax and let the query be constant (say $q_t = \\mathbf{1}$), the score between position $t$ and position $i$ becomes an arbitrary function of the pair. RWKV's key insight is to choose that function as an exponential decay in distance times a learned per-token key: the weight of position $i$ for position $t$ is $w_{t,i} = -(t-i)w$, where $w$ is a learned vector, one decay rate per channel. Exponential decay in the exponent means the weights multiply by $e^{-w}$ per step — which is exactly what makes a running sum possible.\n\nTime-mixing (the WKV operator). To recover the locality that plain linear attention loses, RWKV first applies a token shift: each position mixes its own embedding with the previous token's, $r_t = W_r(\\mu_r \\odot x_t + (1-\\mu_r) \\odot x_{t-1})$, with separate learned mix coefficients $\\mu_r, \\mu_k, \\mu_v$ for the three projections. The shifted vectors then feed three projections, receptance $r_t$, key $k_t$, value $v_t$. The WKV operator is a decaying, key-weighted average of all past values: numerator $\\sum_{i=1}^{t-1} e^{-(t-1-i)w + k_i} \\odot v_i$ plus the current contribution $e^{u+k_t} \\odot v_t$, over the same sums of weights plus $e^{u+k_t}$; $u$ is a learned per-channel 'bonus' that boosts the current token. Dividing by the weight sum keeps the operator a genuine weighted average, so magnitudes stay bounded regardless of sequence length. Because the sums only reference $t-1$, the output is $(a_{t-1} + e^{u+k_t} \\odot v_t)/(b_{t-1} + e^{u+k_t})$, after which the state is updated as $a_t = e^{-w} \\odot a_{t-1} + e^{k_t} \\odot v_t$ and $b_t = e^{-w} \\odot b_{t-1} + e^{k_t}$: two running vectors per token. The output is gated by the receptance: $o_t = W_o(\\sigma(r_t) \\odot wk v_t)$, where $\\sigma$ is the sigmoid — the same gating trick as LSTMs, letting the model forget or amplify the whole summary per channel.\n\nNumerical safety. Computing $e^{k_i}$ directly can overflow, so the implementation stores the state with a shared exponent $p$: it subtracts $q = \\max(p_{t-1}, u + k_t)$ when forming the output, and $\\max(p_{t-1} - w, k_t)$ when updating the state. Numerator and denominator are scaled identically, so the output is unchanged.\n\nChannel-mixing. After the residual add and layer norm, a second shift produces $r'_t, k'_t$, and the FFN becomes a gated squared-ReLU MLP: $o'_t = \\sigma(r'_t) \\odot (W'_v \\max(k'_t, 0)^2)$. Squaring sharpens the nonlinearity; gating by the receptance mirrors the time-mixing block. The block output is added back residually.\n\nTwo computational modes. During training the WKV sums are evaluated as masked matrix products over the whole sequence (one $T \\times T$ lower-triangular weight matrix per channel, computed on the fly — never stored as parameters), giving full time-parallelism. At inference the same math runs in time-sequential mode: per token, update $(a, b)$ in $O(1)$ and project. The hidden state is the pair $(a_t, b_t)$ (plus the exponent $p$ and the previous inputs needed for token shift) — a fixed-size tensor per layer, so KV-cache growth disappears.\n\nTraining setup. Models range 169M to 14B parameters (Table 2: layers 12–40, dims 768–5120). The paper trains one epoch on The Pile — about 330B tokens — with the Adam optimizer using $\\epsilon = (0.9, 0.99)$ (the paper's notation) and no weight decay, bfloat16, context length 1024, batches of 128–256 sequences, split into 40,320-sample mini-epochs (8,043 per Pile pass), with a per-size constant-warmup + exponential-decay learning-rate schedule (Table 3: init LR $6\\times10^{-4}$ down to $10^{-4}$, decaying to $10^{-5}$; $7\\times10^{-6}$ for 14B) and PaLM-style auxiliary z-loss for stability. Initialization is unusual: embeddings drawn uniformly from $\\pm 10^{-4}$ (tiny init, which the paper shows speeds early convergence), decay vectors initialized as $-5 + 8(i/(d-1))^{0.7 + 1.3 l/(L-1)}$ so early channels forget fast and later layers keep longer memory, most weight matrices near zero, bonus vectors a small oscillating pattern. Parameter count follows $\\#\\mathrm{params} = 2VD + 13D^2L + D(11L+4)$ with $V = 50{,}277$, and forward FLOPs $2(2VD + 13D^2L)$ — deliberately matched to a Transformer of the same budget.\n\nContext extension. After pretraining at 1024, the 7B/14B models are progressively finetuned to 2048 (+10B tokens), 4096 (+100B), 8192 (+100B), with test loss dropping at each stage (Figure 6).",
+  "key_equations": [
+    {
+      "latex": "w_{t,i} = -(t-i)\\,w",
+      "explanation": "The attention weight that position $t$ gives to past position $i$, before the softmax is dropped. Because the exponent is linear in the distance $t-i$, the weight $e^{w_{t,i}}$ multiplies by $e^{-w}$ for every step back in time: an exponential decay whose per-channel rate $w$ is learned. This single choice is what turns attention into something that can be computed with a running sum instead of a $T \\times T$ matrix.",
+      "intuition": "Older tokens count exponentially less, and the model learns how fast each channel forgets.",
+      "symbols": [
+        {
+          "symbol": "w_{t,i}",
+          "meaning": "log attention weight of past position i when predicting at t"
+        },
+        {
+          "symbol": "t-i",
+          "meaning": "distance in tokens between current and past position"
+        },
+        {
+          "symbol": "w",
+          "meaning": "learned per-channel time-decay vector; larger magnitude = faster forgetting"
+        }
+      ]
+    },
+    {
+      "latex": "r_t = W_r\\left(\\mu_r \\odot x_t + (1-\\mu_r) \\odot x_{t-1}\\right)",
+      "explanation": "The token shift. Before projecting, each position blends its own token embedding $x_t$ with the previous token $x_{t-1}$ using a learned per-channel mix $\\mu_r$. Keys and values get their own shifts with $\\mu_k, \\mu_v$. This is where RWKV's memory hook comes from: position $t$ literally contains information about $t-1$, which plain linear attention lacks.",
+      "intuition": "Look at the current token and its neighbor at once, with a learned mix ratio per channel.",
+      "symbols": [
+        {
+          "symbol": "r_t",
+          "meaning": "receptance (query-like) vector at position t"
+        },
+        {
+          "symbol": "W_r",
+          "meaning": "learned projection matrix for the receptance"
+        },
+        {
+          "symbol": "\\mu_r",
+          "meaning": "learned per-channel mix between current and previous token"
+        },
+        {
+          "symbol": "\\odot",
+          "meaning": "element-wise (Hadamard) product"
+        },
+        {
+          "symbol": "x_t,\\, x_{t-1}",
+          "meaning": "embeddings of the current and previous token"
+        }
+      ]
+    },
+    {
+      "latex": "wk v_t = \\frac{\\sum_{i=1}^{t-1} e^{-(t-1-i)w + k_i} \\odot v_i \\;+\\; e^{u + k_t} \\odot v_t}{\\sum_{i=1}^{t-1} e^{-(t-1-i)w + k_i} \\;+\\; e^{u + k_t}}",
+      "explanation": "The WKV operator — the heart of the paper. The numerator accumulates every past value $v_i$ weighted by an exponential time decay $e^{-(t-1-i)w}$ times a learned key bonus $e^{k_i}$, plus the current token with an extra learned bonus $e^{u}$. The denominator sums the same weights without values, so the result is a true weighted average: magnitudes cannot blow up with sequence length. The sums only reference $t-1$, which is what allows the recurrent form.",
+      "intuition": "A running, decay-weighted average of all past values, where learned keys decide which tokens matter.",
+      "symbols": [
+        {
+          "symbol": "wk v_t",
+          "meaning": "WKV output: the time-mixed summary at position t"
+        },
+        {
+          "symbol": "k_i",
+          "meaning": "learned key (bonus) of past token i; raises its weight"
+        },
+        {
+          "symbol": "v_i",
+          "meaning": "learned value vector of past token i"
+        },
+        {
+          "symbol": "u",
+          "meaning": "learned per-channel bonus applied to the current token"
+        },
+        {
+          "symbol": "w",
+          "meaning": "per-channel time-decay vector from the previous equation"
+        },
+        {
+          "symbol": "e^{\\cdot}",
+          "meaning": "element-wise exponential; turns the decay into multiplication by e⁻ʷ per step"
+        }
+      ]
+    },
+    {
+      "latex": "o_t = W_o\\left(\\sigma(r_t) \\odot wk v_t\\right)",
+      "explanation": "The output stage of time-mixing. The WKV summary is gated by the sigmoid of the receptance $r_t$ — exactly the LSTM-style gate — then projected by $W_o$. The gate lets the block amplify or suppress the whole remembered summary per channel, per position, so irrelevant history can be muted without deleting it.",
+      "intuition": "Decide how much of the running memory to actually use, then project it into the residual stream.",
+      "symbols": [
+        {
+          "symbol": "o_t",
+          "meaning": "time-mixing output at position t"
+        },
+        {
+          "symbol": "W_o",
+          "meaning": "learned output projection matrix"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "logistic sigmoid, squashing the gate into (0,1)"
+        },
+        {
+          "symbol": "r_t",
+          "meaning": "receptance vector produced by the token shift"
+        },
+        {
+          "symbol": "wk v_t",
+          "meaning": "the WKV weighted-average summary"
+        }
+      ]
+    },
+    {
+      "latex": "o'_t = \\sigma(r'_t) \\odot \\left(W'_v \\max(k'_t, 0)^2\\right)",
+      "explanation": "The channel-mixing block (the FFN replacement). After a second token shift produces $r'_t, k'_t$, the hidden vector passes through a squared ReLU — squaring sharpens the nonlinearity and concentrates activation on large values — then is gated by the sigmoid of the receptance, mirroring the time-mixing block's structure. This is where per-position feature transformation happens, replacing the Transformer's MLP.",
+      "intuition": "A gated MLP: sharpen features with a squared ReLU, then let a learned gate tune the output.",
+      "symbols": [
+        {
+          "symbol": "o'_t",
+          "meaning": "channel-mixing output at position t"
+        },
+        {
+          "symbol": "r'_t, k'_t",
+          "meaning": "receptance and key after the second token shift"
+        },
+        {
+          "symbol": "\\max(k'_t,0)^2",
+          "meaning": "squared ReLU nonlinearity"
+        },
+        {
+          "symbol": "W'_v",
+          "meaning": "learned projection of the activated key"
+        },
+        {
+          "symbol": "\\sigma(r'_t)",
+          "meaning": "per-channel gate in (0,1)"
+        }
+      ]
+    },
+    {
+      "latex": "a_t = e^{-w} \\odot a_{t-1} + e^{k_t} \\odot v_t, \\qquad b_t = e^{-w} \\odot b_{t-1} + e^{k_t}",
+      "explanation": "The recurrence behind the WKV operator. The output at $t$ is $(a_{t-1} + e^{u+k_t} \\odot v_t)/(b_{t-1} + e^{u+k_t})$, where only the current token gets the bonus $u$. The state sums $a$ and $b$ then update: decay the previous state by $e^{-w}$ and add the current token's contribution without $u$. Two fixed-size vectors replace the entire KV cache — this is the formal equivalence between 'attention written as a sum over the past' and 'an RNN cell', and it is why inference cost per token is $O(1)$ in sequence length.",
+      "intuition": "Forget a fixed fraction of the past, then add the new token: the whole history lives in two vectors.",
+      "symbols": [
+        {
+          "symbol": "a_t",
+          "meaning": "numerator state vector (decay-weighted sum of values)"
+        },
+        {
+          "symbol": "b_t",
+          "meaning": "denominator state vector (sum of the same weights)"
+        },
+        {
+          "symbol": "e^{-w}",
+          "meaning": "per-channel decay factor applied to the old state"
+        },
+        {
+          "symbol": "e^{k_t} \\odot v_t",
+          "meaning": "current token's key-weighted value contribution"
+        },
+        {
+          "symbol": "e^{k_t}",
+          "meaning": "current token's weight contribution to the denominator"
+        }
+      ]
+    },
+    {
+      "latex": "q = \\max(p_{t-1},\\, u + k_t); \\quad wk v_t = \\frac{e^{p_{t-1}-q} \\odot a'_{t-1} + e^{u+k_t-q} \\odot v_t}{e^{p_{t-1}-q} \\odot b'_{t-1} + e^{u+k_t-q}}",
+      "explanation": "The numerically safe implementation. Exponentiating learned keys directly can overflow float32/bfloat16. The state is stored as scaled sums $a', b'$ with a shared exponent $p$. To form the output, both are rescaled by $e^{p_{t-1}-q} \\le 1$ and the new term is scaled by $e^{u+k_t-q} \\le 1$; the state is then updated the same way with $q' = \\max(p_{t-1}-w, k_t)$, and $p_t = q'$. Numerator and denominator are rescaled identically, so the result is mathematically unchanged — overflow protection, no approximation.",
+      "intuition": "Subtract the biggest exponent seen so far, so every exponential stays below 1 and nothing overflows.",
+      "symbols": [
+        {
+          "symbol": "q",
+          "meaning": "the larger of the stored exponent and the current one, used for rescaling"
+        },
+        {
+          "symbol": "p_{t-1}",
+          "meaning": "shared exponent stored with the previous state"
+        },
+        {
+          "symbol": "u + k_t",
+          "meaning": "current token's total exponent (bonus + key)"
+        },
+        {
+          "symbol": "e^{p_{t-1}-q}",
+          "meaning": "rescale factor shrinking the old state, at most 1"
+        }
+      ]
+    },
+    {
+      "latex": "\\#\\mathrm{params} = 2VD + 13D^2 L + D(11L + 4)",
+      "explanation": "RWKV's exact parameter count as a function of vocabulary size $V$, model dimension $D$, and depth $L$. The $2VD$ term covers the embedding matrix and the separate output projection ($V \\times D$ each); $13D^2L$ counts the per-block matrices (the time-mixing and channel-mixing projections); $D(11L+4)$ is the per-channel vectors — decays $w$, bonuses $u$, and mix coefficients — that exist in every block. Forward FLOPs are $2(2VD + 13D^2L)$, i.e., twice the linear-layer parameters (one multiply and one add each), matching the Transformer budget the paper targets.",
+      "intuition": "A budgeting formula: RWKV spends its parameters where a Transformer would, so comparisons are fair.",
+      "symbols": [
+        {
+          "symbol": "V",
+          "meaning": "vocabulary size (50,277 for the GPT-2 tokenizer used)"
+        },
+        {
+          "symbol": "D",
+          "meaning": "model dimension (channel count)"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of stacked RWKV blocks"
+        },
+        {
+          "symbol": "2VD",
+          "meaning": "embedding plus output-projection parameters"
+        },
+        {
+          "symbol": "13D^2L",
+          "meaning": "block projection matrices across all layers"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Scaling laws (Section 4, Figure 4)\nThe authors train 45 RWKV models over a range of parameter counts and dataset sizes and plot test loss against training FLOPs on log-log axes. The Pareto-optimal models fit a straight line with $r^2 = 0.994$; extrapolating one order of magnitude beyond the fitted range and testing on held-out points gives $r^2 = 0.875$ — i.e., RWKV obeys Transformer-style compute-optimal scaling. Model ladder (Table 2): 169M (12 layers, dim 768, $1.693\\times10^8$ params, $2.613\\times10^8$ FLOPs/token), 430M (24/1024), 1.5B (24/2048), 3B (32/2560), 7B (32/4096, $7.393\\times10^9$ params), 14B (40/5120, $1.415\\times10^{10}$ params, $2.778\\times10^{10}$ FLOPs/token).\n\n## Zero-shot evaluation (Section 5, Figures 1 and 5)\nTwelve tasks — ARC Easy and Challenge, BoolQ, COPA, HeadQA, HellaSwag, LAMBADA, OpenBookQA, PIQA, ReCoRD, SciQ, Winogrande — at FLOP-matched compute against Pythia, OPT, and BLOOM. RWKV curves track the quadratic baselines across the compute range and sit above BLOOM; the 14B model is the headline point in Figure 1.\n\n## Context extension (Section 5.2, Figure 6)\nThe 7B and 14B models are progressively finetuned to longer contexts: 1024 → 2048 on 10B extra tokens, → 4096 on 100B, → 8192 on 100B. Test loss decreases at every stage, and both models reach 8k-token context.\n\n## Long-Range Arena (Section 5.3)\nOn LRA tasks with sequences of 1,000–16,000 tokens, RWKV ranks second only to S4 on five datasets — evidence that the recurrent state can carry genuinely long-range information.\n\n## Inference (Section 6, Figures 7, 13, 14)\nGeneration benchmarks in float32 via HuggingFace, on x86 CPU and an NVIDIA A100 80GB. Cumulative time to generate 1,000 tokens grows linearly for RWKV while quadratic-attention models (OPT, BLOOM, Pythia) curve upward (Figure 7); memory and time appendices (Figures 13–14) confirm constant-state behavior.\n\n## Prompt engineering with ChatGPT/GPT-4 (Appendix L, Table 6)\nBecause linear attention funnels the prompt through a decaying state, prompt order matters more for RWKV. On RTE, RWKV-4-Raven-14B with GPT-style prompts scores F1 macro 44.2; with RWKV-adapted prompts it jumps to 74.8, versus ChatGPT 88.1, GPT-4 91.3, and SOTA 92.1. WNLI accuracy follows the same pattern (47.9 → 49.3 adapted vs 81.7 ChatGPT, 91.6 GPT-4, 97.9 SOTA). On sarcasm detection RWKV beats ChatGPT but stays below SOTA.\n\n## Analyses (Appendices E–F, Figures 9–11)\nTiny embedding init ($\\pm 10^{-4}$ uniform) converges faster than $\\mathcal{N}(0, 0.02)$ in a batch-400 ablation (Figure 9). Inspecting learned decays in RWKV-169M (Figure 10): first layers keep $e^{-w} \\approx 0$ (local processing), last layers $\\approx 1$ (long memory) — the model learns a memory-time hierarchy. Causal tracing on RWKV-430M (Figure 11) shows the 'Eiffel Tower ... Paris' fact retrieved at layer 4, propagated through time until layer 20, and passed to the final layer at the token 'of'.",
+  "limitations": "Linear attention funnels all prompt information through a single fixed-size decaying state, so exact recall of specific early tokens is weak — the paper's own prompt-engineering results (RTE F1 44.2 → 74.8 when the GPT prompts were re-ordered for RWKV) show how sensitive the model is to where information sits in the context. The paper does not benchmark instruction-following or in-context learning the way GPT-3/ChatGPT papers do, and the ChatGPT comparison is explicitly a prompt-order study, not a capability win. The six released models are each trained for one epoch on The Pile.",
+  "impact": "RWKV released open weights and training code for models from 0.1B to 14B, and demonstrated that a recurrent architecture can be trained at Transformer scale with a standard recipe. It became a reference point for the post-2023 'RNN revival' (successor RWKV versions, comparisons with Mamba and other state-space models) and remains a practical choice for CPU and edge deployment where constant-state inference matters. The scaling-law result ($r^2 = 0.994$ across 45 models) is the evidence that non-attention architectures are not inherently worse at scale.",
+  "reading_guide": "**First pass (5 min):** read the one-liner, diagram, idea in 5, and the 'remember' box. **Second pass (25 min):** work through the walkthrough and the eight key equations — focus on how $w_{t,i} = -(t-i)w$ becomes the recurrence $(a_t, b_t)$ — then take the self-check. **Third pass (45 min):** read Sections 3–4 of the paper for the block derivation and scaling laws, then Section 6 and Figures 7 and 10–11 for inference behavior and what the model actually learns. Figures 2, 3 and 8 together tell the whole architecture story.",
+  "discussion_questions": [
+    "The WKV operator is a weighted average with learned key bonuses. If you replaced the exponential decay $e^{-w}$ with a different per-channel decay (say, power-law), what would break in the $O(1)$ recurrence, and what would break in the parallel training form?",
+    "Figure 10 shows learned decays ranging from $e^{-w} \\approx 0$ in early layers to $\\approx 1$ in late layers. What kind of linguistic information would you expect each regime to hold, and how would you test that hypothesis?",
+    "Prompt reordering moved RTE F1 from 44.2 to 74.8. Is this evidence of a fundamental weakness of fixed-size recurrent state, or of under-tuned prompting for a new architecture? What experiment would distinguish the two?",
+    "RWKV matches FLOP-matched Transformers in zero-shot accuracy but is not claimed to beat ChatGPT. Which differences between the two setups (scale, data, instruction tuning, prompt format) matter most for closing that gap?"
+  ],
+  "glossary": [
+    {
+      "term": "WKV operator",
+      "explanation": "RWKV's time-mixing operator: a decaying, key-weighted running average of past values, computable as an RNN-style recurrence over two state vectors."
+    },
+    {
+      "term": "token shift",
+      "explanation": "Mixing each token's embedding with the previous token's via a learned per-channel coefficient before projecting; restores the local memory linear attention would otherwise lack."
+    },
+    {
+      "term": "time decay w",
+      "explanation": "Learned per-channel vector controlling how fast old contributions fade; $e^{-w}$ is applied to the state at every step."
+    },
+    {
+      "term": "receptance",
+      "explanation": "The query-like projection $r_t$; its sigmoid gates how much of the WKV summary is passed to the output (LSTM-style gate)."
+    },
+    {
+      "term": "time-parallel mode",
+      "explanation": "Training computation: WKV sums evaluated as masked matrix products over the whole sequence, so all positions update at once on a GPU."
+    },
+    {
+      "term": "time-sequential mode",
+      "explanation": "Inference computation: per-token recurrence updating state $(a, b)$ in $O(1)$, like an RNN cell."
+    },
+    {
+      "term": "squared ReLU",
+      "explanation": "Nonlinearity $\\max(x,0)^2$ used in the channel-mixing block; sharper than ReLU, concentrates activation on large values."
+    },
+    {
+      "term": "KV cache",
+      "explanation": "Transformer inference memory holding every past key and value; RWKV replaces it with two fixed-size state vectors per layer."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2305.13048",
+    "https://doi.org/10.18653/v1/2023.findings-emnlp.936",
+    "https://github.com/BlinkDL/RWKV-LM"
+  ],
+  "verified": true,
+  "one_liner": "An RNN that trains like a Transformer: linear attention rewritten as a two-vector state recurrence, matching similarly sized models at constant inference memory.",
+  "keywords": [
+    {
+      "term": "linear attention",
+      "meaning": "attention without softmax; the past-sum factorizes into a running state",
+      "foundation": "attention"
+    },
+    {
+      "term": "recurrent state",
+      "meaning": "fixed-size vectors updated per token instead of a growing cache",
+      "foundation": "rnn-lstm"
+    },
+    {
+      "term": "token shift",
+      "meaning": "blend each token with its predecessor before projecting; restores locality",
+      "foundation": "embeddings"
+    },
+    {
+      "term": "KV cache replacement",
+      "meaning": "two state vectors per layer replace stored keys and values",
+      "foundation": "kv-cache"
+    },
+    {
+      "term": "time decay",
+      "meaning": "learned per-channel forgetting rate applied to the state each step",
+      "foundation": "state-space-models"
+    },
+    {
+      "term": "squared ReLU gate",
+      "meaning": "sharpened nonlinearity inside the channel-mixing MLP",
+      "foundation": "activation-functions"
+    },
+    {
+      "term": "scaling laws",
+      "meaning": "loss falls predictably with compute; RWKV fits it with r²=0.994",
+      "foundation": "scaling-laws"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 45
+  },
+  "read_first": [
+    "attention-neurips2017"
+  ],
+  "read_next": [
+    "scaling-laws-arxiv2020",
+    "flashattention-neurips2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    A[\"x_t and x_t-1\"] --> B[\"Token shift<br/>learned mix mu\"]\n    B --> C[\"Projections<br/>r, k, v\"]\n    C --> D[\"WKV recurrence<br/>state (a, b)\"]\n    D --> E[\"Gate: sigmoid(r) x WKV<br/>then W_o\"]\n    E --> F[\"Residual add<br/>+ LayerNorm\"]\n    F --> G[\"Channel mixing<br/>sigmoid(r') x W'v ReLU(k')^2\"]\n    G --> H[\"Residual add\"]\n    H --> I[\"Next block /<br/>LM head\"]",
+    "caption": "One RWKV block: time-mixing (token shift → WKV → gate) followed by channel-mixing (squared-ReLU MLP), both residual, stacked L times under a language-modeling head."
+  },
+  "animation": {
+    "src": "assets/anim/rwkv-emnlp2023.js",
+    "caption": "Seven scenes: the quadratic-vs-constant-state problem, token shift, the WKV running average, training-parallel vs decode-sequential modes, learned time decays, the scaling-law fit, and the headline linear generation-time result."
+  },
+  "idea_in_5": "Softmax attention re-reads the whole past at every token, so inference grows quadratically. RWKV replaces that scan with a running weighted average: two vectors, a numerator and a denominator, updated per token. Old contributions decay by a learned per-channel factor, so memory stays constant. The same math stays parallel over time during training, so a GPU still sees matrix multiplies. Trained to 14B parameters on The Pile, RWKV matches Transformers of similar size at linear inference cost.",
+  "analogy": "Think of a running GPA: instead of re-averaging every past grade each time a new one arrives, you keep a sum and a count, and old grades fade by a learned discount. A Transformer recomputes the whole transcript; RWKV just updates the two numbers.",
+  "toy_example": "Take one channel with decay $w = 1$ (old contributions multiply by $e^{-1} \\approx 0.368$ each step), key bonuses $k = 0$ and current bonus $u = 0$ for simplicity. Feed values $v_1 = 1$, $v_2 = 2$, $v_3 = 4$. The output uses the previous state plus the current token; the state is then decayed and updated:\n\n- Step 1: output $(0+1)/(0+1) = 1$; new state $a_1 = 1$, $b_1 = 1$.\n- Step 2: output $(1+2)/(1+1) = 1.5$; new state $a_2 = 0.368 \\cdot 1 + 2 = 2.368$, $b_2 = 0.368 + 1 = 1.368$.\n- Step 3: output $(2.368+4)/(1.368+1) \\approx 2.69$; new state $a_3 \\approx 4.87$, $b_3 \\approx 1.50$.\n\nEach step is two multiplies and two adds, and the model's entire memory of the past is the pair $(a, b)$. A softmax Transformer generating the third token would instead re-score all three previous positions.",
+  "walkthrough": [
+    {
+      "title": "Mix in the previous token",
+      "what": "A token shift blends each position's embedding with the previous token's using learned per-channel mixes $\\mu$.",
+      "why": "Pure linear attention has no local memory; the shift gives every position a hook onto $t-1$."
+    },
+    {
+      "title": "Project to r, k, v",
+      "what": "Three learned projections turn the shifted vector into receptance, key, and value.",
+      "why": "Separates 'how much to gate' (r), 'how much this token counts' (k), and 'what to remember' (v)."
+    },
+    {
+      "title": "Update the running state",
+      "what": "The WKV recurrence decays state $(a, b)$ by $e^{-w}$ and adds $e^{k_t} \\odot v_t$ and $e^{k_t}$.",
+      "why": "The whole past compresses into two fixed-size vectors — $O(1)$ work per token."
+    },
+    {
+      "title": "Gate and project the summary",
+      "what": "The weighted-average summary is gated by $\\sigma(r_t)$ and projected by $W_o$.",
+      "why": "LSTM-style gating lets the block amplify or mute remembered content per channel."
+    },
+    {
+      "title": "Mix channels",
+      "what": "A second token shift feeds a gated squared-ReLU MLP, added back residually.",
+      "why": "This is the block's FFN: per-position feature transformation, mirrored in structure to time-mixing."
+    },
+    {
+      "title": "Stack residual blocks",
+      "what": "The block repeats $L$ times (12–40 layers) with layer norms and residuals.",
+      "why": "Depth does the same job as in a Transformer; Figure 10 shows early layers local, late layers long-memory."
+    },
+    {
+      "title": "Predict the next token",
+      "what": "A language-modeling head turns the final hidden state into logits over the 50,277-token vocabulary.",
+      "why": "Same objective and head as GPT-style models, so training recipes transfer directly."
+    },
+    {
+      "title": "Decode in O(1) per token",
+      "what": "At inference each layer just updates its $(a, b)$ state per new token — no cache growth.",
+      "why": "Constant memory and linear total generation time: the paper's headline (Figure 7)."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "def rwkv_layer(x, st):                                   # st = (a, b, p) state\n    xs = mu * x + (1 - mu) * shift(x)                    # Step 1: token shift\n    r, k, v = Wr @ xs, Wk @ xs, Wv @ xs                  # Step 2: receptance, key, value\n    q = max(st.p, u + k)                                 # Step 3: overflow-safe exponent\n    num = exp(st.p - q) * st.a + exp(u + k - q) * v      # Step 3: past state + current token\n    den = exp(st.p - q) * st.b + exp(u + k - q)\n    q2 = max(st.p - w, k)                                # Step 3: decay and update the state\n    st.a = exp(st.p - w - q2) * st.a + exp(k - q2) * v\n    st.b = exp(st.p - w - q2) * st.b + exp(k - q2)\n    st.p = q2\n    o = Wo @ (sigmoid(r) * (num / den))                  # Step 4: gate + project the summary\n    x = x + o                                            # Step 4: residual add\n    h = ln2(x)\n    f = sigmoid(r2) * (Wv2 @ relu(k2) ** 2)              # Step 5: gated squared-ReLU MLP\n    x = x + f\n    return x\nfor layer in layers:                                     # Step 6: stack L residual blocks\n    x = rwkv_layer(x, states[layer])\nlogits = head(ln(x))                                     # Step 7: next-token distribution\nwhile generating:                                        # Step 8: reuse state, O(1) per token\n    x = rwkv_layer(embed(next_token), states[layer])",
+    "caption": "One RWKV block in time-sequential (inference) mode. During training the same WKV sums run as masked matrix products over the whole sequence, so all tokens update in parallel."
+  },
+  "metrics": [
+    {
+      "name": "Pile test loss",
+      "meaning": "cross-entropy per token on held-out Pile text; the scaling-law target",
+      "better": "lower",
+      "context": "Falls along a log-log line in training FLOPs across 45 models ($r^2=0.994$, Figure 4) and keeps dropping as context extends 1024→8192 (Figure 6)."
+    },
+    {
+      "name": "Zero-shot average accuracy",
+      "meaning": "mean over twelve NLP tasks (ARC, BoolQ, HellaSwag, LAMBADA, ...) at FLOP-matched compute",
+      "better": "higher",
+      "context": "Curves vs Pythia, OPT, BLOOM in Figure 1; RWKV tracks the quadratic baselines and beats BLOOM (Figure 5)."
+    },
+    {
+      "name": "Generation time vs context",
+      "meaning": "cumulative wall-clock to emit 1,000 tokens as the prompt grows",
+      "better": "lower",
+      "context": "Figure 7: linear for RWKV; quadratic-attention models curve upward. Measured in float32 on x86 CPU and A100 80GB."
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "The RWKV model ladder: depth, width, parameters and forward FLOPs per token.",
+      "columns": [
+        "Model",
+        "Layers",
+        "Dim",
+        "Parameters",
+        "FLOPs / token"
+      ],
+      "rows": [
+        [
+          "169M",
+          "12",
+          "768",
+          "1.693e8",
+          "2.613e8"
+        ],
+        [
+          "430M",
+          "24",
+          "1024",
+          "4.304e8",
+          "7.573e8"
+        ],
+        [
+          "1.5B",
+          "24",
+          "2048",
+          "1.515e9",
+          "2.823e9"
+        ],
+        [
+          "3B",
+          "32",
+          "2560",
+          "2.985e9",
+          "5.710e9"
+        ],
+        [
+          "7B",
+          "32",
+          "4096",
+          "7.393e9",
+          "1.437e10"
+        ],
+        [
+          "14B",
+          "40",
+          "5120",
+          "1.415e10",
+          "2.778e10"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Per-size learning-rate schedule: constant at Init LR through warm-up mini-epochs (of 40,320 samples each), then exponential decay to End LR.",
+      "columns": [
+        "Model",
+        "Init LR",
+        "Warm-up mini-epochs",
+        "End LR"
+      ],
+      "rows": [
+        [
+          "169M",
+          "6e-4",
+          "361",
+          "1e-5"
+        ],
+        [
+          "430M",
+          "4e-4",
+          "411",
+          "1e-5"
+        ],
+        [
+          "1.5B",
+          "3e-4",
+          "443",
+          "1e-5"
+        ],
+        [
+          "3B",
+          "1.5e-4",
+          "451",
+          "1e-5"
+        ],
+        [
+          "7B",
+          "1.5e-4",
+          "465",
+          "1e-5"
+        ],
+        [
+          "14B",
+          "1e-4",
+          "544",
+          "7e-6"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Scaling-law fits: log-log linear regression of test loss against training FLOPs.",
+      "columns": [
+        "Fit",
+        "Data",
+        "r²"
+      ],
+      "rows": [
+        [
+          "Pareto-optimal fit",
+          "45 RWKV models, varied size and data",
+          "0.994"
+        ],
+        [
+          "One-order extrapolation",
+          "held-out points beyond the fitted range",
+          "0.875"
+        ]
+      ],
+      "source": "Figure 4, Section 4.2"
+    },
+    {
+      "caption": "Progressive context extension: each doubling is finetuned on fresh Pile tokens and test loss keeps falling.",
+      "columns": [
+        "Context step",
+        "Finetune tokens",
+        "Effect"
+      ],
+      "rows": [
+        [
+          "1024 → 2048",
+          "10B",
+          "lower Pile test loss"
+        ],
+        [
+          "2048 → 4096",
+          "100B",
+          "lower Pile test loss"
+        ],
+        [
+          "4096 → 8192",
+          "100B",
+          "lower test loss; 7B and 14B reach 8k context"
+        ]
+      ],
+      "source": "Section 5.2, Figure 6"
+    },
+    {
+      "caption": "Prompt-order sensitivity on RTE reasoning (RWKV-4-Raven-14B): the same model with adapted prompts closes much of the gap to ChatGPT/GPT-4.",
+      "columns": [
+        "Model",
+        "RTE F1 macro"
+      ],
+      "rows": [
+        [
+          "RWKV with GPT-style prompts",
+          "44.2"
+        ],
+        [
+          "RWKV with adapted prompts",
+          "74.8"
+        ],
+        [
+          "ChatGPT",
+          "88.1"
+        ],
+        [
+          "GPT-4",
+          "91.3"
+        ],
+        [
+          "SOTA reference",
+          "92.1"
+        ]
+      ],
+      "source": "Table 6 (Appendix L)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "RWKV follows Transformer-style compute-optimal scaling laws.",
+      "evidence": "45 models of varied size and data fit log-log loss vs FLOPs with r²=0.994; extrapolating one order of magnitude holds at r²=0.875.",
+      "source": "Figure 4, Section 4.2"
+    },
+    {
+      "claim": "Inference is genuinely linear, not just asymptotically.",
+      "evidence": "Cumulative generation time stays a straight line while OPT, BLOOM and Pythia curve upward on the same plots.",
+      "source": "Figure 7"
+    },
+    {
+      "claim": "At matched compute it competes with quadratic models.",
+      "evidence": "FLOP-matched zero-shot accuracy across twelve tasks tracks Pythia and OPT and stays above BLOOM.",
+      "source": "Figures 1 and 5"
+    }
+  ],
+  "remember": [
+    "RWKV = attention rewritten as a two-vector recurrence.",
+    "Train time-parallel like a Transformer; decode like an RNN.",
+    "14B dense RNN matching similarly sized Transformers on 12 tasks."
+  ],
+  "self_check": [
+    {
+      "q": "What two numbers does RWKV carry between tokens, and what do they mean?",
+      "a": "The numerator $a$ (decay-weighted sum of past values) and the denominator $b$ (sum of the same weights). Adding the current token's $e^{u+k_t}$-weighted term to each and dividing gives the WKV output; the pair summarizes the layer's memory of the past."
+    },
+    {
+      "q": "Why not just store the attention weights $w_{t,i}$ as learned parameters?",
+      "a": "That is a $T \\times T$ matrix per block — the quadratic memory returns. RWKV collapses the pattern to $w_{t,i} = -(t-i)w$, a per-channel decay, so the sum can recurse with two vectors."
+    },
+    {
+      "q": "What does the learned decay structure in Figure 10 reveal about the layers?",
+      "a": "Early layers keep $e^{-w} \\approx 0$ (local processing, convolution-like) while late layers keep $\\approx 1$ (long-range memory in the state) — the model learns a hierarchy of time scales."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Self-attention",
+      "one_line": "Every token scores every other token with softmax-weighted values; the source of the quadratic cost RWKV removes.",
+      "learn": "attention"
+    },
+    {
+      "concept": "RNN hidden states",
+      "one_line": "A fixed-size vector updated once per time step — the inference regime RWKV borrows.",
+      "learn": "rnn-lstm"
+    },
+    {
+      "concept": "KV cache",
+      "one_line": "Stored past keys and values that make Transformer decoding fast but grow with context.",
+      "learn": "kv-cache"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig7.png",
+      "label": "Figure 7",
+      "section": "idea",
+      "what_to_see": "Cumulative wall-clock time to generate 1,000 tokens: the RWKV-3B line stays straight (linear) while ~3B OPT, GPT-Neo, BLOOM and Pythia bend upward.",
+      "caption": "Figure 7: Cumulative time on text generation for LLMs. Unlike transformers, RWKV exhibits linear scaling."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: the two sub-blocks — time-mixing (token shift, WKV, gating) and channel-mixing (gated squared ReLU). Right: the full residual block with the language-modeling head.",
+      "caption": "Figure 2: Elements within an RWKV block (left) and the complete RWKV residual block, equipped with a final head for language modeling (right)."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "The complete stack: embeddings, L residual RWKV blocks, final normalization, and the LM head — a GPT skeleton with attention swapped out.",
+      "caption": "Figure 3: RWKV architecture for language modeling."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig8.png",
+      "label": "Figure 8",
+      "section": "method",
+      "what_to_see": "The WKV operator drawn as an RNN cell: state h, a numerator-denominator pair, flows left to right; the color-coded parts match the terms of equation 16.",
+      "caption": "Figure 8: RWKV time-mixing block formulated as an RNN cell. Color codes: yellow (µ) denotes the token shift, red (1) denotes the denominator, blue (2) denotes the numerator, and pink (3) denotes the fraction computations in 16. h denotes the numerator-denominator tuple."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig1.png",
+      "label": "Figure 1",
+      "section": "results",
+      "what_to_see": "Average zero-shot accuracy versus compute: RWKV's curve tracks the FLOP-matched transformers across the range and sits above BLOOM.",
+      "caption": "Figure 1: Average performance of RWKV models compared to transformers across twelve NLP tasks. For further details, see section 5."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Log-log test loss vs training FLOPs for 45 models; the fitted straight line (correlation 0.994) and the extrapolation checks beyond it.",
+      "caption": "Figure 4: Scaling laws curves for RWKV models"
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Per-task zero-shot accuracy for ARC, HellaSwag, LAMBADA, OpenBookQA, ReCoRD and WinoGrande, comparing RWKV, OPT, Pythia and BLOOM as compute grows.",
+      "caption": "Figure 5: Zero-Shot Performance of RWKV on common language modeling evaluation benchmarks. Additional plots can be found in Appendix J."
+    },
+    {
+      "file": "assets/figs/rwkv-emnlp2023/fig11.png",
+      "label": "Figure 11",
+      "section": "story",
+      "what_to_see": "Causal tracing of 'The Eiffel Tower is located in...': the fact is retrieved at layer 4, propagated through time in the state until layer 20, and passed to the final layer at the token 'of'.",
+      "caption": "Figure 11: Model behavior visualizations of the RWKV model."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/rwkv-emnlp2023/fig7.png",
+    "source": "Figure 7 of the paper",
+    "steps": [
+      { "caption": "Cumulative generation time in seconds for RWKV-4-pile-3b against four 2.7B to 3B Transformer baselines: opt-2.7b, GPT-Neo-2.7B, bloom-3b and Pythia-2.8b. All curves start together, then the Transformers steepen while RWKV stays nearly flat.", "focus": [] },
+      { "caption": "The legend lists the four Transformer baselines in warm colors and RWKV-4-pile-3b in purple. Matching parameter counts isolate architecture: the differences in slope come from attention cost, not model size.", "focus": [[0.12, 0.0, 0.50, 0.36]] },
+      { "caption": "Past 400 tokens the curves fan out: Transformer time grows superlinearly as each new token re-reads the whole context, so the per-token cost keeps rising during generation.", "focus": [[0.55, 0.1, 1.0, 0.9]] },
+      { "caption": "The purple RWKV curve stays near-linear: the WKV recurrence decodes in constant time per token, like an RNN, so cumulative time tracks the token count without the quadratic penalty.", "focus": [[0.13, 0.55, 1.0, 0.9]] },
+      { "caption": "At 1000 tokens the Transformers have spent 55 to 63 seconds while RWKV-4-pile-3b needed under 10, roughly 6x less. Linear scaling lets RWKV generate long text at constant incremental cost.", "focus": [] }
+    ]
+  }
+}

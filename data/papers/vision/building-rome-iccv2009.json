@@ -1,0 +1,599 @@
+{
+  "id": "building-rome-iccv2009",
+  "title": "Building Rome in a Day",
+  "authors": [
+    "Sameer Agarwal",
+    "Noah Snavely",
+    "Ian Simon",
+    "Steven M. Seitz",
+    "Richard Szeliski"
+  ],
+  "year": 2009,
+  "conference": "ICCV",
+  "venue": "ICCV 2009",
+  "domain": "vision",
+  "award": "ICCV 2019 Helmholtz Prize",
+  "tags": [
+    "structure from motion",
+    "large-scale reconstruction",
+    "vocabulary tree",
+    "query expansion",
+    "skeletal sets",
+    "bundle adjustment",
+    "distributed computing",
+    "photo collections"
+  ],
+  "difficulty": 3,
+  "arxiv_id": null,
+  "pdf_url": "https://www.microsoft.com/en-us/research/wp-content/uploads/2009/09/Agarwal-ICCV09.pdf",
+  "code_url": "http://grail.cs.washington.edu/rome",
+  "tldr": "A fully parallel matching-and-reconstruction pipeline that turns unstructured Flickr photo collections into city-scale 3D models: 150,000 Rome images reconstructed in under a day on a 500-core cluster.",
+  "why_it_matters": "It was the first system to reconstruct a whole city from unstructured Internet photos, and its recipe — vocabulary-tree proposals, geometric verification, query expansion, skeletal sets, sparse bundle adjustment — showed that city-scale structure from motion is practical on a compute cluster.",
+  "prerequisites": "## Background\n\n- **SIFT features.** A local descriptor per interest point; two descriptors of the same physical point are close in descriptor space.\n- **Approximate nearest neighbor (ANN).** k-d tree search that returns candidates for a query without scanning everything, here with Lowe's ratio test to accept a match.\n- **Bag of visual words.** Quantize every descriptor with a k-means-style vocabulary tree; an image becomes a histogram (term frequencies) of visual words.\n- **Structure from motion (SfM).** Recover camera poses and 3D points from matches; incremental SfM grows a reconstruction image by image with bundle adjustment.\n- **Bundle adjustment (BA).** Nonlinear least squares minimizing reprojection error over all cameras and 3D points; the Schur complement trick eliminates points to shrink the linear solve.\n\n## Why those\n\nThe paper's contributions are systems-level: every stage above is reused, and the novelty is in distributing each stage across a cluster without serialization bottlenecks.",
+  "problem": "Searching Flickr for \"Rome\" returns more than two million photographs, and classical incremental SfM cannot digest a collection that large: exhaustive matching of 100,000 images is about 5,000,000,000 image pairs — roughly 11.5 days on 500 cores even before network transfers — and most pairs share nothing because a city tag spans unrelated scenes. Existing city-scale pipelines assumed structured input (aerial imagery or calibrated video), while work on unstructured collections stopped at buildings or plazas with up to a few thousand photos.",
+  "method": "The system is a three-phase, fully parallel pipeline on a commodity cluster, with one master node that only schedules jobs: (1) preprocessing and feature extraction, (2) image matching, (3) geometric estimation.\n\n**Preprocessing.** Images sit in a central store and nodes pull them in fixed-size chunks, which load-balances automatically because faster machines request more. Each node checks that files are readable images, records EXIF tags (focal length when present), downsamples anything larger than 2 megapixels while preserving aspect ratio and scaling the focal length, converts to grayscale, and extracts SIFT features with Vedaldi's SIFT++ implementation. The corpus is partitioned into disjoint per-node sets; this is the only stage that needs shared storage, and everything afterwards runs on local disks with on-demand network transfer.\n\n**Matching as proposal plus verification.** Brute force is impossible: 100,000 images give 5,000,000,000 pairs, and 500 cores verifying 10 pairs per second per core would need about 11.5 days, plus shipping every descriptor everywhere. Worse, most pairs from a city tag share nothing, so matching proceeds in rounds, each round a proposal step followed by a verification step whose results inform the next proposal. The first proposer is a vocabulary tree: a hierarchical k-means tree (branching factor 10, 136,091 vertices, trained offline on 1,918,101 features from 20,000 Rome images not used in the experiments) quantizes every SIFT descriptor into a visual word. Aggregating words gives each image a term-frequency vector; the corpus gives a document-frequency vector that the master gathers and broadcasts. Each node normalizes its own term frequencies into a TFIDF matrix and broadcasts it, so every node can inner-product its images' vectors against the whole corpus — a distributed matrix product in which each node owns only its block of rows. The top $k_1 + k_2 = 20$ scoring images per image are kept: the first $k_1 = 10$ go to verification, the next $k_2 = 10$ wait in reserve to grow components.\n\n**Verification and scheduling.** A verified match means photometric matching (approximate nearest neighbors in a k-d tree, two nearest neighbors per query, Lowe's ratio test, priority-queue search capped at 200 bin visits) followed by RANSAC-based robust estimation of the essential or fundamental matrix, chosen by whether EXIF focal length exists; when the essential matrix succeeds with sufficient viewing angle and enough inliers, the node stores a full Euclidean two-view reconstruction for later reuse. Because descriptors live on other machines, job assignment is a data-locality problem. Graph partitioning with MeTiS plus a linear assignment degraded at scale (some nodes idled up to an hour), and over-partitioning on demand made partitioning itself the bottleneck; the winning policy is greedy bin-packing: when a node asks for work the master fills a bin with pairs needing no network transfer, then picks the image that maximizes further local pairs, repeating until the bin is full, and considers only a window of jobs at a time.\n\n**Growing the match graph.** Images are nodes of a match graph and verified matches are edges. To minimize connected components, round two verifies vocabulary-tree pairs (the $k_2$ candidates) that straddle different components, but only for images already in components of size 2 or more. Four further rounds of query expansion — borrowed from document retrieval, where a query is expanded to everything within two hops — propose pairs between images at graph distance two; drift is controlled because every proposed edge still passes geometric verification. Track generation then merges pairwise matches into consistent tracks per connected component, dropping offending points that would put two features of one image in the same track, and extracts 2D coordinates and pixel colors for rendering.\n\n**Geometric estimation.** Incremental SfM over all photos is impractical, and Internet collections are wildly redundant, so the system first computes skeletal sets: spanning subsets of photographs preserving the connectivity and large loops of the match graph. Two-view reconstructions from matching are already computed during the parallel matching phase; incremental SfM then runs per component, and skeletal sets frequently split components at weakly connected boundaries. The primary remaining bottleneck is bundle adjustment, the nonlinear minimization of reprojection error over all cameras and 3D points. Sparse Bundle Adjustment's Schur complement plus dense Cholesky becomes a space and time bottleneck at thousands of images, even though the Schur complement itself is sparse because a point is visible in only a few cameras. The authors' new solver picks per problem size: a truncated Levenberg–Marquardt step solved by block-diagonally preconditioned conjugate gradients, or an exact step via CHOLMOD sparse Cholesky through the Schur complement; it uses significantly less memory than SBA and runs up to an order of magnitude faster. Finally all remaining images are re-added by pose estimation, all remaining points triangulated, and a final bundle adjustment refines everything. The whole engine is a two-layer design: an application-agnostic distributed computing engine (Python scripts plus C++, cross-platform on UNIX and Windows) beneath application-specific stages, with local caching and on-demand transfer as the default data policy.",
+  "key_equations": [
+    {
+      "name": "Why exhaustive matching dies (pair count and wall time)",
+      "latex": "T_{\\text{match}} = \\frac{N(N-1)/2}{C \\cdot r}",
+      "explanation": "Every pair of $N$ images must be compared, so the pair count grows quadratically. Dividing by cores $C$ each verifying $r$ pairs per second gives the wall time. For $N = 100{,}000$, $C = 500$ and $r = 10$ the paper computes about 11.5 days — and that ignores moving all feature data across the network. This is the calculation that forces proposal-based (vocabulary tree + query expansion) matching instead of all-pairs matching.",
+      "intuition": "Pairs grow like the square of the corpus; adding cores only divides, so brute force loses to smart proposals fast.",
+      "symbols": [
+        {
+          "symbol": "N",
+          "meaning": "Number of images in the corpus (100,000 in the paper's back-of-envelope, 150,000 in the Rome experiment)."
+        },
+        {
+          "symbol": "T_{\\text{match}}",
+          "meaning": "Wall-clock time to verify every pair, in days for the paper's numbers."
+        },
+        {
+          "symbol": "C",
+          "meaning": "Number of cluster cores available (500 in the estimate)."
+        },
+        {
+          "symbol": "r",
+          "meaning": "Verification throughput per core in image pairs per second (10 in the estimate)."
+        }
+      ]
+    },
+    {
+      "name": "Lowe's ratio test (photometric match acceptance)",
+      "latex": "\\text{accept match iff } \\frac{d_1}{d_2} < t",
+      "explanation": "For a query descriptor, the ANN search returns the two nearest descriptor vectors in the other image. If the closest one $d_1$ is much closer than the second $d_2$, the match is distinctive enough to accept. This is the photometric half of the matching kernel; the geometric half is RANSAC on the essential or fundamental matrix.",
+      "intuition": "A good match is a clear winner: if the best and second-best look-alikes are equidistant, the descriptor is ambiguous and the match is rejected.",
+      "symbols": [
+        {
+          "symbol": "d_1",
+          "meaning": "Descriptor distance to the nearest neighbor of the query in the other image."
+        },
+        {
+          "symbol": "d_2",
+          "meaning": "Descriptor distance to the second nearest neighbor of the query."
+        },
+        {
+          "symbol": "t",
+          "meaning": "Ratio threshold; matches with ratio below t pass (Lowe's standard practice)."
+        }
+      ]
+    },
+    {
+      "name": "Vocabulary-tree proposal score (distributed TFIDF inner product)",
+      "latex": "s_{ij} = \\langle \\mathbf{w}_i, \\mathbf{w}_j \\rangle, \\quad \\mathbf{w}_i = \\mathrm{norm}(\\mathrm{tf}_i) \\odot \\log\\frac{N}{\\mathrm{df}}",
+      "explanation": "Each image becomes a term-frequency vector $\\mathrm{tf}_i$ over the 136,091 tree vertices; document frequencies $\\mathrm{df}$ are gathered cluster-wide and broadcast. Each node normalizes its own term frequencies into TFIDF weights $\\mathbf{w}_i$ and broadcasts them, so every node inner-products its block of rows against the whole corpus. The top $k_1 + k_2 = 20$ scores per image become the proposal list: common words (sky, pavement) get down-weighted by the document frequency, rare words dominate the score.",
+      "intuition": "Score two images by how many rare visual words they share; it is text retrieval with SIFT words, computed as one distributed matrix product.",
+      "symbols": [
+        {
+          "symbol": "s_{ij}",
+          "meaning": "Proposal score between images i and j; top scores per image form the candidate pairs."
+        },
+        {
+          "symbol": "\\mathbf{w}_i",
+          "meaning": "TFIDF weight vector of image i over vocabulary-tree vertices (visual words)."
+        },
+        {
+          "symbol": "\\mathrm{tf}_i",
+          "meaning": "Term-frequency vector: count of each visual word in image i's SIFT features."
+        },
+        {
+          "symbol": "\\mathrm{df}",
+          "meaning": "Document-frequency vector: in how many corpus images each visual word appears; gathered at the master and broadcast."
+        },
+        {
+          "symbol": "N",
+          "meaning": "Number of images in the corpus, used in the idf weight log(N/df)."
+        },
+        {
+          "symbol": "k_1, k_2",
+          "meaning": "Top-k₁ = 10 proposals go to first verification; next k₂ = 10 are reserved for connected-component merging."
+        }
+      ]
+    },
+    {
+      "name": "Bundle adjustment objective (reprojection error)",
+      "latex": "\\min_{\\{C_j\\}, \\{X_i\\}} \\sum_{i,j} \\left\\| x_{ij} - \\hat{x}_{ij}(C_j, X_i) \\right\\|^2",
+      "explanation": "Bundle adjustment minimizes the squared reprojection error: for every track (3D point $X_i$) observed in camera $C_j$, the projected position $\\hat{x}_{ij}$ is compared with the measured feature position $x_{ij}$. Points typically outnumber cameras by two orders of magnitude or more, which is why eliminating points analytically (Schur complement) is the key to speed and memory.",
+      "intuition": "Nudge every camera pose and 3D point until where they project back onto the photos lands as close as possible to where the features actually are.",
+      "symbols": [
+        {
+          "symbol": "x_{ij}",
+          "meaning": "Measured 2D image position of track i in image j."
+        },
+        {
+          "symbol": "\\hat{x}_{ij}(C_j, X_i)",
+          "meaning": "Projection of 3D point Xᵢ under camera parameters Cⱼ."
+        },
+        {
+          "symbol": "C_j",
+          "meaning": "Camera parameters (pose plus intrinsics) of image j; the only unknowns left after Schur elimination."
+        },
+        {
+          "symbol": "X_i",
+          "meaning": "3D position of track i; millions per city component (2,662,981 in Dubrovnik's largest component)."
+        }
+      ]
+    },
+    {
+      "name": "Schur complement reduction of the normal equations",
+      "latex": "S\\,\\Delta c = b_c - V_{cp}\\, V_{pp}^{-1}\\, b_p, \\quad S = V_{cc} - V_{cp}\\, V_{pp}^{-1}\\, V_{pc}",
+      "explanation": "The Levenberg–Marquardt normal equations couple cameras and points in a sparse block matrix. Points do not interact with each other, so the point block $V_{pp}$ is block-diagonal and cheap to invert; eliminating it analytically leaves the Schur complement $S$, sized only by cameras, plus a right-hand side correction. SBA solves $S$ with dense Cholesky, which collapses at thousands of images; this paper's solver either solves the normal equations approximately with block-diagonally preconditioned conjugate gradients (truncated step) or exactly, using CHOLMOD sparse Cholesky on $S$ (exact step).",
+      "intuition": "Solve the points away in closed form first; the remaining camera-only system is tiny, and keeping it sparse is what lets a city fit in memory.",
+      "symbols": [
+        {
+          "symbol": "S",
+          "meaning": "Schur complement: reduced linear system over camera parameters only."
+        },
+        {
+          "symbol": "V_{cc}, V_{cp}, V_{pc}, V_{pp}",
+          "meaning": "Blocks of the LM normal-equations Hessian: camera-camera, camera-point, point-camera, point-point."
+        },
+        {
+          "symbol": "b_c, b_p",
+          "meaning": "Right-hand-side gradient blocks for cameras and points."
+        },
+        {
+          "symbol": "\\Delta c",
+          "meaning": "Camera-parameter update step solved from the reduced system."
+        }
+      ]
+    }
+  ],
+  "experiments": "## Three cities, one cluster\n\n**Setup.** Three Flickr corpora: Dubrovnik (Croatia), Rome, and Venice (Italy). Cluster of 62 nodes, dual quad-core processors, private 1 GB/sec Ethernet, 32 GB RAM and 1 TB local disk per node, Windows Server 2008 64-bit. One vocabulary tree for all experiments (branching factor 10, 136,091 vertices, trained on 1,918,101 features from 20,000 held-out Rome images); top 20 proposals per image, $k_1 = 10$ first-verification, $k_2 = 10$ component-merging, four query-expansion rounds (the match-to-verified ratio drops off after four).\n\n**Table 1 (matching and reconstruction statistics).** Dubrovnik: 57,845 images, 352 cores, 11,868 registered, 2,658,264 pairs verified, 498,982 pairs found, 5 h matching, 1 h skeletal sets, 16.5 h reconstruction. Rome: 150,000 images, 496 cores, 36,658 registered, 8,825,256 pairs verified, 2,712,301 pairs found, 13 h matching, 1 h skeletal sets, 7 h reconstruction. Venice: 250,000 images, 496 cores, 47,925 registered, 35,465,029 pairs verified, 6,119,207 pairs found, 27 h matching, 21.5 h skeletal sets, 16.5 h reconstruction. Rome's 13 + 1 + 7 hours is the \"in a day\" headline.\n\n**Table 2 (reconstruction statistics).** Largest connected components: Dubrovnik CC1 6,076 → CC2 4,619 → skeletal set 977 → reconstructed 4,585; Rome 7,518 → 2,106 → 254 → 2,097; Venice 20,542 → 14,079 → 1,801 → 13,699. The paper explains Dubrovnik's outsized 16.5 h SfM time: its largest component is the entire old city with narrow alleys and complex visibility, while Rome and Venice are collections of landmarks with simple geometry.\n\n**Figure 3 (largest components).** Dubrovnik: 4,585 images, 2,662,981 3D points, 11,839,682 observed features. Rome components: Colosseum 2,097 images / 819,242 points; Trevi Fountain 1,935 / 1,055,153; Pantheon 1,032 / 530,076; Hall of Maps 275 / 230,182. Venice: San Marco Square 13,699 images / 4,515,157 points; Grand Canal 3,272 / 561,389.",
+  "limitations": "Everything after matching is component-serial: track generation, skeletal sets and bundle adjustment are dominated by the largest few connected components, and BA uses only multi-threading, so its time and memory depend badly on the component's connectivity pattern. The pipeline is batch-oriented — adding new photos later means re-running stages, not incremental updates. Reconstruction quality depends on Internet redundancy: skeletal sets exploit it, and sparse-view regions simply drop out. Dubrovnik's old city shows the geometric limit: complex visibility made its SfM phase as slow as Venice's despite 4x fewer images.",
+  "impact": "Received the ICCV Helmholtz Prize in 2019. It was the first system to reconstruct cities from unstructured Internet photos, showing that 150,000 images can be processed in under a day when matching, scheduling and bundle adjustment are designed for a cluster.",
+  "reading_guide": "Read Section 2 first: the three-phase split (preprocessing, matching, geometric estimation) is the whole skeleton. Figure 1 is the map of every stage; walk it left to right once. Sections 2.2.2 (why greedy bin-packing beat graph partitioning) and 2.4.1 (why the Schur complement had to become sparse) are the two places where the paper earns its title. Tables 1 and 2 on the last two pages give the numbers; Section 4 is an honest list of what still does not scale.",
+  "discussion_questions": [
+    "The match-to-verified ratio stops improving after four query-expansion rounds. What would you check before declaring four rounds optimal on a different corpus, and what does the ratio actually measure?",
+    "Images were stored by Flickr user ID so that a user's photos landed on one node, exploiting the fact that one person's photos match each other. Which other metadata would you exploit, and what happens to locality when the metadata lies?",
+    "Skeletal sets throw away redundant photos to make SfM tractable. In which reconstruction tasks is that redundancy the thing you actually want, and how would you keep it?"
+  ],
+  "glossary": [
+    {
+      "term": "Match graph",
+      "explanation": "Graph with images as vertices and verified matches as edges; its connected components bound what can be reconstructed together."
+    },
+    {
+      "term": "Vocabulary tree",
+      "explanation": "Hierarchical k-means tree over SIFT descriptors; quantizing features to its leaves turns images into bags of visual words (here 136,091 vertices, branching factor 10)."
+    },
+    {
+      "term": "Query expansion",
+      "explanation": "Retrieval trick reused here: propose pairs between images at graph distance two, verify each geometrically, repeat (four rounds)."
+    },
+    {
+      "term": "Skeletal set",
+      "explanation": "Spanning subset of photographs that preserves the match graph's connectivity and large loops; a minimal yet faithful subset for incremental SfM."
+    },
+    {
+      "term": "Connected component (CC)",
+      "explanation": "Maximal set of images linked by verified matches; CC1 is before skeletal sets, CC2 after (Table 2)."
+    },
+    {
+      "term": "Schur complement",
+      "explanation": "Analytic elimination of the 3D-point block from the bundle-adjustment normal equations, leaving a camera-only system to solve."
+    },
+    {
+      "term": "Track",
+      "explanation": "A physical 3D point's chain of feature observations across images; the unit of triangulation and of reprojection error."
+    },
+    {
+      "term": "Two-view reconstruction",
+      "explanation": "Euclidean reconstruction of one image pair from a successful essential-matrix estimate; computed during matching and reused by skeletal sets and SfM."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://www.microsoft.com/en-us/research/publication/building-rome-in-a-day/",
+    "https://www.microsoft.com/en-us/research/wp-content/uploads/2009/09/Agarwal-ICCV09.pdf",
+    "https://doi.org/10.1109/ICCV.2009.5459148",
+    "https://www.thecvf.com/?page_id=413",
+    "http://grail.cs.washington.edu/rome",
+    "https://www.semanticscholar.org/paper/9922e9f7c87b859df2e8af355f03744d33023f0e"
+  ],
+  "one_liner": "Cluster-parallel matching and SfM: tree proposals, RANSAC verification, query expansion, skeletal sets, sparse bundle adjustment; 150,000 photos become Rome in a day.",
+  "keywords": [
+    {
+      "term": "structure from motion",
+      "meaning": "Recovering camera poses and 3D points from overlapping photos.",
+      "foundation": null
+    },
+    {
+      "term": "vocabulary tree",
+      "meaning": "Hierarchical k-means tree quantizing SIFT descriptors into visual words.",
+      "foundation": "vector-quantization"
+    },
+    {
+      "term": "query expansion",
+      "meaning": "Retrieval trick: propose pairs at graph distance two, verify, repeat.",
+      "foundation": null
+    },
+    {
+      "term": "skeletal set",
+      "meaning": "Minimal photo subset preserving match-graph connectivity and loops.",
+      "foundation": null
+    },
+    {
+      "term": "bundle adjustment",
+      "meaning": "Least squares minimizing reprojection error over all cameras and points.",
+      "foundation": "maximum-likelihood"
+    },
+    {
+      "term": "Schur complement",
+      "meaning": "Analytic point elimination shrinking BA's solve to cameras only.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart LR\n    A[\"150K Flickr images\"] --> B[\"SIFT + vocabulary tree<br/>term-frequency vectors\"]\n    B --> C[\"Distributed TFIDF product<br/>top k1+k2 = 20 per image\"]\n    C --> D[\"Bin-packed verification<br/>RANSAC essential/fundamental\"]\n    D --> E[\"Match graph components<br/>+ k2 reserve merging\"]\n    E --> F[\"4 rounds query expansion<br/>geometrically verified\"]\n    F --> G[\"Tracks per component<br/>coords + colors\"]\n    G --> H[\"Skeletal sets<br/>minimal spanning subset\"]\n    H --> I[\"Sparse bundle adjustment<br/>PCG or CHOLMOD\"]\n    I --> J[\"Re-add all images<br/>triangulate + final BA\"]\n    J --> K[\"City models<br/>Rome in < 1 day\"]"
+  },
+  "animation": {
+    "src": "assets/anim/building-rome-iccv2009.js",
+    "caption": "Follow 150,000 Flickr photos through seven beats: SIFT words, distributed TFIDF proposals, RANSAC verification, skeletal sets, tracks, sparse bundle adjustment — ending at Rome rebuilt in under a day."
+  },
+  "idea_in_5": "Internet photo collections of a city are huge and unstructured. Standard structure from motion serializes at that scale. This paper parallelizes matching: a vocabulary tree proposes pairs, RANSAC verifies them, query expansion grows components. Skeletal sets prune redundant photos so incremental SfM and sparse bundle adjustment stay tractable. Result: 150,000 Rome images in under a day.",
+  "analogy": "Librarians cataloging a city's millions of postcards: first sort by shelf-tags (vocabulary tree), spot likely-related pairs, verify by comparing stamps up close (RANSAC), keep only the postcards that prove the map's connectivity (skeletal sets), then align everything at once (bundle adjustment).",
+  "toy_example": "Four photos $A$–$D$ of one fountain. Vocabulary-tree proposals plus RANSAC verify $A$–$B$ and $C$–$D$, leaving components $\\{A,B\\}$ and $\\{C,D\\}$. A reserve ($k_2$) proposal $B$–$C$ straddles them, verifies and merges all four. Query expansion then proposes the distance-two pairs $A$–$C$ and $B$–$D$; both verify, giving 5 of 6 possible edges. A skeletal set might keep only $B$ and $C$; $A$ and $D$ are added back by pose estimation before the final bundle adjustment.",
+  "walkthrough": [
+    {
+      "title": "Shard and describe",
+      "what": "The master hands images to 62 nodes in fixed-size chunks; each node validates files, downsamples above 2 megapixels, and extracts SIFT features locally.",
+      "why": "Chunked pulling load-balances itself and keeps features on local disk."
+    },
+    {
+      "title": "Quantize to visual words",
+      "what": "Every descriptor is mapped to a leaf of the 136,091-vertex vocabulary tree; each image becomes a term-frequency vector over words.",
+      "why": "Image similarity becomes cheap vector arithmetic instead of descriptor comparisons."
+    },
+    {
+      "title": "Score pairs with distributed TFIDF",
+      "what": "Document frequencies are broadcast; each node inner-products its TFIDF rows against the corpus and keeps the top $k_1 + k_2 = 20$ images.",
+      "why": "Proposals replace 5,000,000,000 brute-force pairs with a ranked shortlist."
+    },
+    {
+      "title": "Verify with locality-aware bin-packing",
+      "what": "Greedy bins assign pairs needing no network transfer; RANSAC estimates the essential or fundamental matrix and stores two-view reconstructions on success.",
+      "why": "Verification cost is dominated by data movement, not arithmetic."
+    },
+    {
+      "title": "Merge components with the $k_2$ reserve",
+      "what": "Tree pairs straddling different connected components are verified, but only for images already in components of size 2 or more.",
+      "why": "Fewer components means a larger reconstructable scene."
+    },
+    {
+      "title": "Expand queries four rounds",
+      "what": "Pairs at match-graph distance two are proposed and geometrically verified; repeat until the match-to-verified ratio stops improving.",
+      "why": "Graph density grows without ever re-scanning the whole corpus."
+    },
+    {
+      "title": "Build tracks per component",
+      "what": "Pairwise matches merge into tracks; points putting two features of one image in a track are dropped; 2D coordinates and colors are extracted.",
+      "why": "Tracks are the units bundle adjustment triangulates and reprojects."
+    },
+    {
+      "title": "Compute skeletal sets",
+      "what": "A spanning subset of photos preserves the match graph's connectivity and large loops; incremental SfM then runs per component.",
+      "why": "Internet redundancy lets most photos be discarded safely."
+    },
+    {
+      "title": "Sparse BA, then re-add everyone",
+      "what": "Truncated LM with preconditioned conjugate gradients or exact CHOLMOD steps; remaining images join by pose estimation, points triangulate, final BA refines.",
+      "why": "A sparsity-aware solver uses far less memory than SBA and runs up to 10x faster."
+    }
+  ],
+  "pseudocode": {
+    "lang": "text",
+    "code": "# Step 1: shard and describe\nfor node in cluster.nodes: images[node] = store.pull_chunk(); feats[node] = [sift(downsample(im)) for im in images[node]]\n# Step 2: quantize to visual words\nfor node in cluster.nodes: tf[node] = [vocab.quantize(f) for f in feats[node]]   # tree: branching 10, 136,091 vertices\n# Step 3: distributed TFIDF proposals\ndf = master.gather(all.tf.counts()); broadcast(df)\nfor node in cluster.nodes: node.w = tfidf_norm(node.tf, df); node.top = [argsort_inner(w_i, all.w)[:20] for w_i in node.w]\n# Step 4: locality-aware verification\nwhile node.needs_work():\n    bin = greedy_bin(node, prefer_pairs_without_network_transfer()); verify(bin, ransac(essential_or_fundamental))\n    store_two_view_reconstruction(successful_pairs)\n# Step 5: merge components with k2 reserve\nfor img in images_in_components(size>=2): verify(tree_pairs(img, k2) crossing components)\n# Step 6: query expansion\nfor round in range(4): propose_and_verify(distance_two_pairs(match_graph))\n# Step 7: tracks\nfor cc in components: tracks[cc] = merge(pairwise_matches); drop_conflicting_points(); extract_coords_and_colors(tracks[cc])\n# Step 8: skeletal sets\nfor cc in components: skel[cc] = skeletal_set(match_graph[cc]); sfm_incremental(two_views[skel[cc]])\n# Step 9: sparse BA and re-add\nfor cc in components: ba_solve(skel[cc], mode=pcg_or_cholmod_by_size()); readd_remaining_images(cc); triangulate_all(cc); ba_final(cc)"
+  },
+  "results_tables": [
+    {
+      "caption": "Table 1 — matching and reconstruction statistics for the three Flickr data sets (times in hours).",
+      "columns": [
+        "Data set",
+        "Images",
+        "Cores",
+        "Registered",
+        "Pairs verified",
+        "Pairs found",
+        "Matching",
+        "Skeletal sets",
+        "Reconstruction"
+      ],
+      "rows": [
+        [
+          "Dubrovnik",
+          "57,845",
+          "352",
+          "11,868",
+          "2,658,264",
+          "498,982",
+          "5",
+          "1",
+          "16.5"
+        ],
+        [
+          "Rome",
+          "150,000",
+          "496",
+          "36,658",
+          "8,825,256",
+          "2,712,301",
+          "13",
+          "1",
+          "7"
+        ],
+        [
+          "Venice",
+          "250,000",
+          "496",
+          "47,925",
+          "35,465,029",
+          "6,119,207",
+          "27",
+          "21.5",
+          "16.5"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Table 2 — largest connected components: CC1 after matching, CC2 after skeletal sets, and final reconstructed image counts.",
+      "columns": [
+        "Data set",
+        "CC1",
+        "CC2",
+        "Skeletal Set",
+        "Reconstructed"
+      ],
+      "rows": [
+        [
+          "Dubrovnik",
+          "6,076",
+          "4,619",
+          "977",
+          "4,585"
+        ],
+        [
+          "Rome",
+          "7,518",
+          "2,106",
+          "254",
+          "2,097"
+        ],
+        [
+          "Venice",
+          "20,542",
+          "14,079",
+          "1,801",
+          "13,699"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Figure 3 — size of the largest reconstructed components, from the photo collage of city reconstructions.",
+      "columns": [
+        "Component",
+        "Images",
+        "3D points"
+      ],
+      "rows": [
+        [
+          "Dubrovnik old city",
+          "4,585",
+          "2,662,981"
+        ],
+        [
+          "Rome: Colosseum",
+          "2,097",
+          "819,242"
+        ],
+        [
+          "Rome: Trevi Fountain",
+          "1,935",
+          "1,055,153"
+        ],
+        [
+          "Rome: Pantheon",
+          "1,032",
+          "530,076"
+        ],
+        [
+          "Rome: Hall of Maps",
+          "275",
+          "230,182"
+        ],
+        [
+          "Venice: San Marco Square",
+          "13,699",
+          "4,515,157"
+        ],
+        [
+          "Venice: Grand Canal",
+          "3,272",
+          "561,389"
+        ]
+      ],
+      "source": "Figure 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Rome end-to-end time",
+      "meaning": "Wall time for matching, skeletal sets and reconstruction of 150,000 images.",
+      "better": "lower",
+      "context": "13 h + 1 h + 7 h = under a day on 496 cores (Table 1)."
+    },
+    {
+      "name": "Registered images, largest component",
+      "meaning": "Photos that end up in a single connected reconstruction.",
+      "better": "higher",
+      "context": "Venice: 13,699 of 47,925 registered (Tables 1-2, Figure 3(c))."
+    },
+    {
+      "name": "3D points per city component",
+      "meaning": "Triangulated points in the largest connected component.",
+      "better": "higher",
+      "context": "2,662,981 points with 11,839,682 observed features in Dubrovnik (Figure 3(a))."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "City-scale reconstruction fits inside a day on commodity cores.",
+      "evidence": "Rome: 150,000 images verified in 13 h, 1 h skeletal sets, 7 h reconstruction on 496 cores.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Skeletal sets shrink the SfM problem by roughly 5 to 8 times.",
+      "evidence": "Largest components: a 254-image skeletal set stands in for Rome's 2,106-image component (2,097 reconstructed); Venice goes 14,079 to 1,801, Dubrovnik 4,619 to 977.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Geometry difficulty, not photo count, drives SfM time.",
+      "evidence": "Dubrovnik's reconstruction takes 16.5 h, dominated by its complex old-city component, versus 7 h for Rome with about three times as many registered images.",
+      "source": "Tables 1-2"
+    }
+  ],
+  "remember": [
+    "Proposal-then-verify: tree proposes, RANSAC verifies, query expansion grows components.",
+    "Skeletal sets keep connectivity, discard redundancy; SfM then fits in memory.",
+    "Exploit Schur-complement sparsity: 150K photos reconstructed in under a day."
+  ],
+  "self_check": [
+    {
+      "q": "Why can't the system just match every pair of images in the corpus?",
+      "a": "For 100,000 images the paper counts 5,000,000,000 pairs — about 11.5 days on 500 cores at 10 pairs per second per core, before counting network cost — and the overwhelming majority of city-tag pairs share nothing, so proposals exist to skip them."
+    },
+    {
+      "q": "What stops query expansion from drifting into unrelated photos?",
+      "a": "Every expanded pair still undergoes detailed geometric verification (RANSAC on the essential or fundamental matrix) before an edge joins the match graph, so drift cannot create false connectivity."
+    },
+    {
+      "q": "Why is Dubrovnik's SfM phase slower than Rome's despite fewer images?",
+      "a": "Its largest component is the entire old city — narrow alleyways, complex visibility, widely varying viewpoints — a geometrically harder problem than Rome's landmark collections, as its much larger skeletal set reflects (977 images vs 254 for Rome, Table 2)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "k-d trees & approximate nearest neighbor search",
+      "one_line": "Tree search returning the nearest descriptor vectors without scanning all features; with Lowe's ratio test it decides photometric matches.",
+      "learn": null
+    },
+    {
+      "concept": "Bag of visual words & TFIDF",
+      "one_line": "Quantize descriptors to tree leaves, count words per image, weight by inverse document frequency — text retrieval applied to images.",
+      "learn": "vector-quantization"
+    },
+    {
+      "concept": "Bundle adjustment & the Schur complement",
+      "one_line": "Least-squares refinement of cameras and 3D points; eliminating points analytically leaves a camera-only sparse system.",
+      "learn": "maximum-likelihood"
+    }
+  ],
+  "must_read": {
+    "reason": "First city-scale SfM from unstructured Internet photos; its parallel matching plus skeletal-set recipe is still the template.",
+    "citations": 2621,
+    "citations_source": "https://www.semanticscholar.org/paper/9922e9f7c87b859df2e8af355f03744d33023f0e",
+    "checked": "2026-12-24"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/building-rome-iccv2009/fig1.png",
+    "source": "Figure 1. Our multi-stage parallel matching pipeline. The N input images are distributed onto M processing nodes, after which the following processing stages are performed: (a) SIFT feature extraction, vocabulary tree vector quantization, and term frequency counting; (b) document frequency counting; (c) TFIDF computation and information broadcast; (d) computation of TF-based match likelihoods; (e) aggregation at the master node; (f) round-robin bin-packing distribution of match verification tasks based on the top k1 matches per image; (g) match verification with optional inter-node feature vector exchange; (h) match proposal expansion based on images found in connected components CC using the next k2 best matches per image; (i) more distributed verification; (j) four more rounds of query expansion and verification; (k) track merging based on local verified matches; (l) track aggregation by into C connected components; (m) final distribution of tracks by image connected components and distributed merging.",
+    "steps": [
+      {
+        "caption": "The whole pipeline as one picture: photos are proposed, verified, expanded and merged entirely in parallel across a cluster of nodes. The top row proposes matches; the bottom row verifies and grows them.",
+        "focus": null
+      },
+      {
+        "caption": "Stage (a): each node pulls a chunk of images, checks and downsamples them, extracts SIFT features, then quantizes each descriptor through the vocabulary tree, turning every photo into a term-frequency vector.",
+        "focus": [[0.01, 0.015, 0.42, 0.56]]
+      },
+      {
+        "caption": "Stages (b)-(c): bin-packing shares document frequencies across nodes, and each node scores its images against the whole corpus with TFIDF, keeping only its top candidate images.",
+        "focus": [[0.435, 0.03, 0.67, 0.52]]
+      },
+      {
+        "caption": "Stages (d)-(e): the surviving proposals become candidate image pairs, which nodes match in parallel; the arrows crossing between stages show proposals fanning out across the cluster.",
+        "focus": [[0.695, 0.025, 0.945, 0.52]]
+      },
+      {
+        "caption": "Stage (f)-(g): round 1 verification uses locality-aware bin-packing so pairs needing no network transfer stay put, and every pair is geometrically checked with RANSAC.",
+        "focus": [[0.005, 0.575, 0.24, 0.965]]
+      },
+      {
+        "caption": "Stages (h)-(j): later rounds expand queries - pairs two hops away in the match graph are proposed and verified too - repeating until verified matches stop growing.",
+        "focus": [[0.245, 0.565, 0.65, 0.965]]
+      },
+      {
+        "caption": "Stages (k)-(m): finally, verified matches merge into tracks per connected component, the input to the structure-from-motion stage that reconstructs each component.",
+        "focus": [[0.655, 0.575, 0.995, 0.965]]
+      },
+      {
+        "caption": "Everything is cluster-parallel and the master only schedules jobs - which is how 150,000 photos of Rome get reconstructed in a single day.",
+        "focus": null
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/building-rome-iccv2009/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "The whole pipeline as one picture: (a)-(e) distributed TFIDF proposals, (f)-(j) bin-packed verification and query expansion, (k)-(m) track merging per connected component.",
+      "caption": "Figure 1. Our multi-stage parallel matching pipeline. The N input images are distributed onto M processing nodes, after which the following processing stages are performed: (a) SIFT feature extraction, vocabulary tree vector quantization, and term frequency counting; (b) document frequency counting; (c) TFIDF computation and information broadcast; (d) computation of TF-based match likelihoods; (e) aggregation at the master node; (f) round-robin bin-packing distribution of match verification tasks based on the top k1 matches per image; (g) match verification with optional inter-node feature vector exchange; (h) match proposal expansion based on images found in connected components CC using the next k2 best matches per image; (i) more distributed verification; (j) four more rounds of query expansion and verification; (k) track merging based on local verified matches; (l) track aggregation by into C connected components; (m) final distribution of tracks by image connected components and distributed merging."
+    },
+    {
+      "file": "assets/figs/building-rome-iccv2009/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Match graph over rounds: two blobs merge at CC Merge, query expansion densifies the links, and the skeletal set keeps only the reliable backbone.",
+      "caption": "Figure 2. The evolution of the match graph as a function of the rounds of matching, and the skeletal set corresponding to it. Notice how the second round of matching merges the two components into one, and how rapidly the query expansion increases the density of the within component connections. The last column shows the skeletal set corresponding to the final match graph. The skeletal sets algorithm can break up connected components found during the match phase if it determines that a reliable reconstruction is not possible, which is what happens in this case."
+    },
+    {
+      "file": "assets/figs/building-rome-iccv2009/fig3a.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Dubrovnik's old city from Flickr: photo next to its point cloud; 4,585 images became 2,662,981 points covering street level and rooftops.",
+      "caption": "Figure 3. (a) Dubrovnik: Four different views and associated images from the largest connected component. Note that the component captures the entire old city, with both street-level and roof-top detail. The reconstruction consists of 4,585 images and 2,662,981 3D points with 11,839,682 observed features."
+    },
+    {
+      "file": "assets/figs/building-rome-iccv2009/fig3b.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Four Rome landmarks as separate components: Colosseum 2,097 images, Trevi Fountain 1,935, Pantheon 1,032, Hall of Maps 275 — photos beside point clouds.",
+      "caption": "Figure 3. (b) Rome: Four of the largest connected components visualized at canonical viewpoints [14]."
+    },
+    {
+      "file": "assets/figs/building-rome-iccv2009/fig3c.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Venice's two biggest components: San Marco Square (13,699 images) and Grand Canal (3,272), each shown from two viewpoints with photos beside clouds.",
+      "caption": "Figure 3. (c) Venice: The two largest connected components visualized from two different view points each"
+    }
+  ]
+}

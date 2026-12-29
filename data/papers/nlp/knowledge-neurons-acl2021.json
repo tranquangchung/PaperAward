@@ -1,0 +1,591 @@
+{
+  "id": "knowledge-neurons-acl2021",
+  "title": "Knowledge Neurons in Pretrained Transformers",
+  "authors": [
+    "Damai Dai",
+    "Li Dong",
+    "Yaru Hao",
+    "Zhifang Sui",
+    "Baobao Chang",
+    "Furu Wei"
+  ],
+  "year": 2021,
+  "venue": "ACL 2021",
+  "conference": "ACL",
+  "domain": "nlp",
+  "difficulty": 2,
+  "arxiv_id": "2104.08696",
+  "code_url": "https://github.com/Hunter-DDM/knowledge-neurons",
+  "pdf_url": "https://arxiv.org/pdf/2104.08696",
+  "verified": true,
+  "award": null,
+  "tags": [
+    "interpretability",
+    "knowledge probing",
+    "FFN",
+    "knowledge neurons",
+    "BERT",
+    "integrated gradients",
+    "knowledge editing",
+    "model surgery"
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 20
+  },
+  "sources": [
+    "https://arxiv.org/abs/2104.08696",
+    "https://github.com/Hunter-DDM/knowledge-neurons"
+  ],
+  "tldr": "Some FFN neurons hold facts: score BERT's intermediate neurons by how much they move a correct cloze answer's probability, keep those shared across rephrasings - 'knowledge neurons', about 4 per fact - silencing or amplifying them edits facts without fine-tuning.",
+  "one_liner": "Facts live in a handful of identifiable FFN neurons; poke those neurons and you can erase or rewrite what the model knows.",
+  "why_it_matters": "Before this paper, 'the model knows X' was only inferred from its outputs. Here the authors point at specific neurons inside BERT and show those neurons causally carry the fact: zero them and the answer collapses, double them and the answer strengthens, and a small edit to their value slots swaps one fact for another. It turned knowledge editing and mechanistic interpretability from vague probing into a concrete, searchable target.",
+  "prerequisites": "## Background needed\n\n- **Transformers and BERT**: what a Transformer block is (self-attention + FFN) and how BERT answers fill-in-the-blank (cloze) queries. If you know what an FFN layer with inner size 3,072 and hidden size 768 does, you are ready.\n- **Gradients at a high level**: an attribution score asks 'if I nudge this neuron's activation, how much does the output probability move?' Integrated gradients walk that nudge from zero to full value and accumulate the gradient.\n- **Triplets and relations**: a fact written as $\\langle h, r, t\\rangle$, e.g. $\\langle \\mathrm{Ireland}, \\mathrm{capital}, \\mathrm{Dublin}\\rangle$, turned into a cloze prompt like 'The capital of Ireland is ___'.",
+  "method": "## Step 0: the hypothesis - FFN as key-value memory\n\nThe whole paper rests on how the authors read a Transformer FFN. In BERT-base each FFN is `FFN(x) = gelu(x W1) W2` with hidden size 768 and inner size 3,072. Read the 3,072 rows of `W1` as **keys**: the inner product with the input activation `x` scores which of the 3,072 'neurons' the input matches - exactly like a query-key match in self-attention. Read the 3,072 rows of `W2` as **values**: the gated activation `gelu(xW1)` is used as a weight vector, and `W2` integrates value vectors through a weighted sum. So one FFN behaves like a small key-value memory: keys (neurons) get activated when the context matches, and their values are read out. The hypothesis: **if the model stores factual knowledge, some of these neurons are the ones that express a given fact**, and finding them means finding the fact.\n\n## Step 1: probes as prompts\n\nFacts are taken from the T-REx triplet store (Wikipedia facts aligned to Wikidata) and written as cloze prompts, e.g. `<Ireland, capital, Dublin>` becomes 'The capital of Ireland is ___' with several paraphrases (LAMA-style templates). The authors curate templates for 38 relations, keep the 34 with at least 4 templates (8.63 templates on average), giving 253,448 prompts covering 27,738 facts. For each fact `x` they define a target: the probability that BERT predicts the correct tail `w*` at the masked position, `P_x(w*) = p(y* | x)`. Everything below attributes this single scalar back through the network.\n\n## Step 2: attribution by integrated gradients\n\nFor a chosen FFN neuron (a scalar activation `w` in one layer), the attribution score is the **integrated gradient** of `P_x(w*)` along the path from the all-zero activation to the actual value: `Attr = (w - 0) x ∫_0^1 dP_x(w*)/dw' |_{w'=λw} dλ`. Practically this is a Riemann sum with `m = 20` interpolation steps - zero the neuron, recompute the prediction probability at 20 evenly spaced activations between zero and the real value, and accumulate `Δactivation x Δprobability` along the way. Integrating from zero matters: the raw gradient at the actual value can be near zero even for an important neuron (saturated GELU), while the path integral captures influence everywhere along the way. Doing this for all 12 layers x 3,072 neurons per prompt yields an attribution vector per prompt.\n\n## Step 3: coarse neuron sets by thresholding\n\nFor one prompt, keep every neuron whose attribution exceeds `t = 0.2 x max` of that prompt's attribution scores. This gives a coarse set of 'neurons that matter for this fact on this prompt'. The threshold is deliberately loose: the coarse sets contain false positives - neurons that fire for any text about the entities, syntax neurons, lexical neurons - not just relation neurons. Different prompts of the same fact use different wording, so different false positives; the next step exploits exactly that.\n\n## Step 4: refinement by prompt overlap\n\nFor a fact with `n` prompts, compute for each candidate neuron the fraction of prompts whose coarse set contains it. Keep neurons shared by more than `p%` of prompts (overlap threshold `p`), then adjust `p` per fact (start 0.7, move by ±0.05) until the average number of knowledge neurons per fact is between 2 and 5. The result is the final set of **knowledge neurons** for that fact - a handful of neurons that consistently matter no matter how the fact is phrased. This is the paper's key methodological move: specificity comes from invariance across paraphrases, not from raw attribution magnitude.\n\n## Step 5: causal testing - suppress and amplify\n\nTo prove the identified neurons are not correlational artifacts, the paper manipulates them directly at inference time. **Suppression**: zero the activation of a fact's knowledge neurons and re-measure `P_x(w*)` on held-out prompts; if the neurons carry the fact, the correct-answer probability should drop. **Amplification**: double the activation and re-measure; it should rise. Comparisons use an activation-based baseline (top neurons by raw activation magnitude) and random neurons. This is a clean causal test that requires no training and no re-computation of gradients.\n\n## Step 6: editing by value-slot surgery\n\nBecause the FFN's second layer is a weighted sum of value rows, you can edit what a neuron **writes** without touching the keys. To update a fact `<h, r, t>` to `<h, r, t'>`, take the ~4 knowledge neurons of the old fact (keeping only neurons shared by fewer than 10% of the same-relation facts, to avoid collateral), and modify each value slot: `FFN(val)_i = FFN(val)_i - λ1 t + λ2 t'` with `λ1 = 1, λ2 = 8` - remove the old tail embedding's contribution and add a stronger new one. For **erasing**, zero the value slots of the 20 most frequent knowledge neurons of the relation on the relevant prompts. No fine-tuning, no gradient descent over the model: the surgery is a few lines of matrix editing. The authors evaluate with perplexity on erased/updated prompts versus other relations, and with change/success rates for updates.\n\nAll experiments run on BERT-base-cased on a Tesla V100; identification costs about 13.3 seconds per fact.",
+  "problem": "Pretrained language models recall enormous amounts of factual knowledge - 'LAMA' showed BERT can answer cloze queries with no fine-tuning - but nobody could say where that knowledge is stored. Is it smeared across attention heads? Spread through the MLPs? Locked in embeddings? Without knowing where facts live, you cannot audit them, correct wrong ones, or delete sensitive ones without retraining. Probing methods only look at outputs; the internals stay a black box, and fine-tuning-based editing damages unrelated knowledge.",
+  "idea_in_5": "Pretrained transformers recall facts, but where those facts live inside the model was a mystery. The authors treat each FFN as a key-value memory and ask which neurons express a fact. They score each FFN neuron with integrated gradients, keeping neurons shared across diverse prompts of one fact. The few surviving neurons control knowledge expression: zeroing them cuts the correct answer's probability, doubling it raises it. Editing a few value slots can update or erase facts without fine-tuning.",
+  "analogy": "Think of the FFN as a filing cabinet. Each intermediate neuron is a drawer with a key pattern (FFN key layer) and a contents label (FFN value layer). A fact like 'Ireland's capital is Dublin' is not written in one place - it is the model repeatedly opening about four specific drawers whenever a prompt states the fact, and summing their labels into the prediction. The paper's trick: run prompts through, watch which drawers glow brightest, and you can find the four drawers that hold the fact - then re-label them (update) or empty them (erase).",
+  "keywords": [
+    {
+      "term": "knowledge neurons",
+      "meaning": "FFN neurons that fire for one specific fact and store its knowledge",
+      "foundation": null
+    },
+    {
+      "term": "FFN as key-value memory",
+      "meaning": "each FFN as keys scoring the input and values writing into the residual stream",
+      "foundation": null
+    },
+    {
+      "term": "knowledge attribution",
+      "meaning": "measuring how much each neuron contributes to a model answer",
+      "foundation": null
+    },
+    {
+      "term": "integrated gradients",
+      "meaning": "path-integral attribution averaging gradients from a baseline to the input",
+      "foundation": null
+    },
+    {
+      "term": "PARAREL",
+      "meaning": "parallel-relation fact-checking dataset with multiple correct tail entities",
+      "foundation": null
+    },
+    {
+      "term": "BINGREL",
+      "meaning": "binary-relation dataset testing whether one relation holds between entities",
+      "foundation": null
+    },
+    {
+      "term": "knowledge erasing",
+      "meaning": "suppressing the neurons that hold a wrong fact to remove it",
+      "foundation": null
+    },
+    {
+      "term": "fact updating",
+      "meaning": "rewriting stored facts by moving value slots toward new entity embeddings",
+      "foundation": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/knowledge-neurons-acl2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Top: factual knowledge box Q27 Ireland --P36 capital--> Q1761 Dublin. Feed-Forward Network with hidden state; dashed Knowledge Attribution arrows point from Dublin to two blue-shaded neurons labeled Knowledge Neurons. Bottom: Self-Attention Layer.",
+      "caption": "Figure 1: Through knowledge attribution, we identify knowledge neurons that express a relational fact."
+    },
+    {
+      "file": "assets/figs/knowledge-neurons-acl2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: tokens The capital of Ireland is [MASK] through L x Self-Attention and FFN blocks, output Dublin. Right zoom: Hidden State, FFN(key) inner product, Activation with two blue Knowledge Neurons, FFN(val) weighted sum, FFN Output.",
+      "caption": "Figure 2: Illustration of how an FFN module in a Transformer block works as a key-value memory. The ﬁrst linear layer FFN(key) computes intermediate neurons through inner product. Taking the activation of these neurons as weights, the second linear layer FFN(val) integrates value vectors through weighted sum. We hypothesize that knowledge neurons in the FFN module are responsible for expressing factual knowledge."
+    },
+    {
+      "file": "assets/figs/knowledge-neurons-acl2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Layer distribution of the identified knowledge neurons: the share rises sharply toward the top Transformer layers, matching earlier findings that factual predictions crystallize in upper layers.",
+      "caption": "Figure 3: Percentage of knowledge neurons identiﬁed by our method in each Transformer layer."
+    },
+    {
+      "file": "assets/figs/knowledge-neurons-acl2021/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Per-relation bars of how much suppressing (zeroing) knowledge neurons drops the correct-answer probability: most relations lose a large fraction with the authors' neurons, while the activation-based baseline neurons barely move anything.",
+      "caption": "Figure 4: Results of suppressing knowledge neurons for various relations. Suppressing knowledge neurons decreases the correct probability by 29.03% on average. For the baseline, the decreasing ratio is 1.47% on average."
+    },
+    {
+      "file": "assets/figs/knowledge-neurons-acl2021/fig5.png",
+      "label": "Figure 5",
+      "section": "story",
+      "what_to_see": "The mirror image of Figure 4: amplifying (doubling) the knowledge neurons raises the correct-answer probability across most relations, showing the neurons causally push the model toward the right answer rather than merely correlating with it.",
+      "caption": "Figure 5: Results of amplifying knowledge neurons for various relations. Amplifying knowledge neurons increases the correct probability by 31.17% on average. For the baseline, the correct probability even decreases by 1.27%."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/knowledge-neurons-acl2021/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Left: a Transformer block predicts 'Dublin' for the cloze prompt. Right: zoom into one feed-forward layer, working as a key-value memory with a few highlighted knowledge neurons.",
+        "focus": []
+      },
+      {
+        "caption": "Inside the block, self-attention encodes 'The capital of Ireland is [MASK]', the feed-forward layer runs on top; the model outputs 'Dublin'.",
+        "focus": [[0.045, 0.09, 0.45, 0.90]]
+      },
+      {
+        "caption": "Zooming in: the current hidden state meets the key layer FFN(key), and inner products give every intermediate neuron a score.",
+        "focus": [[0.545, 0.575, 0.90, 0.79], [0.63, 0.85, 0.84, 0.96]]
+      },
+      {
+        "caption": "The activated neurons form a band; the two highlighted blue circles are knowledge neurons — the few that express this fact.",
+        "focus": [[0.525, 0.455, 1.0, 0.63]]
+      },
+      {
+        "caption": "The same activations weight the value vectors of FFN(val); their weighted sum is the layer's output, passed back up the block.",
+        "focus": [[0.53, 0.05, 0.92, 0.45]]
+      },
+      {
+        "caption": "Key idea: knowledge lives in a handful of neurons — silence them and the correct answer drops; boost them and it rises.",
+        "focus": [[0.786, 0.47, 0.818, 0.548], [0.848, 0.47, 0.88, 0.548]]
+      }
+    ]
+  },
+  "walkthrough": [
+    {
+      "title": "Express the fact as cloze prompts",
+      "what": "Take a relational fact $\\langle h, r, t\\rangle$ from PARAREL and fill head templates with $h$, leaving $t$ as a blank: e.g. 'The capital of Ireland is ___'. Each relation keeps 4+ templates (8.63 on average over 34 relations), giving $n$ diverse knowledge-expressing prompts per fact.",
+      "input": "one triplet, e.g. $\\langle \\mathrm{Ireland}, \\mathrm{capital}, \\mathrm{Dublin}\\rangle$",
+      "output": "a set of $n$ cloze prompts whose blank should be filled by $t$",
+      "why": "Diverse phrasings of the same fact let the refinement step later separate fact-carrying neurons from syntax-carrying ones."
+    },
+    {
+      "title": "Define what a neuron is worth",
+      "what": "For each FFN intermediate neuron $w_i^{(l)}$ (layer $l$, index $i$; BERT-base has 12 layers x 3,072 neurons), define the output probability $P_x$ that the model predicts the correct answer $y^*$ for prompt $x$.",
+      "input": "prompt $x$, neuron $(l, i)$, correct answer $y^*$",
+      "output": "a scalar function $P_x(\\hat{w}_i^{(l)})$: answer probability when the neuron is assigned value $\\hat{w}_i$",
+      "why": "Attribution needs a single measurable target: the probability of the fact's answer."
+    },
+    {
+      "title": "Attribute with integrated gradients",
+      "what": "Slide the neuron's activation from 0 to its real value in $m = 20$ steps, recording the gradient of $P_x$ at each step, and sum: $\\widetilde{Attr}(w_i^{(l)}) = w_i^{(l)} \\sum_{k=1}^{m} \\frac{\\partial P_x(\\frac{k}{m} w_i^{(l)})}{\\partial w_i^{(l)}}$. The score accumulates how much the answer probability changes as the neuron 'turns on'.",
+      "input": "prompt $x$, neuron activation path from 0 to $w_i^{(l)}$",
+      "output": "one attribution score per FFN intermediate neuron",
+      "why": "A neuron that matters for the fact keeps the gradient salient along the whole path; irrelevant neurons integrate to near zero."
+    },
+    {
+      "title": "Take the coarse set",
+      "what": "Keep every neuron whose attribution score exceeds a threshold $t$ set to 0.2 times the maximum score for that prompt. This is the coarse set of candidate knowledge neurons.",
+      "input": "attribution scores for one prompt",
+      "output": "coarse neuron set per prompt",
+      "why": "Only strongly contributing neurons are candidates; the threshold is tuned later so sets stay small (2-5 neurons per fact on average)."
+    },
+    {
+      "title": "Refine by prompt overlap",
+      "what": "Hypothesis: prompts of the same fact share true-positive neurons but not false-positive ones. So compute coarse sets for all $n$ prompts and keep only neurons shared by more than $p\\%$ of them. Start $p$ at 0.7 and move it by 0.05 until the average knowledge-neuron count lands in [2, 5].",
+      "input": "coarse sets from $n$ diverse prompts",
+      "output": "refined knowledge neurons for the fact (about 4 on average)",
+      "why": "Overlap filtering removes neurons that fire for any sentence about the entities (syntax, lexicon) instead of the relation itself."
+    },
+    {
+      "title": "Test causally: suppress and amplify",
+      "what": "Zero the knowledge neurons' activations and re-run the prompts: the correct-answer probability falls by 29.03% on average across relations. Double them instead: probability rises by 31.17% on average. The same manipulations on activation-based baseline neurons do almost nothing (1.47% down, 1.27% down).",
+      "input": "identified knowledge neurons + prompts",
+      "output": "measured change in correct-answer probability per relation",
+      "why": "Correlation is not enough - silencing and boosting the neurons must move the prediction, proving the neurons carry the fact."
+    },
+    {
+      "title": "Edit facts through value slots",
+      "what": "To update $\\langle h, r, t\\rangle \\to \\langle h, r, t'\\rangle$: keep neurons shared by fewer than 10% of same-relation facts, then rewrite their FFN value slots as $\\mathrm{FFN}(val)_i = \\mathrm{FFN}(val)_i - \\lambda_1 t + \\lambda_2 t'$ with $\\lambda_1 = 1, \\lambda_2 = 8$. To erase a relation: zero the value slots of its 20 most frequent neurons.",
+      "input": "knowledge neurons + old/new entity embeddings (or relation to erase)",
+      "output": "updated model: 34.4% of facts switch to the new tail; erased relations' perplexity rises 37-141% while others barely move",
+      "why": "Proof of concept that surgery on a few neurons edits knowledge without any fine-tuning."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: prompts - fill head into templates, blank the tail\nprompts = [tmpl.replace('[X]', h) for tmpl in templates[r]]  # e.g. n = 9 prompts\n\n# Steps 2-4: attribution per prompt (integrated gradients, m = 20 steps)\nfor x in prompts:\n    for (l, i) in ffn_neurons:                     # 12 layers x 3072 neurons\n        grad = sum(dPdx(alpha * w[l][i]) for alpha in steps(20))\n        attr[l][i] = w[l][i] * grad                # Eq. 5 (Riemann approx.)\n    coarse[l][i] = attr[l][i] > 0.2 * max(attr)    # threshold t\n\n# Step 5: refine - keep neurons shared by > p% of prompts\np = 0.7                                            # tune by +/-0.05 until avg in [2, 5]\nkn = [(l, i) for neuron in all_coarse\n      if share_fractions(neuron, coarse_sets) > p]\n\n# Step 6: causal test - suppress / amplify activations\nP_suppress = run(prompts, zero(kn))                # -29.03% avg correct prob\nP_amplify  = run(prompts, double(kn))              # +31.17% avg correct prob\n\n# Step 7: edit - update fact <h, r, t> -> <h, r, t'>\nkn = [n for n in kn if intra_rel_share(n) < 0.10]  # drop shared-with-relation neurons\nfor (l, i) in kn:\n    W2[i] = W2[i] - 1.0 * emb(t) + 8.0 * emb(t')   # FFN(val) value-slot surgery\n# erase relation r: set value slots of its 20 most frequent neurons to 0"
+  },
+  "key_equations": [
+    {
+      "latex": "\\mathrm{FFN}(H) = \\mathrm{gelu}(H W_1)\\, W_2",
+      "explanation": "Equation 3. The FFN of one Transformer block: the hidden state $H$ is projected by the key layer $W_1$, passed through $\\mathrm{gelu}$, then projected by the value layer $W_2$. Each row of $W_1$ is a 'key' whose inner product with $H$ gives one intermediate neuron's activation; each row of $W_2$ is that neuron's 'value' vector.",
+      "intuition": "This is the same query-key-value shape as self-attention (Eq. 2) with $\\mathrm{gelu}$ replacing softmax - so reading an FFN means asking: which keys fire for this input, and which values do they sum to?",
+      "symbols": [
+        {
+          "symbol": "H",
+          "meaning": "hidden state entering the FFN"
+        },
+        {
+          "symbol": "W_1",
+          "meaning": "FFN key layer (inner-product scorer)"
+        },
+        {
+          "symbol": "W_2",
+          "meaning": "FFN value layer (weighted-sum writer)"
+        },
+        {
+          "symbol": "\\mathrm{gelu}",
+          "meaning": "smooth activation function"
+        }
+      ]
+    },
+    {
+      "latex": "P_x(\\hat{w}_i^{(l)}) = p\\big(y^* \\mid x,\\; w_i^{(l)} = \\hat{w}_i^{(l)}\\big)",
+      "explanation": "Equation 4. The model's output is recast as a function of one neuron: with prompt $x$ fixed, $P_x$ gives the probability of the correct answer $y^*$ when intermediate neuron $w_i^{(l)}$ (layer $l$, index $i$) is assigned the constant value $\\hat{w}_i^{(l)}$.",
+      "intuition": "Treating one neuron as a knob you can turn makes 'how much does this neuron matter for this fact?' a well-posed question with a single scalar answer.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "cloze prompt expressing the fact"
+        },
+        {
+          "symbol": "y^*",
+          "meaning": "correct tail entity (the answer)"
+        },
+        {
+          "symbol": "w_i^{(l)}",
+          "meaning": "activation of FFN intermediate neuron $i$ in layer $l$"
+        },
+        {
+          "symbol": "\\hat{w}_i^{(l)}",
+          "meaning": "constant value assigned to that neuron"
+        },
+        {
+          "symbol": "p(\\cdot)",
+          "meaning": "probability assigned by the pretrained model"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Attr}(w_i^{(l)}) = w_i^{(l)} \\int_{\\alpha=0}^{1} \\frac{\\partial P_x(\\alpha w_i^{(l)})}{\\partial w_i^{(l)}}\\, d\\alpha",
+      "explanation": "Equation 5. The knowledge attribution score: scale the neuron from 0 up to its real activation $w_i^{(l)}$ by a factor $\\alpha \\in [0, 1]$, take the gradient of the answer probability along the way, and integrate. The score is the total probability change accumulated as the neuron turns on.",
+      "intuition": "Integrated gradients from Hao et al. (2021). A neuron that truly drives the fact keeps the gradient large across the whole path, so its integral is large; a neuron that does not care about the fact integrates to nearly nothing.",
+      "symbols": [
+        {
+          "symbol": "\\alpha",
+          "meaning": "interpolation factor from 0 to 1"
+        },
+        {
+          "symbol": "\\frac{\\partial P_x}{\\partial w_i^{(l)}}",
+          "meaning": "gradient of answer probability w.r.t. the neuron"
+        },
+        {
+          "symbol": "\\mathrm{Attr}(w_i^{(l)})",
+          "meaning": "attribution score of the neuron"
+        }
+      ]
+    },
+    {
+      "latex": "\\widetilde{Attr}(w_i^{(l)}) = w_i^{(l)} \\sum_{k=1}^{m} \\frac{\\partial P_x\\big(\\frac{k}{m} w_i^{(l)}\\big)}{\\partial w_i^{(l)}}, \\quad m = 20",
+      "explanation": "The Riemann approximation actually used: evaluate the gradient at $m = 20$ evenly spaced points along the path and sum. The coarse knowledge-neuron set is $\\{(l, i) : \\widetilde{Attr}(w_i^{(l)}) > t\\}$ with $t = 0.2 \\times$ the maximum score for that prompt.",
+      "intuition": "Twenty gradient evaluations per neuron make attribution cheap enough to run over all 3,072 neurons of every layer, and the threshold keeps only the clearly salient ones.",
+      "symbols": [
+        {
+          "symbol": "m = 20",
+          "meaning": "number of approximation steps"
+        },
+        {
+          "symbol": "k/m",
+          "meaning": "the $k$-th interpolation point"
+        },
+        {
+          "symbol": "t",
+          "meaning": "attribution threshold (0.2 x max score)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{FFN}(val)_i \\leftarrow \\mathrm{FFN}(val)_i - \\lambda_1 t + \\lambda_2 t', \\quad \\lambda_1 = 1,\\; \\lambda_2 = 8",
+      "explanation": "The fact-updating surgery (Section 5.1): for each knowledge neuron $i$ of fact $\\langle h, r, t\\rangle$, subtract the embedding of the old tail $t$ from its value slot and add 8x the embedding of the new tail $t'$. Only neurons shared by under 10% of same-relation facts are edited, to protect other facts.",
+      "intuition": "Value slots are what the neuron writes into the prediction, so swapping $t$ for $t'$ in the slot swaps the fact - no fine-tuning, about four neurons touched.",
+      "symbols": [
+        {
+          "symbol": "\\mathrm{FFN}(val)_i",
+          "meaning": "value slot (row of $W_2$) of knowledge neuron $i$"
+        },
+        {
+          "symbol": "t, t'",
+          "meaning": "word embeddings of old and new tail entities"
+        },
+        {
+          "symbol": "\\lambda_1, \\lambda_2",
+          "meaning": "edit strengths (1 and 8)"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "correct-answer probability change",
+      "meaning": "relative change in the probability the model gives the correct tail after suppressing (zeroing) or amplifying (doubling) knowledge neurons",
+      "better": "large drop when suppressing, large rise when amplifying",
+      "context": "averaged over 34 PARAREL relations; the causal test that neurons carry the fact"
+    },
+    {
+      "name": "neuron intersection",
+      "meaning": "average number of knowledge neurons shared by pairs of facts - same relation (intra) vs different relations (inter)",
+      "better": "low for both, especially inter",
+      "context": "measures specificity: 1.23 intra / 0.09 inter for the authors' method vs 2.85 / 1.92 for the baseline"
+    },
+    {
+      "name": "average activation by prompt type",
+      "meaning": "mean activation of identified neurons on prompts containing head+tail (T1), head only (T2), or random text (T3), from the crawled BINGREL corpus",
+      "better": "high T1, near-zero T2/T3",
+      "context": "does the neuron fire for knowledge-expressing text specifically? 0.485 vs 0.019 / -0.018"
+    },
+    {
+      "name": "perplexity change (PPL)",
+      "meaning": "increase in perplexity on prompts of the erased relation vs other relations after zeroing value slots",
+      "better": "high for erased relation, low for others",
+      "context": "erasing case study on 4 relations (Table 5): +36.7% to +141.2% on erased, +1.1% to +10.1% elsewhere"
+    },
+    {
+      "name": "change rate / success rate",
+      "meaning": "for fact updating $\\langle h,r,t\\rangle \\to \\langle h,r,t'\\rangle$: share of facts whose prediction changes, and share where $t'$ becomes the top prediction",
+      "better": "higher is better for both",
+      "context": "editing case study (Table 6): 48.5% / 34.4% with knowledge neurons vs 4.7% / 0.0% with random neurons"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Table 2: statistics of knowledge neurons per fact and their intersections (ours vs activation-based baseline)",
+      "columns": [
+        "Quantity",
+        "Ours",
+        "Baseline"
+      ],
+      "rows": [
+        [
+          "knowledge neurons per fact (avg)",
+          "4.13",
+          "3.96"
+        ],
+        [
+          "intersection, intra-relation fact pairs",
+          "1.23",
+          "2.85"
+        ],
+        [
+          "intersection, inter-relation fact pairs",
+          "0.09",
+          "1.92"
+        ]
+      ],
+      "source": "Table 2, Section 4.4"
+    },
+    {
+      "caption": "Table 4: average activation of identified neurons on three prompt types from the crawled BINGREL dataset",
+      "columns": [
+        "Prompt type",
+        "Ours",
+        "Baseline"
+      ],
+      "rows": [
+        [
+          "containing head and tail (T1)",
+          "0.485",
+          "2.472"
+        ],
+        [
+          "containing only head (T2)",
+          "0.019",
+          "2.312"
+        ],
+        [
+          "randomly sampled (T3)",
+          "-0.018",
+          "2.244"
+        ]
+      ],
+      "source": "Table 4, Section 4.6"
+    },
+    {
+      "caption": "Table 5: erasing relations - perplexity before/after zeroing the 20 most frequent value slots of a relation's knowledge neurons",
+      "columns": [
+        "Erased relation",
+        "PPL erased (before)",
+        "PPL erased (after)",
+        "PPL other (before)",
+        "PPL other (after)"
+      ],
+      "rows": [
+        [
+          "P19 place_of_birth",
+          "1450.0",
+          "2996.0 (+106.6%)",
+          "120.3",
+          "121.6 (+1.1%)"
+        ],
+        [
+          "P27 country_of_citizenship",
+          "28.0",
+          "38.3 (+36.7%)",
+          "143.6",
+          "149.5 (+4.2%)"
+        ],
+        [
+          "P106 occupation",
+          "2279.0",
+          "5202.0 (+128.2%)",
+          "120.1",
+          "125.3 (+4.3%)"
+        ],
+        [
+          "P937 work_location",
+          "58.0",
+          "140.0 (+141.2%)",
+          "138.0",
+          "151.9 (+10.1%)"
+        ]
+      ],
+      "source": "Table 5, Section 5.2"
+    },
+    {
+      "caption": "Table 6: updating facts <h,r,t> -> <h,r,t'> by value-slot surgery on ~4 knowledge neurons vs random neurons",
+      "columns": [
+        "Metric",
+        "Knowledge neurons",
+        "Random neurons"
+      ],
+      "rows": [
+        [
+          "change rate (higher better)",
+          "48.5%",
+          "4.7%"
+        ],
+        [
+          "success rate (higher better)",
+          "34.4%",
+          "0.0%"
+        ],
+        [
+          "delta intra-relation PPL (lower better)",
+          "8.4",
+          "10.1"
+        ],
+        [
+          "delta inter-relation PPL (lower better)",
+          "7.2",
+          "4.3"
+        ]
+      ],
+      "source": "Table 6, Section 5.1"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Knowledge neurons causally control whether the fact is stated: suppressing them drops the correct-answer probability by 29.03% on average, amplifying them raises it by 31.17%.",
+      "evidence": "Per-relation bars over 34 PARAREL relations: suppression decreases probability for most relations, amplification increases it; the activation-based baseline neurons do neither (1.47% and 1.27% decreases).",
+      "source": "Figures 4-5, Section 4.5"
+    },
+    {
+      "claim": "Facts are carried by a handful of exclusive neurons, not a diffuse blob.",
+      "evidence": "Only 4.13 neurons per fact on average; same-relation fact pairs share 1.23 and different-relation pairs share 0.09 - vs 2.85 and 1.92 for the baseline, whose neurons overlap heavily across relations.",
+      "source": "Table 2, Section 4.4"
+    },
+    {
+      "claim": "Knowledge neurons live mostly in the topmost Transformer layers.",
+      "evidence": "The per-layer distribution of identified neurons rises sharply toward layer 12 of BERT-base, agreeing with Tenney et al. (2019) and Geva et al. (2020).",
+      "source": "Figure 3, Section 4.4"
+    },
+    {
+      "claim": "The neurons fire specifically for text that expresses the fact, validated on open-domain web text unseen in PARAREL.",
+      "evidence": "On crawled BINGREL prompts, average activation is 0.485 for head+tail prompts vs 0.019 (head only) and -0.018 (random); baseline neurons activate about equally on all three (2.47 / 2.31 / 2.24).",
+      "source": "Table 4, Section 4.6"
+    },
+    {
+      "claim": "Surgery on a few neurons can update or erase facts without fine-tuning.",
+      "evidence": "Updating <h,r,t> to <h,r,t'> via value-slot edits (lambda1=1, lambda2=8) on ~4 neurons changes 48.5% of predictions and succeeds on 34.4% (random neurons: 4.7% / 0.0%); erasing 4 relations raises their perplexity 36.7-141.2% while other relations move only 1.1-10.1%.",
+      "source": "Tables 5-6, Section 5"
+    }
+  ],
+  "remember": [
+    "FFN = key-value memory: W1 rows are keys (neuron scores), W2 rows are values (what gets written).",
+    "Attribution = integrated gradients from 0 to the neuron's real activation, m = 20 steps; threshold 0.2 x max score.",
+    "Refinement = keep neurons shared by > p% of diverse prompts of the same fact (p tuned so 2-5 neurons remain).",
+    "~4 knowledge neurons per fact, mostly in top layers, near-disjoint across facts; suppress -29.03%, amplify +31.17% correct probability.",
+    "Value-slot surgery edits facts (34.4% success) and zeroing slots erases relations - proof of concept, not a reliable editor yet."
+  ],
+  "self_check": [
+    {
+      "q": "Why integrate gradients from 0 to the actual activation instead of just taking the gradient at the actual value?",
+      "a": "The gradient at a single point can be small even for an important neuron (e.g. saturated activations). Integrating along the whole path accumulates every point where the neuron influences the answer, giving a more faithful attribution - the standard integrated-gradients argument from Sundararajan et al. (2017)."
+    },
+    {
+      "q": "What does the refinement step remove, and why does prompt diversity matter?",
+      "a": "It removes false-positive neurons that fire for any text about the entities - syntax or lexical neurons, not relation neurons. Diverse templates of the same fact share the true-positive neurons but rarely share the same false positives, so keeping only widely shared neurons filters them out."
+    },
+    {
+      "q": "Why does the baseline (neuron activation) fail the suppression test?",
+      "a": "High-activation neurons are simply the ones that fire most on any input, including generic syntax. Table 2 shows they overlap heavily across different relations (1.92 shared even for inter-relation pairs), so zeroing them barely changes any specific fact's probability (1.47% drop) and amplification even lowers it (1.27%)."
+    },
+    {
+      "q": "Is a 34.4% success rate on fact updating good?",
+      "a": "As a proof of concept, yes: random neurons give 0.0% and the edit touches only ~4 neurons with modest collateral perplexity (+8.4 intra, +7.2 inter). But the authors are explicit that precise, reliable editing is left to future work - later methods (ROME/MEMIT) build on this targeting idea with much stronger results."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "cloze probing (LAMA)",
+      "one_line": "Ask the model 'The capital of Ireland is ___' and read the probability it puts on the answer.",
+      "learn": null
+    },
+    {
+      "concept": "FFN as key-value memory",
+      "one_line": "The FFN's two linear layers act like attention keys and values over 3,072 'memory slots'.",
+      "learn": null
+    },
+    {
+      "concept": "integrated gradients",
+      "one_line": "Attribution by walking a baseline (zero activation) to the real value and summing gradients along the path.",
+      "learn": null
+    }
+  ],
+  "experiments": "Model: BERT-base-cased (12 Transformer blocks, hidden 768, FFN inner 3,072); the method generalizes to other pretrained models. Data: PARAREL - expert-curated prompt templates over T-REx triplets; the authors keep 34 relations with at least 4 templates each (8.63 templates on average), producing 253,448 knowledge-expressing prompts for 27,738 relational facts. BINGREL - a new dataset crawled from Bing: up to 10 texts containing both head and tail (210,217 texts) and up to 10 containing only the head (266,020 texts) per PARAREL fact, used as T1/T2/T3 prompt groups. Settings: attribution threshold t = 0.2 x max score; refinement threshold p% starts at 0.7 and moves by 0.05 until the average number of knowledge neurons per fact is in [2, 5]; 9 prompts per fact; ~13.3 seconds per fact on an NVIDIA Tesla V100. Experiments: (1) layer distribution of knowledge neurons (Fig 3); (2) specificity statistics - neurons per fact and intra/inter-relation intersections vs an activation-based baseline (Table 2); (3) causal manipulation - suppress (set to 0) and amplify (double) neurons, measure correct-answer probability change per relation (Figs 4-5); (4) prompt-type activation on open-domain BINGREL text (Table 4); (5) case studies - updating facts by value-slot surgery and erasing whole relations by zeroing slots (Tables 5-6).",
+  "limitations": "The authors themselves label the editing results preliminary proof-of-concept. Identification depends on having several diverse prompt templates per fact - relations without them cannot be processed, and the method was only demonstrated on BERT-base. Suppression/amplification effects vary widely per relation and depend on how widely a relation's neurons are distributed (more top-k neurons needed for wider distributions). The update surgery succeeds on only 34.4% of sampled facts and its delta-PPL numbers (+8.4 intra, +7.2 inter) are not negligible; erasing four relations is a demo, not a privacy guarantee. Attribution scores measure influence on one cloze prompt distribution, not a complete account of how the fact is computed - attention layers, which also carry knowledge, are not analyzed.",
+  "impact": "This short paper became a anchor point for two research lines. First, knowledge editing and model surgery: it showed a fact can be localized to ~4 FFN neurons and edited via their value slots, directly inspiring ROME/MEMIT's causal-tracing localization and the wave of 'edit LLM knowledge' work that followed. Second, mechanistic interpretability of factual knowledge: the FFN-as-key-value-memory view plus attribution-based neuron identification shaped later studies of knowledge storage, knowledge erasing for privacy, and multilingual/multimodal knowledge-neuron analyses. The BINGREL-style validation on open-domain text also set a standard for showing identified neurons generalize beyond template prompts.",
+  "reading_guide": "Read Section 2 (the self-attention/FFN analogy, Eqs. 1-3) and Figure 2 first - everything else builds on 'FFN = key-value memory'. Then Section 3.2 for the attribution score (Eq. 5) and Section 3.3 for the refinement hypothesis; these two pages are the whole method. Skim Section 4.1-4.2 for the PARAREL setup, then spend your time on Section 4.5 (Figs 4-5, the causal test) and Section 5 (Tables 5-6, the editing case studies). Table 2 is the fastest way to see why their neurons are more specific than the baseline's.",
+  "discussion_questions": [
+    "The refinement step assumes diverse prompts of one fact share true-positive neurons but not false positives. Find a fact where that assumption likely fails - e.g. a relation whose templates all reuse the same syntactic frame - and predict what the coarse sets would look like.",
+    "Knowledge neurons were found by attribution on cloze prompts. Would neurons identified from generation (open-ended text about the fact) be the same set, and what would that imply for editing a generative model?",
+    "The update surgery rewrites value slots directly. Propose an evaluation that would distinguish 'the model now believes t'' from 'the model's output distribution was nudged at the last layer' - what measurements would you add beyond change/success rate and delta-PPL?"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  F[Fact h,r,t] --> P[n cloze prompts]\n  P --> IG[Integrated gradients 0..w, m=20]\n  IG --> T{Attr > 0.2 x max?}\n  T --> C[coarse neuron sets]\n  C --> R{shared by > p% of prompts?}\n  R --> KN[~4 knowledge neurons per fact]\n  KN --> S[suppress: -29.03%]\n  KN --> A[amplify: +31.17%]\n  KN --> E[edit value slots: update / erase]",
+    "caption": "Pipeline: prompts -> attribution -> thresholding -> prompt-overlap refinement -> knowledge neurons that can be tested, updated, or erased."
+  },
+  "animation": {
+    "src": "assets/anim/knowledge-neurons-acl2021.js",
+    "caption": "Watch BERT's FFN turn into a filing cabinet: score every drawer for the fact 'Ireland's capital is', keep the four that glow across rephrasings, then silence or rewrite them to erase and update the fact."
+  },
+  "glossary": [
+    {
+      "term": "Knowledge neuron",
+      "explanation": "A feed-forward neuron whose activation stays high for one fact across many prompts and paraphrases, marking it as storing that fact."
+    },
+    {
+      "term": "FFN layer",
+      "explanation": "The position-wise feed-forward block inside a Transformer layer, modeled here as a key-value memory with two weight matrices."
+    },
+    {
+      "term": "Residual stream",
+      "explanation": "The running hidden-state vector that every layer reads from and writes into; FFN values are added into it."
+    },
+    {
+      "term": "Cloze prompt",
+      "explanation": "A fill-in-the-blank input such as a subject-relation pair that asks the model to predict the missing tail entity."
+    },
+    {
+      "term": "Integrated gradients",
+      "explanation": "An attribution method that integrates a neuron's gradient along a path from a baseline embedding to the actual input."
+    },
+    {
+      "term": "Factual edit",
+      "explanation": "A minimal change to stored knowledge, such as erasing a wrong fact or updating it to a new entity."
+    }
+  ]
+}

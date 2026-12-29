@@ -1,0 +1,728 @@
+{
+  "id": "grad-tts-icml2021",
+  "title": "Grad-TTS: A Diffusion Probabilistic Model for Text-to-Speech",
+  "authors": [
+    "Vadim Popov",
+    "Ivan Vovk",
+    "Vladimir Gogoryan",
+    "Tasnima Sadekova",
+    "Mikhail Kudinov"
+  ],
+  "year": 2021,
+  "conference": "ICML",
+  "venue": "ICML 2021",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "tts",
+    "diffusion",
+    "mel-spectrogram",
+    "ode",
+    "score-matching",
+    "speech-synthesis"
+  ],
+  "difficulty": 5,
+  "arxiv_id": "2105.06337",
+  "pdf_url": "https://arxiv.org/pdf/2105.06337",
+  "code_url": "https://grad-tts.github.io/",
+  "tldr": "Diffusion TTS that denoises from a noisy copy of the encoder output, $\\mathcal{N}(\\mu, \\tau^{-1}I)$, instead of pure noise: 10 Euler steps reach MOS 4.38, and 1000 steps land within 0.1 of ground truth.",
+  "why_it_matters": "Diffusion models were famous for needing hundreds or thousands of sampling steps. Grad-TTS showed that for text-to-speech the right terminal distribution — noise centered on the aligned encoder output — makes the reverse process almost trivial, giving a quality/speed dial you turn at inference time: 4 steps for fast drafts, 10 steps for real-time synthesis (RTF 0.033), 1000 steps for near-natural speech. It became the reference design for diffusion-based acoustic models and directly inspired WaveGrad-style end-to-end variants and later non-autoregressive TTS work.",
+  "prerequisites": "- Basic TTS pipeline: text → acoustic features (mel-spectrogram) → vocoder → waveform\n- Glow-TTS: monotonic alignment search (MAS) and duration predictors (Grad-TTS reuses both)\n- Gaussian distributions and expectations; exposure to stochastic differential equations (SDE) helps but is not required — the paper only uses the Gaussian transition kernel\n- Denoising diffusion ideas at the level of Ho et al. 2020 or Song et al. 2021",
+  "problem": "Two families of TTS acoustic models existed in 2020. Autoregressive ones (Tacotron2) sound natural but are slow, unstable to train, and prone to skipping or repeating words. Non-autoregressive ones (Glow-TTS, FastSpeech) are fast and robust but produce more robotic, monotonous speech — Glow-TTS in particular was judged to stress words wrongly and sound robotic in about a quarter of listening tests. Meanwhile diffusion probabilistic models (DDPM, score-based SDEs) had just become the state of the art in image synthesis, but they generate from pure noise $\\mathcal{N}(0, I)$, which for an 80-dimensional mel-spectrogram of hundreds of frames means many solver steps and a hard generation problem. The question Grad-TTS answers: can a diffusion model conditioned on text alignment start denoising from a distribution that already 'looks like' the target, and how few steps does that take?",
+  "method": "**Overview.** Grad-TTS is a non-autoregressive feature generator with three modules, exactly like Glow-TTS in structure: an encoder (a pre-net of 3 convolutional layers plus a fully-connected layer, then 6 Transformer blocks with multi-head self-attention, then a linear projection) maps phonemized text $x_{1:L}$ to features $\\tilde{\\mu}_{1:L}$; a duration predictor (2 conv layers + a projection predicting the logarithm of durations) produces a hard monotonic alignment $A$, giving frame-level features $\\mu_{1:F}$ with $\\mu_j = \\tilde{\\mu}_{A(j)}$; and a decoder — the novel part — is a diffusion probabilistic model that turns $\\mu$ into the mel-spectrogram $y_{1:F}$. The decoder network $s_\\theta(X_t, \\mu, t)$ is the U-Net from Ho et al. (2020) for 32×32 images, but with half the channels and three resolutions instead of four: 80×F, 40×F/2, 20×F/4 (mel-spectrograms are zero-padded to a multiple of 4 frames), with $\\mu$ concatenated as an extra input channel.\n\n**Generalized forward diffusion.** Standard diffusion erases data toward $\\mathcal{N}(0, I)$. Grad-TTS instead erases toward $\\mathcal{N}(\\mu, \\Sigma)$: the forward SDE $dX_t = \\tfrac{1}{2}\\Sigma^{-1}(\\mu - X_t)\\beta_t\\, dt + \\sqrt{\\beta_t}\\, dW_t$ drifts toward the conditional mean $\\mu$ while injecting noise scheduled by $\\beta_t$. Because it is linear, the conditional law of $X_t$ given $X_0$ is exactly Gaussian: mean $\\rho(X_0, \\Sigma, \\mu, t) = (I - e^{-\\frac{1}{2}\\Sigma^{-1}\\int_0^t \\beta_s ds})\\mu + e^{-\\frac{1}{2}\\Sigma^{-1}\\int_0^t \\beta_s ds} X_0$ and covariance $\\lambda(\\Sigma, t) = \\Sigma(I - e^{-\\Sigma^{-1}\\int_0^t \\beta_s ds})$. As $t \\to \\infty$ the data term vanishes and $X_t$ converges in distribution to $\\mathcal{N}(\\mu, \\Sigma)$ regardless of $X_0$ — the property that makes the terminal distribution usable.\n\n**Reverse diffusion and the score.** Anderson's formula gives the reverse-time SDE, and Song et al. showed an equivalent deterministic ODE with the same density evolution. If a network $s_\\theta$ estimates $\\nabla \\log p_t(X_t)$, generation is just sampling the terminal condition and solving the ODE backwards. The training trick is that the conditional Gaussian kernel gives the exact score: sampling $\\epsilon_t \\sim \\mathcal{N}(0, \\lambda(\\Sigma,t))$ and setting $X_t = \\rho(X_0, \\Sigma, \\mu, t) + \\epsilon_t$ yields $\\nabla \\log p_{0t}(X_t|X_0) = -\\lambda(\\Sigma,t)^{-1}\\epsilon_t$, so score matching becomes regression on the known noise $\\epsilon_t$.\n\n**The Grad-TTS twist.** Two changes make generation cheap. First, $\\Sigma = I$ is used to simplify the pipeline. Second — the key idea — the terminal condition is $X_T \\sim \\mathcal{N}(\\mu, \\tau^{-1}I)$, not $\\mathcal{N}(0, I)$: the decoder starts from a noisy copy of the aligned encoder output rather than pure noise, with a temperature $\\tau$ (set to 1.5 at synthesis) that keeps quality high at large step sizes. The reverse dynamics is the ODE $dX_t = \\tfrac{1}{2}(\\mu - X_t - s_\\theta(X_t, \\mu, t))\\beta_t\\, dt$, integrated backwards with the first-order Euler scheme; the number of steps $N$ is an inference-time hyperparameter producing the family Grad-TTS-$N$ with $N \\in [4, 10, 100, 1000]$. Feeding $\\mu$ into $s_\\theta$ lets the network predict the noise relative to a mean it already knows. The deterministic ODE was preferred over the stochastic reverse SDE (Eq. 8): for small step sizes they performed equally well, but for larger step sizes the ODE led to much better sounding results.\n\n**Training.** Three losses are combined. The encoder loss $\\mathcal{L}_{enc} = -\\sum_j \\log \\varphi(y_j; \\tilde{\\mu}_{A(j)}, I)$ (a Gaussian negative log-likelihood that reduces to MSE) keeps the encoder output close to the target mel. The duration predictor is trained with MSE on log-durations with a stop-gradient on its encoder input so it cannot alter the encoder. The diffusion loss is the weighted score-matching objective $\\mathcal{L}_{diff} = \\mathbb{E}_{X_0, t}[\\lambda_t \\mathbb{E}_{\\xi_t}[\\|s_\\theta(X_t, \\mu, t) + \\xi_t/\\sqrt{\\lambda_t}\\|_2^2]]$ with $X_t = \\rho(X_0, I, \\mu, t) + \\sqrt{\\lambda_t}\\, \\xi_t$ and $\\lambda_t = 1 - e^{-\\int_0^t \\beta_s ds}$. Since $\\mathcal{L}_{enc}$ depends on the alignment, training alternates: run Monotonic Alignment Search with parameters frozen to find the optimal $A^*$, then freeze $A^*$ and take SGD steps on $\\mathcal{L}_{enc} + \\mathcal{L}_{dp} + \\mathcal{L}_{diff}$, repeating until convergence. Two details matter in practice. Although the diffusion loss appears to converge very slowly after the first epochs, such long training is essential: the network must estimate gradients accurately for every $t \\in [0,1]$, and two models with almost equal $\\mathcal{L}_{diff}$ can produce mel-spectrograms of very different quality, because inaccurate predictions on even a small subset of times can be crucial whenever the Euler solver evaluates $s_\\theta$ there. And the training targets are random 2-second mel segments (for memory efficiency), while MAS and the duration predictor still consume whole spectrograms. Setup: LJSpeech (~24 h, 22.05 kHz), 80-dimensional mel-spectrograms used un-normalized (normalized ones worked worse), $T = 1$, linear noise schedule $\\beta_t = 0.05 + 19.95\\, t$, 1.7M iterations, batch 16, Adam at learning rate 0.0001, on a single NVIDIA RTX 2080 Ti (11 GB).",
+  "key_equations": [
+    {
+      "latex": "dX_t = \\tfrac{1}{2}\\Sigma^{-1}(\\mu - X_t)\\,\\beta_t\\, dt + \\sqrt{\\beta_t}\\, dW_t",
+      "explanation": "The forward diffusion SDE (Eq. 2). A stochastic process whose drift pulls toward $\\mu$ at a rate set by the noise schedule $\\beta_t$, while Brownian motion $W_t$ injects noise. Given infinite horizon it destroys any data distribution and leaves $\\mathcal{N}(\\mu, \\Sigma)$.",
+      "intuition": "Like adding static to a signal while gently pulling it toward a known center μ: eventually only the static and the center remain.",
+      "symbols": [
+        {
+          "symbol": "X_t",
+          "meaning": "data (mel-spectrogram) at diffusion time t"
+        },
+        {
+          "symbol": "mu",
+          "meaning": "target mean the process drifts toward (the aligned encoder output)"
+        },
+        {
+          "symbol": "Sigma",
+          "meaning": "diagonal terminal covariance matrix (set to I)"
+        },
+        {
+          "symbol": "beta_t",
+          "meaning": "noise schedule, non-negative rate of noise injection at time t"
+        },
+        {
+          "symbol": "W_t",
+          "meaning": "standard Brownian motion (white-noise integral)"
+        },
+        {
+          "symbol": "t",
+          "meaning": "diffusion time in [0, T]"
+        }
+      ]
+    },
+    {
+      "latex": "\\lambda(\\Sigma, t) = \\Sigma\\left(I - e^{-\\Sigma^{-1}\\int_0^t \\beta_s\\, ds}\\right)",
+      "explanation": "Covariance of the noised data at time t (Eq. 5), paired with the mean $\\rho(X_0,\\Sigma,\\mu,t) = (I - e^{-\\frac{1}{2}\\Sigma^{-1}\\int_0^t \\beta_s ds})\\mu + e^{-\\frac{1}{2}\\Sigma^{-1}\\int_0^t \\beta_s ds}X_0$ from Eq. 4. The exponential of a diagonal matrix is element-wise.",
+      "intuition": "How much uncertainty the forward process has accumulated by time t — growing from 0 toward Σ as the data is forgotten.",
+      "symbols": [
+        {
+          "symbol": "lambda(Sigma, t)",
+          "meaning": "covariance of X_t given X_0 at time t"
+        },
+        {
+          "symbol": "Sigma",
+          "meaning": "terminal covariance (diagonal)"
+        },
+        {
+          "symbol": "I",
+          "meaning": "identity matrix"
+        },
+        {
+          "symbol": "beta_s",
+          "meaning": "noise schedule integrated from 0 to t"
+        },
+        {
+          "symbol": "e^{...}",
+          "meaning": "matrix exponential, element-wise for diagonal matrices"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Law}(X_t \\mid X_0) = \\mathcal{N}\\big(\\rho(X_0, \\Sigma, \\mu, t),\\; \\lambda(\\Sigma, t)\\big)",
+      "explanation": "Eq. 6: because the SDE is linear, the conditional distribution of noised data is exactly Gaussian and can be sampled in one shot — no need to simulate intermediate times. As $t\\to\\infty$ it converges to $\\mathcal{N}(\\mu, \\Sigma)$ (Eq. 7), independently of $X_0$.",
+      "intuition": "One closed-form formula replaces the whole Markov chain: you can jump straight to any noise level.",
+      "symbols": [
+        {
+          "symbol": "Law(X_t | X_0)",
+          "meaning": "conditional distribution of noised data given clean data"
+        },
+        {
+          "symbol": "rho(X_0, Sigma, mu, t)",
+          "meaning": "mean of the noised data (Eq. 4)"
+        },
+        {
+          "symbol": "lambda(Sigma, t)",
+          "meaning": "covariance of the noised data (Eq. 5)"
+        },
+        {
+          "symbol": "X_0",
+          "meaning": "clean target mel-spectrogram"
+        }
+      ]
+    },
+    {
+      "latex": "dX_t = \\left(\\tfrac{1}{2}\\Sigma^{-1}(\\mu - X_t) - \\nabla \\log p_t(X_t)\\right)\\beta_t\\, dt + \\sqrt{\\beta_t}\\, d\\widetilde{W}_t",
+      "explanation": "The reverse-time SDE from Anderson's formula (Eq. 8), solved backwards from the terminal condition $X_T$. The score term $\\nabla \\log p_t$ is what the network learns; the rest is known analytically. Eq. 9 gives the equivalent deterministic ODE (drop the noise term) with identical density evolution.",
+      "intuition": "Running the video backwards: the drift and score together tell you exactly how to un-denoise at each step.",
+      "symbols": [
+        {
+          "symbol": "p_t(X_t)",
+          "meaning": "probability density of noised data at time t"
+        },
+        {
+          "symbol": "nabla log p_t(X_t)",
+          "meaning": "score — gradient of log density, estimated by the network"
+        },
+        {
+          "symbol": "widetilde{W}_t",
+          "meaning": "reverse-time Brownian motion"
+        },
+        {
+          "symbol": "beta_t",
+          "meaning": "noise schedule"
+        },
+        {
+          "symbol": "Sigma, mu",
+          "meaning": "terminal covariance and mean of the forward process"
+        }
+      ]
+    },
+    {
+      "latex": "\\nabla \\log p_{0t}(X_t \\mid X_0) = -\\lambda(\\Sigma, t)^{-1}\\, \\epsilon_t",
+      "explanation": "Eq. 11: for the Gaussian kernel of Eq. 6, the score at a point $X_t = \\rho(X_0,\\Sigma,\\mu,t) + \\epsilon_t$ has a closed form — the injected noise scaled by the inverse covariance. This is why training reduces to noise prediction.",
+      "intuition": "If you know which noise you added, you know exactly which way the density points back toward the data.",
+      "symbols": [
+        {
+          "symbol": "epsilon_t",
+          "meaning": "noise sampled from N(0, lambda(Sigma,t))"
+        },
+        {
+          "symbol": "lambda(Sigma,t)^{-1}",
+          "meaning": "inverse covariance scaling the score"
+        },
+        {
+          "symbol": "p_{0t}(X_t | X_0)",
+          "meaning": "density of noised data conditioned on clean data"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_t(X_0) = \\mathbb{E}_{\\epsilon_t}\\left[\\left\\| s_\\theta(X_t, t) + \\lambda(\\Sigma, t)^{-1}\\epsilon_t \\right\\|_2^2\\right]",
+      "explanation": "The score-matching training loss (Eq. 12): regress the network output onto minus the closed-form score, equivalently predict the noise $\\epsilon_t$ that was added to create $X_t$ by Eq. 10.",
+      "intuition": "Train the denoiser by showing it noisy inputs whose exact noise is known, and scoring how well it recovers that noise.",
+      "symbols": [
+        {
+          "symbol": "s_{\\theta}",
+          "meaning": "neural network estimating the score"
+        },
+        {
+          "symbol": "theta",
+          "meaning": "network parameters"
+        },
+        {
+          "symbol": "epsilon_t",
+          "meaning": "injected Gaussian noise, the regression target"
+        },
+        {
+          "symbol": "X_t",
+          "meaning": "noised input built via Eq. 10"
+        }
+      ]
+    },
+    {
+      "latex": "dX_t = \\tfrac{1}{2}\\left(\\mu - X_t - s_\\theta(X_t, \\mu, t)\\right)\\beta_t\\, dt",
+      "explanation": "The Grad-TTS reverse ODE (Eq. 13), with $\\Sigma = I$ and $\\mu$ fed as an extra network input. Integrated backwards in time with the first-order Euler scheme from $X_T \\sim \\mathcal{N}(\\mu, \\tau^{-1}I)$; the step count N is chosen at inference (models Grad-TTS-4/-10/-100/-1000). Chosen over the stochastic SDE (Eq. 8) because at large step sizes it sounds much better.",
+      "intuition": "Deterministic denoising from a noisy copy of the answer: each Euler step subtracts the predicted noise, and mu anchors where the answer should be.",
+      "symbols": [
+        {
+          "symbol": "X_t",
+          "meaning": "noisy mel-spectrogram at diffusion time t"
+        },
+        {
+          "symbol": "mu",
+          "meaning": "frame-aligned encoder output = terminal mean and extra network input"
+        },
+        {
+          "symbol": "s_{\\theta}(X_t, \\mu, t)",
+          "meaning": "U-Net score estimator conditioned on mu"
+        },
+        {
+          "symbol": "beta_t",
+          "meaning": "noise schedule, beta_0=0.05 to beta_1=20"
+        },
+        {
+          "symbol": "T",
+          "meaning": "time horizon, T=1 in experiments"
+        },
+        {
+          "symbol": "tau",
+          "meaning": "temperature of the terminal distribution, 1.5 at synthesis"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{enc} = -\\sum_{j=1}^{F} \\log \\varphi\\big(y_j;\\; \\tilde{\\mu}_{A(j)},\\; I\\big)",
+      "explanation": "Encoder loss (Eq. 14): Gaussian negative log-likelihood of the target mel frame $y_j$ given the aligned encoder feature — it reduces to MSE. Without it Grad-TTS failed to learn alignment at all.",
+      "intuition": "Keeps the encoder's frame-level output close enough to the target that starting denoising from N(mu, .) is already 'near' the answer.",
+      "symbols": [
+        {
+          "symbol": "y_j",
+          "meaning": "j-th frame of the target mel-spectrogram"
+        },
+        {
+          "symbol": "tilde{mu}_{A(j)}",
+          "meaning": "encoder feature aligned to frame j"
+        },
+        {
+          "symbol": "A",
+          "meaning": "monotonic surjective alignment mapping frames to text positions"
+        },
+        {
+          "symbol": "varphi(.; mu, I)",
+          "meaning": "Gaussian density with mean mu, identity covariance"
+        },
+        {
+          "symbol": "F",
+          "meaning": "number of acoustic frames"
+        }
+      ]
+    },
+    {
+      "latex": "d_i = \\log \\sum_{j=1}^{F} \\mathbb{I}_{\\{A^*(j)=i\\}}, \\qquad \\mathcal{L}_{dp} = \\mathrm{MSE}\\big(DP(\\mathrm{sg}[\\tilde{\\mu}]),\\, d\\big)",
+      "explanation": "Duration-predictor targets and loss (Eq. 15). $d_i$ is the log count of frames aligned to text position $i$ under the MAS-optimal alignment $A^*$; sg[·] is a stop-gradient so the duration loss cannot alter encoder parameters.",
+      "intuition": "The duration predictor copies the alignment learned by MAS, then at inference it predicts how long each phoneme lasts — enabling tempo control by scaling durations.",
+      "symbols": [
+        {
+          "symbol": "d_i",
+          "meaning": "log duration of text element i"
+        },
+        {
+          "symbol": "A^*",
+          "meaning": "optimal alignment found by Monotonic Alignment Search"
+        },
+        {
+          "symbol": "DP",
+          "meaning": "duration predictor network (2 conv layers + projection)"
+        },
+        {
+          "symbol": "sg[·]",
+          "meaning": "stop-gradient operator"
+        },
+        {
+          "symbol": "I_{A^*(j)=i}",
+          "meaning": "indicator that frame j aligns to position i"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{diff} = \\mathbb{E}_{X_0, t}\\left[\\lambda_t\\, \\mathbb{E}_{\\xi_t}\\left[\\left\\| s_\\theta(X_t, \\mu, t) + \\frac{\\xi_t}{\\sqrt{\\lambda_t}} \\right\\|_2^2\\right]\\right]",
+      "explanation": "Diffusion loss (Eq. 17) for $\\Sigma = I$: with $\\lambda_t = 1 - e^{-\\int_0^t \\beta_s ds}$ (Eq. 16) and $X_t = \\rho(X_0, I, \\mu, t) + \\sqrt{\\lambda_t}\\,\\xi_t$ (Eq. 18), $\\xi_t \\sim \\mathcal{N}(0, I)$, $t \\sim U[0, T]$. The $\\lambda_t$ weight follows the heuristic of being proportional to $1/\\mathbb{E}\\|\\nabla \\log p_{0t}\\|_2^2$.",
+      "intuition": "Average the noise-prediction error over all noise levels at once; one trained network handles every step count N.",
+      "symbols": [
+        {
+          "symbol": "lambda_t",
+          "meaning": "scalar noise variance at time t (Eq. 16)"
+        },
+        {
+          "symbol": "xi_t",
+          "meaning": "standard Gaussian noise, scaled by sqrt(lambda_t) into X_t"
+        },
+        {
+          "symbol": "X_0",
+          "meaning": "target mel-spectrogram (2-second random segments)"
+        },
+        {
+          "symbol": "t",
+          "meaning": "diffusion time sampled uniformly from [0, T]"
+        },
+        {
+          "symbol": "mu",
+          "meaning": "aligned encoder output, extra conditioning input"
+        },
+        {
+          "symbol": "s_{\\theta}",
+          "meaning": "U-Net score network"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MOS",
+      "meaning": "Mean Opinion Score of synthesized speech naturalness/quality",
+      "better": "higher",
+      "context": "Amazon Mechanical Turk, 40 test sentences per model, 9-point Likert scale from 1 ('Bad') to 5 ('Excellent') in 0.5 steps, Master assessors only, 10 per audio"
+    },
+    {
+      "name": "RTF",
+      "meaning": "Real-Time Factor: seconds of GPU time to generate one second of audio",
+      "better": "lower",
+      "context": "Measured on GPU; RTF < 0.37 when the decoder takes fewer than 100 steps; Grad-TTS-10 is about twice as fast as Tacotron2"
+    },
+    {
+      "name": "Log-likelihood",
+      "meaning": "Exact data log-likelihood of the model",
+      "better": "higher",
+      "context": "Computed via the instantaneous change-of-variables formula with Hutchinson's trace estimator over 50 random test sentences, with 95% confidence intervals"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Ablation: reconstructing from pure noise N(0,I) vs from a noisy copy N(mu,I). Grad-TTS-10 (from N(mu,I), 10 iterations) is compared against models trained to reconstruct mel-spectrograms from N(0,I) using N reverse-diffusion iterations. Percentages are listener preferences for Grad-TTS-10.",
+      "columns": [
+        "N (iterations from N(0,I))",
+        "Worse, %",
+        "Identical, %",
+        "Better, %"
+      ],
+      "rows": [
+        [
+          "10",
+          "93.8",
+          "0.5",
+          "5.7"
+        ],
+        [
+          "20",
+          "82.3",
+          "2.9",
+          "14.8"
+        ],
+        [
+          "50",
+          "60.3",
+          "5.7",
+          "34.0"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Model comparison on LJSpeech. All feature generators are paired with the HiFi-GAN vocoder; Grad-TTS-N denotes N decoder (ODE) steps. Encoder and duration-predictor parameters are counted together; Grad-TTS rows share the same trained model (7.2m encoder + 7.6m decoder, ~15m total).",
+      "columns": [
+        "Model",
+        "Enc params",
+        "Dec params",
+        "RTF",
+        "Log-likelihood",
+        "MOS"
+      ],
+      "rows": [
+        [
+          "Grad-TTS-1000",
+          "7.2m",
+          "7.6m",
+          "3.663",
+          "0.174±0.001",
+          "4.44±0.05"
+        ],
+        [
+          "Grad-TTS-100",
+          "7.2m",
+          "7.6m",
+          "0.363",
+          "0.174±0.001",
+          "4.38±0.06"
+        ],
+        [
+          "Grad-TTS-10",
+          "7.2m",
+          "7.6m",
+          "0.033",
+          "0.174±0.001",
+          "4.38±0.06"
+        ],
+        [
+          "Grad-TTS-4",
+          "7.2m",
+          "7.6m",
+          "0.012",
+          "0.174±0.001",
+          "3.96±0.07"
+        ],
+        [
+          "Glow-TTS",
+          "7.2m",
+          "21.4m",
+          "0.008",
+          "0.082",
+          "4.11±0.07"
+        ],
+        [
+          "FastSpeech",
+          "24.5m",
+          "—",
+          "0.004",
+          "—",
+          "3.68±0.09"
+        ],
+        [
+          "Tacotron2",
+          "28.2m",
+          "—",
+          "0.075",
+          "—",
+          "4.32±0.07"
+        ],
+        [
+          "Ground Truth",
+          "—",
+          "—",
+          "—",
+          "—",
+          "4.53±0.06"
+        ]
+      ],
+      "source": "Table 2"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Starting from N(mu, I) instead of N(0, I) is worth more than 5x the solver steps.",
+      "evidence": "In preference tests Grad-TTS-10 (from N(mu,I)) is rated better than the N(0,I) model at 10, 20 and even 50 iterations by 93.8%, 82.3% and 60.3% of listeners respectively (p < 0.005 sign test) — the pure-noise model needs many more ODE steps to reach high quality.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "MOS saturates quickly: 10 steps already match 1000.",
+      "evidence": "Grad-TTS-10 and Grad-TTS-100 both score MOS 4.38±0.06 while Grad-TTS-1000 reaches 4.44±0.05 — only 0.1 below ground truth (4.53±0.06) — and Grad-TTS-4 drops to 3.96±0.07, the smallest tested count that still sounded satisfactory.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Grad-TTS beats Glow-TTS on likelihood with a 3x smaller decoder.",
+      "evidence": "Log-likelihood 0.174±0.001 vs Glow-TTS's 0.082, even though Glow-TTS's decoder has 21.4m parameters vs 7.6m and was explicitly trained to maximize exact likelihood; MOS 4.38 vs 4.11.",
+      "source": "Table 2"
+    }
+  ],
+  "remember": [
+    "Diffuse toward a noisy copy of the encoder output, not toward pure noise.",
+    "The reverse process is a deterministic ODE; N steps are chosen at inference time.",
+    "Ten steps already match a thousand in quality; MOS barely differs."
+  ],
+  "self_check": [
+    {
+      "q": "Why does Grad-TTS start reverse diffusion from $N(\\mu, \\tau^{-1} I)$ instead of $N(0, I)$?",
+      "a": "mu is the frame-aligned encoder output — a noisy version of the target mel-spectrogram itself. Denoising from a distribution already centered near the target is a much easier task than from pure noise, so far fewer Euler steps suffice; the temperature tau = 1.5 preserves quality at large step sizes."
+    },
+    {
+      "q": "What does the network $s_{\\theta}$ actually learn to predict?",
+      "a": "The score — the gradient of the log density of noised data. Because the forward kernel is exactly Gaussian, the conditional score equals $-\\lambda^{-1}\\,\\epsilon_t$, so training (Eq. 12/17) reduces to regressing the known injected noise; mu is supplied as an extra input so the net predicts noise relative to a mean it already knows."
+    },
+    {
+      "q": "Why does the paper solve the ODE (Eq. 9) rather than the reverse SDE (Eq. 8)?",
+      "a": "For small step sizes they perform equally well, but for larger step sizes the deterministic ODE leads to much better-sounding mel-spectrograms — and it is reproducible and cheaper than Euler-Maruyama with noise."
+    }
+  ],
+  "one_liner": "Text-to-speech as denoising diffusion: start from a noisy copy of the encoder output and solve a backward ODE in as few as ten steps.",
+  "keywords": [
+    {
+      "term": "diffusion probabilistic model",
+      "meaning": "generative model that learns to reverse a gradual noise-adding process",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "generalized diffusion",
+      "meaning": "forward process erasing data toward N(mu, Sigma) instead of N(0, I)",
+      "foundation": null
+    },
+    {
+      "term": "score matching",
+      "meaning": "training that regresses the gradient of log density of noised data",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "monotonic alignment search",
+      "meaning": "dynamic programming finding the best one-to-many text-to-frame alignment",
+      "foundation": "tts-pipeline"
+    },
+    {
+      "term": "probability-flow ODE",
+      "meaning": "deterministic reverse dynamics with the same density evolution as the SDE"
+    },
+    {
+      "term": "temperature tau",
+      "meaning": "variance knob of the terminal distribution, 1.5 at synthesis"
+    },
+    {
+      "term": "real-time factor",
+      "meaning": "GPU seconds needed to synthesize one second of audio",
+      "foundation": "streaming-asr"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 35
+  },
+  "read_first": [
+    "glow-tts-neurips2020",
+    "tacotron2-icassp2018",
+    "wavegrad-iclr2021"
+  ],
+  "read_next": [
+    "diffwave-iclr2021",
+    "fastspeech2-iclr2021",
+    "naturalspeech2-iclr2024"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  T[\"phonemes x_1:L\"] --> E[\"encoder: pre-net + 6 Transformer blocks\"]\n  E --> MU[\"tilde-mu_1:L\"]\n  MU --> DP[\"duration predictor (log durations)\"]\n  DP --> A[\"alignment A -> frame-level mu_1:F\"]\n  MU --> D\n  A --> D[\"diffusion decoder (U-Net s_theta)\"]\n  N[\"X_T ~ N(mu, tau^-1 I), tau=1.5\"] --> D\n  D --> O[\"backward Euler ODE, N steps\"]\n  O --> Y[\"mel-spectrogram y_1:F (80-dim)\"]\n  Y --> V[\"HiFi-GAN vocoder\"] --> W[\"waveform 22.05 kHz\"]",
+    "caption": "Grad-TTS pipeline: encoder and duration predictor (as in Glow-TTS) produce the frame-aligned mu; the diffusion decoder starts from N(μ, τ⁻¹ I) and denoises backwards through the ODE in N Euler steps."
+  },
+  "animation": {
+    "src": "assets/anim/grad-tts-icml2021.js",
+    "caption": "From pure noise to ten steps: why the terminal distribution N(μ, τ⁻¹ I) makes diffusion TTS cheap, with the paper's MOS and preference numbers."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/grad-tts-icml2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Diffusion on mel-spectrograms: the forward arrow adds noise patch by patch; the reverse network removes it. Grad-TTS stops the forward early - at a noisy copy of mu, not pure noise.",
+      "caption": "Figure 1. Diffusion probabilistic modelling for mel-spectrograms."
+    },
+    {
+      "file": "assets/figs/grad-tts-icml2021/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The pipeline: text through Encoder and Aligner gives mu; the Duration Predictor scales it; the decoder is an ODE solver - a U-Net predicts the score from the noisy spectrogram and t, with mu.",
+      "caption": "Figure 2. Grad-TTS inference scheme."
+    },
+    {
+      "file": "assets/figs/grad-tts-icml2021/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "The diffusion loss plunges within the first few epochs, then crawls down and plateaus around 0.11, oscillating up to about 2300 epochs - the plateau shows learning the score network is the slow part.",
+      "caption": "Figure 3. Diffusion loss at training."
+    },
+    {
+      "file": "assets/figs/grad-tts-icml2021/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Error categories from the listening test: Glow-TTS (blue) is dominated by robotic speech and wrong stress; Grad-TTS-10 (orange) sits between Glow-TTS and Tacotron2 (green) on every category.",
+      "caption": "Figure 4. Typical errors occurrence."
+    },
+    {
+      "file": "assets/figs/grad-tts-icml2021/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Synthesis time vs text length: Glow-TTS (orange) and 4-10 step Grad-TTS stay flat near 0.1-0.3s; 50-step Grad-TTS (brown) and Tacotron2 (blue) grow linearly with length.",
+      "caption": "Figure 5. Inference speed comparison. Text length is given in characters."
+    }
+  ],
+  "idea_in_5": "Diffusion models generate by reversing noise, but standard diffusion starts from pure noise and needs many steps. Grad-TTS notices that the encoder already produces mu, a frame-aligned noisy version of the target mel-spectrogram, so it re-centers the forward diffusion on mu. The decoder denoises from $N(\\mu, \\tau^{-1} I)$ backwards through a deterministic ODE. Ten Euler steps give MOS 4.38 versus 4.44 for a thousand. The step count becomes a quality/speed dial the user turns at inference time.",
+  "analogy": "Standard diffusion is sculpting from a random boulder — every chip of the chisel matters, so you need many careful strikes. Grad-TTS starts from a rough statue cast from the right mold (the encoder's output), and each step merely polishes it. Ten polishing passes look finished; a thousand barely differ.",
+  "toy_example": "Suppose the true mel-spectrogram is y = [2.0, -1.0, 0.5] over 3 frames and the encoder's aligned output is mu = [1.8, -0.7, 0.9]. The forward process with Sigma = I drifts y toward mu while adding noise: at time t the noised data is $X_t = \\rho(X_0, I, \\mu, t) + \\sqrt{\\lambda_t}\\,\\xi_t$, where rho blends y and mu. Training shows the U-Net many $(X_t, t)$ pairs with known noise $\\xi_t$ and scores it on predicting $\\xi_t$. At inference, sample $X_T \\sim N(\\mu, (1/1.5)^{-1} I) = N([1.8,-0.7,0.9],\\, 0.67\\,I)$, then run 10 Euler steps of $dX_t = 0.5(\\mu - X_t - s_{\\theta}(X_t, \\mu, t))\\beta_t\\,dt$ backwards. Each step subtracts the predicted noise; the trajectory lands near [2.0, -1.0, 0.5] instead of wandering from pure noise. Scaling durations by 0.8 speeds up the synthesized utterance.",
+  "walkthrough": [
+    {
+      "title": "Phonemize the text",
+      "what": "Convert the input sentence to a phoneme sequence $x_1:L$; Grad-TTS was trained on LJSpeech with phonemized input and 80-dimensional mel-spectrogram output.",
+      "why": "Phonemes are a language-agnostic, unambiguous input for the encoder.",
+      "input": "raw text sentence",
+      "output": "phoneme sequence $x_1:L$"
+    },
+    {
+      "title": "Encode to mu-tilde",
+      "what": "The encoder (pre-net of 3 conv layers + FC, then 6 Transformer blocks, then a linear projection) maps the phonemes to features mu-tilde_1:L.",
+      "why": "Produces a contextual representation of each text element, exactly as in Glow-TTS.",
+      "input": "$x_1:L$",
+      "output": "mu-tilde_1:L"
+    },
+    {
+      "title": "Align and expand to frames",
+      "what": "The duration predictor (2 conv layers + projection, trained on log-durations with stop-gradient) yields the monotonic alignment A; $\\mu_j =$ mu-tilde_A(j) gives frame-level $\\mu_1:F$.",
+      "why": "Diffusion needs one target vector per acoustic frame; monotonicity guarantees nothing is skipped or repeated.",
+      "input": "mu-tilde_1:L",
+      "output": "frame-aligned $\\mu_1:F$"
+    },
+    {
+      "title": "Sample the terminal condition",
+      "what": "Draw $X_T$ from $N(\\mu, \\tau^{-1} I)$ with temperature $\\tau = 1.5$ — a noisy copy of mu, not pure noise.",
+      "why": "Starting near the answer is the whole trick: it collapses the required solver steps.",
+      "input": "mu, tau = 1.5",
+      "output": "$X_T$ (noisy mel, F x 80)"
+    },
+    {
+      "title": "Solve the backward ODE",
+      "what": "Integrate the reverse ODE (Eq. 13) backwards from T=1 to 0 with first-order Euler in N steps; N in {4, 10, 100, 1000}, chosen at inference.",
+      "why": "Deterministic denoising; mu anchored as extra U-Net input; N trades quality against speed (RTF 0.012 at N=4, 3.663 at N=1000).",
+      "input": "$X_T, \\mu, N$",
+      "output": "mel-spectrogram $y_1:F$"
+    },
+    {
+      "title": "Vocoder to waveform",
+      "what": "Feed the mel-spectrogram to HiFi-GAN, the vocoder used for every compared model in the paper.",
+      "why": "HiFi-GAN provides excellent sound quality, keeping the comparison about feature generators only.",
+      "input": "mel-spectrogram",
+      "output": "22.05 kHz waveform"
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: phonemize text\nx = phonemize(text)                      # phoneme sequence x_1:L\n\n# Step 2: encode\nmu_t = encoder(x)                        # pre-net + 6 Transformer blocks\n\n# Step 3: duration predictor -> monotonic alignment A, frame-level mu\nA    = monotonic_align(mu_t)             # MAS at train; duration predictor at inference\nd    = log_duration_targets(A)\nmu   = expand(mu_t, A)                   # mu_j = mu_t[A(j)], F x 80\n\n# Step 4: terminal condition from N(mu, tau^-1 I), tau = 1.5\nX_T  = mu + tau**-0.5 * randn_like(mu)\n\n# Step 5: backward Euler ODE, N steps (N = 10 for real-time, 1000 for best MOS)\nX = X_T\nfor t in reversed(linspace(1, 0, N)):\n    eps = unet(X, mu, t)                 # s_theta(X_t, mu, t): predicts added noise\n    X = X + 0.5 * (mu - X - eps) * beta(t) * dt\nmel = X\n\n# Step 6: vocoder\naudio = hifigan(mel)                     # 22.05 kHz waveform",
+    "caption": "Grad-TTS inference. Training additionally alternates: freeze parameters -> MAS finds optimal A* -> freeze A* -> SGD on L_enc + L_dp + L_diff with L_diff = E[lam_t ||s_theta(X_t, mu, t) + xi_t/sqrt(lam_t)||^2], repeated until convergence."
+  },
+  "must_read": {
+    "reason": "The paper that made diffusion TTS practical by diffusing toward the encoder output instead of pure noise.",
+    "citations": 840,
+    "citations_source": "https://www.semanticscholar.org/paper/2e32cde6e080f990873638f2e113767a6a19c824",
+    "checked": "2026-12-24"
+  },
+  "experiments": "All experiments use LJSpeech (~24 h English female voice, 22.05 kHz); the test set is ~500 short recordings (<10 s each). Input is phonemized; output is 80-dimensional mel-spectrograms, used un-normalized because normalized versions trained worse. The diffusion loss is computed on random 2-second mel segments (MAS and the duration predictor still use whole spectrograms). Training: T = 1, linear noise schedule $\\beta_t = \\beta_0 + (\\beta_1 - \\beta_0)t$ with $\\beta_0 = 0.05, \\beta_1 = 20$; 1.7M iterations, mini-batch 16, Adam at lr 0.0001, single NVIDIA RTX 2080 Ti with 11 GB. Four inference variants Grad-TTS-N with N in [4, 10, 100, 1000] are evaluated at tau = 1.5 against official Glow-TTS, FastSpeech (unofficial implementation), and Tacotron2, all with the HiFi-GAN vocoder. MOS: Amazon Mechanical Turk, 40 test sentences per model, 9-point Likert scale from 1 ('Bad') to 5 ('Excellent') in 0.5 steps, Master assessors only, 10 assessors per audio. Log-likelihood: 50 random test sentences via instantaneous change of variables + Hutchinson's trace estimator. An error-type listening test (5 assessors per record) compares Tacotron2, Glow-TTS and Grad-TTS-10 across sonic artifacts, mispronunciation, pauses, monotonicity, robotic voice and stress errors. An end-to-end variant replacing the U-Net with WaveGrad (conditioned on mu instead of ground-truth mel) is trained but excluded from the listening test; samples are on the demo page.",
+  "limitations": "Grad-TTS is not real-time at high step counts: RTF is 3.663 for N=1000 (though 0.033 for N=10). 4 steps is the paper's floor for satisfactory quality (MOS 3.96). The FastSpeech baseline uses an unofficial implementation, which the authors suspect explains its low MOS 3.68. Evaluation is single-speaker (LJSpeech) only. The preliminary end-to-end version (U-Net replaced by WaveGrad) 'cannot compete' with the cascaded results. The generalized diffusion theory assumes the linear-Gaussian kernel, and exact log-likelihood computation needs Hutchinson's estimator and is reported with a 95% confidence interval.",
+  "impact": "Grad-TTS established the recipe — condition diffusion on the encoder output and start from $N(\\mu, \\tau^{-1} I)$ — that made diffusion-based acoustic models competitive with flows and autoregressive systems at a fraction of the steps. It is routinely cited as the bridge between image diffusion (Ho et al., Song et al.) and speech generation, and its terminal-distribution trick was inherited by WaveGrad-style end-to-end models, DiffWave-conditioned vocoders, and later diffusion LLM-adjacent TTS systems. The inference-time step dial it popularized is now a standard design pattern in diffusion TTS and vocoding.",
+  "reading_guide": "Read Sections 2.1-2.3 only if you want the generalized diffusion math: Equations 2-12 are standard score-based SDE machinery with one twist (terminal N(mu, Sigma)). The real content is Section 3: the inference ODE (Eq. 13) with terminal $N(\\mu, \\tau^{-1} I)$, the three training losses (Eqs. 14-18), and the alternating MAS/SGD procedure. Section 4 is short — Table 1 (the N(0,I) vs N(mu,I) ablation) and Table 2 (MOS/RTF/likelihood comparison) carry all the evidence. Skip the appendix derivations on a first pass.",
+  "figure_anim": {
+    "figure": "assets/figs/grad-tts-icml2021/fig2.png",
+    "source": "Figure 2 of the paper: the Grad-TTS inference scheme.",
+    "steps": [
+      {
+        "step": 1,
+        "caption": "The whole Grad-TTS pipeline: text enters the Encoder on the left, the middle block is a decoder that solves an ODE, and reverse diffusion on the right turns noise into a spectrogram.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 2,
+        "caption": "The text \"Hello, world!\" is encoded once by the shared Encoder into a single feature vector that both branches on the left will use.",
+        "focus": [[0.005, 0.02, 0.31, 0.29]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 3,
+        "caption": "The Duration Predictor counts how many frames each character needs, and the Aligner repeats the features to build the mel-scale mean that diffusion will refine.",
+        "focus": [[0.005, 0.30, 0.30, 0.97]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 4,
+        "caption": "The decoder equation: a reverse stochastic differential equation in which the score function $s_\\theta$ guides the noisy spectrogram back toward the data.",
+        "focus": [[0.315, 0.02, 0.65, 0.28]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 5,
+        "caption": "Inside the solver, a U-Net takes the noisy spectrogram, the mean, and the time step concatenated together, and predicts the score at that step.",
+        "focus": [[0.315, 0.30, 0.65, 0.97]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "step": 6,
+        "caption": "Reverse diffusion: starting from the terminal noise distribution, the solver walks the spectrogram upward through intermediate steps until it reaches the clean output at the top.",
+        "focus": [[0.67, 0.02, 0.995, 0.97]],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "discussion_questions": [
+    "Table 1 shows the N(0,I) model needs 50 iterations to reach 60% 'worse' vs Grad-TTS-10. Why can't the N(0,I) model simply add mu at its first step and behave like Grad-TTS?",
+    "The paper finds un-normalized mel-spectrograms train better. How does the terminal distribution $N(\\mu, \\tau^{-1} I)$ interact with feature scaling, and would tau need retuning for normalized mel?",
+    "Grad-TTS-100 and Grad-TTS-10 have identical MOS (4.38) but 10x different RTF. Where is the saturation point coming from — the ODE discretization error, or the score network's accuracy?",
+    "The temperature tau = 1.5 keeps quality at large step sizes. What is the analogous knob in DDPM-style samplers, and does Grad-TTS's Euler scheme need it because the terminal variance is $\\tau^{-1}$ rather than 1?",
+    "Glow-TTS is judged 'robotic' in ~a quarter of cases and stresses words wrongly. Is that a property of maximum-likelihood flow training, or of its decoder capacity (21.4m vs Grad-TTS's 7.6m)?"
+  ],
+  "glossary": [
+    {
+      "term": "forward diffusion",
+      "explanation": "SDE that gradually destroys data, drifting it toward N(mu, Sigma) while injecting noise"
+    },
+    {
+      "term": "reverse diffusion",
+      "explanation": "time-reversed process that regenerates data from the terminal distribution; solved by a neural score estimator"
+    },
+    {
+      "term": "score",
+      "explanation": "gradient of the log probability density; for the Gaussian kernel it equals -lambda^-1 times the injected noise"
+    },
+    {
+      "term": "noise schedule beta_t",
+      "explanation": "non-negative function controlling how fast noise is injected at diffusion time t (0.05 to 20 here)"
+    },
+    {
+      "term": "temperature tau",
+      "explanation": "inverse-variance scaling of the terminal distribution; tau = 1.5 gives $X_T \\sim N(\\mu, \\tau^{-1} I)$"
+    },
+    {
+      "term": "monotonic alignment search (MAS)",
+      "explanation": "dynamic-programming algorithm finding the alignment minimizing the encoder loss"
+    },
+    {
+      "term": "stop-gradient sg[.]",
+      "explanation": "operator blocking gradient flow so the duration loss cannot change encoder parameters"
+    },
+    {
+      "term": "RTF",
+      "explanation": "real-time factor: GPU seconds per second of synthesized audio"
+    },
+    {
+      "term": "Euler scheme",
+      "explanation": "first-order numerical ODE solver used to integrate the reverse diffusion backwards"
+    },
+    {
+      "term": "mel-spectrogram",
+      "explanation": "time-frequency representation of speech; 80 dimensions here, the diffusion target"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2105.06337",
+    "https://ar5iv.labs.arxiv.org/html/2105.06337",
+    "https://proceedings.mlr.press/v139/popov21a.html",
+    "https://grad-tts.github.io/"
+  ],
+  "verified": true
+}

@@ -1,0 +1,534 @@
+{
+  "id": "hts-at-icassp2022",
+  "title": "HTS-AT: A Hierarchical Token-Semantic Audio Transformer for Sound Classification and Detection",
+  "authors": [
+    "Ke Chen",
+    "Xingjian Du",
+    "Bilei Zhu",
+    "Zejun Ma",
+    "Taylor Berg-Kirkpatrick",
+    "Shlomo Dubnov"
+  ],
+  "year": 2022,
+  "conference": "ICASSP",
+  "venue": "ICASSP 2022",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "audio classification",
+    "sound event detection",
+    "transformer",
+    "audio tagging",
+    "localization"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2202.00874",
+  "pdf_url": "https://arxiv.org/pdf/2202.00874",
+  "code_url": "https://github.com/RetroCirce/HTS-Audio-Transformer",
+  "tldr": "A hierarchical audio transformer that shrinks the spectrogram sequence group by group with patch-merge and window attention, then turns tokens into a per-class time map — new state of the art on AudioSet and ESC-50 with 35% of AST's parameters.",
+  "why_it_matters": "Audio transformers were expensive (87M parameters, ~600 GPU-hours) and could only say *what* happened, not *when*. HTS-AT makes them cheap — 31M parameters, ~80 GPU-hours — and adds event localization from weak labels alone, so one compact model tags and locates sounds.",
+  "prerequisites": "Mel-spectrograms and self-attention; the Swin transformer idea of shifted window attention helps. Reading AST first (data/papers/speech/ast-interspeech2021.json) makes every design choice here obvious.",
+  "problem": "AST turns a mel-spectrogram into one long flat sequence of patch tokens and runs global self-attention over all of them. For a 10-second clip that is thousands of tokens attending to thousands of tokens: about 600 GPU-hours on four GPUs, 87M parameters, and a batch of only 12 samples fits in 12 GB. Worse, the whole clip is summarized by a single class (CLS) token, so the model can say a dog barked but never when. And without ImageNet-pretrained DeiT weights, AST collapses to mAP 0.366 on AudioSet — it had not really learned audio, it had learned to borrow vision. HTS-AT attacks all three weaknesses: cost, localization, and dependence on pretraining.",
+  "method": "HTS-AT starts from AST and asks a boring but decisive question: why should an audio transformer keep a flat, full-length sequence of tokens from the first block to the last? Vision transformers had already answered — hierarchical feature maps, local attention, and heads that read *maps* instead of a single class token. HTS-AT imports all three ideas and tunes them to spectrograms.\n\n**Patching in window order.** The mel-spectrogram (1024 time frames by 64 frequency bins for a 10-second AudioSet clip) is cut by a Patch-Embed CNN with kernel $P\\times P$ (4x4 in the experiments). But unlike images, the two axes of a spectrogram mean different things — time and frequency — and time is much longer. So the paper first splits the spectrogram into patch windows $w_1, w_2, \\dots, w_n$ (256 frames each), then splits patches inside each window, and orders tokens time -> frequency -> window. Patches from the same time frame stay adjacent in the sequence, so early attention layers mix frequencies of one moment before ever jumping across the clip.\n\n**Window attention instead of global attention.** Each transformer block computes self-attention only inside non-overlapping $M\\times M$ patch windows (8x8 here), using the shifted-window scheme of the Swin transformer: odd groups shift the window grid by half a window so information still crosses window borders over depth. The payoff is in the complexity: global attention over $ft$ patch tokens with latent dimension $D$ costs $\\mathcal{O}(ftD^2 + (ft)^2 D)$, because the attention matrix has $(ft)^2$ entries; window attention costs $\\mathcal{O}(ftD^2 + M^2 ftD)$, linear in the number of tokens. The quadratic term shrinks by a factor of $ft/M^2$ — for 4096 tokens in 8x8 windows that is 64x less attention computation per block.\n\n**Patch-merge: shrinking the sequence group by group.** The network is four groups of Swin blocks (2, 2, 6, and 2 blocks). At the end of each group a Patch-Merge layer reshapes the token sequence back to its 2D map $(\\frac{T}{P}\\times\\frac{F}{P}, D)$, merges adjacent 2x2 patches into one token of dimension $4D$, and projects with a linear layer down to $2D$: $(\\frac{T}{2P}\\times\\frac{F}{2P}, 2D)$. Every merge quarters the token count and doubles the channel width, so after four groups the sequence is $(\\frac{T}{8P}\\times\\frac{F}{8P}, 8D)$ — 64 tokens of dim 768 instead of 4096 tokens of dim 96 — and GPU memory falls exponentially with depth. Because windows merge along with tokens, attention in later groups covers a larger span of the recording even though it is still local in shape.\n\n**Token-semantic module: from tokens to a timeline.** AST's single CLS token cannot localize. HTS-AT replaces the readout with a token-semantic CNN (borrowed from TS-CAM) with kernel $(3, \\frac{F}{8P})$ and padding $(1,0)$: it integrates all frequency bins of each token column and maps the $8D$ channels to the $C$ event classes (527 on AudioSet). The output $(\\frac{T}{8P}, C)$ is an event-presence map — one score per class per time segment. Averaging the map over time gives the $(1,C)$ clip vector on which binary cross-entropy is computed, exactly like a classifier; but the map itself also answers *when* each sound occurs, even with only weak (clip-level) labels. The authors report the module also helps classification, because it groups all final tokens instead of reading one.\n\n**Training recipe and cost.** AudioSet: 2M training clips, 22K evaluation, mono 32 kHz, 1024-window STFT with 320 hop and 64 mel bins, zero-padded to 1024 frames. AdamW ($\\beta_1=0.9$, $\\beta_2=0.999$, decay 0.05), batch 128 on four V100s, warmup learning rates 0.05/0.1/0.2 for three epochs then halving every ten epochs, balanced sampler, mixup $\\alpha=0.5$, SpecAugment (128-frame time masks, 16-bin frequency masks), and weight averaging. The result: 31M parameters against AST's 87M, ~80 GPU-hours against ~600, and a batch of 128 instead of 12 — with the token-semantic module alone adding 1.3 mAP points (0.440 -> 0.453) even before any pretraining.",
+  "key_equations": [
+    {
+      "latex": "\\mathcal{O}\\left(ftD^{2} + (ft)^{2} D\\right)",
+      "explanation": "Cost of one global-attention block over $ft$ patch tokens. The first term, $ftD^2$, is the usual linear-projection cost; the second term is the attention matrix itself: every one of the $ft$ tokens scores against every other, giving $(ft)^2$ entries, each costing $D$ to compute. This is the term that makes flat-sequence audio transformers slow.",
+      "intuition": "Every token looks at every other token, so the score matrix grows with the square of the sequence length.",
+      "symbols": [
+        {
+          "symbol": "f",
+          "meaning": "number of patches along the frequency axis of the spectrogram"
+        },
+        {
+          "symbol": "t",
+          "meaning": "number of patches along the time axis"
+        },
+        {
+          "symbol": "ft",
+          "meaning": "total number of patch tokens fed to the block"
+        },
+        {
+          "symbol": "D",
+          "meaning": "latent (channel) dimension of the tokens"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{O}\\left(ftD^{2} + M^{2} ftD\\right)",
+      "explanation": "Cost of one window-attention block. Tokens are split into non-overlapping $M\\times M$ windows and attention is computed only inside each: $(M^2)^2 = M^4$ scores per window times $ft/M^2$ windows, i.e. $M^2 ft$ entries in total — linear in the token count. The quadratic term of global attention is reduced by a factor of $ft/M^2$ (64x for 4096 tokens in 8x8 windows).",
+      "intuition": "Each token only talks to its 63 window neighbours; the cost curve bends from quadratic to linear.",
+      "symbols": [
+        {
+          "symbol": "M",
+          "meaning": "side length of the square attention window (8 in the paper)"
+        },
+        {
+          "symbol": "ft",
+          "meaning": "total number of patch tokens"
+        },
+        {
+          "symbol": "D",
+          "meaning": "latent dimension; $M^2 ftD$ counts the windowed attention scores"
+        },
+        {
+          "symbol": "ft/M^2",
+          "meaning": "factor by which the attention cost drops versus global attention"
+        }
+      ]
+    },
+    {
+      "latex": "\\left(\\frac{T}{P}\\times\\frac{F}{P},\\, D\\right) \\;\\rightarrow\\; \\left(\\frac{T}{2P}\\times\\frac{F}{2P},\\, 4D\\right) \\;\\rightarrow\\; \\left(\\frac{T}{2P}\\times\\frac{F}{2P},\\, 2D\\right)",
+      "explanation": "One Patch-Merge step at the end of a group. The token grid of $\\frac{T}{P}$ by $\\frac{F}{P}$ patches is reshaped from its 1D sequence back to 2D, adjacent 2x2 patches are concatenated into $4D$ channels, and a linear layer projects to $2D$ while halving each spatial side. Repeated at the end of four groups (2, 2, 6, 2 blocks), the sequence goes from $(\\frac{T}{P}\\times\\frac{F}{P}, D)$ to $(\\frac{T}{8P}\\times\\frac{F}{8P}, 8D)$: 64 tokens of dim 768 for a 1024x64 spectrogram with $P=4$.",
+      "intuition": "Summarize in blocks: quarter the tokens, double the width, repeat — depth buys resolution back.",
+      "symbols": [
+        {
+          "symbol": "T",
+          "meaning": "spectrogram length in frames (1024)"
+        },
+        {
+          "symbol": "F",
+          "meaning": "number of frequency bins (64)"
+        },
+        {
+          "symbol": "P",
+          "meaning": "patch side length of the embedding CNN (4)"
+        },
+        {
+          "symbol": "D",
+          "meaning": "latent dimension at the input of the group (96; 8D = 768 at the end)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## AudioSet event classification (Table 1)\n\n2M training clips, 22K evaluation, 527 classes, metric mAP. HTS-AT_HCP (hierarchical + token-semantic + pretrained Swin-T) reaches **0.471** single-model mAP, above ASTP's 0.459 and PSLA's 0.444; a six-seed ensemble reaches **0.487**, versus AST's 0.475 (0.485 for its bigger mixed-patch ensemble). The ablation is the story: hierarchy alone (HTS-AT_H, 28.8M) gives 0.440 without any pretraining — already third-best overall and 7.4 points above unpretrained AST (0.366); adding the token-semantic module lifts it to 0.453; pretraining adds the last 1.8 points to 0.471. HTS-AT uses 31M parameters (35% of AST's 87M) and about 80 V100-hours versus AST's ~600 TITAN-RTX hours, and trains with batch 128 instead of 12.\n\n## ESC-50 and Speech Commands V2 (Table 2)\n\nFine-tuning the AudioSet-pretrained model: **97.0% ± 0.2** on ESC-50 (new SOTA; AST 95.6 ± 0.4, ERANN 96.1, PANN 90.5) and **98.0% ± 0.03** on Speech Commands V2, equal to AST's 98.1 ± 0.05 with a tighter spread — more stable after convergence.\n\n## DESED localization (Table 3)\n\nEvent-based F1 on 692 strongly-labeled 10-second test clips, 10 classes. HTS-AT scores **48.4** average (ensemble **50.7**) against PANN's 35.1, winning on 8 of 10 classes — Cat 67.7 vs 36.3, Frying 60.3 vs 9.3, Alarm 48.6 vs 34.3. DCASE 2021 leaderboard systems that used extra training data sit nearby (Zheng 52.4, Kim 50.6, Lu 45.0). Speech (46.8) and Cleaner (49.1) remain the weak classes: sustained or background sounds are hardest to bound in time.",
+  "limitations": "Localization is only evaluated on DESED's 10 domestic classes, and the two hardest (Speech, Cleaner) stay weak — sustained or overlapping sounds resist bounding. Localization is trained implicitly from weak labels; the authors themselves point to AudioSet's temporally-strong subset as future work. The headline 0.471 still uses Swin-T ImageNet pretraining (unpretrained HTS-AT is 0.453, only 1.8 below). Window attention also bounds the receptive field per layer: very long-range dependencies (a sound at t=0 and t=10) only emerge through successive merges.",
+  "impact": "HTS-AT made audio transformers affordable: 35% of AST's parameters and ~15% of its training time turned a week-long, four-GPU experiment into an 80-hour one, and the token-semantic head showed that transformers can localize events from weak labels, closing a gap CNNs had held alone. It became a standard backbone for audio tagging and sound-event work, and its hierarchical + map-readout recipe was inherited by the wave of 2022-2024 audio transformers.",
+  "reading_guide": "Read §2.1.1-2.1.2 for the hierarchy and window attention (equations 1-2 are the whole cost argument), §2.2 for the token-semantic readout, then Table 1 for the ablation (H -> HC -> HCP) and Table 3 for what localization actually buys you. Figure 1 carries all three ideas at once.",
+  "discussion_questions": [
+    "Window attention trades global reach for cost. Where exactly does HTS-AT recover long-range context — in the shifted windows, in the patch-merges, or in depth — and how would you measure which matters more?",
+    "The token-semantic module improves classification too (0.440 -> 0.453). Is that because grouping all tokens regularizes the readout, or because the presence map forces each token to carry class semantics?",
+    "Unpretrained HTS-AT reaches 0.440 vs unpretrained AST's 0.366. How much of HTS-AT's advantage is architecture versus simply being trainable from scratch on audio?",
+    "DESED's Speech and Cleaner classes stay weak. What property of those sounds — duration, overlap, stationarity — makes them hardest to localize, and would strong labels fix it?"
+  ],
+  "glossary": [
+    {
+      "term": "mAP",
+      "explanation": "mean average precision: area under each label's precision-recall curve, averaged over all 527 AudioSet classes; the standard multi-label audio-tagging metric."
+    },
+    {
+      "term": "event-presence map",
+      "explanation": "a (time x class) score grid saying how strongly each class is present in each time segment; averaging it over time yields the clip-level label."
+    },
+    {
+      "term": "patch-merge",
+      "explanation": "operation at the end of a transformer group that concatenates adjacent 2x2 patches into one wider token, quartering the sequence and doubling channels."
+    },
+    {
+      "term": "window attention",
+      "explanation": "self-attention restricted to non-overlapping MxM token windows (Swin), with shifted windows in alternate groups to let information cross borders."
+    },
+    {
+      "term": "weak labeling",
+      "explanation": "clip-level tags only (a label says a sound occurs somewhere), as opposed to strong labels that also mark start and end times."
+    },
+    {
+      "term": "DESED",
+      "explanation": "DCASE 2020 synthetic domestic sound-event dataset; 692 ten-second test clips in 10 classes with strong time labels, used here for localization."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2202.00874",
+    "https://doi.org/10.1109/ICASSP43922.2022.9746312",
+    "https://github.com/RetroCirce/HTS-Audio-Transformer"
+  ],
+  "verified": true,
+  "one_liner": "Shrink the sequence, keep the semantics: a hierarchical audio transformer that classifies and localizes sounds with a third of AST's parameters.",
+  "keywords": [
+    {
+      "term": "mel-spectrogram",
+      "meaning": "time-frequency energy image of audio; the transformer's input canvas",
+      "foundation": null
+    },
+    {
+      "term": "patch-embedding",
+      "meaning": "small CNN that turns spectrogram tiles into token vectors",
+      "foundation": "convolution"
+    },
+    {
+      "term": "window attention",
+      "meaning": "self-attention inside MxM token windows; linear instead of quadratic cost",
+      "foundation": "attention"
+    },
+    {
+      "term": "patch-merge",
+      "meaning": "end-of-group step halving the grid and doubling channels",
+      "foundation": null
+    },
+    {
+      "term": "token-semantic module",
+      "meaning": "CNN head mapping tokens to a class-vs-time presence map",
+      "foundation": "convolution"
+    },
+    {
+      "term": "sound event detection",
+      "meaning": "finding when each sound starts and ends in a recording",
+      "foundation": null
+    },
+    {
+      "term": "binary cross-entropy",
+      "meaning": "per-class independent loss on the averaged presence map",
+      "foundation": "cross-entropy"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "read_first": [
+    "data/papers/speech/ast-interspeech2021.json"
+  ],
+  "read_next": [
+    "data/papers/speech/audioclip-icassp2022.json",
+    "data/papers/speech/conv-tasnet-taslp2019.json"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[10s audio] --> B[mel-spectrogram 1024x64]\n  B --> C[Patch-Embed CNN 4x4, window order]\n  C --> D[Group: Swin blocks, 8x8 window attention]\n  D --> E[Patch-Merge: tokens /4, channels x2]\n  E --> F[repeat x4 groups]\n  F --> G[Token-Semantic CNN kernel 3 x F/8P]\n  G --> H[event-presence map T/8P x C]\n  H --> I[avg-pool -> clip label, BCE]\n  H --> J[peaks over time -> event start/end]",
+    "caption": "HTS-AT in one line: patch the spectrogram, attend in windows, merge patches group by group, and read a class-vs-time map instead of a single class token."
+  },
+  "animation": {
+    "src": "assets/anim/hts-at-icassp2022.js",
+    "caption": "Six scenes: AST's cost problem, window-ordered patching, window vs global attention, the patch-merge pyramid, the token-semantic timeline head, and the headline numbers."
+  },
+  "idea_in_5": "AST reads the whole spectrogram as one flat sequence: quadratic attention, ~600 GPU-hours. HTS-AT shrinks it: at each group's end, adjacent patches merge, quartering tokens while doubling channels. Inside blocks, attention runs only in 8x8 windows — cost linear in tokens. A token-semantic CNN maps final tokens to a per-class presence map over time. Result: mAP 0.471 on AudioSet with 31M parameters, plus event times from weak labels.",
+  "analogy": "Reading a newspaper word by word versus summarizing paragraph by paragraph: HTS-AT first summarizes local patches, then merges summaries, so later passes see bigger ideas with far fewer tokens — and the final summary doubles as a timeline of what happened when.",
+  "toy_example": "Worked example from the paper's configuration (not a reported result): take a 1024x64 mel-spectrogram and 4x4 patches: that is 256 x 16 = 4096 tokens of dim 96. Global attention would build a 4096 x 4096 score matrix per block; 8x8 windows build 64 scores per token instead. After the three patch-merges between the four groups the sequence is 32 x 2 = 64 tokens of dim 768 (96 doubled three times) — the token-semantic CNN then reads those 64 columns as a 64-row timeline over the 527 classes.",
+  "walkthrough": [
+    {
+      "title": "Patch the spectrogram in window order",
+      "what": "Split the 1024x64 mel-spectrogram into 4x4 patches inside 256-frame windows; order tokens time, frequency, window so same-moment patches stay adjacent.",
+      "why": "Early attention then mixes frequencies of one moment before jumping across the clip."
+    },
+    {
+      "title": "Attend inside 8x8 windows",
+      "what": "Each Swin block computes attention only within MxM=8x8 patch windows, shifted between groups so information crosses window borders over depth.",
+      "why": "Attention cost becomes linear in tokens: the quadratic term shrinks by ft/$M^{2}$."
+    },
+    {
+      "title": "Merge patches, double channels",
+      "what": "At each group end, adjacent 2x2 patches concatenate to 4D, then a linear layer projects to 2D while halving each spatial side.",
+      "why": "The sequence quarters and GPU memory falls exponentially with depth."
+    },
+    {
+      "title": "Repeat through four groups",
+      "what": "Groups of 2, 2, 6, 2 blocks with merges between: tokens travel from (T/P, F/P, D) to (T/8P, F/8P, 8D).",
+      "why": "Deep semantics get computed on a short sequence instead of a long one."
+    },
+    {
+      "title": "Token-semantic CNN builds a timeline",
+      "what": "A (3, F/8P) kernel conv integrates all frequency bins per token column and maps 8D channels to the C event classes.",
+      "why": "Every final token now carries class semantics, not just clip context."
+    },
+    {
+      "title": "Score the clip, read the times",
+      "what": "Average the (T/8P, C) presence map over time for the clip label with binary cross-entropy; its peaks give event start/end.",
+      "why": "One model does classification and localization from the same output."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: embed the spectrogram, patches ordered time -> frequency -> window\ntokens = patch_embed(mel, P=4, window=256)          # (T/P * F/P, D)\n# Step 2-4: four groups of Swin blocks; window attention, then patch-merge\nfor n_blocks in [2, 2, 6, 2]:\n    tokens = swin_blocks(tokens, win=8, n=n_blocks)  # attention inside MxM windows\n    tokens = patch_merge(tokens)                     # grid /2, channels x2\n# Step 5: token-semantic CNN -> presence map over time and classes\npresence = token_semantic_cnn(tokens)                # (T/8P, C), kernel (3, F/8P)\n# Step 6: clip score from the averaged map; event times from its peaks\nloss = bce(presence.mean(axis=0), labels)\nevents = threshold(presence)"
+  },
+  "results_tables": [
+    {
+      "caption": "AudioSet evaluation mAP: hierarchy alone already beats unpretrained AST by 7.4 points; the full model sets a new single-model SOTA.",
+      "columns": [
+        "Model",
+        "Pretrain",
+        "Params",
+        "mAP",
+        "Ensemble mAP"
+      ],
+      "rows": [
+        [
+          "Baseline",
+          "no",
+          "2.6M",
+          "0.314",
+          "-"
+        ],
+        [
+          "DeepRes",
+          "no",
+          "26M",
+          "0.392",
+          "-"
+        ],
+        [
+          "PANN",
+          "no",
+          "81M",
+          "0.434",
+          "-"
+        ],
+        [
+          "PSLAP",
+          "yes",
+          "13.6M",
+          "0.444",
+          "0.474"
+        ],
+        [
+          "AST",
+          "no",
+          "87M",
+          "0.366",
+          "-"
+        ],
+        [
+          "ASTP",
+          "yes",
+          "87M",
+          "0.459",
+          "0.475"
+        ],
+        [
+          "HTS-AT_H",
+          "no",
+          "28.8M",
+          "0.440",
+          "-"
+        ],
+        [
+          "HTS-AT_HC",
+          "no",
+          "31M",
+          "0.453",
+          "-"
+        ],
+        [
+          "HTS-AT_HCP",
+          "yes",
+          "31M",
+          "0.471",
+          "0.487"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Fine-tuned accuracy on the two smaller benchmarks: new SOTA on ESC-50, equal to AST on Speech Commands V2 with a tighter spread.",
+      "columns": [
+        "Dataset",
+        "Model",
+        "Acc (%)"
+      ],
+      "rows": [
+        [
+          "ESC-50",
+          "PANN",
+          "90.5"
+        ],
+        [
+          "ESC-50",
+          "AST",
+          "95.6 ± 0.4"
+        ],
+        [
+          "ESC-50",
+          "ERANN",
+          "96.1"
+        ],
+        [
+          "ESC-50",
+          "HTS-AT",
+          "97.0 ± 0.2"
+        ],
+        [
+          "SCV2",
+          "RES-15",
+          "97.0"
+        ],
+        [
+          "SCV2",
+          "KWT-2",
+          "97.3 ± 0.03"
+        ],
+        [
+          "SCV2",
+          "AST",
+          "98.1 ± 0.05"
+        ],
+        [
+          "SCV2",
+          "HTS-AT",
+          "98.0 ± 0.03"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "DESED test set, event-based F1 per system (average over 10 classes); DCASE 2021 entries used extra training data.",
+      "columns": [
+        "Model",
+        "Average F1"
+      ],
+      "rows": [
+        [
+          "PANN",
+          "35.1"
+        ],
+        [
+          "HTS-AT",
+          "48.4"
+        ],
+        [
+          "HTS-AT ensemble",
+          "50.7"
+        ],
+        [
+          "Lu et al. (DCASE 2021)",
+          "45.0"
+        ],
+        [
+          "Kim et al. (DCASE 2021)",
+          "50.6"
+        ],
+        [
+          "Zheng et al. (DCASE 2021)",
+          "52.4"
+        ]
+      ],
+      "source": "Table 3"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "mAP (AudioSet)",
+      "meaning": "mean average precision over 527 multi-label classes; the paper's headline quality metric",
+      "better": "higher",
+      "context": "HTS-AT_HCP 0.471 single / 0.487 ensemble vs ASTP 0.459 / 0.475; unpretrained HTS-AT 0.440 vs AST 0.366"
+    },
+    {
+      "name": "Event-based F1 (DESED)",
+      "meaning": "F1 between detected and annotated event time segments, per class then averaged",
+      "better": "higher",
+      "context": "HTS-AT 48.4 (ensemble 50.7) vs PANN 35.1; better on 8 of 10 classes"
+    },
+    {
+      "name": "Cost (params / GPU-hours)",
+      "meaning": "model size and training budget on AudioSet",
+      "better": "lower",
+      "context": "31M params and ~80 V100-hours vs AST's 87M and ~600 TITAN-RTX hours; batch 128 vs 12"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Hierarchy + window attention beat the flat transformer on its own terms",
+      "evidence": "Unpretrained HTS-AT_H reaches mAP 0.440 vs AST's 0.366, with 28.8M vs 87M parameters and ~80 vs ~600 GPU-hours",
+      "source": "Table 1"
+    },
+    {
+      "claim": "The token-semantic module buys localization for free",
+      "evidence": "Average event-based F1 48.4 (ensemble 50.7) vs PANN's 35.1 on DESED, winning 8 of 10 classes, from weak labels only",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Pretraining helps but is no longer load-bearing",
+      "evidence": "HTS-AT_HCP 0.471 vs HTS-AT_HC 0.453 without it — a 1.8-point gap, versus 9.3 points for AST (0.459 vs 0.366)",
+      "source": "Table 1"
+    }
+  ],
+  "remember": [
+    "Merge patches per group: tokens quarter, channels double, memory falls.",
+    "Window attention makes audio-transformer cost linear in tokens.",
+    "A token-semantic CNN turns tokens into a class-vs-time map: labels and localization."
+  ],
+  "self_check": [
+    {
+      "q": "Why does AST cost ~600 GPU-hours while HTS-AT costs ~80?",
+      "a": "AST keeps a flat 4096-token sequence and global attention through every block; HTS-AT merges patches four times (64 tokens left) and attends only inside 8x8 windows, cutting both the quadratic attention term and stored activations."
+    },
+    {
+      "q": "How does HTS-AT output event start/end times when AudioSet labels are weak?",
+      "a": "The token-semantic CNN produces a (T/8P, C) presence map; averaging over time trains it with clip-level BCE, and the map's peaks over time are read as event locations — no time labels needed."
+    },
+    {
+      "q": "What does the H -> HC -> HCP ablation in Table 1 show?",
+      "a": "Hierarchy alone: 0.440 mAP unpretrained; + token-semantic module: 0.453; + Swin-T pretraining: 0.471. Most of AST's pretraining dependence disappears — the architecture itself carries the model."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Mel-spectrogram",
+      "one_line": "Log-energy time-frequency image of audio; here 1024 frames x 64 bins for 10 seconds.",
+      "learn": null
+    },
+    {
+      "concept": "Self-attention",
+      "one_line": "Every token scores against every other; quadratic in sequence length unless windowed.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Swin shifted windows",
+      "one_line": "Attention inside MxM blocks, grid shifted between groups so context crosses borders.",
+      "learn": null
+    },
+    {
+      "concept": "Vision transformer pretraining",
+      "one_line": "Loading ImageNet-pretrained Swin-T/DeiT weights as the audio model's starting point.",
+      "learn": "fine-tuning"
+    },
+    {
+      "concept": "Binary cross-entropy",
+      "one_line": "Independent per-class sigmoid loss; right for 527 overlapping event labels.",
+      "learn": "cross-entropy"
+    },
+    {
+      "concept": "Weak vs strong labels",
+      "one_line": "Clip-level tags vs tags with start/end times; the gap localization must cross.",
+      "learn": null
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/hts-at-icassp2022/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Left: mel spectrogram patchified into Patch Tokens. Middle: 4 groups of Swin Transformer + Patch-Merge blocks (×m1-×m4) shrink the grid. Right: Reshape → Token-Semantic CNN → Event Presence Map → avg-pool → Label Prediction.",
+      "caption": "Figure 1: The model architecture of HTS-AT."
+    }
+  ],
+  "figure_anim": {
+    "source": "Figure 1 of the paper",
+    "figure": "assets/figs/hts-at-icassp2022/fig1.png",
+    "steps": [
+      {
+        "caption": "The whole pipeline flows left to right: the mel spectrogram becomes patch tokens, four Swin groups shrink the grid, then a token-semantic CNN scores where sounds occur."
+      },
+      {
+        "caption": "On the left, the $1024\\times64$ mel spectrogram is cut into $4\\times4$ patches within $256$-frame windows; the Patch-Embed block turns each patch into a token.",
+        "focus": [[0.0, 0.25, 0.245, 0.97]]
+      },
+      {
+        "caption": "Group 1: Swin attention runs only inside $8\\times8$ patch windows, then Patch-Merge fuses each $2\\times2$ set of patches into one token with $D$ channels.",
+        "focus": [[0.35, 0.08, 0.467, 0.99]]
+      },
+      {
+        "caption": "Groups 2-4 keep merging: after Group 4 the grid is $(T/8P, F/8P, 8D)$, and Reshape flattens it into the latent token sequence.",
+        "focus": [[0.47, 0.08, 0.665, 0.75], [0.675, 0.08, 0.84, 0.52]]
+      },
+      {
+        "caption": "The token-semantic CNN uses a $(3, F/8P)$ kernel that integrates every frequency bin of a token column, mapping $8D$ channels to $C$ classes.",
+        "focus": [[0.83, 0.10, 0.955, 0.47]]
+      },
+      {
+        "caption": "The CNN output is an event presence map; averaging it over time (avg-pool) gives the clip-level label prediction, trained with binary cross-entropy.",
+        "focus": [[0.83, 0.49, 0.99, 0.99]]
+      },
+      {
+        "caption": "Takeaway: windowed attention plus hierarchical patch merging cut parameters to a third of AST's while keeping classification and detection accurate."
+      }
+    ]
+  }
+}

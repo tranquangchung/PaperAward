@@ -1,0 +1,119 @@
+{
+  "id": "flash-attention-io",
+  "title": "FlashAttention: IO-aware exact attention",
+  "group": "Efficiency",
+  "one_liner": "FlashAttention keeps the N×N attention matrix out of slow GPU memory by tiling and online softmax — exact output, far fewer bytes moved.",
+  "keywords": [
+    {
+      "term": "IO-awareness",
+      "meaning": "Optimizing bytes moved between memory levels, not FLOPs."
+    },
+    {
+      "term": "online softmax",
+      "meaning": "Softmax accumulated block by block with a running max and sum."
+    },
+    {
+      "term": "tiling",
+      "meaning": "Splitting Q, K, V into blocks that fit on-chip SRAM."
+    },
+    {
+      "term": "HBM vs SRAM",
+      "meaning": "GPU's large slow memory versus tiny fast on-chip memory."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n    Q[Q block in SRAM] --> S[scores tile s = QK^T]\n    K[K, V block from HBM] --> S\n    S --> M[running max m]\n    M --> L[running sum l]\n    L --> O[accumulator o, rescaled]\n    O -->|next block| S\n    O --> FIN[O = o / l written once]",
+    "caption": "Each K,V block updates three running registers — max, sum, accumulator — and the N×N score matrix never leaves SRAM."
+  },
+  "key_idea": "GPU math is fast, but fetching activations from HBM is about ten times slower than computing on them. Standard attention writes the N×N score matrix to HBM twice (scores, then softmax probabilities). FlashAttention tiles Q, K, V into blocks that fit in on-chip SRAM and keeps a running max and sum (online softmax), rescaling the output accumulator per tile. Same exact output, but the N×N matrix never touches HBM.",
+  "toy_example": "(toy numbers) One query, three keys, scores $s = [1, 2, 3]$, values $v = [10, 20, 30]$. Full softmax: $m = 3$, weights $[0.135, 0.368, 1.0]$, $l = 1.503$, $O = 38.711 / 1.503 = 25.752$. FlashAttention sees block 1 $[1, 2]$: $m = 2$, $l = 1.368$, $o = 23.679$. Block 2 $[3]$ arrives: rescale by $e^{2-3} = 0.368$, giving $m = 3$, $l = 0.368 \\times 1.368 + 1 = 1.503$ and $o = 0.368 \\times 23.679 + 30 = 38.711$. Final $O = 38.711 / 1.503 = 25.752$ — identical to full softmax, and the $3 \\times 3$ score matrix never left SRAM.",
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: split K, V into blocks that fit in SRAM\nfor j in blocks(K, V):\n    # Step 2: scores for this block, in SRAM only\n    s = Q @ K_j.T / sqrt(d_k)\n    # Step 3: running max, sum, accumulator with rescale\n    m_new = max(m_old, rowmax(s))\n    scale = exp(m_old - m_new)\n    p = exp(s - m_new)\n    l = scale * l_old + rowsum(p)\n    o = scale * o_old + p @ V_j\n    m_old = m_new\n# Step 4: normalize once at the end\nO = o / l\nreturn O",
+    "caption": "Forward pass of FlashAttention for one query block: four steps, three running registers, one final division."
+  },
+  "key_equations": [
+    {
+      "latex": "O = \\mathrm{softmax}\\!\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right) V",
+      "intuition": "Every output row is a weighted average of value vectors, the weights coming from a softmax over scaled dot-product scores.",
+      "symbols": [
+        {"symbol":"O", "meaning": "attention output, one row per query"},
+        {"symbol":"Q, K, V", "meaning": "query, key, value matrices, each N rows by d_k columns"},
+        {"symbol":"d_k", "meaning": "head dimension; dividing by its square root keeps scores in a safe range"},
+        {"symbol":"softmax", "meaning": "turns scores into nonnegative weights summing to one"}
+      ]
+    },
+    {
+      "latex": "p_i = \\frac{e^{s_i - m}}{\\sum_j e^{s_j - m}}, \\qquad m = \\max_j s_j",
+      "intuition": "Subtracting the max keeps every exponent at most zero so exp cannot overflow; the ratios, and hence the weights, are unchanged.",
+      "symbols": [
+        {"symbol":"s_i", "meaning": "one raw score between a query and a key"},
+        {"symbol":"m", "meaning": "largest score in the row — the stabilization constant"},
+        {"symbol":"p_i", "meaning": "softmax weight on value i"},
+        {"symbol":"e", "meaning": "base of natural logarithms, ≈ 2.718"}
+      ]
+    },
+    {
+      "latex": "\\begin{aligned} m^{(t)} &= \\max\\!\\left(m^{(t-1)},\\ \\max_{j \\in t} s_j^{(t)}\\right) \\\\ l^{(t)} &= e^{m^{(t-1)} - m^{(t)}}\\, l^{(t-1)} + \\sum_{j \\in t} e^{s_j^{(t)} - m^{(t)}} \\\\ o^{(t)} &= e^{m^{(t-1)} - m^{(t)}}\\, o^{(t-1)} + \\sum_{j \\in t} e^{s_j^{(t)} - m^{(t)}}\\, v_j \\end{aligned}",
+      "intuition": "Each new K,V block only touches three registers: the old partial sum and accumulator are rescaled by one exponential factor, then the block's contribution is added.",
+      "symbols": [
+        {"symbol":"t", "meaning": "index of the current K,V block (tile)"},
+        {"symbol":"m^{(t)}", "meaning": "running max of scores after block t"},
+        {"symbol":"l^{(t)}", "meaning": "running softmax denominator after block t"},
+        {"symbol":"o^{(t)}", "meaning": "unnormalized weighted sum of values after block t"},
+        {"symbol":"s_j^{(t)}", "meaning": "score of key j inside block t"},
+        {"symbol":"v_j", "meaning": "value vector of key j"}
+      ]
+    },
+    {
+      "latex": "O = o^{(T)} / l^{(T)}",
+      "intuition": "One division after the last block turns the unnormalized accumulator into the true attention output — the softmax denominator is only needed once.",
+      "symbols": [
+        {"symbol":"o^{(T)}", "meaning": "accumulator after all T blocks"},
+        {"symbol":"l^{(T)}", "meaning": "softmax denominator after all T blocks"},
+        {"symbol":"O", "meaning": "final attention output row"}
+      ]
+    },
+    {
+      "latex": "Q_{\\mathrm{std}} = \\Theta(Nd + N^2), \\qquad Q_{\\mathrm{flash}} = \\Theta\\!\\left(N^2 d^2 / M\\right)",
+      "intuition": "Standard attention shuttles the N×N matrix through HBM; FlashAttention's HBM traffic shrinks by the SRAM block size M while FLOPs stay identical.",
+      "symbols": [
+        {"symbol":"Q", "meaning": "total HBM (slow-memory) traffic, in elements moved"},
+        {"symbol":"N", "meaning": "sequence length"},
+        {"symbol":"d", "meaning": "head dimension (and model width in the paper's bound)"},
+        {"symbol":"M", "meaning": "size of on-chip SRAM available for one block's intermediates"},
+        {"symbol":"\\Theta", "meaning": "asymptotic order of growth"}
+      ]
+    }
+  ],
+  "remember": [
+    "On modern GPUs, moving bytes costs more than multiplying them.",
+    "Online softmax keeps a running max and sum across blocks.",
+    "FlashAttention output is exact — only the memory order changes."
+  ],
+  "pitfalls": [
+    "Skipping the rescale when a bigger-max block arrives silently corrupts every later partial result.",
+    "Blocks too large spill from SRAM; blocks too small starve the tensor cores.",
+    "The backward pass recomputes scores instead of storing them: more FLOPs, far less memory."
+  ],
+  "origin": {
+    "paper": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness (Dao, Fu, Ermon, Rudra, Ré; NeurIPS 2022)",
+    "url": "https://arxiv.org/abs/2205.14135"
+  },
+  "learn_more": [
+    {
+      "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+      "url": "https://arxiv.org/abs/2307.08691",
+      "type": "article"
+    },
+    {
+      "title": "Self-attention Does Not Need O(n^2) Memory (Rabe & Staats)",
+      "url": "https://arxiv.org/abs/2112.05682",
+      "type": "article"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/f-flash-attention-io.js",
+    "caption": "FlashAttention in four scenes: the N×N matrices drowning in HBM, an SRAM window tiling over K and V, the toy online-softmax merge that reproduces full softmax exactly, and the bytes-vs-FLOPs bar chart."
+  }
+}

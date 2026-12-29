@@ -1,0 +1,624 @@
+{
+  "id": "perceiver-icml2021",
+  "title": "Perceiver: General Perception with Iterative Attention",
+  "authors": [
+    "Andrew Jaegle",
+    "Felix Gimeno",
+    "Andrew Brock",
+    "Andrew Zisserman",
+    "Oriol Vinyals",
+    "Joao Carreira"
+  ],
+  "year": 2021,
+  "conference": "ICML",
+  "venue": "ICML 2021",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "attention",
+    "transformer",
+    "multimodal",
+    "computational-complexity",
+    "latent-variables",
+    "fourier-features",
+    "imagenet",
+    "audioset"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2103.03206",
+  "pdf_url": "https://arxiv.org/pdf/2103.03206",
+  "code_url": "https://github.com/deepmind/deepmind-research/tree/master/perceiver",
+  "tldr": "Perceiver routes any input — pixels, audio, or point clouds — through a small learned latent array that repeatedly cross-attends into it, making cost linear in input size and achieving 78.0% ImageNet top-1 without pretraining.",
+  "why_it_matters": "Before this paper, every high-performing perception model had to compress its input first — convolutional front-ends for images, spectrograms for audio, subsampled grids for point clouds — because attention over raw inputs was quadratic and unaffordable. Perceiver removed that requirement with one architectural trick: a fixed set of latent vectors that cross-attend into the input, over and over. That makes attention cost linear in the number of inputs, so the same ~45M-parameter model can classify 224×224 images (78.0% top-1 on ImageNet, matching ViT without pretraining), label AudioSet clips (43.5 mAP audio+video), and classify ModelNet40 point clouds (85.7%, ahead of the generic transformer baselines, though specialized PointNet++ still led at 91.9%) — with no modality-specific hierarchy in the core. It also made 'large inputs' a first-class design axis: the architecture has been demonstrated beyond 100,000 inputs, and its iterative cross-attention pattern directly fed into Flamingo's video-to-LLM bridging and the broader family of latent-bottleneck models (Perceiver IO, Data2Vec-style pipelines).",
+  "prerequisites": "## Background needed\n\n- **Scaled dot-product attention**: the $\\mathrm{softmax}(QK^\\top/\\sqrt{d})V$ operation and the $Q$/$K$/$V$ split — everything here is a rearrangement of it.\n- **Cross-attention vs self-attention**: knowing that queries and keys/values can come from different sequences is the core primitive Perceiver iterates on.\n- **Transformers and positional encodings**: the latent Transformer blocks are GPT-2-style decoders, and Fourier position features are the paper's twist on sinusoidal encodings.\n- **Big-O thinking for attention**: why an $M \\times M$ score matrix makes self-attention quadratic in sequence length $M$.\n- **Benchmark basics**: ImageNet top-1 accuracy, AudioSet mAP (mean average precision over 527 classes), ModelNet40 point-cloud classification — the paper reports one main result per modality.\n\nNo experience with 3D vision, audio, or multimodal fusion is required; those settings are just different input encodings bolted onto one identical core.",
+  "problem": "Self-attention compares every token with every other token, so its cost grows with the square of the input size $M$. That is fine for a paragraph of text, but raw perceptual data is enormous: a 224×224 RGB image is 50,176 inputs, a 48 kHz ten-second AudioSet clip is hundreds of thousands of waveform samples, and a point cloud has thousands of points. Every previous model handled this by compressing the input before attention — CNN stems, pooling, patches, spectrograms — and each compression is a hand-designed, modality-specific lossy step. Perceiver asks: can attention run directly over a *huge* raw input, at cost linear rather than quadratic in its size, with the same architecture for every modality?",
+  "method": "## The quadratic wall\n\nA self-attention layer over $M$ tokens computes an $M \\times M$ score matrix, so its cost and memory grow quadratically in the input size. For text this is survivable; for raw perception it is not. A 224×224 RGB image gives $M = 50{,}176$, so full self-attention would need a score matrix of roughly $2.5$ billion entries per head per layer. A single 1.28-second AudioSet clip at 25 frames per second already has 32 frames, and its 48 kHz waveform has 61,440 samples. Existing models dodge the wall by shrinking the input first — convolutional front-ends, max-pooling, patchification — but every one of those compressions is a modality-specific, lossy engineering decision baked into the architecture before learning even starts.\n\n## Iterative attention: a latent array as working memory\n\nPerceiver's fix is to never let input tokens attend to each other. The model holds a **latent array**: a fixed collection of $L$ learned vectors, each of width $N$. The latents are the only vectors that ever attend; they form a bottleneck of constant capacity through which all input information must flow. In one **cross-attention** step, the latents play the role of queries and the entire raw input plays the role of keys and values: every latent pulls in the content it needs by similarity score. The score matrix is $L \\times M$ — linear in input size. After cross-attending, a small Transformer mixes the latents with each other, so they can integrate what they just collected before the next round. One round of cross-attend plus latent mixing costs $\\mathcal{O}(MN + LN^{2})$: the first term touches the input once, the second is confined to the small latent array and never depends on $M$.\n\nThe multiplier that makes this powerful is **iteration**. A single cross-attend is one skim of the input; the paper stacks 8 cross-attend modules for ImageNet, each followed by a GPT-2-style latent Transformer block (6 self-attention layers). After each round the latent array holds a sharper summary, and the next cross-attend asks better questions of the input in light of it. The latent array behaves like an RNN's hidden state being repeatedly refined — except the sequence being processed is the input itself, re-accessed in parallel on every pass.\n\n## Encoding inputs of any modality\n\nThe input only has to be a list of vectors; how it is built is modality-specific but shallow. Images enter as pixels (no patch hierarchy in the core); raw audio is split into 128-sample segments producing 480 vectors per clip; mel spectrograms give 4,800 inputs; video becomes 2×8×8 space-time patches, 12,544 inputs; point clouds are randomly arranged into a 2D grid. For AudioSet, video and audio are fused at the input by concatenating a learned modality-encoding vector to each modality's features, and video is randomly dropped 30% of the time so the model cannot lean on the easier stream.\n\n## Fourier position features\n\nBecause the input is a bag of vectors, position must be injected explicitly. Each input vector $x_d$ along each coordinate gets a multi-band Fourier encoding $[\\sin(f_k \\pi x_d), \\cos(f_k \\pi x_d)]$, with $K$ bands whose frequencies are spaced equally between 1 and $\\mu/2$ — $\\mu$ the Nyquist frequency for the sampling rate — plus the raw coordinate $x_d$ itself concatenated, for an encoding of size $d(2K+1)$. Crucially, position features are **concatenated** with input features, not added: addition entangles position and content in the same vector, while concatenation leaves both readable. On ImageNet the coordinates fed to the encoder are the random-crop coordinates, not full-image coordinates, because full-image positions let the model memorize where training objects appear.\n\n## Weight sharing and total cost\n\nThe 8 cross-attend modules share weights: modules 2–8 are the same module run repeatedly, an RNN-like functional form that cuts parameters roughly ten-fold. Sharing everything including the first module made training unstable, so the first cross-attend and the latent modules stay unshared. The full ImageNet model is about 45M parameters with a 512×1024 latent array — only ~0.5M values — while its compute scales with the input: 8 cross-attends over all 50,176 pixels. This is the paper's headline property: parameters constant, cost linear in $M$, which is why the same design is demonstrated beyond 100,000 inputs.\n\n## Reading out\n\nThe final latent array is mean-pooled and projected by a single linear layer to produce class logits, trained with softmax cross-entropy. Everything downstream of the input encoder — latents, cross-attends, latent Transformer, readout — is identical across ImageNet, AudioSet, and ModelNet40; only the input encoder, position features, and loss shape differ.",
+  "key_equations": [
+    {
+      "latex": "\\mathrm{cross\\text{-}attend}(Q, K, V) = \\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d}}\\right)V, \\qquad Q \\in \\mathbb{R}^{L \\times d},\\; K, V \\in \\mathbb{R}^{M \\times d}",
+      "explanation": "One cross-attention round. The $L$ latent vectors are the queries; the $M$ input vectors are projected to keys and values. Each latent computes similarity scores against all $M$ inputs, softmaxes them into attention weights, and reads back a weighted average of input values. The score matrix is $L \\times M$, so cost is linear in the input size $M$ — this is the operation the model repeats 8 times.",
+      "intuition": "Each latent is a reader skimming the whole input and pulling out what it needs; the array of latents is the summary, refined round after round.",
+      "symbols": [
+        {
+          "symbol": "Q",
+          "meaning": "queries: the latent array, L vectors of width d"
+        },
+        {
+          "symbol": "K, V",
+          "meaning": "keys and values: projections of all M input vectors"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of latent indices (512 in the ImageNet model)"
+        },
+        {
+          "symbol": "M",
+          "meaning": "input size: number of input vectors (50,176 pixels for a 224×224 RGB image)"
+        },
+        {
+          "symbol": "d",
+          "meaning": "channel width of the attention projections"
+        },
+        {
+          "symbol": "\\sqrt{d}",
+          "meaning": "scaling factor keeping score magnitudes in softmax's stable range"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{O}(MN + LN^{2})",
+      "explanation": "Cost of one full Perceiver round on an input of $M$ vectors. The $MN$ term is the cross-attention against the input (the $N$ latents attending over each of the $M$ inputs — note $M$ appears linearly, never squared); the $LN^{2}$ term is the latent Transformer's self-attention and MLPs, stacked across its $L$ layers, each doing $N^{2}$ work inside the small latent array and independent of $M$. Stacking $8$ rounds keeps the same form, which is why the architecture scales to inputs beyond 100,000 while parameters stay near 45M.",
+      "intuition": "Reading the big input is a linear pass; all expensive mixing happens inside the tiny latent array, so growing the input only grows the cheap term.",
+      "symbols": [
+        {
+          "symbol": "M",
+          "meaning": "input size (number of input vectors)"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of latent indices (512 in the ImageNet model)"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of latent Transformer layers (48 in the ImageNet model)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## ImageNet: matching ViT on raw pixels\n\nThe main test is ImageNet classification from pixels with no pretraining, softmax cross-entropy over 1000 classes, LAMB optimizer, 120 epochs, and the best ImageNet result at submission time was 86.5% (Brock et al., 2021). Perceiver (78.0% top-1, Table 1) beats ResNet-50 (77.6%) and ViT-B-16 (77.9%) while attending to all 50,176 pixels directly — ViT sees 16×16 patches, so its attention is over a compressed input, whereas Perceiver's cross-attention spans the full image.\n\n## The permutation test: position features matter\n\nTable 2 permutes all input pixels with a single shared random pattern applied after position features are generated. ResNet-50 collapses from 73.5% to 39.4% and ViT-B-16 from 76.7% to 61.7% because their convolutions and patch embeddings rely on local adjacency; the pixel Transformer (57.0%, receptive field only 4,096) is already permutation-insensitive but far weaker. Perceiver holds at 78.0% — its receptive field covers all 50,176 inputs — showing the Fourier position features, not pixel adjacency, carry the spatial information. A learned 128-d position encoding also works (70.9%), but the hand-built Fourier version is better.\n\n## AudioSet: one architecture for audio and video\n\nOn AudioSet (1.7M clips, 527 classes, sigmoid cross-entropy, mAP), a faster Perceiver variant — 2 attention iterations instead of 8, 8 self-attention layers per block, no weight sharing — reaches 38.3 mAP from raw audio (480 input vectors per clip) and 38.4 from mel spectrograms (4,800 inputs), better than most ConvNets except CNN-14 at 43.1, which uses AugMix and class balancing (without those, CNN-14 scores 37.5) (Table 3). Feeding audio and video together (12,544 space-time patches fused at the input with 30% video dropout) gives 43.5 (raw) / 43.2 (spectrogram); light camera-ready tuning reaches 44.2 — still below the dedicated AV-fusion model's 46.2, but from one shared architecture.\n\n## ModelNet40: point clouds without grids\n\nOn ModelNet40 (40 categories, ~2,000 points per object, points randomly arranged into a 2D grid), Perceiver with only 2 cross-attends reaches 85.7% top-1 (Table 4) — above PointNet++ (91.9% is the dedicated specialist; Perceiver beats the point-grid ResNet-50 at 66.3%, ViT-B-2 at 78.9%, and the 44×44 pixel Transformer at 82.1%). The max Fourier frequency is raised 10× to 1120 because grid coordinates of scattered points need finer resolution than image pixels.",
+  "limitations": "## Limitations\n\n- **AudioSet fusion is not state of the art**: the tuned 44.2 mAP trails the dedicated audio-video fusion model at 46.2; Perceiver's audio results match but do not beat the best task-specific systems, and its strength is universality rather than peak single-modality accuracy.\n- **Modality-specific pieces remain**: the input encoder, position features, and augmentation are still hand-designed per modality — the paper's own discussion lists a modality-agnostic end-to-end pipeline as future work.\n- **No pretraining results**: all numbers are trained from scratch; the authors flag pre-training as future work, so comparison to pretrained ViT/CLIP-scale systems is out of scope.\n- **Sharing has a stability cliff**: weight-sharing all cross-attends including the first destabilized training; only modules 2–8 can share, which is why the first round's parameters are duplicated.\n- **Position features are load-bearing**: the permutation experiment shows accuracy depends on them, and using full-image coordinates instead of crop coordinates overfits — the encoding is a design surface, not a free lunch.",
+  "impact": "Perceiver established the latent-bottleneck pattern as a standard tool for attending over inputs too large for quadratic attention: images, audio, video, point clouds, and later even protein and tabular data all became candidates for the same core. Its iterative cross-attention is the mechanism Flamingo uses to ground video frames into a language model, and Perceiver IO (2021) generalized the readout side the same year. More broadly, it shifted the perception default from 'compress the input, then attend' to 'keep the raw input, iterate a fixed-size summary over it' — a design axis (input size as a scaling knob at constant parameter count) that shaped later efficient-attention and long-context work. The paper itself remains the cleanest published demonstration that one architecture can be competitive on vision, audio, and 3D simultaneously.",
+  "reading_guide": "**First pass (5 min):** read the one-liner, diagram, idea in 5, toy example, and the 'remember' box. **Second pass (25 min):** work through the walkthrough, the two key equations, and the permutation test in Table 2 — it is the clearest evidence for why position features carry the spatial load. **Skip on first pass:** the AudioSet and ModelNet40 appendix details (input segmentations, dropout schedules, LAMB settings) unless you care about that modality. This page is the lesson; you do not need the original paper to follow it.",
+  "discussion_questions": [
+    "The latent array is a bottleneck of fixed size $L$. When would 512 latents be too few for an input — dense retrieval over 100k documents, for instance — and what breaks first as $M$ grows far past the training regime?",
+    "Weight sharing makes the 8 cross-attends an RNN-like recursion. If you unfolded them, what is the analogue of the hidden state, and why did sharing the *first* module destabilize training?",
+    "Position features are concatenated, not added. Re-derive what goes wrong for content recovery if they were added, then predict which of the two models in Table 2 would suffer more if positions were removed entirely.",
+    "Perceiver matches but does not beat dedicated specialists on AudioSet. Is universality worth a small accuracy gap, and where should the line be drawn for adopting one architecture across modalities?"
+  ],
+  "glossary": [
+    {
+      "term": "latent array",
+      "explanation": "The fixed set of $L$ learned vectors that are the only things attending in Perceiver; a working memory refined by repeated cross-attention over the input."
+    },
+    {
+      "term": "cross-attention",
+      "explanation": "Attention where queries come from one sequence (latents) and keys/values from another (the input), producing an $L \\times M$ score matrix."
+    },
+    {
+      "term": "iterative attention",
+      "explanation": "Repeating cross-attend + latent-mixing rounds (8 for ImageNet), each refining the latent summary."
+    },
+    {
+      "term": "Fourier position features",
+      "explanation": "Sinusoids at $K$ frequency bands applied to input coordinates and concatenated with input features, giving every input vector its position."
+    },
+    {
+      "term": "weight sharing",
+      "explanation": "Reusing the same module parameters across iterations 2–8, cutting parameters ~10× in an RNN-like recursion."
+    },
+    {
+      "term": "mAP",
+      "explanation": "Mean average precision: area under the precision-recall curve averaged over all 527 AudioSet classes; the multi-label detection metric used there."
+    },
+    {
+      "term": "receptive field (in Table 2)",
+      "explanation": "How many inputs one model unit can see; Perceiver's covers all 50,176, versus 49 for ResNet-50 and 4,096 for the pixel Transformer."
+    },
+    {
+      "term": "LAMB",
+      "explanation": "A layer-wise adaptive optimizer used for all three benchmark trainings, chosen for stability at large batch sizes."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2103.03206"
+  ],
+  "verified": true,
+  "one_liner": "A small learned latent array cross-attends into any huge input, over and over, making attention linear in input size across vision, audio, and 3D.",
+  "keywords": [
+    {
+      "term": "cross-attention",
+      "meaning": "latents query the input instead of each other",
+      "foundation": "attention"
+    },
+    {
+      "term": "latent array",
+      "meaning": "fixed-size learned summary the whole input flows through",
+      "foundation": "latent-space"
+    },
+    {
+      "term": "iterative attention",
+      "meaning": "repeat cross-attend rounds to refine the summary",
+      "foundation": "transformer"
+    },
+    {
+      "term": "Fourier position features",
+      "meaning": "sinusoids of input coordinates, concatenated not added",
+      "foundation": "positional-encoding"
+    },
+    {
+      "term": "weight sharing",
+      "meaning": "same module reused across iterations, RNN-style",
+      "foundation": "transformer"
+    },
+    {
+      "term": "mAP",
+      "meaning": "average precision across all AudioSet classes",
+      "foundation": "iou-map"
+    },
+    {
+      "term": "top-1 accuracy",
+      "meaning": "share of inputs whose top prediction is correct",
+      "foundation": "classification-metrics"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 25
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "vit-iclr2021"
+  ],
+  "read_next": [
+    "fourier-features-neurips2020",
+    "performers-iclr2021"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"Raw input: 50,176 pixels\"] --> B[\"Input encoder + Fourier position features\"]\n  B --> C[\"Latent array: 512 vectors\"]\n  C --> D[\"Cross-attend into input, O(MN)\"]\n  D --> E[\"Latent Transformer block, O(L^2 N)\"]\n  E --> F[\"Repeat 8 times, weights shared after round 1\"]\n  F -.->|\"better questions\"| D\n  F --> G[\"Mean-pool + linear -> class logits\"]",
+    "caption": "Read left to right: the input never moves and never attends; a small latent array is repeatedly refined by skimming it, then read out once."
+  },
+  "animation": {
+    "src": "assets/anim/perceiver-icml2021.js",
+    "caption": "Six steps from the 2.52-billion-score problem to the fix: tag every input element, keep only 512 latents, cross-attend (98x cheaper), let latents talk to each other, repeat 8 rounds with shared weights, and watch ImageNet accuracy stay at 78.0 while pixel-shuffled baselines collapse."
+  },
+  "idea_in_5": "Attention over every input token costs quadratic in its size, which caps raw-pixel or long-audio models. Perceiver keeps a fixed small array of $N$-wide latent vectors and lets them cross-attend into the input repeatedly. Each cross-attend costs $\\mathcal{O}(MN)$, linear in input size $M$. Weight sharing across iterations keeps the model at ~45M parameters. One architecture then matches or beats dedicated baselines on ImageNet, AudioSet, and ModelNet40.",
+  "analogy": "Think of summarizing a huge book: instead of comparing every page to every other page, a committee of 512 readers (the latent array) skims the book, meets to update notes, and skims again. The break: eight skim-and-meet rounds replace all page-pair comparisons, so cost stays linear in book length.",
+  "toy_example": "Run the arithmetic with the paper's own ImageNet configuration ($M = 50{,}176$ pixels, $L = 512$ latents, $N = 1024$ channels):\n\n1. Full self-attention over the image needs $50{,}176^2 \\approx 2.52$ billion attention scores — one per pixel pair.\n2. One Perceiver cross-attend needs only $512 \\times 50{,}176 \\approx 25.7$ million scores — exactly $98\\times$ fewer, since $50{,}176 / 512 = 98$.\n3. All 8 cross-attends together are $\\approx 206$ million scores, still about $12\\times$ cheaper than a *single* full self-attention layer.\n4. The latent array stays $512 \\times 1024 \\approx 0.52$ million values no matter how big the input grows.\n\n(The score counts above are toy arithmetic on the paper's real configuration numbers, not measured FLOPs; the accuracy results — 78.0% ImageNet top-1, and ResNet-50 dropping 73.5% to 39.4% under pixel permutation — are real paper numbers.)",
+  "walkthrough": [
+    {
+      "title": "Encode the input",
+      "what": "Turn the raw input into $M$ vectors with a shallow modality-specific encoder, then concatenate multi-band Fourier position features to each vector.",
+      "why": "Attention is blind to position, and concatenation keeps position and content separately readable."
+    },
+    {
+      "title": "Initialize the latent array",
+      "what": "Start from $L = 512$ learned vectors of width $N = 1024$, each carrying a learned position encoding; this size never depends on the input.",
+      "why": "A fixed-capacity bottleneck is what makes cost linear: only latents attend."
+    },
+    {
+      "title": "Cross-attend into the input",
+      "what": "Latents act as queries over all $M$ input keys/values; every latent pulls in the content it needs by similarity score.",
+      "why": "The $L \\times M$ score matrix touches the input linearly instead of quadratically."
+    },
+    {
+      "title": "Mix the latents",
+      "what": "A GPT-2-style latent Transformer (6 self-attention layers on ImageNet) lets the latents combine what they collected.",
+      "why": "Integration happens inside the tiny array, at $\\mathcal{O}(LN^{2})$, independent of $M$."
+    },
+    {
+      "title": "Iterate with shared weights",
+      "what": "Repeat cross-attend plus latent block 8 times; modules 2–8 share one set of weights, total model ~45M parameters.",
+      "why": "Each round asks better questions of the input; sharing keeps parameters constant as depth grows."
+    },
+    {
+      "title": "Read out",
+      "what": "Mean-pool the final latent array and project it with a single linear layer to class logits, trained with softmax cross-entropy.",
+      "why": "One pooled summary is enough for classification; the same readout serves every modality."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "x = concatenate([encoder(raw_input), fourier_positions()])   # Step 1 - M input vectors with position features\nz = latents + latent_positions                                # Step 2 - L learned latent vectors, width N\nz = z + cross_attention(query=z, key=x, value=x)              # Step 3 - latents skim all M inputs, O(MN)\nz = z + latent_transformer_block(z)                           # Step 4 - latents mix among themselves, O(L^2 N)\nfor _ in range(7):                                            # Step 5 - repeat 7 more times; modules 2-8 share weights\n    z = z + cross_attention(query=z, key=x, value=x)\n    z = z + latent_transformer_block(z)\nlogits = linear(mean_pool(z))                                    # Step 6 - pooled latent summary -> class logits",
+    "caption": "Each '# Step N' comment matches step N above."
+  },
+  "results_table": {
+    "caption": "ImageNet validation top-1 accuracy, trained from scratch (no pretraining). Perceiver attends to all 50,176 raw pixels; ResNet-50 and ViT rows use feed-forward-friendly re-implementations in the paper's comparison block.",
+    "columns": [
+      "model",
+      "input seen by attention",
+      "top-1 %",
+      "permuted top-1 %",
+      "receptive field"
+    ],
+    "rows": [
+      [
+        "ResNet-50 (FF)",
+        "conv features",
+        "73.5",
+        "39.4",
+        "49"
+      ],
+      [
+        "ViT-B-16 (FF)",
+        "16x16 patches",
+        "76.7",
+        "61.7",
+        "256"
+      ],
+      [
+        "Transformer (64x64, FF)",
+        "4x4 downsampled",
+        "57.0",
+        "57.0",
+        "4,096"
+      ],
+      [
+        "Perceiver (FF)",
+        "all 50,176 pixels",
+        "78.0",
+        "78.0",
+        "50,176"
+      ]
+    ],
+    "source": "Tables 1–2"
+  },
+  "metrics": [
+    {
+      "name": "top-1 accuracy",
+      "meaning": "share of inputs whose single best prediction is the correct class",
+      "better": "higher",
+      "context": "ImageNet validation and ModelNet40 test; the main tables of the paper."
+    },
+    {
+      "name": "mAP",
+      "meaning": "mean area under the precision-recall curve across all 527 AudioSet classes",
+      "better": "higher",
+      "context": "AudioSet evaluation with 16 overlapping clips averaged per example."
+    },
+    {
+      "name": "attention receptive field",
+      "meaning": "how many input units one model can attend to at once",
+      "better": "higher",
+      "context": "Table 2's explanation column: 50,176 for Perceiver vs 49 for ResNet-50."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Raw-pixel attention at linear cost beats patch-based ViT on ImageNet.",
+      "evidence": "Perceiver reaches 78.0% top-1 attending to all 50,176 pixels, above ViT-B-16's 76.7% under identical training and ViT's own 77.9% in the literature.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Fourier position features, not pixel adjacency, carry the spatial information.",
+      "evidence": "A shared permutation of all input pixels drops ResNet-50 from 73.5% to 39.4% and ViT-B-16 to 61.7%, while Perceiver holds 78.0% unchanged.",
+      "source": "Table 2"
+    },
+    {
+      "claim": "One architecture is competitive on audio and 3D too.",
+      "evidence": "38.3 mAP on AudioSet from raw audio alone (CNN-14 without AugMix/balancing: 37.5) and 85.7% on ModelNet40, above the 44x44 pixel Transformer's 82.1%.",
+      "source": "Tables 3–4"
+    }
+  ],
+  "remember": [
+    "Latents attend; the input never does — cost becomes linear.",
+    "Iterate the cross-attend 8 times with shared weights.",
+    "Position comes from concatenated Fourier features, not adjacency."
+  ],
+  "self_check": [
+    {
+      "q": "Why is Perceiver's cost linear in input size while a Vision Transformer's is quadratic in its sequence?",
+      "a": "ViT self-attends over its patch tokens, building a (patches)² matrix; Perceiver's only score matrix is latents × inputs, L × M, with L fixed at 512 — so growing the input grows M linearly, and mixing stays inside the O(LN²) latent Transformer."
+    },
+    {
+      "q": "In the permutation test, why does Perceiver keep 78.0% while ResNet-50 collapses to 39.4%?",
+      "a": "ResNet-50's convolutions depend on neighboring pixels being adjacent, which the permutation destroys. Perceiver's cross-attention can reach any input from any latent regardless of order; its spatial awareness comes from the Fourier position features attached to each input vector."
+    },
+    {
+      "q": "What do weight sharing across modules 2–8 buy, and what does it cost?",
+      "a": "They cut parameters roughly ten-fold and give an RNN-like iterative refinement of the latent array at constant model size. The cost is reduced per-module capacity and a stability cliff: sharing even the first module destabilized training, so the first cross-attend and latent modules remain unshared."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Scaled dot-product attention",
+      "one_line": "Every token scores itself against every other token and reads back a weighted average.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Cross-attention",
+      "one_line": "Same operation, but queries come from one sequence and keys/values from another.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "Positional encodings",
+      "one_line": "A signal added or attached to tokens so the model knows where each one sits.",
+      "learn": "positional-encoding"
+    },
+    {
+      "concept": "Big-O of attention",
+      "one_line": "An M-by-M score matrix makes self-attention quadratic in sequence length.",
+      "learn": null
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "ImageNet classification: accuracy is unchanged by permuted pixels for models without grid assumptions (top-1 %, higher is better).",
+      "columns": [
+        "Model",
+        "Input seen by attention",
+        "Top-1 %",
+        "Permuted top-1 %",
+        "Receptive field"
+      ],
+      "rows": [
+        [
+          "ResNet-50",
+          "local windows",
+          "73.5",
+          "39.4",
+          "49"
+        ],
+        [
+          "ViT-B-16",
+          "16x16 patches",
+          "76.7",
+          "61.7",
+          "256"
+        ],
+        [
+          "Transformer",
+          "64x64 downsampled",
+          "57.0",
+          "57.0",
+          "4,096"
+        ],
+        [
+          "Perceiver",
+          "50,176 pixels via 512 latents",
+          "78.0",
+          "78.0",
+          "50,176"
+        ]
+      ],
+      "source": "Tables 1-2"
+    },
+    {
+      "caption": "AudioSet sound-event classification, mAP by modality (higher is better); Perceiver matches specialized audio models from raw waveform.",
+      "columns": [
+        "Model",
+        "Audio",
+        "Video",
+        "A+V"
+      ],
+      "rows": [
+        [
+          "Benchmark (Gemmeke et al.)",
+          "31.4",
+          "-",
+          "-"
+        ],
+        [
+          "ResNet-50 (Ford)",
+          "38.0",
+          "-",
+          "-"
+        ],
+        [
+          "CNN-14 (Kong)",
+          "43.1",
+          "-",
+          "-"
+        ],
+        [
+          "CNN-14 (no balancing & no mixup)",
+          "37.5",
+          "-",
+          "-"
+        ],
+        [
+          "G-blend (Wang)",
+          "32.4",
+          "18.8",
+          "41.8"
+        ],
+        [
+          "Attention AV-fusion (Fayek & Kumar)",
+          "38.4",
+          "25.7",
+          "46.2"
+        ],
+        [
+          "Perceiver (raw audio)",
+          "38.3",
+          "25.8",
+          "43.5"
+        ],
+        [
+          "Perceiver (mel spectrogram)",
+          "38.4",
+          "25.8",
+          "43.2"
+        ],
+        [
+          "Perceiver (mel spectrogram - tuned)",
+          "-",
+          "-",
+          "44.2"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "ModelNet40 shape classification from ~2,000-point clouds (accuracy %, higher is better): grid-free Perceiver wins among generic models.",
+      "columns": [
+        "Model",
+        "Accuracy %"
+      ],
+      "rows": [
+        [
+          "PointNet++ (specialized)",
+          "91.9"
+        ],
+        [
+          "ResNet-50 (feed-forward)",
+          "66.3"
+        ],
+        [
+          "ViT-B-2 (feed-forward)",
+          "78.9"
+        ],
+        [
+          "ViT-B-4 (feed-forward)",
+          "73.4"
+        ],
+        [
+          "ViT-B-8 (feed-forward)",
+          "65.3"
+        ],
+        [
+          "ViT-B-16 (feed-forward)",
+          "59.6"
+        ],
+        [
+          "Transformer (44x44 grid)",
+          "82.1"
+        ],
+        [
+          "Perceiver",
+          "85.7"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/perceiver-icml2021/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Architecture diagram: a latent array repeatedly cross-attends into a byte array (K, V) and passes through latent self-attention blocks, then averages to logits; weights optionally shared between repeats.",
+      "caption": "Figure 1: The Perceiver is an architecture based on attentional principles that scales to high-dimensional inputs such as images, videos, audio, point-clouds, and multimodal combinations without making domain-specific assumptions. The Perceiver uses a cross-attention module to project an high-dimensional input byte array to a fixed-dimensional latent bottleneck (the number of input indices M is much larger than the number of latent indices N ) before processing it using a deep stack of Transformer-style self-attention blocks in the latent space. The Perceiver iteratively attends to the input byte array by alternating cross-attention and latent self-attention blocks."
+    },
+    {
+      "file": "assets/figs/perceiver-icml2021/fig2.png",
+      "label": "Figure 2",
+      "section": "idea",
+      "what_to_see": "One architecture, three modalities: ImageNet images (left), AudioSet video frames with waveform (center), and a ModelNet40 3D point cloud (right) — the same model runs on all with essentially no changes.",
+      "caption": "Figure 2: We train the Perceiver architecture on images from ImageNet  (Deng et al., 2009 ) (left), video and audio from AudioSet  (Gemmeke et al., 2017 ) (considered both multi- and uni-modally) (center), and 3D point clouds from ModelNet40  (Wu et al., 2015 ) (right). Essentially no architectural changes are required to use the model on a diverse range of input data."
+    },
+    {
+      "file": "assets/figs/perceiver-icml2021/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Rows of grayscale attention maps for a dog image: top row one close-up per layer, lower rows overview grids; maps show tartan-like patterns at varying frequencies.",
+      "caption": "Figure 3: Attention maps from the first , second , and eighth (final) cross-attention layers of a model on ImageNet with 8 cross-attention modules. Cross-attention modules 2-8 share weights in this model. Row 1: Original image and close-ups of one attention map from each of these layers. Rows 2-4: Overview of the attention maps of the cross-attention modules. Attention maps appear to scan the input image using tartan-like patterns at a range of spatial frequencies. The visualized attention maps are not overlaid on the input image: any apparent image structure is present in the attention map itself (the dog is clearly visible in several of the first module’s attention maps)."
+    },
+    {
+      "file": "assets/figs/perceiver-icml2021/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Ablations on a scaled-down Perceiver on ImageNet: top-1 accuracy improves with larger latent index dimension, more self-attends per block, and more cross-attends; the latent channel dimension helps only up to a point before overfitting.",
+      "caption": "Figure 5: The effect of model hyperparameters, using a scaled-down Perceiver architecture on ImageNet. All plots show top-1 accuracy (higher is better). Increasing the size of the latent index dimension, the number of self-attends per block, and the number of cross-attends generally produced better results. Increasing the size of the latent channel dimension helps up to a point, but often leads to overfitting."
+    },
+    {
+      "file": "assets/figs/perceiver-icml2021/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Initialization and Fourier-feature position-encoding ablations: init scale 0.1 diverges during training (right end drops), while more bands and higher max resolution (up to Nyquist) steadily raise accuracy.",
+      "caption": "Figure 6: The effect of latent initialization scale and Fourier feature (FF) position encoding parameters on performance. All plots show top-1 accuracy (higher is better). The model with initialization scale of 0.1 diverged during training. Generally, increasing the number of bands and max resolution (up to Nyquist) increased performance. We observed the same effects whether using linearly or logarithmically spaced position encoding bands."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/perceiver-icml2021/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "The Perceiver compresses any high-dimensional input - image, audio, or point cloud - into a small learned latent array that repeatedly cross-attends into the input, then reads out once.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Two arrays: the input byte array $(M \\times C)$ at the bottom never moves or attends, while the small latent array $(N \\times D)$ at top left is all the model works on.",
+        "focus": [
+          [
+            0.0,
+            0.15,
+            0.105,
+            0.91
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Stage - compress: the latent vectors query the input through cross-attention, which takes keys and values $K, V$ from the byte array, so $N$ latents summarize the whole input.",
+        "focus": [
+          [
+            0.105,
+            0.15,
+            0.26,
+            0.65
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Stage - process: the latents exchange information with each other in Transformer-style self-attention blocks; the heavy computation happens only in the small latent space, never on the input.",
+        "focus": [
+          [
+            0.265,
+            0.15,
+            0.45,
+            0.52
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The pattern repeats - cross-attend, then self-attend - and the weights of the two modules are optionally shared between repeats, as the dashed lines indicate.",
+        "focus": [
+          [
+            0.265,
+            0.03,
+            0.81,
+            0.65
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Read out once: the final latent array is average-pooled into a single vector and mapped to logits over the classes.",
+        "focus": [
+          [
+            0.83,
+            0.15,
+            0.99,
+            0.5
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Takeaway: cross-attention turns any huge input into a fixed-size latent bottleneck, so cost grows linearly with input size - and the same architecture works on images, audio, and point clouds.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  }
+}

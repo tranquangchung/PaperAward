@@ -1,0 +1,273 @@
+{
+  "id": "zero-sc2020",
+  "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models",
+  "authors": ["Samyam Rajbhandari", "Jeff Rasley", "Olatunji Ruwase", "Yuxiong He"],
+  "year": 2020,
+  "conference": "SC",
+  "venue": "SC 2020",
+  "domain": "ml",
+  "award": null,
+  "tags": ["distributed-training", "optimizer-states", "data-parallelism", "model-parallelism", "memory-optimization", "training-systems", "large-models"],
+  "difficulty": 3,
+  "arxiv_id": "1910.02054",
+  "pdf_url": "https://arxiv.org/pdf/1910.02054",
+  "code_url": "https://github.com/microsoft/deepspeed",
+  "tldr": "ZeRO partitions optimizer states, gradients, and parameters across data-parallel GPUs, cutting per-device memory up to Nd-fold with little extra communication, enabling models up to 170B on 400 GPUs at 15 PetaFlops sustained throughput.",
+  "why_it_matters": "Memory, not compute, is the wall that stops anyone from training a large model. Standard data parallelism replicates the full 16Ψ-byte Adam state on every GPU, so a 32 GB V100 tops out near 1.5B parameters no matter how many GPUs you add. ZeRO shows the replication is pure waste: optimizer states, gradients, and even parameters can be partitioned across data-parallel ranks, with the missing pieces reassembled by communication that costs almost nothing at Stage 1 and Stage 2. This one idea, shipped as DeepSpeed, raised the achievable model size roughly 1000x on the same hardware, powered the largest published model of mid-2020 (Turing-NLG 17B), and made trillion-parameter training a concrete plan instead of a dream. Nearly every large-model training run since uses ZeRO stages, usually combined with model parallelism, so understanding it is understanding the plumbing under GPT-3, BLOOM, Megatron-DeepSpeed, and their successors.",
+  "prerequisites": "Familiarity with how transformers are trained: data parallelism, gradient all-reduce, mixed-precision training with fp16 parameters and fp32 master copies, and what Adam stores (momentum and variance per parameter). Model parallelism (Megatron-style tensor splitting) and collective operations (all-reduce, all-gather, reduce-scatter) help but are explained briefly in the paper itself.",
+  "problem": "Training a transformer with the standard recipe (mixed precision + Adam + data parallelism) needs 16Ψ bytes of model-state memory per GPU: 2Ψ for fp16 parameters, 2Ψ for fp16 gradients, and 12Ψ for the fp32 parameter copy plus Adam momentum and variance (4Ψ each). Data parallelism replicates all of this on every one of the Nd GPUs, so adding GPUs scales throughput but never scales the largest model you can fit. With 32 GB V100s, baseline data parallelism cannot even train a 1.5B-parameter model efficiently, and a 7.5B model would need 120 GB per device. Existing fixes are poor: model parallelism adds heavy engineering and communication that crosses node boundaries poorly; naive optimizer offloading to CPU is slow. The paper asks whether data parallelism itself can be made memory-efficient without paying much communication, and how far that pushes the trainably model size.",
+  "method": "ZeRO starts from an accounting observation. In mixed-precision Adam training of a model with Ψ parameters, each GPU holds fp16 parameters (2Ψ bytes), fp16 gradients (2Ψ bytes), an fp32 copy of the parameters (4Ψ), fp32 Adam momentum (4Ψ), and fp32 Adam variance (4Ψ), totaling 16Ψ bytes. Under data parallelism every GPU holds all 16Ψ, but the optimizer states, gradients, and even the forward-pass parameters are only needed in full at one instant per step: gradients are needed after the all-reduce completes, and parameters are needed by every GPU during forward and backward but could be reassembled on the fly. ZeRO therefore partitions these states across the Nd data-parallel ranks and fetches each rank's share only when needed, in three stages of increasing ambition.\n\nStage 1, Pos (partition optimizer states), removes the dominant 12Ψ of Adam state: each rank stores and updates only its 12Ψ/Nd slice, then the updated parameter slice is communicated. Memory drops from 16Ψ to 4Ψ + 12Ψ/Nd, which is about 4Ψ for large Nd, a 4x reduction. Communication is unchanged at 2Ψ per step because the standard all-reduce can be implemented as a reduce-scatter followed by an all-gather of the same total volume; the update simply happens on each rank's slice between the two phases.\n\nStage 2, Pos+g, additionally partitions gradients: each rank keeps only its 2Ψ/Nd gradient slice after the reduce-scatter, giving 2Ψ + 14Ψ/Nd, about 2Ψ, an 8x reduction. Communication is again exactly 2Ψ: reduce-scatter of gradients (Ψ volume) plus an all-gather of the updated parameters (Ψ volume). The paper emphasizes that both stages cost zero additional communication relative to baseline data parallelism; they only change who stores what.\n\nStage 3, Pos+g+p, partitions the parameters themselves, giving 16Ψ/Nd total model-state memory, linear in Nd. This costs communication: each forward pass and each backward pass must all-gather the full parameters (Ψ each), on top of the gradient reduce-scatter (Ψ), for 3Ψ per step, a 1.5x increase over baseline. Two engineering choices keep that cost from hurting: parameter all-gathers are pipelined with compute so communication overlaps with forward and backward, and all-gathers of a parameter slice are issued as soon as the previous layer's parameters are no longer needed (memory-efficient re-gathering). The paper proves the pipelined all-gather moves Ψ elements of data for a Ψ-element tensor, the same as a standard all-reduce's data movement.\n\nZeRO-R attacks the remaining memory: activations, fragments, and buffers. Pa (partitioned activation checkpointing) stores one activation checkpoint per transformer block but partitions it across the model-parallel group, so each GPU holds 1/MP-degree of the checkpoints; for a 100B model with batch 32, sequence 1024, and model-parallel degree 16, checkpoint memory falls from about 33 GB per GPU to about 2 GB, and Pa+cpu offloads them to CPU memory for nearly zero GPU footprint. The extra communication is one all-gather per block (sequence length times hidden dim), less than 10 percent of Megatron's 12 times sequence length times hidden dim per block, while enabling up to a 16x larger batch that cuts data-parallel communication volume by an order of magnitude. CB (constant-size buffers) replaces large fused gradient buffers (a 3B model would need 12 GB of fp32 buffer) with fixed-size buckets that stream through communication. MD (memory defragmentation) reclaims fragmented holes so large allocations do not fail. The paper also handles heterogeneous memory (GPU plus CPU placement policies) and shows ZeRO composes with model parallelism: ZeRO-100B combines Pos+g with ZeRO-R for the 170B runs. Throughout, every variant preserves the exact math of standard data parallelism: each GPU still computes with full gradients and full parameters, they are merely fetched transiently instead of stored permanently, so training curves are unchanged while the memory ceiling moves from what one 32 GB GPU can replicate to what a node, then a cluster, can collectively hold. That distinction, between storing state and materializing state on demand, is the design principle every stage and every ZeRO-R component exploits.",
+  "key_equations": [
+    {
+      "latex": "2\\Psi + 2\\Psi + 4\\Psi + 4\\Psi + 4\\Psi = 16\\Psi",
+      "explanation": "Baseline data-parallel memory per GPU: fp16 parameters and gradients ($2\\Psi$ each) plus the fp32 master copy, Adam momentum, and Adam variance ($4\\Psi$ each), totaling $16\\Psi$ bytes on every device.",
+      "intuition": "The optimizer states are the culprit: 12Ψ of the 16Ψ bytes are replicated everywhere, yet at any instant only one slice is being touched.",
+      "symbols": [
+        {"symbol": "\\Psi", "meaning": "number of model parameters"},
+        {"symbol": "K", "meaning": "optimizer-state memory multiplier, 12 with Adam in mixed precision"}
+      ]
+    },
+    {
+      "latex": "4\\Psi + \\frac{K\\Psi}{N_d} \\approx 4\\Psi",
+      "explanation": "Stage 1 (Pos): parameters and gradients stay whole, but only each rank's $K\\Psi/N_d$ slice of optimizer states is stored; for large $N_d$ memory drops to about $4\\Psi$, a 4x cut.",
+      "intuition": "Partition the biggest, least-instantly-needed piece first: the 12Ψ Adam state shrinks by the DP degree at zero communication cost.",
+      "symbols": [
+        {"symbol": "\\Psi", "meaning": "model size in parameters"},
+        {"symbol": "K", "meaning": "optimizer-state multiplier (12)"},
+        {"symbol": "N_d", "meaning": "data-parallel degree"}
+      ]
+    },
+    {
+      "latex": "2\\Psi + \\frac{(2+K)\\Psi}{N_d} \\approx 2\\Psi",
+      "explanation": "Stage 2 (Pos+g): gradients join optimizer states in the partitioned pool, leaving $2\\Psi + 14\\Psi/N_d \\approx 2\\Psi$ per GPU, an 8x reduction.",
+      "intuition": "Gradients are needed in full only after the reduce-scatter; each rank can keep just its averaged slice for the update.",
+      "symbols": [
+        {"symbol": "\\Psi", "meaning": "model size in parameters"},
+        {"symbol": "K", "meaning": "optimizer-state multiplier (12)"},
+        {"symbol": "N_d", "meaning": "data-parallel degree"}
+      ]
+    },
+    {
+      "latex": "\\frac{(2+2+K)\\Psi}{N_d} = \\frac{16\\Psi}{N_d}",
+      "explanation": "Stage 3 (Pos+g+p): parameters themselves are partitioned too, so all model states fit in $16\\Psi/N_d$ per GPU, linear in the DP degree — 1.9 GB for a 7.5B model on 64 GPUs versus 120 GB baseline.",
+      "intuition": "Nothing stays replicated: memory scales as 1/N_d, which is what makes trillion-parameter models conceivable on thousands of GPUs.",
+      "symbols": [
+        {"symbol": "\\Psi", "meaning": "model size in parameters"},
+        {"symbol": "K", "meaning": "optimizer-state multiplier (12)"},
+        {"symbol": "N_d", "meaning": "data-parallel degree"}
+      ]
+    },
+    {
+      "latex": "V_{base} = 2\\Psi",
+      "explanation": "Baseline communication volume per step: the gradient all-reduce moves $\\Psi$ elements in its reduce-scatter phase and $\\Psi$ in its all-gather phase, $2\\Psi$ total.",
+      "intuition": "Seeing the all-reduce as two halves is the whole trick: each ZeRO stage simply reuses one or both halves and keeps only its local slice.",
+      "symbols": [
+        {"symbol": "V_{base}", "meaning": "bytes communicated per training step"},
+        {"symbol": "\\Psi", "meaning": "model size in parameters"}
+      ]
+    },
+    {
+      "latex": "V_{Pos+g} = \\Psi + \\Psi = 2\\Psi",
+      "explanation": "Stages 1 and 2 communicate exactly $V_{base}$: reduce-scatter of gradients ($\\Psi$) plus all-gather of updated parameters ($\\Psi$), so the memory cuts are free.",
+      "intuition": "ZeRO's first two stages are not a communication optimization at all — they just change who stores what between the two halves of the all-reduce.",
+      "symbols": [
+        {"symbol": "V_{Pos+g}", "meaning": "communication volume under stages 1-2"},
+        {"symbol": "\\Psi", "meaning": "model size in parameters"}
+      ]
+    },
+    {
+      "latex": "V_{Pos+g+p} = \\Psi + \\Psi + \\Psi = 3\\Psi = 1.5 \\times V_{base}",
+      "explanation": "Stage 3 pays for its memory savings: a parameter all-gather in forward, another in backward (in reverse order), plus the gradient reduce-scatter — $3\\Psi$ per step, a 1.5x volume increase.",
+      "intuition": "Pipelining hides most of the extra time: parameter all-gathers overlap with compute, so 1.5x volume need not become 1.5x wall-clock.",
+      "symbols": [
+        {"symbol": "V_{Pos+g+p}", "meaning": "communication volume under stage 3"},
+        {"symbol": "\\Psi", "meaning": "model size in parameters"}
+      ]
+    },
+    {
+      "latex": "C_{Pa} = seq \\times hidden \\ll 12 \\times seq \\times hidden = C_{MP}",
+      "explanation": "Pa's recompute all-gather per transformer block moves $seq \\times hidden$ elements, versus Megatron's $12 \\times seq \\times hidden$ — under 10 percent of the model-parallel communication it replaces.",
+      "intuition": "Checkpoint one activation per block and shard it across the model-parallel group: 33 GB per GPU falls to about 2 GB for a 100B model.",
+      "symbols": [
+        {"symbol": "C_{Pa}", "meaning": "Pa communication per block"},
+        {"symbol": "C_{MP}", "meaning": "Megatron model-parallel communication per block"},
+        {"symbol": "seq", "meaning": "sequence length"},
+        {"symbol": "hidden", "meaning": "hidden dimension size"}
+      ]
+    },
+    {
+      "latex": "\\frac{16\\,\\mathrm{TB}}{1024} = 16\\,\\mathrm{GB}",
+      "explanation": "A trillion-parameter model needs $16\\Psi = 16\\,\\mathrm{TB}$ of model states; partitioned over $N_d = 1024$ GPUs each device holds just $16\\,\\mathrm{GB}$, fitting a 32 GB V100.",
+      "intuition": "This one division is the paper's punchline: trillion-parameter training is a memory-partitioning problem, not a physics problem.",
+      "symbols": [
+        {"symbol": "\\Psi", "meaning": "trillion parameters, 16 bytes each in baseline mixed precision"},
+        {"symbol": "N_d", "meaning": "data-parallel degree, 1024 here"}
+      ]
+    }
+  ],
+  "experiments": "Evaluated on up to 400 V100 32 GB GPUs (25 DGX-2 nodes) against PyTorch DDP and Megatron-LM baselines. Table 2 gives the max trainable model size per DP degree: at Nd=1024, baseline DP tops out at 32B while Pos+g+p reaches 2T theoretical (1T measured-scale configs); measured ZeRO-DP Stage 1 scales 6.2B to 100B as GPUs grow. Throughput speedups over Megatron reach 10x for large models (Figure 2), with superlinear scalability for a 60B model from 64 to 400 GPUs (more than doubling throughput when GPUs double, Figure 3). Turing-NLG 17B trains at 41.4 TFlops/GPU sustained. ZeRO-100B runs 170B parameters on 400 GPUs (8x larger than Megatron-LM at the time) at an average 15 PetaFlops (over 30% of peak) for 8B to 100B models. ZeRO-R ablations (Table 3, configurations C1 to C5) show Pa cuts activation checkpoint memory from 33 GB to about 2 GB per GPU for a 100B model.",
+  "limitations": "Stage 3's 1.5x communication can throttle throughput when inter-node bandwidth is the bottleneck; the paper's own plots show 170B needing careful configuration (C5 with Pa+cpu, and small batches). ZeRO fixes memory for model states and activations, not the algorithmic compute cost: the paper notes a 1T-parameter model would take about 140 days even assuming Bert-Large-level efficiency. Strong results depend on intra-node NVSwitch bandwidth (300 GB/s) versus a 12.5 GB/s InfiniBand EDR cliff across nodes, so scaling behavior changes sharply at node boundaries. The evaluation is against 2019 baselines (PyTorch DDP, September 2019 Megatron-LM); newer baselines and techniques (e.g., 8-bit optimizers, better MP) have since shifted the comparison. Experiments use transformer LMs; claims about CNNs or other architectures are not evaluated.",
+  "impact": "ZeRO became the memory engine of DeepSpeed and a standard ingredient of large-model training: GPT-3-scale and later runs, BLOOM, Megatron-DeepSpeed, and most open large-model efforts use ZeRO stages 1 to 3, and ZeRO-Infinity/Offiki extend the same partitioning idea to NVMe. The paper reframed optimizer states as the true memory wall of deep learning (12 of 16Ψ bytes) and showed partitioning beats replication, influencing memory-efficient optimizers (Adafactor, 8-bit Adam), activation checkpointing practice, and the general 'partition everything' design of modern training systems. It also made trillion-parameter training an engineering roadmap: the paper's Table 2 arithmetic (16TB of Adam states divided by 1024 GPUs is 16GB each) is the calculation many 2020 to 2022 large-model papers cite when arguing scale is feasible.",
+  "reading_guide": "Read Section 2 (the 16Ψ accounting and the three ZeRO-DP stages) slowly, working through Figure 1 with the 7.5B, Nd=64 example. Section 3's communication analysis (2Ψ, 2Ψ, 3Ψ) is short but decisive: it explains why Stages 1 and 2 are free. Skim Section 4 (ZeRO-R) for Pa's 33 GB to 2 GB example, then jump to Section 5's Tables 2 and 3 for what the techniques buy in practice. Section 6 (Turing-NLG and the 170B runs) is the payoff; the appendix has configuration details you can ignore on first pass.",
+  "discussion_questions": [
+    "Stage 3 costs 1.5x communication but shrinks memory linearly in Nd. At what interconnect bandwidth does Stage 3 stop being worth it, and how would you predict that from model size and batch?",
+    "Why can Stages 1 and 2 reuse the standard all-reduce communication exactly, while Stage 3 cannot? What does the parameter partition break about the reduce-scatter then all-gather pattern?",
+    "Pa trades 10% more model-parallel communication for up to 16x batch size and an order-of-magnitude less data-parallel communication. When would that trade be wrong?",
+    "The paper argues trillion-parameter training is feasible on about 1024 GPUs. What breaks in that arithmetic when you account for the 12.5 GB/s inter-node link rather than NVSwitch?"
+  ],
+  "glossary": [
+    {"term": "model states", "explanation": "Memory that scales with model size: parameters, gradients, and optimizer states. For mixed-precision Adam this is 16Ψ bytes per GPU in standard data parallelism."},
+    {"term": "Ψ (Psi)", "explanation": "Number of model parameters. A 7.5B model has Ψ = 7.5 billion, so 16Ψ bytes is 120 GB of model states."},
+    {"term": "Nd (DP degree)", "explanation": "Number of data-parallel GPUs. ZeRO divides the partitioned states by Nd, so more GPUs mean less memory per GPU."},
+    {"term": "Pos / Pos+g / Pos+g+p", "explanation": "The three ZeRO-DP stages: partition Optimizer states, then also Gradients, then also Parameters across data-parallel ranks."},
+    {"term": "reduce-scatter", "explanation": "Collective that reduces values across GPUs and gives each GPU only its own slice of the result; the building block that makes ZeRO's communication free."},
+    {"term": "all-gather", "explanation": "Collective that assembles each GPU's slice into the full tensor on every GPU; used to rebuild gradients or parameters just before they are needed."},
+    {"term": "Pa (partitioned activation checkpointing)", "explanation": "ZeRO-R technique that splits each transformer block's activation checkpoint across the model-parallel group, cutting checkpoint memory by the MP degree."},
+    {"term": "mixed-precision training", "explanation": "Storing parameters and gradients in fp16 while keeping an fp32 master copy for the optimizer update; the reason Adam costs 16Ψ rather than 4Ψ bytes."},
+    {"term": "model parallelism (MP)", "explanation": "Splitting each layer's matrices across GPUs (Megatron style); orthogonal to ZeRO, and the two are combined in ZeRO-100B."}
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/1910.02054",
+    "https://arxiv.org/pdf/1910.02054",
+    "https://doi.org/10.1109/sc41405.2020.00024",
+    "https://github.com/microsoft/deepspeed",
+    "https://api.semanticscholar.org/graph/v1/paper/arXiv:1910.02054?fields=citationCount"
+  ],
+  "one_liner": "Split optimizer states, gradients, and parameters across data-parallel GPUs instead of replicating them, and the same hardware trains models up to 8x larger.",
+  "keywords": [
+    {"term": "ZeRO", "meaning": "Zero Redundancy Optimizer: partitions model states across data-parallel GPUs to cut memory redundancy.", "foundation": null},
+    {"term": "optimizer states", "meaning": "fp32 Adam momentum and variance plus master parameter copy: 12 of the 16Ψ bytes.", "foundation": null},
+    {"term": "ZeRO-DP stages", "meaning": "Three partitions of optimizer states, gradients, and parameters with 4x, 8x, and Nd-fold savings.", "foundation": null},
+    {"term": "reduce-scatter", "meaning": "Collective reducing data so each GPU gets only its slice; basis of ZeRO's free communication.", "foundation": null},
+    {"term": "activation checkpointing", "meaning": "Recompute activations in backward instead of storing them; Pa partitions checkpoints across MP ranks.", "foundation": null},
+    {"term": "data parallelism", "meaning": "Each GPU trains a data shard and averages gradients; ZeRO removes its memory replication.", "foundation": null},
+    {"term": "model parallelism", "meaning": "Splitting layers across GPUs (Megatron); orthogonal to ZeRO and combined in ZeRO-100B.", "foundation": null},
+    {"term": "mixed-precision training", "meaning": "fp16 compute with fp32 master weights; the reason Adam needs 16Ψ bytes per parameter.", "foundation": null}
+  ],
+  "time_to_read": {"quick": 20, "full": 90},
+  "read_first": ["gpt3-neurips2020"],
+  "read_next": ["llama2-arxiv2023", "chinchilla-arxiv2022"],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[\"16Ψ bytes per GPU\\nfp16 params 2Ψ + grads 2Ψ\\nfp32 copy + momentum + variance 12Ψ\"] --> B[\"Stage 1: Pos\\npartition optimizer states\\n≈4Ψ, 4x, no extra comm\"]\n  B --> C[\"Stage 2: Pos+g\\n+ partition gradients\\n≈2Ψ, 8x, no extra comm\"]\n  C --> D[\"Stage 3: Pos+g+p\\n+ partition parameters\\n16Ψ/Nd, comm 1.5x\"]\n  D --> E[\"ZeRO-R\\nPa activations, CB buffers, MD\"]\n  E --> F[\"170B on 400 GPUs\\n15 PetaFlops sustained\"]",
+    "caption": "The ZeRO ladder: each stage partitions more model states across the Nd data-parallel GPUs, trading a little communication for 4x, 8x, and ultimately Nd-fold memory reduction, until ZeRO-R finishes the job on activations and buffers."
+  },
+  "idea_in_5": "Data-parallel training copies the entire optimizer state onto every GPU. Most of that copy is dead weight: only one slice is needed at any instant. ZeRO partitions states across GPUs and reassembles each slice just in time. Stages 1 and 2 cost zero extra communication; Stage 3 costs 1.5x. Result: models up to 170B on 400 GPUs at 15 PetaFlops sustained.",
+  "analogy": "A team of 64 analysts each keeps an identical 12-volume encyclopedia set at their desk. ZeRO says: each analyst owns 1/64 of every volume, and when a volume is needed they pass the pages around. Same work, 64x less desk space.",
+  "toy_example": "Take a 7.5B-parameter model (Ψ = 7.5 billion) trained with mixed-precision Adam on Nd = 64 GPUs. Model states cost 16Ψ bytes = 120 GB per GPU, far beyond a 32 GB V100, so baseline data parallelism cannot train it at all. Stage 1 partitions the 12Ψ of optimizer states: 4Ψ + 12Ψ/64 = 30 GB + 1.4 GB ≈ 31.4 GB, just fitting. Stage 2 also partitions gradients: 2Ψ + 14Ψ/64 = 15 GB + 1.6 GB ≈ 16.6 GB, comfortable. Stage 3 partitions parameters as well: 16Ψ/64 = 1.9 GB per GPU. The paper's punchline: the same arithmetic on Nd = 1024 GPUs supports a 1-trillion-parameter model, since 16 TB of Adam states divided by 1024 is 16 GB per GPU.",
+  "walkthrough": [
+    {"title": "Count the memory bill", "what": "Mixed-precision Adam costs 16Ψ bytes per GPU: 2Ψ fp16 params, 2Ψ fp16 grads, 12Ψ fp32 copy plus Adam momentum and variance.", "why": "Optimizer states dominate at 12 of 16Ψ bytes; data parallelism replicates all of it on every GPU."},
+    {"title": "Stage 1: partition optimizer states (Pos)", "what": "Each of the Nd data-parallel ranks stores and updates only its 12Ψ/Nd optimizer-state slice; memory drops to 4Ψ + 12Ψ/Nd.", "why": "4x reduction with zero extra communication: the standard all-reduce already decomposes into reduce-scatter then all-gather."},
+    {"title": "Stage 2: partition gradients (Pos+g)", "what": "After the gradient reduce-scatter each rank keeps only its 2Ψ/Nd slice, giving 2Ψ + 14Ψ/Nd ≈ 2Ψ memory.", "why": "Total reduction reaches 8x while communication stays exactly 2Ψ per step: reduce-scatter (Ψ) plus all-gather (Ψ)."},
+    {"title": "Stage 3: partition parameters (Pos+g+p)", "what": "Parameters are partitioned too: 16Ψ/Nd per GPU. Forward and backward each all-gather full parameters (Ψ each), then discard.", "why": "Memory now shrinks linearly in Nd; communication rises to 3Ψ, only 1.5x baseline, enabling trillion-parameter plans."},
+    {"title": "Pipeline the parameter all-gathers", "what": "Spread each partition's all-gather across the whole forward pass, discarding parameters after use; repeat in reverse for backward.", "why": "Keeps the extra Ψ of communication overlapped with compute, so 1.5x volume does not become 1.5x wall-clock time."},
+    {"title": "ZeRO-R: partition activation checkpoints (Pa)", "what": "Checkpoint one activation per transformer block, partitioned across the model-parallel group; optionally offload to CPU (Pa+cpu).", "why": "Cuts checkpoint memory by the MP degree: about 33 GB to 2 GB per GPU for a 100B model at MP degree 16."},
+    {"title": "Constant buffers and defragmentation (CB, MD)", "what": "Replace model-sized fused gradient buffers with fixed-size buckets; pre-allocate contiguous chunks and copy data into them.", "why": "Removes the 12 GB fp32 buffer a 3B model would need and prevents OOM caused by fragmented memory."}
+  ],
+  "pseudocode": "# Input: Ψ-parameter model, Nd data-parallel GPUs, ZeRO stage S in {1, 2, 3}\n# Step 1: partition states; rank r keeps its 1/Nd slice of optimizer states (Pos), of gradients (S >= 2), of parameters (S = 3)\n# Step 2: forward pass; if S = 3, pipelined all-gather of each layer's parameters, compute with them, then discard\n# Step 3: backward pass; compute fp16 gradients\n# Step 4: reduce-scatter gradients across the Nd ranks (volume Ψ); rank r holds averaged gradients for its slice only\n# Step 5: rank r applies the Adam update to its parameter slice using its optimizer-state slice\n# Step 6: if S < 3, all-gather updated parameters (volume Ψ); if S = 3, parameters stay partitioned until the next forward pass\n# Step 7: ZeRO-R bookkeeping each step: partitioned activation checkpoints (Pa), constant-size gradient buffers (CB), defragmented allocation (MD)\n# Output: identical math to standard data parallelism, with 4x to Nd-fold less model-state memory per GPU",
+  "results_tables": [
+    {
+      "caption": "Maximum model size from memory analysis and measured sizes per ZeRO stage; measured Pos sizes track theory, so the bounds are realistic.",
+      "columns": ["MP GPUs", "Baseline", "Pos", "Pos+g", "Pos+g+p", "Measured Baseline", "Measured ZeRO-DP (Pos)"],
+      "rows": [
+        ["1 / 64", "2B", "7.6B", "14.4B", "128B", "1.3B", "6.2B"],
+        ["2 / 128", "4B", "15.2B", "28.8B", "256B", "2.5B", "12.5B"],
+        ["4 / 256", "8B", "30.4B", "57.6B", "0.5T", "5B", "25B"],
+        ["8 / 512", "16B", "60.8B", "115.2B", "1T", "10B", "50B"],
+        ["16 / 1024", "32B", "121.6B", "230.4B", "2T", "20B", "100B"]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Largest trainable model per ZeRO-R configuration on 400 V100 GPUs at fixed batch size and MP degree 16; Pa cuts activations 16x, Pos+g halves model states, Pa+cpu offloads the rest.",
+      "columns": ["Config", "Components", "Max model size"],
+      "rows": [
+        ["C1", "Pos + CB + MD", "40B"],
+        ["C2", "Pos + CB + MD + Pa", "60B"],
+        ["C3", "Pos+g + CB + MD", "not reported in the paper"],
+        ["C4", "Pos+g + CB + MD + Pa", "140B"],
+        ["C5", "Pos+g + CB + MD + Pa + cpu", "150B; required for 170B"]
+      ],
+      "source": "Table 3 and Section 10.5"
+    },
+    {
+      "caption": "Throughput and scale milestones on 400 V100 32GB GPUs; ZeRO lifts both the model-size ceiling and the per-GPU efficiency ceiling.",
+      "columns": ["Milestone", "Value", "Where"],
+      "rows": [
+        ["Largest model trained (8x SOTA size)", "170B parameters", "Figure 2, Section 10.5"],
+        ["Sustained throughput, 8B-100B models", "15 PetaFlops average (>30% of peak)", "Section 10"],
+        ["Turing-NLG 17B, largest published May 12 2020", "41.4 TFlops/GPU, Webtext-103 PPL 10.21", "Section 10.6"],
+        ["Largest DP-only model without ZeRO", "1.4B at <20 TFlops/GPU", "Section 10.4"],
+        ["ZeRO-100B DP-only on 128 GPUs", "13B at >40 TFlops/GPU average", "Section 10.4"]
+      ],
+      "source": "Figures 2-4, Sections 10.4-10.6"
+    }
+  ],
+  "metrics": [
+    {"name": "Max model size per device memory", "meaning": "Largest model whose states and activations fit in 32 GB per GPU", "better": "higher", "context": "Table 2: Pos+g+p reaches 2T theoretical at 1024 GPUs vs 32B for baseline"},
+    {"name": "Throughput per GPU (TFlops)", "meaning": "Sustained training speed per V100 at fixed model and batch", "better": "higher", "context": "15 PetaFlops average across 8B-100B; Turing-NLG reaches 41.4 TFlops/GPU"},
+    {"name": "Speedup vs Megatron baseline", "meaning": "Throughput ratio to SOTA model parallelism at the same model size", "better": "higher", "context": "Up to 10x in Figure 2; 8x larger models on the same 400 GPUs"}
+  ],
+  "results_takeaways": [
+    {"claim": "Partitioning optimizer states alone cuts memory 4x with zero extra communication.", "evidence": "Measured Pos sizes track Table 2 theory; 31.4 GB vs 120 GB for 7.5B on 64 GPUs.", "source": "Table 2, Figure 1"},
+    {"claim": "ZeRO trains models 8x larger than the SOTA baseline on identical hardware.", "evidence": "170B on 400 V100s vs a 1.4B DP-only ceiling; up to 10x speedup in Figure 2.", "source": "Figures 2, 5"},
+    {"claim": "Scaling is superlinear: more GPUs also raise per-GPU throughput.", "evidence": "60B model from 64 to 400 GPUs stays above the perfect-linear scalability line.", "source": "Figure 3"}
+  ],
+  "remember": [
+    "Optimizer states, not parameters, are the memory hog: 12 of 16Ψ bytes.",
+    "ZeRO's stages trade a little communication for 4x, 8x, then Nd-fold memory cuts.",
+    "ZeRO plus Megatron MP equals ZeRO-100B: 170B on 400 GPUs at 15 PetaFlops."
+  ],
+  "self_check": [
+    {"q": "Why does baseline data parallelism need 16Ψ bytes per GPU?", "a": "fp16 params (2Ψ) and gradients (2Ψ) plus the fp32 master copy, Adam momentum, and variance (12Ψ together) are all replicated on every device."},
+    {"q": "Why do ZeRO stages 1 and 2 add no communication?", "a": "The baseline all-reduce already decomposes into a reduce-scatter followed by an all-gather; ZeRO simply keeps only its local slice after each phase."},
+    {"q": "What does Stage 3 pay for its Nd-fold memory reduction?", "a": "Parameter all-gathers in forward and backward plus gradient reduce-scatter: 3Ψ per step, 1.5x the baseline 2Ψ."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "Data parallelism", "one_line": "Replicating the full model on every GPU and averaging gradients.", "learn": null},
+    {"concept": "Adam optimizer states", "one_line": "Momentum and variance tensors that triple fp32 memory per parameter.", "learn": null},
+    {"concept": "Collective communication", "one_line": "All-reduce, reduce-scatter, and all-gather primitives on multi-GPU clusters.", "learn": null},
+    {"concept": "Mixed-precision training", "one_line": "fp16 compute with fp32 master weights for numerical stability.", "learn": null},
+    {"concept": "Model parallelism", "one_line": "Partitioning transformer layers across GPUs as in Megatron-LM.", "learn": null}
+  ],
+  "must_read": {
+    "reason": "Defines the memory partitioning every large-model trainer uses; 2400+ citations and DeepSpeed's core.",
+    "citations": 2432,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:1910.02054?fields=citationCount",
+    "checked": "2026-12-24"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/zero-sc2020/fig1-memory-stages.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"caption": "Per-GPU memory when training a 7.5B model on $N_d = 64$ GPUs: blue is parameters, orange gradients, green optimizer states. The baseline row replicates everything; each stage below partitions away one more state type.", "focus": [], "arrows": [], "labels": []},
+      {"caption": "Baseline: every GPU holds full copies of parameters, gradients, and optimizer states - each device needs $(2+2+K)\\times\\Psi$, about $120$GB, dominated by the green optimizer-state blocks.", "focus": [[0.10, 0.26, 0.87, 0.40]], "arrows": [], "labels": []},
+      {"caption": "Stage $P_{os}$: optimizer states are split across the GPUs, so each holds only a shard (the thin green columns) - memory drops to $2\\Psi + 2\\Psi + \\frac{K\\Psi}{N_d}$, about $31.4$GB.", "focus": [[0.10, 0.41, 0.87, 0.55]], "arrows": [], "labels": []},
+      {"caption": "Stage $P_{os+g}$: gradients are partitioned too, each GPU keeping only its own shard, while parameters and the optimizer-state shard stay as they were - now about $16.6$GB per device.", "focus": [[0.10, 0.55, 0.87, 0.68]], "arrows": [], "labels": []},
+      {"caption": "Stage $P_{os+g+p}$: parameters are partitioned as well, so every model state lives on just $1/N_d$ of the GPUs - about $1.9$GB per device, small enough to train much larger models on the same hardware.", "focus": [[0.10, 0.68, 0.87, 0.81]], "arrows": [], "labels": []}
+    ]
+  },
+  "paper_figures": [
+  {
+    "file": "assets/figs/zero-sc2020/fig1-memory-stages.png",
+    "label": "Figure 1",
+    "section": "method",
+    "what_to_see": "Bars shrink as ZeRO shards more state: Baseline 120GB per device, then Pos 31.4GB, Pos+g 16.6GB, Pos+g+p just 1.9GB — optimizer states dominate.",
+    "caption": "Figure 1: Comparing the per-device memory consumption of model states, with three stages of ZeRO-DP optimizations. Ψ denotes model size (number of parameters), K denotes the memory multiplier of optimizer states, and N_d denotes DP degree. In the example, we assume a model size of Ψ = 7.5B and DP of N_d = 64 with K = 12 based on mixed-precision training with Adam optimizer."
+  },
+  {
+    "file": "assets/figs/zero-sc2020/fig2-throughput-speedup.png",
+    "label": "Figure 2",
+    "section": "results",
+    "what_to_see": "Green dots (ZeRO) stay near the 15 PetaFlops reference line at every model size; speed-up bars reach 10x at 170B while baseline throughput collapses above 40B.",
+    "caption": "Figure 2: ZeRO training throughput and speedup w.r.t SOTA baseline for varying model sizes. For ZeRO, the MP always fit in a node, while for baseline, models larger than 40B require MP across nodes."
+  },
+  {
+    "file": "assets/figs/zero-sc2020/fig3-superlinear-scalability.png",
+    "label": "Figure 3",
+    "section": "results",
+    "what_to_see": "From 64 to 400 GPUs the gray total-performance bars grow superlinearly, and the green observed curve stays above the blue perfect-linear-scalability line.",
+    "caption": "Figure 3: Superlinear scalability and per GPU training throughput of a 60B parameter model using ZeRO-100B."
+  }
+]
+}

@@ -1,0 +1,718 @@
+{
+ "id": "gps-icml2013",
+ "title": "Guided Policy Search",
+ "authors": [
+  "Sergey Levine",
+  "Vladlen Koltun"
+ ],
+ "year": 2013,
+ "conference": "ICML",
+ "venue": "ICML 2013",
+ "domain": "ml",
+ "arxiv_id": null,
+ "pdf_url": "https://proceedings.mlr.press/v28/levine13.pdf",
+ "code_url": null,
+ "tldr": "Guided Policy Search alternates between sampling trajectories from a locally optimal trajectory optimizer and refitting a general neural-network policy to those samples, so policy-gradient updates never leave the region where local optimization is reliable.",
+ "one_liner": "Learn one general neural-network policy by imitating distributions of locally optimal trajectories instead of optimizing it directly with high-variance policy gradients.",
+ "idea_in_5": "Policy gradients on long-horizon control tasks have huge variance and get stuck in local optima. Trajectory optimizers like DDP reliably find good locally optimal motions, but only for one initial guess. GPS samples trajectories from many locally optimal solutions and treats them as data from a mixture distribution. A neural policy is fit to this pooled distribution with importance-weighted maximum likelihood. A log-normalizer regularizer keeps the policy from collapsing onto any single mode.",
+ "analogy": "A chef perfects one dish per starting recipe; a student tastes many chefs' dishes and learns a general recipe. GPS is the student: DDP chefs produce dishes (locally optimal trajectories), and the policy learns from their spread, not one plate.",
+ "toy_example": "Say a walker must learn to stand and walk. One DDP run from a 'stand upright' guess returns a single optimal standing trajectory $\\zeta^*$. Cloning it gives a policy that only knows standing. GPS instead runs DDP from ten guesses: five converge to walking gaits, three to standing, two to falling. Rolling each solution's linear feedback law forward from perturbed states turns them into ten distributions $q_j$; the mixture $q(\\zeta) = \\frac{1}{10}\\sum_j q_j(\\zeta)$ now contains standing, walking, and falling behavior. Fitting the network to samples from $q$ with importance weights $\\pi_\\theta(\\zeta_i)/q(\\zeta_i)$ and the $\\log Z$ regularizer yields a policy that stands when it starts upright and walks when pushed - behavior no single $\\zeta^*$ contains.",
+ "prerequisites": "You should know what a Markov decision process is, what a policy is, and the basic policy-gradient (REINFORCE) update; Gaussian distributions, KL divergence, and importance sampling are used throughout and explained in the paper. Trajectory optimization (DDP/DDP) is developed in Section 4 and only needs the idea of 'gradient descent on a trajectory'.",
+ "problem": "Reinforcement learning for continuous control asks for a policy that maps states to actions over horizons of hundreds of steps. The default tool, the policy gradient, estimates $\\nabla J(\\theta) = \\mathbb{E}[r(\\zeta)\\, \\nabla \\log \\pi_\\theta(\\zeta)]$ from Monte-Carlo rollouts, and its variance grows with episode length: on long-horizon tasks the gradient estimate is so noisy that learning crawls or stalls in local optima. Trajectory optimization such as DDP or DDP avoids that variance by solving for one optimal trajectory from a fixed initial guess, but the solution is only locally optimal, is tied to that guess, and does not transfer: change the initial state or the terrain and you must re-solve from scratch. Imitating a single demonstration has the same fragility. Guided Policy Search asks: can we keep the reliability of local trajectory optimization while still obtaining one general neural-network policy that works from arbitrary starting states?",
+ "method": "GPS is an iterative scheme that alternates two halves. The first half uses a trajectory optimizer to produce locally optimal *guiding distributions*; the second half fits a parametric policy to samples from the mixture of those distributions. The crucial design choice is that the policy is never asked to match a single trajectory - it is asked to match a *distribution* over trajectories, and the fit is performed with importance-weighted maximum likelihood plus a regularizer that forbids the policy from concentrating on one mode.\n\n**Guiding distributions from DDP.** Each round starts from $n$ initial guesses and computes $n$ locally optimal solutions $\\pi_{G,1}, \\dots, \\pi_{G,n}$ with DDP. DDP linearizes the dynamics $x_{t+1} = f(x_t, u_t)$ around a nominal trajectory using deviations $\\hat{x}_t = x_t - \\bar{x}_t$ and $\\hat{u}_t = u_t - \\bar{u}_t$, approximates the reward quadratically, and solves the resulting linear-quadratic problem with backward-forward recursions on $Q$-functions. The output is not just a trajectory but a linear feedback controller $g(x_t) = \\bar{u}_t + k_t + K_t (x_t - \\bar{x}_t)$ (Eq. 3). Rolling this controller forward from perturbed initial states produces a *distribution* $q_j(\\zeta)$ of locally optimal trajectories around each nominal solution - a guiding distribution. Because the controller is a Gaussian linear feedback law, $q_j$ behaves like a structured Gaussian over trajectories whose mean is the DDP solution.\n\n**Fused sampling.** Samples are drawn from the fused mixture $q(\\zeta) = \\frac{1}{n} \\sum_{j=1}^{n} q_j(\\zeta)$, which pools all local solutions into one multimodal distribution. The paper starts with 40 guiding samples and adds 10 samples from the current policy per iteration, keeping an active sample set of at most 100 trajectories.\n\n**Policy improvement by importance sampling.** The policy is fit to $q$ by maximizing the expected reward under $q$, estimated with importance sampling: $\\mathbb{E}[J(\\theta)] \\approx \\frac{1}{Z(\\theta)} \\sum_{i=1}^{m} \\frac{\\pi_\\theta(\\zeta_i)}{q(\\zeta_i)} r(\\zeta_i)$ (Eq. 1), where $\\pi_\\theta(\\zeta)$ is the trajectory probability under the neural policy. Eq. 2 refines this per time step, weighting prefixes $\\zeta_{i,1:t}$ by $1/Z_t(\\theta)$, which improves credit assignment and keeps each per-step estimate normalized.\n\n**The regularizer.** Maximizing importance-weighted reward alone is degenerate: the policy can shove all of its probability mass onto the few samples with the largest weights. GPS therefore maximizes $\\Phi(\\theta) = \\sum_{t=1}^{T} \\left[ \\frac{1}{Z_t(\\theta)} \\sum_{i=1}^{m} \\frac{\\pi_\\theta(\\zeta_{i,1:t})}{q(\\zeta_{i,1:t})} r(x_t^i, u_t^i) + w_r \\log Z_t(\\theta) \\right]$. The term $\\log Z_t(\\theta)$ is the log-normalizer of the weighted samples; it acts as a soft maximum over the log-weights and makes the objective consistent, since $Z_t(\\theta) \\to 1$ exactly when $\\pi_\\theta$ equals $q$ on the sample prefixes. $\\Phi$ is smooth in $\\theta$ and is optimized with L-BFGS. The weight $w_r$ is adapted automatically: after each policy step the new policy is rolled out and compared with the current best; if it wins, $w_r$ is decreased by a factor of 10 (clamped to $[10^{-2}, 10^{-6}]$), otherwise it is increased.\n\n**What the policy step really is.** The regularized objective is an information projection: minimizing $D_{\\mathrm{KL}}(q \\| \\rho)$ against the reward-tilted target $\\rho(\\zeta) \\propto \\exp(r(\\zeta))$ equals maximizing $\\mathbb{E}_q[r(\\zeta)] + H(q)$, reward plus entropy. The entropy is precisely the anti-collapse force, and with the Gaussian DDP model the optimum has the closed max-entropy form $\\pi_G(u_t | x_t) = \\exp(Q_t(x_t, u_t) - V_t(x_t))$ with $V_t(x_t) = \\log \\int \\exp(Q_t(x_t, u_t))\\, du_t$. So each policy step moves toward the highest-entropy policy that still captures the reward structure of the guiding data.\n\n**Adaptive resampling and the loop.** Once the policy improves, stale guiding samples can be refreshed: the paper optionally draws new samples from $\\pi_\\theta$, and in the gait-switching test uses the adapted reward $\\bar{r}(x_t, u_t) = r(x_t, u_t) + \\log \\pi_\\theta(u_t | x_t)$, which biases each DDP solve toward actions the current policy already visits. Algorithm 1 wraps this together: initialize guiding solutions, pretrain by maximum likelihood on the guiding samples, then loop over policy steps that optimize $\\Phi$ on a chosen subset $S_k$, rollout, compare returns, adapt $w_r$, and resample; the best policy seen is returned. In the experiments the loop runs 80 policy-search iterations; policies are one-hidden-layer networks with soft-rectifier units and Gaussian action noise. Before the loop begins, the policy is pretrained by maximizing $\\sum_i \\log \\pi_\\theta(\\zeta_i)$ over the initial guiding samples alone - plain supervised imitation of the fused mixture - so the first policy step starts from a sensible region rather than a random one. Because every policy step is a smooth, low-variance optimization over at most 100 trajectories, the entire scheme behaves more like iterated regression than like policy search, which is exactly why it avoids the variance blow-up of REINFORCE on long-horizon tasks.",
+ "why_it_matters": "GPS was the first recipe that made policy search practical on high-dimensional nonlinear systems: it inherits the fast local convergence of trajectory optimization but outputs a single state-feedback policy instead of a per-initialization trajectory. Its KL-regularized policy-improvement step is an early ancestor of modern relative-entropy and maximum-entropy policy optimization, and its guided-sampling loop prefigures today's imitation-plus-RL hybrids. The humanoid result showed a neural policy balancing and running on a 63-dimensional body years before model-free deep RL did.",
+ "experiments": "Experiments use MuJoCo planar swimmer, hopper, and walker plus a 3D humanoid runner with 63 state dimensions. Policies are one-hidden-layer networks with soft-rectifier units and Gaussian outputs; training runs 80 policy-search iterations with 10 rollouts per iteration, up to 40 guiding samples, and an active set capped at 100. Against single-example cloning, plain policy gradient, DAGGER, an unregularized variant, a non-guided variant, and a restart-distribution variant, GPS is the only method that learns every gait (Figure 2). In the generalization test the walker is trained on 1 m and 2 m slope segments and evaluated on four unseen terrains: GPS keeps mean rewards of -828 to -806 while TBDP reaches -6375 to -6030 and DDP -8016 to -7654 (Figure 4). On the humanoid, GPS scores -161 to -184 on unseen terrains while TBDP falls over (-3418 to -3787) (Figure 5); GPS policies also use less torque than the initial DDP solutions.",
+ "limitations": "Guiding solutions are only locally optimal, so GPS cannot escape the basin of its initial guesses; quality depends on how diverse and good those guesses are. The importance-weighted objective still degrades when the policy drifts far from the guiding distributions, which is why the paper caps the active sample set and resamples from the best policy. Rewards must be hand-shaped per task (velocity, height, and tracking terms), adaptive resampling needs value estimates to choose samples, and every experiment is in simulation - no hardware results are reported.",
+ "impact": "Guided Policy Search became a standard bridge between optimal control and deep reinforcement learning. Its regularized policy-improvement step reappears in relative-entropy and max-entropy policy optimization, and its guided-sampling loop shaped later imitation-plus-RL systems and trajectory-optimized policy search. The 63-dimensional humanoid runner was an early demonstration that neural policies can learn complex whole-body control, a milestone on the road to modern legged-locomotion RL.",
+ "reading_guide": "Read Section 3 first for the policy-improvement step and its regularizer, then Section 4 for the DDP machinery, then Section 6 with Figures 2, 4, and 5 for the evidence; Algorithm 1 ties the whole loop together in one page.",
+ "verified": true,
+ "difficulty": 4,
+ "time_to_read": {
+  "quick": 10,
+  "full": 30
+ },
+ "tags": [
+  "reinforcement learning",
+  "control",
+  "imitation learning",
+  "trajectory optimization",
+  "policy search"
+ ],
+ "award": null,
+ "keywords": [
+  {
+   "term": "policy gradient",
+   "meaning": "Gradient ascent on expected reward using score-function estimates such as REINFORCE; variance grows with horizon length.",
+   "foundation": "reinforcement-learning"
+  },
+  {
+   "term": "DDP",
+   "meaning": "Differential dynamic programming: a second-order trajectory optimizer that linearizes dynamics around a nominal trajectory and returns a local feedback controller; it solves for one optimal trajectory per initialization."
+  },
+  {
+   "term": "guiding distribution",
+   "meaning": "A distribution over trajectories built around each locally optimal solution; the mixture of these is what the policy is fit to."
+  },
+  {
+   "term": "importance sampling",
+   "meaning": "Reweighting samples drawn from one distribution to estimate expectations under another, here π_θ against q.",
+   "foundation": "transfer-learning"
+  },
+  {
+   "term": "log-normalizer regularizer",
+   "meaning": "The wᵣ log Zₜ term in Φ(θ) that penalizes policies concentrating probability on few samples."
+  },
+  {
+   "term": "adaptive resampling",
+   "meaning": "Refreshing the sample set from the current best policy, optionally with a reward adapted toward that policy's actions."
+  },
+  {
+   "term": "max-entropy policy",
+   "meaning": "The distribution that matches reward-weighted moments while keeping maximum entropy; GPS's closed-form guiding policy."
+  }
+ ],
+ "read_first": [],
+ "read_next": [
+  "ppo-arxiv2017",
+  "iql-iclr2021"
+ ],
+ "walkthrough": [
+  {
+   "title": "Start from several initial guesses",
+   "what": "Provide $n$ initial trajectory guesses - e.g. prior gaits or a motion-capture reference - and run the trajectory optimizer from each of them.",
+   "why": "DDP is a local method: one guess gives one locally optimal solution, and the guess determines which gait or mode you land in."
+  },
+  {
+   "title": "Solve DDP from each guess",
+   "what": "For each initial guess, run the backward-forward recursions on the $Q$-function expansions until convergence, yielding a nominal trajectory and the gains $k_t$ and $K_t$.",
+   "why": "This is where the reliable local optimization happens; the output is a feedback controller, not just one trajectory."
+  },
+  {
+   "title": "Build the guiding distributions",
+   "what": "Roll each linear controller $g(x_t) = \\bar{u}_t + k_t + K_t(x_t - \\bar{x}_t)$ forward from perturbed initial states, producing a distribution $q_j(\\zeta)$ of locally optimal trajectories around each nominal solution.",
+   "why": "A single trajectory is one point in trajectory space; its surrounding distribution encodes how optimal behavior responds to state perturbations."
+  },
+  {
+   "title": "Sample the fused mixture",
+   "what": "Form $q(\\zeta) = \\frac{1}{n}\\sum_j q_j(\\zeta)$ and draw the initial guiding samples from it - 40 samples in the experiments - so all modes are represented.",
+   "why": "Pooling the local solutions into one mixture gives the policy data covering multiple gaits and starting conditions at once."
+  },
+  {
+   "title": "Pretrain the policy by maximum likelihood",
+   "what": "Initialize the network with $\\theta^* \\leftarrow \\arg\\max_\\theta \\sum_i \\log \\pi_\\theta(\\zeta_i)$ over the guiding samples.",
+   "why": "A good starting policy keeps the later importance weights near 1, so the regularized objective is well-behaved from iteration one."
+  },
+  {
+   "title": "Build the active sample set",
+   "what": "Maintain a pool $S$ of guiding samples plus fresh rollouts of the current policy (10 per iteration), capped at 100 trajectories.",
+   "why": "The cap keeps optimization cheap and drops stale data; the fresh rollouts track where the policy actually goes."
+  },
+  {
+   "title": "Optimize the regularized objective",
+   "what": "Choose a subset $S_k \\subseteq S$ and maximize $\\Phi_{S_k}(\\theta) = \\sum_t [\\frac{1}{Z_t}\\sum_i w_{i,t}\\, r(x_t^i,u_t^i) + w_r \\log Z_t]$ with L-BFGS, running the optimization twice - once from $\\theta^*$ and once from the log-weight-maximizing initialization.",
+   "why": "The importance-weighted reward pulls the policy toward high-reward samples; the $w_r \\log Z_t$ term stops it from collapsing onto those samples."
+  },
+  {
+   "title": "Roll out and optionally resample adaptively",
+   "what": "Roll out the candidate policy $\\pi_{\\theta_k}$; optionally generate extra guiding samples, in the gait-switching test using the adapted reward $\\bar{r} = r + \\log \\pi_\\theta(u_t|x_t)$ to bias the local optimizer toward the current policy's actions.",
+   "why": "Adaptive samples keep the guiding data relevant as the policy moves away from the original local solutions."
+  },
+  {
+   "title": "Compare returns and adapt $w_r$",
+   "what": "Estimate the returns of $\\pi_{\\theta_k}$ and the current best $\\pi_{\\theta^*}$; if the candidate wins, set $\\theta^* \\leftarrow \\theta_k$ and decrease $w_r$ by a factor of 10 (clamped to $[10^{-2}, 10^{-6}]$), otherwise increase $w_r$.",
+   "why": "The comparison is the policy-improvement test, and the $w_r$ schedule automatically tunes how hard the policy is pushed toward the reward versus the guiding distribution."
+  },
+  {
+   "title": "Resample and return the best policy",
+   "what": "Optionally draw new samples from $\\pi_{\\theta^*}$, repeat the loop for 80 policy-search iterations, and return $\\pi_{\\theta^*}$.",
+   "why": "Resampling keeps the mixture centered on the improving policy; returning the best-seen policy protects against a late bad step."
+  }
+ ],
+ "pseudocode": {
+  "caption": "One GPS run (Algorithm 1): alternate guiding-distribution sampling with regularized policy improvement.",
+  "code": "# Step 1: initial guesses\nfor j in 1..n: pi_G[j] <- DDP(initial_guess_j)\n# Step 2-3: guiding distributions and fused mixture\nq(zeta) <- (1/n) * sum_j q_j(zeta)   # q_j = rollouts of local controller\nS <- sample_m(zeta, q, 40)           # initial guiding samples\n# Step 4: pretrain by maximum likelihood\ntheta* <- argmax_theta sum_i log pi_theta(zeta_i)   for zeta_i in S\n# Step 5: active sample set (capped)\nfor k in 1..80:\n    S <- S + rollouts(pi_theta_k, 10 per iter); keep |S| <= 100\n    # Step 6: choose subset\n    S_k <- choose_subset(S)\n    # Step 7: regularized policy step, run twice\n    theta_k <- argmax_theta Phi_{S_k}(theta)   # L-BFGS\n    #   Phi = sum_t [(1/Z_t) sum_i (pi/q) r + w_r log Z_t]\n    # Step 8: rollout + optional adaptive resampling\n    samples <- rollouts(pi_theta_k)\n    optionally: guiding_samples <- DDP(adapted_reward r + log pi_theta)\n    # Step 9: compare and adapt\n    if estimate_return(pi_theta_k) > estimate_return(pi_theta*):\n        theta* <- theta_k; w_r <- w_r / 10   # clamp [1e-2, 1e-6]\n    else:\n        w_r <- w_r * 10\n    # Step 10: resample from best policy\n    optionally: S <- S + samples(pi_theta*)\nreturn pi_theta*"
+ },
+ "key_equations": [
+  {
+   "latex": "\\nabla J(\\theta) = \\mathbb{E}_{\\zeta \\sim \\pi_\\theta}\\left[ r(\\zeta)\\, \\nabla_\\theta \\log \\pi_\\theta(\\zeta) \\right]",
+   "explanation": "The REINFORCE / policy-gradient estimator: the gradient of expected return is the reward of a sampled trajectory times the score of that trajectory under the policy.",
+   "intuition": "If a trajectory happened to earn high reward, nudge the policy toward actions it took there; the estimate averages over rollouts, but its variance grows with the horizon - the problem GPS is built to escape.",
+   "symbols": [
+    {
+     "symbol": "J(\\theta)",
+     "meaning": "Expected total reward of policy π_θ."
+    },
+    {
+     "symbol": "\\zeta",
+     "meaning": "One sampled trajectory (states and actions over the horizon)."
+    },
+    {
+     "symbol": "r(\\zeta)",
+     "meaning": "Total reward of trajectory ζ."
+    },
+    {
+     "symbol": "\\pi_\\theta(\\zeta)",
+     "meaning": "Probability of trajectory ζ under the parameterized policy."
+    },
+    {
+     "symbol": "\\theta",
+     "meaning": "Neural-network policy parameters."
+    }
+   ]
+  },
+  {
+   "latex": "\\mathbb{E}_{p}[f(x)] = \\mathbb{E}_{q}\\!\\left[\\frac{p(x)}{q(x)} f(x)\\right] \\approx \\frac{1}{Z}\\sum_{i=1}^{m} \\frac{p(x_i)}{q(x_i)}\\, f(x_i), \\qquad Z = \\sum_{i=1}^{m} \\frac{p(x_i)}{q(x_i)}",
+   "explanation": "Importance sampling: an expectation under the target $p$ is estimated by reweighting samples drawn from the proposal $q$ by the density ratio; the paper uses the self-normalized form with $Z = m$ for the unbiased ratio estimator.",
+   "intuition": "Samples that are unlikely under q but likely under p get boosted; dividing by the average weight (Z) keeps the estimate stable when the policy drifts from the guiding distribution.",
+   "symbols": [
+    {
+     "symbol": "p(x)",
+     "meaning": "Target density (here, the policy π_θ)."
+    },
+    {
+     "symbol": "q(x)",
+     "meaning": "Proposal density (here, a guiding distribution)."
+    },
+    {
+     "symbol": "f(x)",
+     "meaning": "Function whose expectation is estimated (here, reward)."
+    },
+    {
+     "symbol": "x_i",
+     "meaning": "The i-th sample drawn from q."
+    },
+    {
+     "symbol": "Z",
+     "meaning": "Sum of importance weights; the normalizer of the self-normalized estimate."
+    },
+    {
+     "symbol": "m",
+     "meaning": "Number of samples."
+    }
+   ]
+  },
+  {
+   "latex": "\\mathbb{E}[J(\\theta)] \\approx \\frac{1}{Z(\\theta)} \\sum_{i=1}^{m} \\frac{\\pi_\\theta(\\zeta_i)}{q(\\zeta_i)}\\, r(\\zeta_i)",
+   "explanation": "Equation 1: expected return of the policy estimated over the whole trajectory, weighting each guiding sample $\\zeta_i$ by how much more (or less) likely it is under the policy than under the guiding mixture $q$.",
+   "intuition": "Guiding samples are 'data'; the weights π_θ(ζᵢ)/q(ζᵢ) say which data the policy should imitate more of, and Z(θ) rescales so one lucky sample cannot dominate.",
+   "symbols": [
+    {
+     "symbol": "\\zeta_i",
+     "meaning": "The i-th guiding trajectory sampled from q."
+    },
+    {
+     "symbol": "q(\\zeta)",
+     "meaning": "Fused guiding distribution (1)/(n)Σⱼ qⱼ(ζ)."
+    },
+    {
+     "symbol": "\\pi_\\theta(\\zeta_i)",
+     "meaning": "Probability of that trajectory under the current policy."
+    },
+    {
+     "symbol": "r(\\zeta_i)",
+     "meaning": "Reward of trajectory ζᵢ."
+    },
+    {
+     "symbol": "Z(\\theta)",
+     "meaning": "Normalizer Σᵢ π_θ(ζᵢ)/q(ζᵢ)."
+    }
+   ]
+  },
+  {
+   "latex": "\\mathbb{E}[J(\\theta)] \\approx \\sum_{t=1}^{T} \\frac{1}{Z_t(\\theta)} \\sum_{i=1}^{m} \\frac{\\pi_\\theta(\\zeta_{i,1:t})}{q(\\zeta_{i,1:t})}\\, r(x_t^i, u_t^i)",
+   "explanation": "Equation 2: the same estimate decomposed per time step, weighting trajectory prefixes $\\zeta_{i,1:t}$ and normalizing each step by its own $Z_t(\\theta)$.",
+   "intuition": "Credit assignment improves because every time step gets its own normalized pool of prefixes; steps where the policy disagrees with the data contribute less noise.",
+   "symbols": [
+    {
+     "symbol": "\\zeta_{i,1:t}",
+     "meaning": "Prefix of trajectory i up to time t."
+    },
+    {
+     "symbol": "x_t^i, u_t^i",
+     "meaning": "State and action at time t in sample i."
+    },
+    {
+     "symbol": "Z_t(\\theta)",
+     "meaning": "Per-step normalizer Σᵢ π_θ(ζ_(i,1:t))/q(ζ_(i,1:t))."
+    },
+    {
+     "symbol": "T",
+     "meaning": "Horizon length."
+    }
+   ]
+  },
+  {
+   "latex": "q(\\zeta) = \\frac{1}{n} \\sum_{j=1}^{n} q_j(\\zeta)",
+   "explanation": "The fused guiding distribution: an equal-weight mixture of the $n$ locally optimal trajectory distributions produced by DDP from different initial guesses.",
+   "intuition": "Each local optimizer knows one gait; averaging their distributions gives the policy a multimodal 'menu' of good behavior to choose from instead of one narrow recipe.",
+   "symbols": [
+    {
+     "symbol": "q_j(\\zeta)",
+     "meaning": "Trajectory distribution around the j-th local solution (rollouts of its linear controller)."
+    },
+    {
+     "symbol": "n",
+     "meaning": "Number of initial guesses / local solutions."
+    },
+    {
+     "symbol": "q(\\zeta)",
+     "meaning": "The pooled mixture all samples are drawn from."
+    }
+   ]
+  },
+  {
+   "latex": "\\Phi(\\theta) = \\sum_{t=1}^{T} \\left[ \\frac{1}{Z_t(\\theta)} \\sum_{i=1}^{m} \\frac{\\pi_\\theta(\\zeta_{i,1:t})}{q(\\zeta_{i,1:t})}\\, r(x_t^i, u_t^i) \\;+\\; w_r \\log Z_t(\\theta) \\right]",
+   "explanation": "The GPS training objective: importance-weighted per-step reward plus a $w_r \\log Z_t(\\theta)$ regularizer, where $w_r$ is adapted by a factor of 10 within $[10^{-2}, 10^{-6}]$.",
+   "intuition": "log Zₜ is the log-normalizer of the weighted samples - a soft maximum over log-weights. It rewards spreading probability over many good samples and punishes policies that pile onto a few; wᵣ tunes the trade-off automatically.",
+   "symbols": [
+    {
+     "symbol": "\\Phi(\\theta)",
+     "meaning": "The regularized objective maximized at each policy step."
+    },
+    {
+     "symbol": "w_r",
+     "meaning": "Regularizer weight, adapted between iterations."
+    },
+    {
+     "symbol": "Z_t(\\theta)",
+     "meaning": "Per-step normalizer; log Zₜ penalizes weight concentration."
+    },
+    {
+     "symbol": "r(x_t^i, u_t^i)",
+     "meaning": "Per-step reward of sample i."
+    },
+    {
+     "symbol": "\\pi_\\theta, q",
+     "meaning": "Policy and guiding densities forming the importance weights."
+    }
+   ]
+  },
+  {
+   "latex": "D_{\\mathrm{KL}}(q \\| \\rho) = \\mathbb{E}_q[-r(\\zeta)] - H(q), \\qquad \\rho(\\zeta) \\propto \\exp(r(\\zeta))",
+   "explanation": "The policy step as an information projection: minimizing KL from $q$ to the reward-tilted target $\\rho$ equals maximizing expected reward plus entropy of $q$.",
+   "intuition": "The entropy term -(-H(q)) is the anti-collapse force seen from another angle: among policies that capture the reward structure, GPS picks the most random one.",
+   "symbols": [
+    {
+     "symbol": "q(\\zeta)",
+     "meaning": "Guiding distribution being projected."
+    },
+    {
+     "symbol": "\\rho(\\zeta)",
+     "meaning": "Target distribution tilting q by the exponentiated reward."
+    },
+    {
+     "symbol": "H(q)",
+     "meaning": "Entropy of q."
+    },
+    {
+     "symbol": "D_{\\mathrm{KL}}",
+     "meaning": "Kullback-Leibler divergence."
+    }
+   ]
+  },
+  {
+   "latex": "g(x_t) = \\bar{u}_t + k_t + K_t\\,(x_t - \\bar{x}_t)",
+   "explanation": "Equation 3: the DDP local controller - a linear feedback law around the nominal trajectory $(\\bar{x}_t, \\bar{u}_t)$ with feedforward term $k_t$ and gain $K_t$ computed by the backward-forward recursions.",
+   "intuition": "One DDP solve does not give one trajectory but a steering rule: any state near the nominal path gets corrected back toward it, and rolling this rule from perturbed starts is exactly how guiding distributions are born.",
+   "symbols": [
+    {
+     "symbol": "\\bar{x}_t, \\bar{u}_t",
+     "meaning": "Nominal state and action at time t."
+    },
+    {
+     "symbol": "k_t",
+     "meaning": "Feedforward correction from the recursions."
+    },
+    {
+     "symbol": "K_t",
+     "meaning": "State-feedback gain -Q_(uu,t)⁻¹ Q_(ux,t)."
+    },
+    {
+     "symbol": "g(x_t)",
+     "meaning": "Control command for state xₜ."
+    }
+   ]
+  },
+  {
+   "latex": "\\pi_G(u_t \\mid x_t) = \\exp\\!\\big(Q_t(x_t, u_t) - V_t(x_t)\\big), \\qquad V_t(x_t) = \\log \\int \\exp\\!\\big(Q_t(x_t, u_t)\\big)\\, du_t",
+   "explanation": "Equation 4: the closed-form maximum-entropy guiding policy - an exponential tilt of $Q_t$ normalized by the log-integral $V_t$; with the Gaussian DDP model it is $\\mathcal{G}(u_t;\\, g(x_t),\\, -Q_{uu,t}^{-1})$.",
+   "intuition": "This is the exact optimum of 'match the reward, keep entropy high': probability grows exponentially with Q-value but is renormalized so no action monopolizes it - the same soft-max shape as the log Z regularizer.",
+   "symbols": [
+    {
+     "symbol": "\\pi_G(u_t \\mid x_t)",
+     "meaning": "Maximum-entropy policy over actions at state xₜ."
+    },
+    {
+     "symbol": "Q_t(x_t, u_t)",
+     "meaning": "Quadratic approximation of the value of action uₜ at state xₜ."
+    },
+    {
+     "symbol": "V_t(x_t)",
+     "meaning": "Log-normalizer (soft value) at state xₜ."
+    },
+    {
+     "symbol": "-Q_{uu,t}^{-1}",
+     "meaning": "Covariance of the Gaussian form, from the quadratic reward and dynamics terms."
+    }
+   ]
+  },
+  {
+   "latex": "\\bar{r}(x_t, u_t) = r(x_t, u_t) + \\log \\pi_\\theta(u_t \\mid x_t)",
+   "explanation": "The adapted reward used for adaptive resampling: the task reward plus the log-probability of the action under the current policy.",
+   "intuition": "Adding log π_θ pulls each new DDP solve toward actions the policy already likes, so fresh guiding samples stay relevant as the policy evolves - used in the gait-switching test with 20 samples per iteration.",
+   "symbols": [
+    {
+     "symbol": "\\bar{r}(x_t, u_t)",
+     "meaning": "Adapted per-step reward given to the local optimizer."
+    },
+    {
+     "symbol": "r(x_t, u_t)",
+     "meaning": "Original task reward (e.g. -wᵤ‖u‖² − wᵥ(vₓ − vₓ⁎)² − wₕ(p_y − p_y⁎)²)."
+    },
+    {
+     "symbol": "\\log \\pi_\\theta(u_t \\mid x_t)",
+     "meaning": "Log-policy term biasing toward the current policy's actions."
+    }
+   ]
+  }
+ ],
+ "results_tables": [
+  {
+   "caption": "Walker generalization: mean reward on four unseen test terrains after training on 1 m and 2 m slope segments (50 hidden units, policy cannot perceive the slope).",
+   "columns": [
+    "Test terrain",
+    "GPS",
+    "TBDP",
+    "DDP"
+   ],
+   "rows": [
+    [
+     "test 1",
+     "-828",
+     "-6375",
+     "-8016"
+    ],
+    [
+     "test 2",
+     "-851",
+     "-6643",
+     "-7955"
+    ],
+    [
+     "test 3",
+     "-832",
+     "-7118",
+     "-7885"
+    ],
+    [
+     "test 4",
+     "-806",
+     "-6030",
+     "-7654"
+    ]
+   ],
+   "source": "Figure 4"
+  },
+  {
+   "caption": "Humanoid running: mean reward on four unseen test terrains (63 state dimensions, 200 hidden units, trained on three terrains with 3-degree slopes).",
+   "columns": [
+    "Test terrain",
+    "GPS",
+    "TBDP"
+   ],
+   "rows": [
+    [
+     "test 1",
+     "-161",
+     "-3418"
+    ],
+    [
+     "test 2",
+     "-157",
+     "-3425"
+    ],
+    [
+     "test 3",
+     "-174",
+     "-3787"
+    ],
+    [
+     "test 4",
+     "-184",
+     "-3649"
+    ]
+   ],
+   "source": "Figure 5"
+  },
+  {
+   "caption": "Training and comparison settings shared by all experiments.",
+   "columns": [
+    "Setting",
+    "Value"
+   ],
+   "rows": [
+    [
+     "Policy-search iterations",
+     "80"
+    ],
+    [
+     "Initial guiding samples",
+     "40"
+    ],
+    [
+     "Rollouts per iteration (all methods)",
+     "10"
+    ],
+    [
+     "Guiding samples per guided variant",
+     "40"
+    ],
+    [
+     "Active sample-set cap",
+     "100"
+    ],
+    [
+     "Hidden units (gait comparisons)",
+     "50"
+    ],
+    [
+     "Max policy parameters (walker)",
+     "1256"
+    ],
+    [
+     "Humanoid state dimensions",
+     "63"
+    ],
+    [
+     "Humanoid hidden units",
+     "200"
+    ],
+    [
+     "Motor noise (walker etc.)",
+     "10% of initial-DDP torque std"
+    ],
+    [
+     "Motor noise (humanoid)",
+     "1% of initial-DDP torque std"
+    ],
+    [
+     "wᵣ range (factor-10 adjustments)",
+     "[1e-2, 1e-6]"
+    ]
+   ],
+   "source": "Section 6"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "Mean reward on test terrain",
+   "meaning": "Average episodic reward of the learned policy rolled out on terrains it never saw during training.",
+   "better": "higher",
+   "context": "Each rollout in Figures 4 and 5 is bracketed with its mean reward: GPS stays between -828 and -806 (walker) and -161 to -184 (humanoid), while DDP and TBDP fall by an order of magnitude."
+  },
+  {
+   "name": "Torque usage",
+   "meaning": "Amount of joint torque the learned policy expends relative to the initial DDP solution.",
+   "better": "lower",
+   "context": "The paper reports that GPS policies often use less torque than the initial DDP solutions, so the generalization gain does not come from brute-force actuation."
+  },
+  {
+   "name": "Learning progress over iterations",
+   "meaning": "Whether the method actually learns the target gait within the fixed 80-iteration budget.",
+   "better": "higher",
+   "context": "In Figure 2, only the full GPS learns every gait, matching the reward of the initial example; the unregularized, restart-distribution, non-guided, single-example, policy-gradient, and DAGGER variants all fail to make progress or perform poorly."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "GPS generalizes to unseen terrain; DDP-optimized policies collapse there.",
+   "evidence": "On four test terrains the walker keeps mean rewards of -828 to -806 with GPS, versus -6375 to -6030 for TBDP and -8016 to -7654 for DDP.",
+   "source": "Figure 4"
+  },
+  {
+   "claim": "The same generalization holds on a 63-dimensional humanoid.",
+   "evidence": "GPS runs the 63-dim humanoid with mean rewards of -161 to -184 across test terrains, while TBDP falls over at -3418 to -3787.",
+   "source": "Figure 5"
+  },
+  {
+   "claim": "Guiding samples and the regularizer are both essential.",
+   "evidence": "In the ablation curves, the full algorithm is the one that keeps improving; the unregularized variant fails, the non-guided variant makes no progress, and the restart-distribution and DAGGER variants perform poorly.",
+   "source": "Figure 2"
+  }
+ ],
+ "remember": [
+  "GPS never fits a policy to a single trajectory; it fits it to a mixture of locally optimal trajectory distributions produced by DDP from many initial guesses.",
+  "The regularizer $w_r \\log Z_t$ is what makes the fit safe: without it the policy can collapse onto the highest-weight samples; the unregularized curve in Figure 2 fails.",
+  "The payoff is generalization: a policy distilled from many local solutions walks unseen terrain (Figure 4) and runs a 63-dimensional humanoid (Figure 5), where per-terrain trajectory optimization cannot follow."
+ ],
+ "self_check": [
+  {
+   "q": "Why does GPS sample from a distribution of locally optimal trajectories instead of the DDP trajectory itself?",
+   "a": "A single trajectory is one point in trajectory space; fitting it exactly forces the policy to overfit one initialization. The distribution $q_j$ around each nominal solution encodes how the optimal feedback behaves under state perturbations, and the mixture over $n$ solutions covers multiple gaits and starting conditions."
+  },
+  {
+   "q": "What happens to the objective $\\Phi(\\theta)$ if the regularizer weight $w_r$ is set to zero?",
+   "a": "It reduces to maximizing importance-weighted reward, which is unbounded: the policy can place all its mass on the few samples with the largest weights, yielding a degenerate controller. The $w_r \\log Z_t$ term penalizes exactly that concentration; the paper's unregularized variant fails to learn on every task (Figure 2)."
+  },
+  {
+   "q": "In the gait-switching test, what does the adapted reward $\\bar{r} = r + \\log \\pi_\\theta(u_t|x_t)$ accomplish?",
+   "a": "It adds a log-prior of the current policy's actions, biasing each DDP solve toward regions the policy already visits, so the new guiding samples (20 per iteration there: 10 on-policy plus 10 adaptive) stay relevant to the current policy instead of describing the old gait."
+  }
+ ],
+ "glossary": [
+  {
+   "term": "DDP",
+   "explanation": "Differential dynamic programming: linearizes the dynamics and quadratizes the reward around a nominal trajectory, then solves the resulting LQ problem with backward-forward recursions; it returns a local feedback controller and finds one locally optimal trajectory per initialization, which is why DDP solutions do not transfer across terrains."
+  },
+  {
+   "term": "guiding distribution",
+   "explanation": "A distribution over trajectories built around each locally optimal solution by rolling its linear controller forward; the mixture of these is the data the policy imitates."
+  },
+  {
+   "term": "importance sampling",
+   "explanation": "Estimating an expectation under one distribution using samples from another, reweighted by the density ratio; here $\\pi_\\theta$ against $q$, self-normalized by $Z$."
+  },
+  {
+   "term": "log-normalizer regularizer",
+   "explanation": "The $w_r \\log Z_t$ term in $\\Phi(\\theta)$: the log of the summed importance weights, acting as a soft maximum that prevents the policy from concentrating on few samples."
+  },
+  {
+   "term": "information projection",
+   "explanation": "Finding the closest distribution to a target in KL divergence; GPS's policy step projects the guiding mixture onto the reward-tilted target $\\rho \\propto \\exp(r)$."
+  },
+  {
+   "term": "adaptive resampling",
+   "explanation": "Refreshing the sample set from the current best policy, optionally by re-solving DDP with a reward adapted toward the policy's actions."
+  }
+ ],
+ "discussion_questions": [
+  "GPS's policy step is an information projection onto $\\rho \\propto \\exp(r)$. Which later algorithms reuse this KL-regularized view of policy improvement?",
+  "The active set is capped at 100 samples and old ones are replaced by resampling from the best policy. What would happen to the guiding mixture, and to the importance weights, if the cap were removed?",
+  "DDP supplies Gaussian-like guiding distributions. Could a plain policy-gradient method with the same $\\log Z$ regularizer replace it, and what would the variance look like on a 500-step task?",
+  "All experiments are in simulation with hand-shaped rewards. What additional failure modes - actuator delay, state estimation error, reward misspecification - would appear before deploying a GPS policy on hardware?"
+ ],
+ "sources": [
+  "https://proceedings.mlr.press/v28/levine13.pdf",
+  "http://graphics.stanford.edu/projects/gpspaper/index.htm"
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "Markov decision processes",
+   "one_line": "States, actions, transitions, and rewards - the formal setting for sequential decision making.",
+   "learn": null
+  },
+  {
+   "concept": "Policy gradient / REINFORCE",
+   "one_line": "Estimating $\\nabla J(\\theta)$ from rollout rewards; GPS is a fix for its variance problem.",
+   "learn": null
+  },
+  {
+   "concept": "Trajectory optimization (DDP/DDP)",
+   "one_line": "Second-order optimization over whole trajectories, returning locally optimal motions and local feedback laws.",
+   "learn": null
+  },
+  {
+   "concept": "Gaussians and KL divergence",
+   "one_line": "Guiding distributions are Gaussian-like; the policy step is a KL projection onto a reward-tilted target.",
+   "learn": null
+  },
+  {
+   "concept": "Importance sampling",
+   "one_line": "Reweighting samples from one distribution to estimate expectations under another - the engine of the policy step.",
+   "learn": null
+  }
+ ],
+ "diagram": {
+  "mermaid": "flowchart TD\n    A[\"n initial guesses\"] --> B[\"DDP: n locally optimal solutions\"]\n    B --> C[\"guiding distributions q_j (linear feedback rollouts)\"]\n    C --> D[\"fused mixture q = (1/n) sum q_j\"]\n    D --> E[\"sample set S: 40 guiding + 10 rollouts/iter, cap 100\"]\n    E --> F[\"policy step: maximize Phi with w_r log Z_t (L-BFGS)\"]\n    F --> G[\"rollout pi_theta + optional adaptive resampling\"]\n    G --> H{\"beats current best?\"}\n    H -- yes --> I[\"theta* = theta_k, w_r / 10 (clamp 1e-2..1e-6)\"]\n    H -- no --> J[\"w_r * 10\"]\n    I --> E\n    J --> E\n    I --> K[\"return pi_theta* after 80 iterations\"]",
+  "caption": "One GPS iteration: trajectory optimization produces guiding distributions, the policy is fit to samples from their mixture with a log-normalizer regularizer, and the best policy is kept while wᵣ adapts."
+ },
+ "animation": {
+  "src": "assets/anim/gps-icml2013.js",
+  "caption": "Six scenes: from policy-gradient variance to the guiding-sample loop, the regularizer, and the final generalization numbers on unseen terrain."
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/gps-icml2013/fig1.png",
+   "label": "Figure 1",
+   "section": "idea",
+   "what_to_see": "Green lines are samples from learned policies; black is the DDP solution. For swimmer, hopper, and walker, each learned root trajectory follows the optimal DDP path closely.",
+   "caption": "Figure 1. Plots of the root trajectory for the swimmer, hopper, and walker. The green lines are samples from learned policies, and the black line is the DDP solution."
+  },
+  {
+   "file": "assets/figs/gps-icml2013/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "Mean reward per iteration for swimmer, hopper, and walker at two sizes. Red 'complete GPS' climbs to the dashed initial-trajectory level; non-guided, unregularized, single example, and DAGGER lines stall far below.",
+   "caption": "Figure 2. Comparison of guided policy search (GPS) with ablated variants and prior methods. Our method successfully learns each gait, while methods that do not use guiding samples or regularization fail to make progress. All methods use 10 rollouts per iteration. Guided variants (GPS, unregularized, restart, DAGGER) also use 40 guiding samples."
+  },
+  {
+   "file": "assets/figs/gps-icml2013/fig3.png",
+   "label": "Figure 3",
+   "section": "results",
+   "what_to_see": "Left: mean reward as the incline location slides from -4.0m to 4.0m; GPS stays flat near zero while DDP collapses. Right: at the +1.2m incline, GPS and TBDP rollouts stay smooth; DDP falls.",
+   "caption": "Figure 3. Comparison of GPS, TBDP, and DDP at varying incline locations (left) and plots of their rollouts (right). GPS and TBDP generalized to all incline locations."
+  },
+  {
+   "file": "assets/figs/gps-icml2013/fig4.png",
+   "label": "Figure 4",
+   "section": "results",
+   "what_to_see": "Walker rollouts on four unseen test terrains with mean rewards in brackets. Red GPS lines stay smooth at rewards near -800; blue TBDP tangles and falls mid-run; black DDP collapses at about -8000.",
+   "caption": "Figure 4. Rollouts of GPS, TBDP, and DDP on test terrains, shown as colored trajectories, with mean rewards in brackets. All DDP rollouts and most TBDP rollouts fall within a few steps, and all TBDP rollouts fall before reaching the end, while GPS generalizes successfully."
+  },
+  {
+   "file": "assets/figs/gps-icml2013/fig5.png",
+   "label": "Figure 5",
+   "section": "results",
+   "what_to_see": "Humanoid running on four test terrains with mean rewards in brackets. GPS (red) keeps running upright; TBDP (blue) loses balance near the end. The right shows the 3D humanoid model used.",
+   "caption": "Figure 5. Humanoid running on test terrains, with mean rewards in brackets (left), along with illustrations of the 3D humanoid model (right). Our approach again successfully generalized to the test terrains, while the TBDP policy is unable to maintain balance."
+  }
+ ],
+ "article": "Why does a neural-network policy trained with plain policy gradients fail to walk, while a classic controller succeeds? Guided Policy Search (GPS), by Sergey Levine and Vladlen Koltun (ICML 2013), answers with a two-tool compromise: trajectory optimization produces excellent but narrow solutions, and neural policies are fit to samples drawn from many of those solutions at once, instead of being pushed uphill by noisy reward estimates.\n\n**The two failure modes.** Policy-gradient methods such as REINFORCE scale the gradient by the return of an entire rollout, so their variance grows with horizon length; on a 500-step walking task with sparse-shaped torque rewards, the policy rarely improves. At the other extreme, trajectory optimizers like DDP or DDP exploit second-order structure and find locally optimal motions fast - but a single optimization returns a single open-loop trajectory tuned to one initial state. Change the terrain slightly and it fails, because it never learned a state-feedback policy.\n\n**The core idea: many local optima, pooled.** GPS starts from $n$ initial guesses - in the paper's experiments these come from demonstrations, motion capture, or a prior locomotion system - and runs DDP from each, producing $n$ locally optimal trajectory distributions $q_j$ - Gaussians centered on locally optimal state-action sequences, obtained by rolling out the local linear-quadratic feedback controllers. Each $q_j$ is narrow: it is only reliable near its own optimum. The trick is to fuse them into one broad mixture $q(u_{1:T} \\mid x_1) = \\frac{1}{n}\\sum_j q_j(u_{1:T} \\mid x_1)$ and treat that mixture as the data. Sampling trajectories from the mixture is cheap, needs no rewards, and explores the space of locally good behaviors.\n\n**Turning samples into a policy step.** The policy $\\pi_\\theta$ is fit to the samples by importance-weighted maximum likelihood. Directly maximizing $\\mathbb{E}_q[\\log \\pi_\\theta]$ is biased and collapses onto the single most likely mode; GPS instead maximizes a self-normalized estimator with a log-normalizer regularizer $\\Phi$, whose key term is $w_r \\log Z_t$ with $w_r$ adapted by comparing the new rollout's return to the current best: if the rollout is worse, $w_r$ grows (up to a factor of 10), forcing the policy toward the high-reward region; if better, $w_r$ shrinks. The paper states the projection view directly: a good guiding distribution is the I-projection of $\\rho(\\zeta) \\propto \\exp(r(\\zeta))$, since $D_{\\mathrm{KL}}(q \\| \\rho) = \\mathbb{E}_q[-r(\\zeta)] - H(q)$ - reward plus entropy; with adaptive guiding the target becomes $\\rho_\\theta(\\zeta) \\propto \\exp(r(\\zeta))\\pi_\\theta(\\zeta)$, which DDP obtains by optimizing the adapted reward $\\bar{r}(x_t, u_t) = r(x_t, u_t) + \\log \\pi_\\theta(u_t | x_t)$.\n\n**The algorithm in one loop.** Each of 80 iterations: keep an active set of samples (40 guiding samples from the fused mixture plus 10 rollouts of the current policy, capped at 100); run L-BFGS twice on $\\Phi$ with adaptive importance weights; roll out $\\pi_\\theta$ on the real simulator with 10% (or 1%) torque noise; adaptively resample states when the policy drifts far from the guiding distribution; compare returns and update $w_r$ and $\\theta^*$. No reward gradient ever flows into the policy - rewards only enter through resampling and $w_r$.\n\n**What the numbers show.** On a MuJoCo walker trained on flat ground and tested on four unseen terrains (Figure 4), GPS reaches mean rewards of $-828$ to $-806$, while trajectory-descent-by-bootstrapping (TBDP) manages $-6375$ to $-6030$ and DDP collapses at $-8016$ to $-7654$ - roughly ten times worse. On a 63-dimensional humanoid with 200 hidden units (Figure 5), GPS averages $-161$ to $-184$ while TBDP falls over at $-3418$ to $-3787$. Ablations (Figure 2) are decisive: every variant that drops the guiding samples or the regularization fails to make progress or performs poorly - only the full method learns each gait.\n\n**Why it still matters.** GPS is an early and clean instance of the imitation-style RL loop that later powered large-scale robot learning and RLHF-era practice: generate data with a strong but narrow optimizer, fit a general policy to it, and let the policy's own rollouts keep the data distribution honest. The skeleton outlived the paper - though DAgger, which GPS cites and benchmarks against, is a 2011 predecessor rather than a descendant, already fitting policies to guidance instead of raw returns. Later work keeps the same rule: trajectory-optimization distillation in robot learning, and the guided-diffusion family in generative modeling - never optimize the general model directly where local optimization can do the work for you.",
+ "figure_anim": {
+  "figure": "assets/figs/gps-icml2013/fig1.png",
+  "source": "Figure 1. Plots of the root trajectory for the swimmer, hopper, and walker. The green lines are samples from learned policies, and the black line is the DDP solution.",
+  "steps": [
+   {
+    "caption": "One method, three simulated tasks: can GPS learn controllers that match trajectory optimization? Swimmer (left), hopper (center), walker (right). Green lines are samples from the learned policies; the black line is the DDP solution.",
+    "focus": null
+   },
+   {
+    "caption": "Swimmer (left): a planar swimmer propels itself by undulating its segments. Its root trajectory from the learned GPS policy (green) wiggles along the same path as the DDP optimal solution (black) — the local fit recovered the optimum.",
+    "focus": [
+     [
+      0.0,
+      0.3,
+      0.32,
+      0.78
+     ]
+    ]
+   },
+   {
+    "caption": "Hopper (center): a one-legged hopper must bound forward repeatedly. The green curve over the poses is the torso's root trajectory of a learned-policy rollout, again tracking the black DDP solution hop after hop.",
+    "focus": [
+     [
+      0.33,
+      0.02,
+      0.665,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Walker (right): a two-dimensional humanoid must walk without falling. The learned policy's samples (green) follow the DDP reference (black) across the whole walk, showing the fitted policy matches the locally optimal controller.",
+    "focus": [
+     [
+      0.68,
+      0.02,
+      0.995,
+      0.98
+     ]
+    ]
+   },
+   {
+    "caption": "Across all three systems, policy samples track the DDP solutions — GPS distills locally optimal trajectories into one neural policy. Figure 5 then tests such learned policies on randomized terrains, where local optimizers alone fail.",
+    "focus": null
+   }
+  ]
+ }
+}

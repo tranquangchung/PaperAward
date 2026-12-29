@@ -50,33 +50,33 @@
   "pdf_url": "https://arxiv.org/pdf/2304.07193",
   "code_url": "https://github.com/facebookresearch/dinov2",
   "tldr": "DINOv2 asks what self-supervised learning could do with large, clean, curated data. Training a ViT with DINO+iBOT losses on 142M retrieved images yields frozen features that beat every prior self-supervised method and rival text-supervised CLIP.",
-  "why_it_matters": "Before DINOv2, self-supervised features could match supervised pretraining on ImageNet linear probes but still lagged weakly supervised (text-guided) models on most dense and instance-level tasks, and usually needed finetuning to be useful. DINOv2 showed that a purely self-supervised recipe can produce frozen features that match or surpass weakly supervised models such as OpenCLIP on most benchmarks at both image and pixel level, making it a drop-in backbone for segmentation, depth estimation and retrieval pipelines that never see labels. It also demonstrated that scalable, fully automatic data curation via nearest-neighbor retrieval from uncurated web data is a viable alternative to hand-collected corpora, and the released models, weights and LVD-142M pipeline became a default backbone choice across the vision community.",
+  "why_it_matters": "Before DINOv2, self-supervised features could match supervised pretraining on ImageNet linear probes but still lagged weakly supervised (text-guided) models on most dense and instance-level tasks, and usually needed finetuning to be useful. DINOv2 showed that a purely self-supervised recipe can produce frozen features that match or surpass weakly supervised models such as OpenCLIP on most benchmarks at both image and pixel level, making it a drop-in backbone for segmentation, depth estimation and retrieval pipelines that never see labels. It also demonstrated that scalable, fully automatic data curation via nearest-neighbor retrieval from uncurated web data is a viable alternative to hand-collected corpora, and the released models became a popular backbone choice across the vision community.",
   "prerequisites": "- Image classification and the ImageNet benchmark suite (linear probing, k-NN evaluation, finetuning)\n- Vision Transformers: patch embedding, class token, attention\n- Self-supervised representation learning: contrastive methods vs. distillation-based methods (BYOL, DINO)\n- Masked image modeling (BEiT, iBOT, MAE)\n- Knowledge distillation and exponential moving average (EMA) teachers\n- Sinkhorn-Knopp optimal transport and centering\n- Basic large-scale distributed training concepts (mixed precision, FSDP, gradient all-reduce)\n- Nearest-neighbor search and product quantization (optional, for the data-curation sections)",
   "problem": "Discriminative self-supervised learning (SSL) had reached parity with supervised pretraining on ImageNet linear evaluation, but two gaps remained. First, SSL features were weak at the pixel level: segmentation and depth pipelines needed either finetuning or task-specific decoders to extract dense information. Second, weakly supervised models trained on text-image pairs (CLIP, OpenCLIP, SWAG, EVA-CLIP) dominated instance recognition, robustness and fine-grained benchmarks, and no label-free recipe could match them out of the box. At the same time, the strongest SSL results leaned on carefully curated but relatively small datasets (ImageNet-22k, ~14M images), while raw web-scale data was known to be noisy, duplicated and contaminated with evaluation benchmarks. Finally, training 1B-parameter ViTs with student-teacher SSL objectives was extremely memory-hungry: a standard DistributedDataParallel setup keeps four float32 model replicas (student, teacher, and two AdamW moment estimates), which does not fit on a single GPU for billion-parameter models. DINOv2 targets all three problems at once: a recipe that produces frozen features competitive with weakly supervised models at image and pixel level, an automatic curation pipeline that scales data beyond ImageNet-22k, and an implementation that makes billion-parameter SSL training practical.",
-  "method": "Data curation (LVD-142M). The authors build a curated corpus of 142,109,386 images by combining datasets used as-is (ImageNet-22k with 14.2M images, ImageNet-1k train split, Google Landmarks v2, Mapillary SLS) with retrieval-augmented expansions of smaller curated sets (fine-grained classification, segmentation, depth, and retrieval datasets). Retrieval queries a large uncurated pool built from a publicly available repository of crawled web data: URLs are extracted from <img> tags, unsafe or restricted domains are discarded, and images are post-processed with PCA-hash deduplication, NSFW filtering, and face blurring, yielding 1.2B unique images. This pool is then copy-deduplicated with the pipeline of Pizzi et al. (2022), keeping one representative per connected component of a k-NN graph (self-deduplication: 1.1B images), and finally relatively deduplicated with a stricter threshold against the train and test splits of every evaluation benchmark (744M images remaining). Similarity is cosine similarity between features of a self-supervised ViT-H/16 pretrained on ImageNet-22k; indices use Faiss with inverted-file and product quantization on GPUs. For datasets larger than 1M images, sample-based retrieval collects a fixed number of nearest neighbors per query image; for smaller datasets, the pool is clustered with distributed k-means and cluster-based retrieval picks images from clusters associated with each dataset, capped at 1M images per dataset to keep LVD-142M balanced. The whole pipeline runs on 20 nodes with 8 V100-32GB GPUs in under two days.\n\nPretraining objective. DINOv2 trains a ViT student and an EMA teacher with a combination of three loss terms. The image-level DINO loss compares prototype-score distributions of the class token from different crops: the teacher output goes through a softmax plus centering (implemented with three Sinkhorn-Knopp iterations instead of a moving average), the student uses a plain softmax, and the loss is the cross-entropy L_DINO = -sum p_t log p_s. The patch-level iBOT loss is a masked-image-modeling term: a random subset of patches is masked in the student input but not in the teacher; the student iBOT head predicts the teacher's visible patch-token prototypes at the masked positions, again via cross-entropy L_iBOT = -sum_i p_ti log p_si. Both losses use separate learnable MLP projection heads; unlike the original iBOT paper, untying the DINO and iBOT heads works better at this scale. A KoLeo regularizer, derived from the Kozachenko-Leonenko differential entropy estimator, is applied with weight 0.1 to the class tokens of the first global crop within each GPU: L_koleo = -(1/n) sum log(d_n,i), where d_n,i is the distance from x_i to its nearest neighbor among the other batch vectors, encouraging features to spread uniformly instead of collapsing. At the end of pretraining, the input resolution is briefly increased to 518x518, which adapts the model to dense prediction tasks at a fraction of the cost of full high-resolution training.\n\nEfficient implementation. The authors reimplement FlashAttention for lower memory and higher speed on attention layers, pack multiple images into one sequence with a block-diagonal attention mask so attention never crosses sequences, and make stochastic depth efficient by skipping the computation of dropped residual branches entirely. Training uses Fully-Sharded Data Parallelism: the four float32 replicas required by SSL (student, teacher, two AdamW moments) cost 16 GB per GPU for a billion-parameter model under DDP, and FSDP shards them across GPUs. Gradients of the backbone are all-reduced in float16 (MLP-head gradients stay float32), cutting communication by roughly 50% versus DDP. Altogether the implementation runs about 2x faster than the iBOT codebase using only 1/3 of the memory, enabling batch sizes of 3072 for 625k iterations with AdamW, 100k warmup, weight decay on a cosine schedule from 0.04 to 0.2, teacher momentum on a cosine schedule from 0.994 to 1, LayerScale initialized at 1e-5, and float16 precision.\n\nDistillation. For the smaller ViT-S/14, ViT-B/14 and ViT-L/14 models, the frozen ViT-g/14 (1.1B parameters, embedding dim 1536, 24 heads, 40 blocks, SwiGLU FFN) serves as teacher. Students are trained with the iBOT loss on both global crops, without masking or stochastic depth, and a spare EMA of the student is kept as the final model. Distilled ViT-L outperforms the same architecture trained from scratch on all 12 benchmarks evaluated, validating distillation as the default route to small models.",
+  "method": "Data curation (LVD-142M). The authors build a curated corpus of 142,109,386 images by combining datasets used as-is (ImageNet-22k with 14.2M images, ImageNet-1k train split, Google Landmarks v2, Mapillary SLS) with retrieval-augmented expansions of smaller curated sets (fine-grained classification, segmentation, depth, and retrieval datasets). Retrieval queries a large uncurated pool built from a publicly available repository of crawled web data: URLs are extracted from <img> tags, unsafe or restricted domains are discarded, and images are post-processed with PCA-hash deduplication, NSFW filtering, and face blurring, yielding 1.2B unique images. This pool is then copy-deduplicated with the pipeline of Pizzi et al. (2022), keeping one representative per connected component of a k-NN graph (self-deduplication: 1.1B images), and finally relatively deduplicated with a stricter threshold against the train and test splits of every evaluation benchmark (744M images remaining). Similarity is cosine similarity between features of a self-supervised ViT-H/16 pretrained on ImageNet-22k; indices use Faiss with inverted-file and product quantization on GPUs. For datasets larger than 1M images, sample-based retrieval collects a fixed number of nearest neighbors per query image; for smaller datasets, the pool is clustered with distributed k-means and cluster-based retrieval picks images from clusters associated with each dataset, capped at 1M images per dataset to keep LVD-142M balanced. The whole pipeline runs on 20 nodes with 8 V100-32GB GPUs in under two days.\n\nPretraining objective. DINOv2 trains a ViT student and an EMA teacher with a combination of three loss terms. The image-level DINO loss compares prototype-score distributions of the class token from different crops: the teacher output goes through a softmax plus centering (implemented with three Sinkhorn-Knopp iterations instead of a moving average), the student uses a plain softmax, and the loss is the cross-entropy L_DINO = -sum $p_t \\log p_s$. The patch-level iBOT loss is a masked-image-modeling term: a random subset of patches is masked in the student input but not in the teacher; the student iBOT head predicts the teacher's visible patch-token prototypes at the masked positions, again via cross-entropy $L_{iBOT} =$ -sum_i p_ti log p_si. Both losses use separate learnable MLP projection heads; unlike the original iBOT paper, untying the DINO and iBOT heads works better at this scale. A KoLeo regularizer, derived from the Kozachenko-Leonenko differential entropy estimator, is applied with weight 0.1 to the class tokens of the first global crop within each GPU: L_koleo = -(1/n) sum $\\log(d_n,i)$, where $d_n,i$ is the distance from $x_i$ to its nearest neighbor among the other batch vectors, encouraging features to spread uniformly instead of collapsing. At the end of pretraining, the input resolution is briefly increased to 518x518, which adapts the model to dense prediction tasks at a fraction of the cost of full high-resolution training.\n\nEfficient implementation. The authors reimplement FlashAttention for lower memory and higher speed on attention layers, pack multiple images into one sequence with a block-diagonal attention mask so attention never crosses sequences, and make stochastic depth efficient by skipping the computation of dropped residual branches entirely. Training uses Fully-Sharded Data Parallelism: the four float32 replicas required by SSL (student, teacher, two AdamW moments) cost 16 GB per GPU for a billion-parameter model under DDP, and FSDP shards them across GPUs. Gradients of the backbone are all-reduced in float16 (MLP-head gradients stay float32), cutting communication by roughly 50% versus DDP. Altogether the implementation runs about 2x faster than the iBOT codebase using only 1/3 of the memory, enabling batch sizes of 3072 for 625k iterations with AdamW, 100k warmup, weight decay on a cosine schedule from 0.04 to 0.2, teacher momentum on a cosine schedule from 0.994 to 1, LayerScale initialized at 1e-5, and float16 precision.\n\nDistillation. For the smaller ViT-S/14, ViT-B/14 and ViT-L/14 models, the frozen ViT-g/14 (1.1B parameters, embedding dim 1536, 24 heads, 40 blocks, SwiGLU FFN) serves as teacher. Students are trained with the iBOT loss on both global crops, without masking or stochastic depth, and a spare EMA of the student is kept as the final model. Distilled ViT-L outperforms the same architecture trained from scratch on all 12 benchmarks evaluated, validating distillation as the default route to small models.",
   "key_equations": [
     {
       "latex": "{\\mathcal{L}}_{iBOT} = -\\sum_{i} p_{ti} \\log p_{si}",
-      "explanation": "The shared form of the DINO and iBOT losses. The teacher (EMA copy) maps a view to a centered probability distribution over 128k prototypes; the student must match it. DINO applies this to global [CLS] tokens, iBOT to masked patch tokens, so features work at both image and pixel level.",
+      "explanation": "The shared form of the DINO and iBOT losses. The teacher (EMA copy) maps a token to a centered probability distribution over prototypes; the student must match it. Written here for iBOT, where i runs over masked patches; DINO applies the same cross-entropy to [CLS] tokens of different crops, so features work at both image and pixel level.",
       "intuition": "The teacher's confident cluster assignments become the labels; the student chases them.",
       "symbols": [
         {
           "symbol": "p_{ti}",
-          "meaning": "teacher probability for prototype i (centered softmax)"
+          "meaning": "teacher prototype distribution for patch i (centered)"
         },
         {
           "symbol": "p_{si}",
-          "meaning": "student probability for prototype i"
+          "meaning": "student prototype distribution for masked patch i"
         },
         {
           "symbol": "i",
-          "meaning": "index over 128,000 prototypes"
+          "meaning": "index over the masked patches"
         }
       ]
     },
     {
       "latex": "{\\mathcal{L}}_{\\mathrm{koleo}} = -\\frac{1}{n} \\sum_{i} \\log(d_{n,i})",
-      "explanation": "A regularizer added to the student loss. d_n,i is the distance from feature i to its nearest neighbor in the batch; maximizing that distance spreads feature vectors out instead of letting them collapse into a tight clump.",
+      "explanation": "A regularizer added to the student loss. $d_n,i$ is the distance from feature i to its nearest neighbor in the batch; maximizing that distance spreads feature vectors out instead of letting them collapse into a tight clump.",
       "intuition": "Push feature vectors apart so they fill the space instead of collapsing.",
       "symbols": [
         {
@@ -85,19 +85,19 @@
         },
         {
           "symbol": "n",
-          "meaning": "batch size (up to 3,072 in DINOv2)"
+          "meaning": "number of features in the batch on one GPU"
         }
       ]
     }
   ],
-  "experiments": "Ablations (Table 1, ViT-Large trained on ImageNet-22k, k-NN / linear Top-1): the iBOT baseline scores 72.9 / 82.3; the authors' reproduction 74.5 / 83.2; adding LayerScale and stochastic depth 75.4 / 82.0; 128k prototypes 76.6 / 81.9; KoLeo 78.9 / 82.5; SwiGLU FFN 78.7 / 83.1; patch size 14 78.9 / 83.5; teacher momentum 0.994 79.4 / 83.6; tweaked warmup 80.5 / 83.8; batch size 3k 81.7 / 84.7; Sinkhorn-Knopp centering 81.7 / 84.7; and untying the DINO/iBOT heads gives the final DINOv2 recipe at 82.0 / 84.5. Loss-component ablations (Table 3): KoLeo improves Oxford-M instance retrieval by more than 8% (55.6 to 63.9), and the iBOT MIM term is critical for dense prediction, giving almost 3% improvement on ADE-20k segmentation (44.2 to 47.1 mIoU). Data ablation (Table 2, ViT-g/14, same iteration count): ImageNet-22k yields 85.9 (INet-1k) / 73.5 (Im-A) / 46.6 (ADE-20k) / 62.5 (Oxford-M) / 81.1 (iNat2018) / 85.6 (iNat2021) / 67.0 (Places205); a random 142M-image uncurated sample yields 83.3 / 59.4 / 48.5 / 54.3 / 68.0 / 76.4 / 67.2; LVD-142M yields 85.8 / 73.9 / 47.7 / 64.6 / 82.3 / 86.4 / 67.6, matching ImageNet-22k on ImageNet-1k while beating it everywhere else, with larger models benefiting more from LVD-142M. Distillation (Fig. 5): the distilled ViT-L/14 beats the from-scratch ViT-L/14 on all 12 benchmarks (e.g. 86.3 vs 84.5 ImageNet-1k linear, 73.3 vs 72.2 ADE-20k, 76.3 vs 71.3 retrieval). Resolution (Fig. 6, ViT-L/16 on ImageNet-1k): training at 416x416 is approximately 3x more compute-intensive than at 224, but a short 10k-iteration phase at 416x416 at the end of 224 training is almost as good for a fraction of the compute. Main results: on ImageNet-1k linear evaluation (Table 4) DINOv2 ViT-g/14 reaches 83.5 k-NN / 86.5 linear / 89.6 ReaL / 78.4 V2, a +4.2% improvement over the previous SSL state of the art (iBOT ViT-L/16 at 82.3 linear), surpassing OpenCLIP ViT-G/14 (86.2) by +0.3% and EVA-CLIP ViT-g/14 (86.4) by +0.1%, with ImageNet-V2 +1.0% versus EVA-CLIP; MAE ViT-H/14 collapses to 49.4 / 76.6 under this protocol. Finetuning (Table 5) adds 2.0-2.2 points (86.5 to 88.5 at resolution 224, +2.0; 86.7 to 88.9 at 448, +2.2), while the best finetuned 88.9% remains 2.2% below the absolute state of the art 91.1% (Chen et al., 2023a). Robustness (Table 6, linear probes at 224): ViT-g/14 scores 75.9 ImageNet-A / 78.8 ImageNet-R / 28.2 ImageNet-C / 62.5 Sketch, i.e. +29.6%, +22.1% and +23.0% over iBOT ViT-L/16 on A, R and Sketch respectively; it improves on the best weakly supervised model on ImageNet-A but lags on R and Sketch. Other classification (Table 7): +8.6% on iNaturalist 2018 and +9.7% on iNaturalist 2021 versus OpenCLIP ViT-G/14, slightly behind on Places205 (-2.3%); on video it matches OpenCLIP on UCF-101 and Kinetics-400 (+0.1% and +0.5%) and outperforms it on SSv2 (+2.5%). SimCLR-12 (Table 8): average 92.1 for ViT-g/14 versus 91.9 OpenCLIP ViT-G/14, 86.6 iBOT ViT-L/16, 85.1 DINO ViT-B/8 and 78.0 MAE ViT-H/14, with +14.8% on Stanford Cars versus DINO ViT-B/8 and +14.8% on FGVC-Aircraft versus iBOT ViT-L/16, while trailing OpenCLIP on SUN (-5.3%) and Cars (-4.7%). Instance retrieval (Table 9): features significantly outperform both SSL (+41% mAP on Oxford-Hard) and weakly supervised (+34% mAP) alternatives; ViT-L/14 reaches 75.1 / 54.0 on Oxford-Medium/Hard and 92.7 / 83.5 on Paris-Medium/Hard. Segmentation (Table 10, frozen backbone): ViT-g/14 with a linear head gets 49.0 ADE20k / 71.3 Cityscapes / 83.0 VOC, and with the boosted recipe (concatenating the last 4 layers, resolution 640, multiscale test-time augmentation) 53.0 / 81.0 / 86.2, versus reported state of the art 62.9 / 86.9 / 89.0; plugging the frozen backbone into a ViT-Adapter with a Mask2former head (66% of weights frozen) reaches 60.2 mIoU on ADE20k, close to the 62.9 state of the art, with segmentation training taking 28 hours on 16 V100 GPUs. Depth (Table 11): ViT-g/14 with a linear head (lin.1) achieves 0.344 RMSE on NYUd, 2.62 on KITTI, and generalizes zero-shot from NYUd to SUN RGB-D at 0.402, surpassing the best SSL and weakly supervised features; the lin.4 variant concatenates tokens from layers {3,6,9,12} for ViT-S/B, {5,12,18,24} for ViT-L and {10,20,30,40} for ViT-g. Fairness (Table 12, Dollar Street: 16,073 images, 289 households, 54 countries, 94 concepts): DINOv2 ViT-g/14 scores 67.4 / 83.3 / 90.5 across low/medium/high income (SEERv2: 59.7 / 78.5 / 86.6) and 74.0 / 81.6 / 86.2 / 89.7 across Africa/Asia/Americas/Europe (SEERv2: 65.9 / 76.3 / 81.1 / 85.6), yet performance still drops 25.7% in Africa relative to Europe and high-income households outperform low-income ones by 31.7%. Environmental impact (Table 14): reproducing DINOv2-g is estimated at 22,016 GPU-hours on A100-40GB (400W, PUE 1.1), i.e. 9.7 MWh and 3.7 tCO2eq, versus 22.4 MWh and 118.9 MWh to retrain OpenCLIP ViT-L and ViT-G in the same data center.",
-  "limitations": "- No language branch: DINOv2 features cannot do zero-shot classification or text-image retrieval the way CLIP-style weakly supervised models can; the paper's future work mentions building a language-enabled system on top of the visual features.\n- Weakly supervised models still win on several benchmarks: DINOv2 lags OpenCLIP on ImageNet-R, ImageNet-Sketch, SUN and Stanford Cars, and finetuned DINOv2 (88.9%) remains 2.2% below the absolute ImageNet-1k state of the art (91.1%).\n- Dense prediction with frozen features still trails task-specific state of the art: 53.0 vs 62.9 mIoU on ADE20k and 81.0 vs 86.9 on Cityscapes with the boosted linear recipe.\n- The curation pipeline depends on a proprietary repository of 1.2B crawled web images; the released LVD-142M build scripts require access to comparable data, and web imagery raises privacy and consent concerns even after NSFW filtering and face blurring.\n- Evaluation practice reports the best linear-probe accuracy from a grid search on the validation set (common practice, but mildly optimistic), and benchmark test splits had to be aggressively deduplicated against the training pool to keep comparisons honest.\n- Fairness gaps persist: despite being fairer than the SEERv2 baseline, the model still shows a 25.7% performance drop in Africa relative to Europe and a 31.7% high-vs-low income gap on Dollar Street.\n- Benefits concentrate at scale: the strongest results require the 1.1B-parameter ViT-g, and smaller models only reach their quality through distillation from that teacher.",
-  "impact": "DINOv2 became a default frozen backbone across the vision community: segmentation pipelines (ViT-Adapter-style setups), depth and correspondence methods, retrieval systems, and multimodal models that need strong vision-only features all build on it. It settled an important debate by showing that purely self-supervised training, with the right data curation and objective, can match weakly supervised features without finetuning, which reshaped how foundation models are pretrained. The automatic retrieval-based curation recipe (LVD-142M) influenced subsequent large-scale datasets, and the efficient implementation tricks (sequence packing, sharded SSL training, float16 communication) became standard practice for billion-parameter ViT training. Meta released the models, code and dataset-building pipeline openly, and the paper was published in TMLR in 2024.",
+  "experiments": "Ablations (Table 1, ViT-Large trained on ImageNet-22k, k-NN / linear Top-1): the iBOT baseline scores 72.9 / 82.3; the authors' reproduction 74.5 / 83.2; adding LayerScale and stochastic depth 75.4 / 82.0; 128k prototypes 76.6 / 81.9; KoLeo 78.9 / 82.5; SwiGLU FFN 78.7 / 83.1; patch size 14 78.9 / 83.5; teacher momentum 0.994 79.4 / 83.6; tweaked warmup 80.5 / 83.8; batch size 3k 81.7 / 84.7; Sinkhorn-Knopp centering 81.7 / 84.7; and untying the DINO/iBOT heads gives the final DINOv2 recipe at 82.0 / 84.5. Loss-component ablations (Table 3): KoLeo improves Oxford-M instance retrieval by 8.3 points (55.6 to 63.9), and the iBOT MIM term is critical for dense prediction, giving almost 3% improvement on ADE-20k segmentation (44.2 to 47.1 mIoU). Data ablation (Table 2, ViT-g/14, same iteration count): ImageNet-22k yields 85.9 (INet-1k) / 73.5 (Im-A) / 46.6 (ADE-20k) / 62.5 (Oxford-M) / 81.1 (iNat2018) / 85.6 (iNat2021) / 67.0 (Places205); a random 142M-image uncurated sample yields 83.3 / 59.4 / 48.5 / 54.3 / 68.0 / 76.4 / 67.2; LVD-142M yields 85.8 / 73.9 / 47.7 / 64.6 / 82.3 / 86.4 / 67.6, matching ImageNet-22k on ImageNet-1k while beating it everywhere else, with larger models benefiting more from LVD-142M. Distillation (Fig. 5): the distilled ViT-L/14 beats the from-scratch ViT-L/14 on all 12 benchmarks (e.g. 86.3 vs 84.5 ImageNet-1k linear, 73.3 vs 72.2 ADE-20k, 76.3 vs 71.3 retrieval). Resolution (Fig. 6, ViT-L/16 on ImageNet-1k): training at 416x416 is approximately 3x more compute-intensive than at 224, but a short 10k-iteration phase at 416x416 at the end of 224 training is almost as good for a fraction of the compute. Main results: on ImageNet-1k linear evaluation (Table 4) DINOv2 ViT-g/14 reaches 83.5 k-NN / 86.5 linear / 89.6 ReaL / 78.4 V2, a +4.2% improvement over the previous SSL state of the art (iBOT ViT-L/16 at 82.3 linear), surpassing OpenCLIP ViT-G/14 (86.2) by +0.3% and EVA-CLIP ViT-g/14 (86.4) by +0.1%, with ImageNet-V2 +1.0% versus EVA-CLIP; MAE ViT-H/14 collapses to 49.4 / 76.6 under this protocol. Finetuning (Table 5) adds 2.0-2.2 points (86.5 to 88.5 at resolution 224, +2.0; 86.7 to 88.9 at 448, +2.2), while the best finetuned 88.9% remains 2.2% below the absolute state of the art 91.1% (Chen et al., 2023a). Robustness (Table 6, linear probes at 224): ViT-g/14 scores 75.9 ImageNet-A / 78.8 ImageNet-R / 28.2 ImageNet-C / 62.5 Sketch, far above iBOT ViT-L/16 (41.5 / 51.0 / 38.5 on A, R and Sketch); it improves on the best weakly supervised model on ImageNet-A but lags on R and Sketch. Other classification (Table 7): +8.6% on iNaturalist 2018 and +9.7% on iNaturalist 2021 versus OpenCLIP ViT-G/14, slightly behind on Places205 (-2.3%); on video it matches OpenCLIP on UCF-101 and Kinetics-400 (+0.1% and +0.5%) and outperforms it on SSv2 (+2.5%). SimCLR-12 (Table 8): average 92.1 for ViT-g/14 versus 91.9 OpenCLIP ViT-G/14, 86.6 iBOT ViT-L/16, 85.1 DINO ViT-B/8 and 78.0 MAE ViT-H/14, with +14.8% on Stanford Cars versus DINO ViT-B/8 and +14.8% on FGVC-Aircraft versus iBOT ViT-L/16, while trailing OpenCLIP on SUN (-5.3%) and Cars (-4.7%). Instance retrieval (Table 9): features significantly outperform both SSL (+41% mAP on Oxford-Hard) and weakly supervised (+34% mAP) alternatives; ViT-L/14 reaches 75.1 / 54.0 on Oxford-Medium/Hard and 92.7 / 83.5 on Paris-Medium/Hard. Segmentation (Table 10, frozen backbone): ViT-g/14 with a linear head gets 49.0 ADE20k / 71.3 Cityscapes / 83.0 VOC, and with the boosted recipe (concatenating the last 4 layers, resolution 640, multiscale test-time augmentation) 53.0 / 81.0 / 86.2, versus reported state of the art 62.9 / 86.9 / 89.0; plugging the frozen backbone into a ViT-Adapter with a Mask2former head (66% of weights frozen) reaches 60.2 mIoU on ADE20k, close to the 62.9 state of the art, with segmentation training taking 28 hours on 16 V100 GPUs. Depth (Table 11): ViT-g/14 with a linear head (lin.1) achieves 0.344 RMSE on NYUd, 2.62 on KITTI, and generalizes zero-shot from NYUd to SUN RGB-D at 0.402, surpassing the best SSL and weakly supervised features; the lin.4 variant concatenates tokens from layers {3,6,9,12} for ViT-S/B, {5,12,18,24} for ViT-L and {10,20,30,40} for ViT-g. Fairness (Table 12, Dollar Street: 16,073 images, 289 households, 54 countries, 94 concepts): DINOv2 ViT-g/14 scores 67.4 / 83.3 / 90.5 across low/medium/high income (SEERv2: 59.7 / 78.5 / 86.6) and 74.0 / 81.6 / 86.2 / 89.7 across Africa/Asia/Americas/Europe (SEERv2: 65.9 / 76.3 / 81.1 / 85.6), yet Africa (74.0) still trails Europe (89.7) and low-income (67.4) trails high-income (90.5). The paper's text quotes these gaps as 25.7% and 31.7%, which does not match its Table 12. Environmental impact (Table 14): reproducing DINOv2-g is estimated at 22,016 GPU-hours on A100-40GB (400W, PUE 1.1), i.e. 9.7 MWh and 3.7 tCO2eq, versus 22.4 MWh and 118.9 MWh to retrain OpenCLIP ViT-L and ViT-G in the same data center.",
+  "limitations": "- No language branch: DINOv2 features cannot do zero-shot classification or text-image retrieval the way CLIP-style weakly supervised models can; the paper's future work mentions building a language-enabled system on top of the visual features.\n- Weakly supervised models still win on several benchmarks: DINOv2 lags OpenCLIP on ImageNet-R, ImageNet-Sketch, SUN and Stanford Cars, and finetuned DINOv2 (88.9%) remains 2.2% below the absolute ImageNet-1k state of the art (91.1%).\n- Dense prediction with frozen features still trails task-specific state of the art: 53.0 vs 62.9 mIoU on ADE20k and 81.0 vs 86.9 on Cityscapes with the boosted linear recipe.\n- The curation pipeline starts from a large crawled web pool (about 1.2B images); the paper releases models and training code, not LVD-142M itself, and web imagery raises privacy and consent concerns even after NSFW filtering and face blurring.\n- Evaluation practice reports the best linear-probe accuracy from a grid search on the validation set (common practice, but mildly optimistic), and benchmark test splits had to be aggressively deduplicated against the training pool to keep comparisons honest.\n- Fairness gaps persist: despite being fairer than the SEERv2 baseline, the model still scores 74.0 in Africa vs 89.7 in Europe, and 67.4 vs 90.5 for low vs high income, on Dollar Street.\n- Benefits concentrate at scale: the strongest results require the 1.1B-parameter ViT-g, and smaller models only reach their quality through distillation from that teacher.",
+  "impact": "DINOv2 became a default frozen backbone across the vision community: segmentation pipelines (ViT-Adapter-style setups), depth and correspondence methods, retrieval systems, and multimodal models that need strong vision-only features all build on it. It settled an important debate by showing that purely self-supervised training, with the right data curation and objective, can match weakly supervised features without finetuning, which reshaped how foundation models are pretrained. The automatic retrieval-based curation recipe (LVD-142M) influenced subsequent large-scale datasets, and the efficient implementation tricks (sequence packing, sharded SSL training, float16 communication) are useful recipes for billion-parameter ViT training. Meta released the models and training code, and the paper was published in TMLR in 2024.",
   "reading_guide": "Start with Section 3 (Data Processing) to understand LVD-142M and the retrieval-based curation, then Section 4 for the DINO + iBOT + KoLeo objective (the three loss formulas are the core math). Section 5 explains the efficiency tricks that make 1B-parameter SSL practical, including FSDP sharding and sequence packing. Section 6.1 and Table 1 give the component-by-component ablation from iBOT to DINOv2; Tables 3(a)-(b) isolate KoLeo and the MIM term. Section 7 is the results marathon: Table 4 (ImageNet linear evaluation), Table 5 (finetuning), Tables 6-9 (robustness, other classification, video, instance retrieval), Table 10 (segmentation), Table 11 (depth), Table 12 (Dollar Street fairness). Appendix A details deduplication and retrieval (Table 15 lists every LVD-142M component), and Appendix B.1 (Tables 16-17) has the exact hyperparameters and architectures. Figures 4-6 (data scaling, distillation, resolution) are worth viewing alongside Sections 6.2-6.6.",
   "discussion_questions": [
     "The original iBOT paper found that sharing parameters between the DINO and iBOT heads helps, yet DINOv2 finds untying them better at scale. What might change between the two regimes, and how would you test which effect dominates?",
-    "In Table 2, a random 142M-image uncurated sample is much worse than LVD-142M of the same size, but better than nothing on some tasks. What does this say about the difference between data quantity, data diversity, and data quality?",
-    "KoLeo improves retrieval by more than 8% but barely moves linear classification. Which failure mode of the feature space does feature spreading actually fix, and why does nearest-neighbor search feel it more than a linear classifier?",
+    "In Table 2, a random 142M-image uncurated sample is much worse than LVD-142M of the same size, yet beats ImageNet-22k on some tasks (ADE-20k, Places205). What does this say about the difference between data quantity, data diversity, and data quality?",
+    "KoLeo improves Oxford-M retrieval by 8.3 points but barely moves linear classification. Which failure mode of the feature space does feature spreading actually fix, and why does nearest-neighbor search feel it more than a linear classifier?",
     "A short 416x416 phase at the end of training nearly matches full 416x416 training at a fraction of the compute. Why might positional embeddings and dense-prediction quality benefit disproportionately from a brief high-resolution exposure?",
     "The distilled ViT-L sometimes outperforms its own frozen ViT-g teacher on downstream benchmarks. What mechanisms (EMA spare student, removal of masking and stochastic depth, iBOT-only loss) could explain a student beating its teacher?",
     "Linear probing gets within 2 points of finetuning on ImageNet-1k (86.5 vs 88.5). What does that gap (or lack thereof) tell us about how much task-relevant information pretraining has already encoded, and when would you still choose to finetune?"
@@ -183,19 +183,23 @@
     },
     {
       "term": "DINO + iBOT loss",
-      "meaning": "student-teacher losses at image level and patch level, trained together"
+      "meaning": "student-teacher losses at image level and patch level, trained together",
+      "foundation": "self-supervised-learning"
     },
     {
       "term": "frozen features",
-      "meaning": "features used as-is for downstream tasks, with no fine-tuning"
+      "meaning": "features used as-is for downstream tasks, with no fine-tuning",
+      "foundation": "fine-tuning"
     },
     {
       "term": "distillation",
-      "meaning": "training a small model to copy the outputs of a larger frozen one"
+      "meaning": "training a small model to copy the outputs of a larger frozen one",
+      "foundation": "knowledge-distillation"
     },
     {
       "term": "linear probe",
-      "meaning": "train only one linear layer on frozen features to measure quality"
+      "meaning": "train only one linear layer on frozen features to measure quality",
+      "foundation": "transfer-learning"
     },
     {
       "term": "k-NN accuracy",
@@ -212,12 +216,12 @@
   ],
   "read_next": [],
   "diagram": {
-    "mermaid": "flowchart TD\n  A[\"1.3B raw web images\"] --> B[\"Deduplicate: 1.1B remain\"]\n  B --> C[\"Retrieve images close to curated seeds (ImageNet-22k, landmarks)\"]\n  C --> D[\"k-means rebalance: LVD-142M\"]\n  D --> E[\"Train ViT student with frozen EMA teacher (DINO + iBOT)\"]\n  E --> F[\"Distill big models into smaller ones\"]\n  F --> G[\"Frozen features: ImageNet linear 86.3, k-NN 83.5\"]",
+    "mermaid": "flowchart TD\n  A[\"1.3B raw web images\"] --> B[\"Deduplicate: 1.1B remain\"]\n  B --> C[\"Retrieve images close to curated seeds (ImageNet-22k, landmarks)\"]\n  C --> D[\"Merge with curated sets: LVD-142M\"]\n  D --> E[\"Train ViT student with EMA teacher (DINO + iBOT)\"]\n  E --> F[\"Distill big models into smaller ones\"]\n  F --> G[\"Frozen features: ImageNet linear 86.3, k-NN 83.5\"]",
     "caption": "Half the paper is data, half is recipe: a pipeline turns web garbage into 142M diverse images, then a stable student-teacher recipe trains on them."
   },
-  "idea_in_5": "Most vision self-supervised learning was validated on small clean datasets, and quality collapsed on messy web data. DINOv2's answer is to curate the web automatically: retrieve 142M images close to curated seeds, then rebalance themes with clustering. Training uses a stabilized DINO+iBOT student-teacher recipe at batch size 3k. The resulting frozen features beat every prior self-supervised method by a wide margin on ImageNet and dense tasks. They even rival text-supervised CLIP features while never seeing a caption.",
+  "idea_in_5": "Most vision self-supervised learning was validated on small clean datasets, and quality collapsed on messy web data. DINOv2's answer is to curate the web automatically: retrieve 142M images close to curated seeds, using clustering to widen small themes. Training uses a stabilized DINO+iBOT student-teacher recipe at batch size 3k. The resulting frozen features beat every prior self-supervised method by a wide margin on ImageNet and dense tasks. They even rival text-supervised CLIP features while never seeing a caption.",
   "analogy": "Like a museum that refuses random donations: curators inspect every crate and keep only pieces that broaden the collection. DINOv2 curates the web the same way, algorithms picking 142M images so no single theme dominates. The break: the curators are themselves a trained model.",
-  "toy_example": "## Curating one batch (toy numbers)\n\n1. **Seed.** A curated set of 1,000 images (toy): dogs, birds, landmarks.\n2. **Retrieve.** A model embeds all images; the pipeline indexes 1.3B raw web images and keeps the 4 nearest neighbors of each seed. Real run: 1.1B images after dedup.\n3. **Rebalance.** k-means clusters the retrievals and shrinks dominant themes, producing LVD-142M.\n4. **Train.** The EMA teacher labels two crops of a dog photo \"dog\" with 90% confidence (toy); the student sees masked crops and is pushed to match, loss = −0.9·log(p) (toy).\n5. **Use.** Freeze the model. Nearest-neighbor ImageNet accuracy reaches 83.5 (real, ViT-L/14) with zero training.\n\n(Cluster counts and confidences are toy; dataset sizes and 83.5 are from the paper.)",
+  "toy_example": "## Curating one batch (toy numbers)\n\n1. **Seed.** A curated set of 1,000 images (toy): dogs, birds, landmarks.\n2. **Retrieve.** A model embeds all images; the pipeline indexes 1.3B raw web images and keeps the 4 nearest neighbors of each seed. Real run: 1.1B images after dedup.\n3. **Balance.** Small seed sets sample from matching k-means clusters and large retrievals are capped, producing LVD-142M.\n4. **Train.** The EMA teacher labels two crops of a dog photo \"dog\" with 90% confidence (toy); the student sees masked crops and is pushed to match, loss = −0.9·log(p) (toy).\n5. **Use.** Freeze the model. Nearest-neighbor ImageNet accuracy reaches 83.5 (real, ViT-L/14) with zero training.\n\n(Cluster counts and confidences are toy; dataset sizes and 83.5 are from the paper.)",
   "walkthrough": [
     {
       "title": "Collect a raw pool",
@@ -230,13 +234,13 @@
       "why": "Similarity to good data substitutes for manual curation."
     },
     {
-      "title": "Rebalance with clustering",
-      "what": "k-means clusters the pool and down-samples dominant themes, giving LVD-142M.",
-      "why": "Prevents overfitting to a few common concepts."
+      "title": "Balance with clustering",
+      "what": "For small curated sets, sample from matching k-means clusters; cap large retrievals at 1M, giving LVD-142M.",
+      "why": "Keeps a few common concepts or large datasets from dominating."
     },
     {
       "title": "Train student and teacher",
-      "what": "DINO + iBOT losses; a frozen EMA teacher guides the student at batch 3k.",
+      "what": "DINO + iBOT losses; an EMA teacher guides the student at batch 3k.",
       "why": "Student-teacher targets stay stable at large scale."
     },
     {
@@ -247,7 +251,7 @@
   ],
   "pseudocode": {
     "lang": "python",
-    "code": "pool = dedup(collect_web_images())                    # Step 1 - 1.3B raw -> 1.1B after dedup\nindex = build_index(pool)                             # Step 2 - retrieve toward curated seeds\nfor seed in curated_seeds:                            # seeds: ImageNet-22k, landmarks, fine-grained\n    for img in index.knn(embed(seed), k=4):\n        keep(img)                                     # top-4 neighbors per query, cosine sim\nlvd = kmeans_balanced(keep)                           # Step 3 - rebalance themes -> LVD-142M\ndef train_step(img):                                  # Step 4 - student-teacher training\n    crops = two_augmented_views(img)\n    with no_grad():\n        p_t = teacher(crops)                          # EMA teacher, centered softmax, 128k prototypes\n    p_s = student(crops)                              # ViT-g/14: 1.1B params, batch 3k, 625k iters\n    loss = dino(p_t, p_s) + ibot(p_t, p_s) + koleo(student)\n    teacher.update(ema=0.994)                         # momentum rises 0.994 -> 1\n\ndef distill(small, big):                              # Step 5 - copy the frozen ViT-g teacher\n    return train_like_above(small, teacher=frozen(big))  # beats scratch on all 12 benchmarks",
+    "code": "pool = dedup(collect_web_images())                    # Step 1 - 1.3B raw -> 1.1B after dedup\nindex = build_index(pool)                             # Step 2 - retrieve toward curated seeds\nfor seed in curated_seeds:                            # seeds: ImageNet-22k, landmarks, fine-grained\n    if seed.is_large:                                 # over 1M images\n        keep(index.knn(embed(seed), k=4))             # top-4 neighbors per query, cosine sim\n    else:\n        keep(sample(kmeans(pool).matching(seed)))     # Step 3 - cluster-based sampling\nlvd = curated_seeds + keep                            # LVD-142M\ndef train_step(img):                                  # Step 4 - student-teacher training\n    crops = two_augmented_views(img)\n    with no_grad():\n        p_t = teacher(crops)                          # EMA teacher, centered softmax, 128k prototypes\n    p_s = student(crops)                              # ViT-g/14: 1.1B params, batch 3k, 625k iters\n    loss = dino(p_t, p_s) + ibot(p_t, p_s) + koleo(student)\n    teacher.update(ema=0.994)                         # momentum rises 0.994 -> 1\n\ndef distill(small, big):                              # Step 5 - copy the frozen ViT-g teacher\n    return train_like_above(small, teacher=frozen(big))  # beats scratch on all 12 benchmarks",
     "caption": "Each '# Step N' comment matches step N of the walkthrough above."
   },
   "results_table": {
@@ -305,6 +309,192 @@
     ],
     "source": "Table 4"
   },
+  "results_tables": [
+    {
+      "caption": "ImageNet-1k validation with frozen features (Top-1 %)",
+      "columns": [
+        "Method",
+        "k-NN",
+        "Linear",
+        "ReaL",
+        "V2"
+      ],
+      "rows": [
+        [
+          "DINOv2 ViT-g/14",
+          "83.5",
+          "86.5",
+          "89.6",
+          "78.4"
+        ],
+        [
+          "EVA-CLIP ViT-g/14",
+          "83.5",
+          "86.4",
+          "89.3",
+          "77.4"
+        ],
+        [
+          "OpenCLIP ViT-G/14",
+          "83.2",
+          "86.2",
+          "89.4",
+          "77.2"
+        ],
+        [
+          "iBOT ViT-L/16 (prior SSL state of the art)",
+          "72.9",
+          "82.3",
+          "87.5",
+          "72.4"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Architecture ablations (ViT-Large trained on ImageNet-22k; k-NN / linear Top-1 %)",
+      "columns": [
+        "Recipe step",
+        "k-NN",
+        "Linear"
+      ],
+      "rows": [
+        [
+          "iBOT baseline",
+          "72.9",
+          "82.3"
+        ],
+        [
+          "Authors' reproduction",
+          "74.5",
+          "83.2"
+        ],
+        [
+          "+ LayerScale + stochastic depth",
+          "75.4",
+          "82.0"
+        ],
+        [
+          "+ 128k prototypes",
+          "76.6",
+          "81.9"
+        ],
+        [
+          "+ KoLeo",
+          "78.9",
+          "82.5"
+        ],
+        [
+          "+ SwiGLU FFN",
+          "78.7",
+          "83.1"
+        ],
+        [
+          "+ patch size 14",
+          "78.9",
+          "83.5"
+        ],
+        [
+          "+ teacher momentum 0.994",
+          "79.4",
+          "83.6"
+        ],
+        [
+          "+ tweaked warmup",
+          "80.5",
+          "83.8"
+        ],
+        [
+          "+ batch size 3k",
+          "81.7",
+          "84.7"
+        ],
+        [
+          "+ Sinkhorn-Knopp centering",
+          "81.7",
+          "84.7"
+        ],
+        [
+          "Final DINOv2 (untied DINO/iBOT heads)",
+          "82.0",
+          "84.5"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Data curation matters (ViT-g/14, equal iterations): curated LVD-142M matches ImageNet-22k on ImageNet-1k and beats it elsewhere",
+      "columns": [
+        "Training data",
+        "INet-1k",
+        "Im-A",
+        "ADE-20k",
+        "Oxford-M",
+        "iNat2018",
+        "iNat2021",
+        "Places205"
+      ],
+      "rows": [
+        [
+          "ImageNet-22k",
+          "85.9",
+          "73.5",
+          "46.6",
+          "62.5",
+          "81.1",
+          "85.6",
+          "67.0"
+        ],
+        [
+          "Random 142M uncurated",
+          "83.3",
+          "59.4",
+          "48.5",
+          "54.3",
+          "68.0",
+          "76.4",
+          "67.2"
+        ],
+        [
+          "LVD-142M (curated)",
+          "85.8",
+          "73.9",
+          "47.7",
+          "64.6",
+          "82.3",
+          "86.4",
+          "67.6"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Instance retrieval with frozen features (mAP %): ViT-L/14 is +41 points over the best SSL and +34 over OpenCLIP on Oxford-Hard",
+      "columns": [
+        "Benchmark",
+        "DINOv2 ViT-L/14"
+      ],
+      "rows": [
+        [
+          "Oxford-Medium",
+          "75.1"
+        ],
+        [
+          "Oxford-Hard",
+          "54.0"
+        ],
+        [
+          "Paris-Medium",
+          "92.7"
+        ],
+        [
+          "Paris-Hard",
+          "83.5"
+        ]
+      ],
+      "source": "Table 9"
+    }
+  ],
   "metrics": [
     {
       "name": "Linear probe accuracy",
@@ -385,6 +575,56 @@
   ],
   "animation": {
     "src": "assets/anim/dinov2-tmlr2024.js",
-    "caption": "Curate 1.3B web images down to LVD-142M, train a ViT-g student-teacher (DINO+iBOT, batch 3k, zero labels), then distill and freeze — frozen features hit 83.5 k-NN / 86.3 linear, matching text-trained CLIP without a single caption"
-  }
+    "caption": "Curate 1.3B web images down to LVD-142M, train a ViT-g student-teacher (DINO+iBOT, batch 3k, zero labels), then distill (ViT-L) and freeze — frozen features hit 83.5 k-NN / 86.3 linear, matching text-trained CLIP without a single caption"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/dinov2-tmlr2024/fig3.png",
+    "source": "Figure 3 of the paper",
+    "steps": [
+      {"caption": "DINOv2's data recipe is a pipeline in four stages: embed, deduplicate, retrieve toward curated seeds, and end up with one augmented training set.", "focus": []},
+      {"caption": "Two raw sources: a big uncurated pool of web images (gray cylinder, 1.3B images) and a small curated set (orange cylinder, like ImageNet-22k).", "focus": [[0.0, 0.09, 0.245, 0.61], [0.0, 0.62, 0.245, 0.89]]},
+      {"caption": "Every image is mapped to an embedding - a compact vector summary of its content - which is what all later matching runs on.", "focus": [[0.245, 0.09, 0.39, 0.85]]},
+      {"caption": "Deduplication prunes the uncurated pool: near-duplicates get crossed out, 1.3B web images become 1.1B.", "focus": [[0.40, 0.09, 0.60, 0.60]]},
+      {"caption": "Retrieval: each surviving image is matched to its nearest curated seed - the bold-framed pizza was retrieved this way.", "focus": [[0.61, 0.09, 0.77, 0.86]]},
+      {"caption": "Takeaway: curation by similarity - the curated set gets augmented with matched web images, yielding LVD-142M, the set DINOv2 trains on.", "focus": [[0.77, 0.29, 1.0, 0.96]]}
+    ]
+  },
+  "paper_figures":   [
+    {
+      "file": "assets/figs/dinov2-tmlr2024/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Each row groups related images despite pose or style changes; right panels map their first three PCA components to RGB channels, and matching parts share colors while backgrounds drop out.",
+      "caption": "Figure 1: Visualization of the first PCA components. We compute a PCA between the patches of the images from the same column (a, b, c and d) and show their first 3 components. Each component is matched to a different color channel. Same parts are matched between related images despite changes of pose, style or even objects. Background is removed by thresholding the first PCA component."
+    },
+    {
+      "file": "assets/figs/dinov2-tmlr2024/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Data pipeline: images from curated and uncurated sources are embedded, uncurated images deduplicated, then each matched to its closest curated counterparts via a self-supervised retrieval system, augmenting the initial dataset.",
+      "caption": "Figure 3: Overview of our data processing pipeline. Images from curated and uncurated data sources are first mapped to embeddings. Uncurated images are then deduplicated before being matched to curated images. The resulting combination augments the initial dataset through a self-supervised retrieval system."
+    },
+    {
+      "file": "assets/figs/dinov2-tmlr2024/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Eight task panels plot accuracy against number of ViT parameters: DINOv2 (dark blue) rises well above other self-supervised curves and reaches the dashed weakly-supervised reference line.",
+      "caption": "Figure 2: Evolution of performance when scaling in parameters. We show performance on eight types of vision tasks, as presented in Sec. 7, and average metrics with each type. Features are extracted from our self-supervised encoders, DINOv2 (dark blue), and we compare them with self-supervised methods (pale orange), as well as weakly-supervised methods (dark pink). We report the best-performing weakly-supervised model’s performance as a dashed horizontal line. Our family of models drastically improves over the previous state of the art in self-supervised learning and reaches performance comparable with weakly-supervised features. See Sec. 7 for a detailed analysis."
+    },
+    {
+      "file": "assets/figs/dinov2-tmlr2024/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Left-right pairs: input photos beside segmentation masks (ADE20K) or depth predictions (NYUd, SUN-RGBd) produced by linear probes on frozen backbone features.",
+      "caption": "Figure 7: Segmentation and depth estimation with linear classifiers. Examples from ADE20K, NYUd, SUN RGB-D and KITTI with a linear probe on frozen OpenCLIP-G and DINOv2-g features."
+    },
+    {
+      "file": "assets/figs/dinov2-tmlr2024/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Radar charts compare ViT-L from scratch, ViT-L distilled from ViT-g, and the ViT-g teacher; the distilled ViT-L wins on nearly all axes, with the two tables listing per-benchmark numbers.",
+      "caption": "Figure 5: Effectiveness of knowledge distillation. Comparison between a ViT-L trained from scratch or distilled from DINOv2 using ViT-g/14. For reference, we also report the performance of the ViT-g/14 teacher. We show that a ViT-L model distilled from a frozen ViT-g outperforms a the same model trained from scratch on all benchmarks, sometimes even outperforming the distillation target."
+    }
+  ]
 }
+

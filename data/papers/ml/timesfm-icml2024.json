@@ -1,0 +1,698 @@
+{
+  "id": "timesfm-icml2024",
+  "title": "A Decoder-Only Foundation Model for Time-Series Forecasting",
+  "authors": [
+    "Abhimanyu Das",
+    "Weihao Kong",
+    "Rajat Sen",
+    "Yichen Zhou"
+  ],
+  "year": 2024,
+  "conference": "ICML",
+  "venue": "ICML 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": [
+    "foundation model",
+    "time-series forecasting",
+    "zero-shot",
+    "decoder-only transformer",
+    "patching",
+    "scaling",
+    "pre-training",
+    "Google Trends",
+    "synthetic data"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2310.10688",
+  "pdf_url": "https://arxiv.org/pdf/2310.10688",
+  "code_url": "https://github.com/google-research/timesfm",
+  "tldr": "TimesFM is a decoder-only transformer pre-trained on about 100 billion real and synthetic time-points, which forecasts unseen datasets zero-shot at accuracies competitive with per-dataset supervised models.",
+  "why_it_matters": "## Forecasting without retraining\n\nTime-series forecasting has been dominated by **per-dataset models**: for every new series you re-fit ARIMA, or you re-train a deep model on that dataset's training split. This works, but it is slow, needs enough history per dataset, and fails entirely on short or cold-start series.\n\nTimesFM shows the recipe that worked for language models transfers to time series: **pre-train one large decoder-only transformer on a massive corpus of series, then deploy it zero-shot**. Trained once on ~1B Google Trends time-points, ~100B Wiki Pageviews time-points and 3M synthetic series, the 200M-parameter model forecasts 18 held-out Monash datasets, 8 Darts benchmarks and 4 ETT electricity-transformer datasets *without ever seeing them in training* — matching or beating models that were fine-tuned on each dataset.\n\nThe paper also runs the **scaling experiment**: 17M, 70M and 200M parameter variants improve monotonically on Monash, the first sign for time series that \"more parameters, more data\" is the right axis. For practitioners this means a forecast API for any new series with no fitting step; for researchers it is a template for what a \"GPT moment\" for time series looks like.",
+  "prerequisites": "## You should know\n\n- **Transformers**: attention, causal masking, positional encodings. The whole model is a GPT for numbers.\n- **Time-series basics**: horizon, train/test splits, MAE, seasonality and trends.\n- **Zero-shot vs fine-tuned**: predicting on data the model never trained on vs re-training per dataset.\n\n## Helpful but not required\n\n- **Patching** in vision transformers (PatchTST) — the same idea, applied to time-points instead of pixels.\n- **ARMA / ARIMA** models — the classical baselines TimesFM is compared against.\n- **RevIN-style normalization** — per-series mean/std rescaling; here it uses only the first patch's statistics.\n\nNothing here requires speech or NLP background; if you have read the PatchTST page on this site you already know the core trick.",
+  "problem": "## The gap\n\nDeep forecasting models (N-BEATS, DeepAR, PatchTST, Informer...) are **trained per dataset**. Every new series needs its own training run, its own hyper-parameter search, and enough history to fit. Classical methods (ARIMA, ETS, Theta) need no training but are hand-crafted per series shape.\n\nMeanwhile LLMs showed that a single model pre-trained on a huge corpus can handle any text you throw at it. Two questions were open for time series:\n\n1. **Can a single pre-trained model forecast arbitrary series zero-shot**, beating or matching models fine-tuned per dataset?\n2. **Does forecast quality scale with model size and data**, the way language models scale?\n\n## The obstacles\n\n- Time series have wildly different **scales, frequencies and lengths** — one model must absorb all of them.\n- A user hands over an **arbitrary-length context**, not a multiple of any patch size, so training must expose the model to every context length.\n- The right **corpus** is hard: public forecasting benchmarks are small; the paper assembles Google Trends + Wiki Pageviews + large synthetic mixtures instead.",
+  "method": "## Forecasting as next-patch prediction\n\nTimesFM turns univariate time-series forecasting into the same object an LLM solves: given a prefix, predict what comes next. The twist is that a \"token\" is not a word but a **patch** of consecutive time-points, and the model is pre-trained on billions of real and synthetic series before ever seeing a benchmark. The 200M-parameter decoder-only transformer is trained once and then forecasts held-out datasets **zero-shot**, with no fine-tuning.\n\n## Patching the series\n\nA series $y_1, \\ldots, y_L$ is cut into $N = \\lfloor L/p \\rfloor$ patches of $p$ time-points each, where $p = 32$ is the *input patch len*. Each raw patch $\\tilde{y}_j$ first passes a RevIN-style normalization: subtract the mean and divide by the standard deviation computed **from the first input patch only**, which lets one model handle series of wildly different scales. The patch is then embedded by a residual block into the model dimension $d = 1280$, and positional encodings are added:\n\n$$t_j = \\mathrm{InputResidualBlock}(\\tilde{y}_j \\odot (1-\\tilde{m}_j)) + \\mathrm{PE}_j$$\n\nwhere $\\tilde{m}_j$ is a mask that zeroes the first points of the *first* patch (see the masking trick below), and $\\odot$ is elementwise multiplication.\n\n## Causal transformer stack\n\nThe tokens run through a stack of decoder-only transformer blocks — 20 layers, model dim 1280, 16 heads, dropout 0.2 — each combining multi-head **causal** self-attention with a feed-forward layer. At token $j$ the state aggregates only the prefix:\n\n$$o_j = \\mathrm{StackedTransformer}((t_1, \\dot{m}_1), \\ldots, (t_j, \\dot{m}_j))$$\n\nCausality means the state at position $j$ never sees patch $j+1$ onward, so the same network can be rolled forward one patch at a time at inference.\n\n## An asymmetric output head\n\nThe state of the *last* token is mapped by an OutputResidualBlock to a forecast of the **next** $h = 128$ points — four times the input patch length. Asymmetry ($h \\neq p$) is allowed because the input embedding and the output head are separate residual networks:\n\n$$\\hat{y}_{pj+1:pj+h} = \\mathrm{OutputResidualBlock}(o_j)$$\n\nOne forward pass therefore predicts a long horizon directly; long forecasts cost no extra sequential steps compared to a patch-per-patch design.\n\n## Training objective and the context-length masking trick\n\nTraining minimizes the mean squared error between predicted and true next patch, averaged over all $N$ patch positions:\n\n$$\\mathrm{TrainLoss} = \\frac{1}{N} \\sum_j \\mathrm{MSE}(\\hat{y}_{pj+1:pj+h}, y_{pj+1:pj+h})$$\n\nBecause every series is chopped into fixed-size patches, a naive implementation would only ever see contexts of length $p, 2p, 3p, \\ldots$ — but at deployment a user hands over an *arbitrary* number of points. The fix is a masking trick: sample a random $r \\in \\{0, \\ldots, p-1\\}$ and mask the first $r$ points of the first patch by setting $m_{1:r} = 1$. Across batches the model then sees essentially **every context length**. Concretely, with max context 512, $p = 32$ and $r = 4$, the first prediction is produced after $32 - 4 = 28$ time-points.\n\n## Autoregressive inference\n\nForecasting is next-patch decoding. Given the context, the model predicts the next 128 points; the prediction is appended to the context and the process repeats until the desired horizon is covered. If the context length is not a multiple of $p$, the tail is zero-padded and masked. No gradients, no retraining, no dataset-specific fitting — the same weights serve every series.\n\n## The pre-training corpus\n\nThree sources are mixed **40% real / 60% synthetic** by sampling: (i) **Google Trends** — about 22k head queries, 2007–2022, at hourly, daily, weekly and monthly resolution, roughly 1B time-points; (ii) **Wiki Pageviews** — January 2012 to November 2023, about 100B time-points; (iii) **synthetic series** built from ARMA processes, sums of sines and cosines, linear trends and step functions — 3M series of length 2048. Sampling is frequency-balanced (hourly/sub-hourly, daily, weekly and monthly weighted equally) and the maximum context is 512 (256 for weekly, 64 for at-least-monthly data). Optimization uses a cosine-decaying learning rate peaking at $5 \\times 10^{-4}$. Small real datasets from the benchmarks (M4, Electricity, Traffic, Weather) are added for evaluation-adjacent mixing, but the headline results are strictly zero-shot on held-out sets. The whole system therefore behaves like a single frozen function: series in, forecast out, with no per-dataset fitting anywhere in the loop.",
+  "key_equations": [
+    {
+      "latex": "t_j = \\mathrm{InputResidualBlock}(\\tilde{y}_j \\odot (1-\\tilde{m}_j)) + \\mathrm{PE}_j",
+      "explanation": "Each raw patch of $p = 32$ time-points is normalized, elementwise-masked, embedded by a residual block into the model dimension, and shifted by a positional encoding. This is the 'tokenizer' of the model: one patch becomes one transformer token.",
+      "intuition": "Time-points are too small to be tokens; a patch of 32 points is a word-sized chunk of a series, so a plain GPT architecture applies.",
+      "symbols": [
+        {
+          "symbol": "$t_j$",
+          "meaning": "the $j$-th input token fed to the transformer stack"
+        },
+        {
+          "symbol": "$\\tilde{y}_j$",
+          "meaning": "raw values of the $j$-th input patch, after normalization by the first patch's mean and std"
+        },
+        {
+          "symbol": "$\\tilde{m}_j$",
+          "meaning": "mask that zeroes the first $r$ points of the first patch (masking trick)"
+        },
+        {
+          "symbol": "$\\odot$",
+          "meaning": "elementwise (Hadamard) product"
+        },
+        {
+          "symbol": "$\\mathrm{InputResidualBlock}(\\cdot)$",
+          "meaning": "residual network embedding one patch into $\\mathbb{R}^{d}$, $d = 1280$"
+        },
+        {
+          "symbol": "$\\mathrm{PE}_j$",
+          "meaning": "positional encoding added at patch position $j$"
+        },
+        {
+          "symbol": "$p$",
+          "meaning": "input patch length: 32 time-points"
+        }
+      ]
+    },
+    {
+      "latex": "o_j = \\mathrm{StackedTransformer}((t_1, \\dot{m}_1), \\ldots, (t_j, \\dot{m}_j))",
+      "explanation": "The state at token $j$ is produced by a stack of 20 causal transformer blocks that attend only to tokens $1 \\ldots j$. Each token carries both its embedding and a mask flag, so masked (zeroed) leading points are ignored rather than attended as zeros.",
+      "intuition": "Causal attention over patch tokens is exactly GPT: a prefix summarizes the past, and the last token's state is the query for the future.",
+      "symbols": [
+        {
+          "symbol": "$o_j$",
+          "meaning": "transformer state at token $j$ after the last layer"
+        },
+        {
+          "symbol": "$\\mathrm{StackedTransformer}(\\cdot)$",
+          "meaning": "the stack of $N_{\\text{layers}} = 20$ causal blocks (16 heads each)"
+        },
+        {
+          "symbol": "$(t_i, \\dot{m}_i)$",
+          "meaning": "the $i$-th token together with its mask flag, for all $i \\le j$"
+        },
+        {
+          "symbol": "$\\dot{m}_i$",
+          "meaning": "mask flag propagated with token $i$ so masked points are ignored"
+        },
+        {
+          "symbol": "$j$",
+          "meaning": "current patch index; causality restricts attention to $i \\le j$"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{y}_{pj+1:pj+h} = \\mathrm{OutputResidualBlock}(o_j)",
+      "explanation": "The last token's state is mapped by a residual head directly to a forecast of the next $h = 128$ time-points. The output patch length differs from the input patch length ($h \\neq p$) because input and output blocks are separate networks.",
+      "intuition": "One forward pass emits 128 future points, so long horizons need few sequential steps — the asymmetry is a free speedup.",
+      "symbols": [
+        {
+          "symbol": "$\\hat{y}_{pj+1:pj+h}$",
+          "meaning": "predicted values for the $h$-point window after the last input patch"
+        },
+        {
+          "symbol": "$o_j$",
+          "meaning": "transformer state at the final input token"
+        },
+        {
+          "symbol": "$\\mathrm{OutputResidualBlock}(\\cdot)$",
+          "meaning": "residual head mapping the state to $h$ numbers"
+        },
+        {
+          "symbol": "$p$",
+          "meaning": "input patch length (32)"
+        },
+        {
+          "symbol": "$h$",
+          "meaning": "output patch length (128); $h \\neq p$ is allowed"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{TrainLoss} = \\frac{1}{N} \\sum_j \\mathrm{MSE}(\\hat{y}_{pj+1:pj+h}, y_{pj+1:pj+h})",
+      "explanation": "Every patch position in every training series contributes: the model must predict the next patch from each prefix, not only the final one. The mean squared error is averaged over all $N = \\lfloor L/p \\rfloor$ positions, so one pass over a series trains $N$ next-patch tasks.",
+      "intuition": "Teacher-forced 'predict every next patch' training is what makes the model reusable as an autoregressive decoder at inference.",
+      "symbols": [
+        {
+          "symbol": "$\\mathrm{TrainLoss}$",
+          "meaning": "training objective: average next-patch MSE"
+        },
+        {
+          "symbol": "$N$",
+          "meaning": "number of input patches, $\\lfloor L/p \\rfloor$"
+        },
+        {
+          "symbol": "$\\mathrm{MSE}(\\cdot, \\cdot)$",
+          "meaning": "mean squared error between prediction and truth"
+        },
+        {
+          "symbol": "$\\hat{y}_{pj+1:pj+h}$",
+          "meaning": "the model's predicted next patch"
+        },
+        {
+          "symbol": "$y_{pj+1:pj+h}$",
+          "meaning": "ground-truth values for that window"
+        },
+        {
+          "symbol": "$j$",
+          "meaning": "index over all patch positions the loss averages"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Zero-shot evaluation on three held-out benchmark groups\n\nAll TimesFM results below are **zero-shot**: the model never saw these datasets during pre-training.\n\n- **Monash Archive** (18 datasets, filtered for missing values following llmtime): mean **scaled MAE** (each dataset's MAE divided by the naive baseline's) places TimesFM in the **top-3**, outperforming the only other zero-shot model, llmtime, by **more than 10%** (Figure 2a, Table 2).\n- **Darts** (8 univariate datasets): TimesFM is **within statistical significance of ARIMA**, the best method overall (Figure 2b, Table 1) — e.g. TimesFM is best on AirPassengers (**14.75** vs ARIMA 24.03) and HeartRate (**5.44**), while ARIMA leads Wine (2306.70 vs **2462.11**).\n- **ETT** (ETTh1/ETTh2/ETTm1/ETTm2, horizons 96 and 192, context 512, last test window): TimesFM is **the best on the averaged MAE**, with supervised PatchTST within significance of it (Figure 2c, Table 4) — e.g. ETTh1 horizon 96 MAE **0.37** vs PatchTST 0.41 and Informer 0.76.\n\n## Scaling ablation\n\nTrained variants of **17M, 70M and 200M** parameters show **monotonically decreasing** mean scaled MAE on Monash as size grows (Figure 5) — the first scaling-law evidence for zero-shot time-series forecasters.\n\n## Architecture choices\n\nThe main model (Table 5) uses 20 layers, model dim 1280, input patch 32, output patch 128, 16 heads, dropout 0.2. Ablations also vary output patch length (Figure 6) and input patch length 32 vs 8 (Figure 7), and the corpus size (Figure 8): every ingredient — size, corpus, patching — moves the needle.",
+  "limitations": "## Scope of the paper\n\n- **Univariate only.** Each series is forecast from its own past; covariates, exogenous variables and multivariate dependence are out of scope.\n- **Point forecasts.** The MSE objective yields a single trajectory; prediction intervals would need a distributional head.\n- **Fixed context budget.** Maximum context is 512 time-points (256 weekly, 64 monthly); very long histories are truncated.\n- **Corpus bias.** Pre-training is dominated by web-traffic-like series (Trends, Pageviews) and synthetic ARMA/sine mixtures; behavior on, say, sensor or financial microstructure data is untested.\n- **No fine-tuning results.** The paper evaluates zero-shot only; per-dataset fine-tuning could help or hurt and is not reported.\n- **Single-series independence.** Forecasting 18 datasets runs 18 independent models-inference passes; cross-series structure is never exploited.",
+  "impact": "## Why this paper matters\n\nTimesFM is the canonical **first successful \"GPT moment\" for time-series forecasting**: one pre-trained decoder-only model that forecasts arbitrary series zero-shot at competitive accuracy. It moved the field's question from \"which architecture fits this dataset?\" to \"how good is the pre-training corpus and how far does it scale?\".\n\n- It **validated the recipe** — patching + causal transformer + massive mixed corpus — that every later time-series foundation model builds on.\n- Its **scaling result** (17M → 70M → 200M monotonic improvement) framed forecast quality as a compute-and-data axis.\n- Its **release as an open model and API** gave practitioners a fitting-free forecasting baseline used widely in industry.\n- The **masking trick** for arbitrary context lengths is a small but reusable idea adopted by later forecasters.\n\nThe paper (arXiv Oct 2023, ICML 2024) has accumulated well over a thousand citations, making it a standard reference point in any discussion of time-series foundation models.",
+  "reading_guide": "## A 45-minute path\n\n1. **Figure 1** (architecture) — read it first; everything else is detail.\n2. **Equations 2–5** — the whole model is these four lines: patch token, causal stack, output head, MSE loss.\n3. **The masking trick paragraph** — the one genuinely novel trick; understand the $28 = 32 - 4$ example.\n4. **Corpus section** — the 40/60 real/synthetic mix and frequency balancing.\n5. **Figures 2 and 5, Tables 1 and 4** — zero-shot results and the scaling evidence.\n\n## Skip on first pass\n\n- The synthetic-data generator details (ARMA + sines + trends + steps).\n- The output-patch-length and input-patch-length ablations (Figures 6–7).\n\n## For a deep dive\n\nRe-read the corpus section if you plan to pre-train your own variant — the mixing ratios and frequency balancing are the load-bearing design choices.",
+  "discussion_questions": [
+    "TimesFM normalizes each series by the mean and std of its first input patch only. What happens when the first patch is atypical (a holiday spike, a cold start), and would a longer rolling window be more robust?",
+    "The pre-training corpus is 60% synthetic. Which real-world series properties does the ARMA + sines + trends mixture capture well, and which does it systematically miss?",
+    "The output patch is 4x the input patch (128 vs 32). Where is the limit of this asymmetry — does very long output patches degrade accuracy, and why might they help early horizons?",
+    "Why does the masking trick (random r over the first patch) suffice to expose all context lengths, instead of training on every possible context length directly?",
+    "TimesFM beats fine-tuned PatchTST zero-shot on ETT but is only competitive (not best) on Monash against supervised models. What do the two benchmark groups' properties suggest about when zero-shot forecasting will win?"
+  ],
+  "glossary": [
+    {
+      "term": "patch",
+      "explanation": "A fixed-length window of consecutive time-points treated as one token; TimesFM uses input patches of 32 points."
+    },
+    {
+      "term": "zero-shot forecasting",
+      "explanation": "Producing forecasts for a dataset the model never trained on, with no fine-tuning."
+    },
+    {
+      "term": "decoder-only transformer",
+      "explanation": "A transformer with causal (left-to-right) attention and no encoder; the GPT architecture."
+    },
+    {
+      "term": "scaled MAE",
+      "explanation": "A dataset's MAE divided by the naive baseline's MAE, so datasets of different units and scales can be averaged."
+    },
+    {
+      "term": "ARMA",
+      "explanation": "Autoregressive moving-average: a classical linear time-series model; used both as a baseline and inside the synthetic corpus."
+    },
+    {
+      "term": "RevIN-style normalization",
+      "explanation": "Per-series mean/std rescaling that removes level and scale differences; here computed from the first input patch."
+    },
+    {
+      "term": "autoregressive decoding",
+      "explanation": "Feeding each predicted patch back into the context and predicting the next one, repeating until the horizon is covered."
+    },
+    {
+      "term": "context length",
+      "explanation": "How many past time-points the model conditions on; TimesFM trains up to 512."
+    }
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2310.10688",
+    "https://proceedings.mlr.press/v235/das24a.html",
+    "https://api.openalex.org/works/W4387796530"
+  ],
+  "one_liner": "A GPT for numbers: pre-trained on ~100 billion time points, it forecasts any series zero-shot, 32 points in, 128 points out per pass.",
+  "keywords": [
+    {
+      "term": "zero-shot forecasting",
+      "meaning": "Forecasting datasets never seen in training, with no fine-tuning",
+      "foundation": "self-supervised-learning"
+    },
+    {
+      "term": "patching",
+      "meaning": "Cutting a series into fixed 32-point windows so each window is one token",
+      "foundation": "transformer"
+    },
+    {
+      "term": "decoder-only",
+      "meaning": "GPT-style causal transformer generating sequences step by step",
+      "foundation": "transformer"
+    },
+    {
+      "term": "masking trick",
+      "meaning": "Randomly masking the first patch's start exposes every context length",
+      "foundation": null
+    },
+    {
+      "term": "scaling laws",
+      "meaning": "Error drops predictably with model size; 17M to 200M improves Monash",
+      "foundation": null
+    },
+    {
+      "term": "synthetic data",
+      "meaning": "Generated ARMA, sine, trend series that diversify pre-training",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 25,
+    "full": 60
+  },
+  "read_first": [
+    "patchtst-iclr2023",
+    "nbeats-iclr2020"
+  ],
+  "read_next": [
+    "itransformer-iclr2024",
+    "autoformer-neurips2021",
+    "fedformer-icml2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A['Raw series, any length'] --> B['Normalize by first-patch mean/std']\n  B --> C['Cut into 32-point patches, mask first r points']\n  C --> D['Embed + positional encoding']\n  D --> E['20 causal transformer layers']\n  E --> F['Output head: next 128 points']\n  F --> G['Append patch to context, repeat']\n  G --> F"
+  },
+  "idea_in_5": "Time-series forecasting usually means retraining a model per dataset. TimesFM pre-trains one decoder-only transformer on roughly 100 billion real and synthetic time points. Series become sentences of 32-point patches, and each pass predicts the next 128 points. A masking trick exposes every possible context length during training. Zero-shot, it matches or beats fine-tuned models on Monash, Darts and ETT.",
+  "analogy": "Like GPT autocomplete, but for charts. TimesFM has read billions of rows of traffic, sales, and sensor logs, so when you show it a brand-new chart it simply continues the line — no study session on that chart required.",
+  "toy_example": "Hand TimesFM a daily-sales series of length $28$. Since $28 < 32$, zero-pad it to a full first patch and mask the missing points ($r = 4$). The residual block turns this patch into one token; the causal stack summarizes it; the output head emits a forecast for the next $128$ days. If the model predicts tomorrow $= 120$ and the truth is $128$, the error $(128 - 120)^2 = 64$ feeds the MSE loss during training. At inference the predicted patch is appended to the context and the process repeats, so days $129$ onward come from the next pass. Normalization used only the first patch's mean and std, so a series measured in yen or dollars behaves identically.",
+  "walkthrough": [
+    {
+      "title": "Normalize by the first patch",
+      "what": "Subtract the mean and divide by the std of the FIRST input patch only.",
+      "why": "One model then handles series of any scale and unit."
+    },
+    {
+      "title": "Cut into 32-point patches",
+      "what": "Split the series into patches of $p = 32$ points each.",
+      "why": "Patches are word-sized chunks, so GPT machinery applies directly."
+    },
+    {
+      "title": "Mask the first $r$ points",
+      "what": "Sample $r \\in \\{0,\\dots,31\\}$ and mask the first $r$ points of patch one.",
+      "why": "Trains the model on every context length, not just multiples of 32."
+    },
+    {
+      "title": "Embed and add position",
+      "what": "Map each patch to $d$ dimensions via a residual block; add positional encodings.",
+      "why": "Turns numeric windows into transformer tokens."
+    },
+    {
+      "title": "Causal transformer stack",
+      "what": "20 layers of causal self-attention plus FFN summarize the prefix into states.",
+      "why": "The last state is a summary of everything seen so far."
+    },
+    {
+      "title": "Head predicts 128",
+      "what": "Map the last state to the next $h = 128$ points in one pass.",
+      "why": "Long horizons cheaply; no extra sequential decoding per step."
+    },
+    {
+      "title": "Loss at every position",
+      "what": "MSE between predicted and true next patches, averaged over all $N$ positions.",
+      "why": "One series teaches $N$ next-patch tasks in a single pass."
+    },
+    {
+      "title": "Decode autoregressively",
+      "what": "Append the predicted patch to the context; repeat until the horizon is covered.",
+      "why": "Any length of horizon with the same frozen weights."
+    },
+    {
+      "title": "Zero-pad odd tails",
+      "what": "If the context is not a multiple of $32$, zero-pad and mask the tail.",
+      "why": "Any user-requested context length fits the fixed patch grid."
+    }
+  ],
+  "pseudocode": "# TimesFM: zero-shot forecast (pre-train once, reuse forever)\n# Step 1: normalize using only the FIRST input patch\nmu, sigma = mean(x[0:32]), std(x[0:32])\nx = (x - mu) / sigma\n# Step 2: cut the series into patches of p = 32\npatches = [x[i:i+32] for i in range(0, len(x) - 31, 32)]\n# Step 3: masking trick - sample r, mask the first r points of patch 1\nr = randint(0, 31)\nm[0:r] = 1\n# Step 4: embed each patch, add positional encoding\nt[j] = InputResidualBlock(patches[j]) * (1 - m[j]) + PE[j]\n# Step 5: causal transformer stack (20 layers, 16 heads)\no[j] = Transformer(t[0:j+1], mask=m)\n# Step 6: output head maps each state to the next h = 128 points\nyhat[j] = OutputResidualBlock(o[j])\n# Step 7: training loss at every position, MSE\nloss = mean_j MSE(yhat[j], x_next_patch[j])\n# Step 8: autoregressive decode - append, predict, repeat\ncontext = patches[-1]\nwhile horizon not covered: context = append(context, head(stack(context)))\n# Step 9: zero-pad and mask if length is not a multiple of p\nif len(x) % 32 != 0: x = pad(x, zeros); m[-pad_len:] = 1",
+  "results_tables": [
+    {
+      "caption": "Zero-shot Darts benchmark (MAE, lower is better); TimesFM is the only pre-trained model besides llmtime that needs no fitting",
+      "columns": [
+        "Dataset",
+        "gp",
+        "arima",
+        "TCN",
+        "N-BEATS",
+        "N-HiTS",
+        "llmtime (ZS)",
+        "TimesFM (ZS)",
+        "NAIVE"
+      ],
+      "rows": [
+        [
+          "AirPassengers",
+          "34.67",
+          "24.03",
+          "54.96",
+          "97.89",
+          "59.16",
+          "34.37",
+          "14.75",
+          "81.45"
+        ],
+        [
+          "AusBeer",
+          "102.05",
+          "17.13",
+          "30.90",
+          "10.39",
+          "34.23",
+          "16.13",
+          "10.25",
+          "96.35"
+        ],
+        [
+          "GasRateCO2",
+          "2.27",
+          "2.37",
+          "2.64",
+          "2.63",
+          "3.85",
+          "3.50",
+          "2.69",
+          "2.29"
+        ],
+        [
+          "MonthlyMilk",
+          "30.33",
+          "37.19",
+          "70.86",
+          "33.64",
+          "32.73",
+          "9.68",
+          "22.46",
+          "85.71"
+        ],
+        [
+          "Sunspots",
+          "53.74",
+          "43.56",
+          "51.82",
+          "73.15",
+          "49.93",
+          "47.34",
+          "50.88",
+          "48.24"
+        ],
+        [
+          "Wine",
+          "4552.06",
+          "2306.70",
+          "3287.14",
+          "4562.02",
+          "3909.51",
+          "1569.32",
+          "2462.11",
+          "4075.28"
+        ],
+        [
+          "Wooly",
+          "649.98",
+          "588.78",
+          "1158.79",
+          "903.01",
+          "382.09",
+          "808.73",
+          "917.10",
+          "1210.33"
+        ],
+        [
+          "HeartRate",
+          "5.65",
+          "5.56",
+          "5.49",
+          "6.57",
+          "6.10",
+          "6.21",
+          "5.44",
+          "5.92"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "ETT electricity-transformer temperature benchmarks (MAE, lower is better); zero-shot TimesFM beats supervised deep models",
+      "columns": [
+        "Dataset (Horizon)",
+        "llmtime (ZS)",
+        "PatchTST",
+        "FEDFormer",
+        "AutoFormer",
+        "Informer",
+        "TimesFM (ZS)"
+      ],
+      "rows": [
+        [
+          "ETTh1 (96)",
+          "0.42",
+          "0.41",
+          "0.58",
+          "0.55",
+          "0.76",
+          "0.37"
+        ],
+        [
+          "ETTh1 (192)",
+          "0.50",
+          "0.49",
+          "0.64",
+          "0.64",
+          "0.78",
+          "0.49"
+        ],
+        [
+          "ETTh2 (96)",
+          "0.33",
+          "0.28",
+          "0.67",
+          "0.65",
+          "1.94",
+          "0.28"
+        ],
+        [
+          "ETTh2 (192)",
+          "0.70",
+          "0.68",
+          "0.82",
+          "0.82",
+          "2.02",
+          "0.58"
+        ],
+        [
+          "ETTm1 (96)",
+          "0.37",
+          "0.33",
+          "0.41",
+          "0.54",
+          "0.71",
+          "0.25"
+        ],
+        [
+          "ETTm1 (192)",
+          "0.71",
+          "0.31",
+          "0.49",
+          "0.46",
+          "0.68",
+          "0.24"
+        ],
+        [
+          "ETTm2 (96)",
+          "0.29",
+          "0.23",
+          "0.36",
+          "0.29",
+          "0.48",
+          "0.28"
+        ],
+        [
+          "ETTm2 (192)",
+          "0.31",
+          "0.25",
+          "0.25",
+          "0.30",
+          "0.51",
+          "0.24"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "TimesFM model sizes: all share input patch 32, output patch 128, 16 heads, dropout 0.2; bigger models improve accuracy",
+      "columns": [
+        "Size",
+        "num layers",
+        "model dims",
+        "input patch len",
+        "output patch len",
+        "num heads",
+        "dropout"
+      ],
+      "rows": [
+        [
+          "200M",
+          "20",
+          "1280",
+          "32",
+          "128",
+          "16",
+          "0.2"
+        ],
+        [
+          "70M",
+          "10",
+          "1024",
+          "32",
+          "128",
+          "16",
+          "0.2"
+        ],
+        [
+          "17M",
+          "10",
+          "512",
+          "32",
+          "128",
+          "16",
+          "0.2"
+        ]
+      ],
+      "source": "Table 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MAE",
+      "meaning": "Mean absolute error between forecast and ground truth",
+      "better": "lower",
+      "context": "Darts (Table 1) and ETT (Table 4) benchmarks"
+    },
+    {
+      "name": "scaled MAE",
+      "meaning": "MAE divided by a naive baseline's MAE, averaged across datasets",
+      "better": "lower",
+      "context": "Monash and Darts averages (Figure 2a, 2b)"
+    },
+    {
+      "name": "horizon",
+      "meaning": "Number of future time points to predict",
+      "better": "longer with same accuracy",
+      "context": "96 and 192 steps on ETT (Table 4)"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Zero-shot TimesFM lands top-3 on Monash, beating llmtime by over 10%",
+      "evidence": "Average scaled MAE across 18 Monash datasets",
+      "source": "Figure 2a"
+    },
+    {
+      "claim": "On ETT, a zero-shot model matches or beats supervised deep models",
+      "evidence": "8-task average MAE; e.g. ETTh1 h96 0.37 vs PatchTST 0.41, Informer 0.76",
+      "source": "Table 4"
+    },
+    {
+      "claim": "Forecast error falls monotonically as model size grows",
+      "evidence": "Average scaled MAE on Monash improves from 17M to 70M to 200M",
+      "source": "Figure 5"
+    }
+  ],
+  "remember": [
+    "Patch = token: 32-point windows turn series into GPT-like sentences",
+    "One forward pass predicts the next 128 points per patch",
+    "Scaling pays off: 200M beats 70M, which beats 17M, zero-shot"
+  ],
+  "self_check": [
+    {
+      "q": "Why does TimesFM predict 128 points per pass instead of one?",
+      "a": "Long output patches amortize the forward pass: one pass covers a long horizon, so autoregressive decoding needs fewer passes and errors compound less often."
+    },
+    {
+      "q": "What problem does the masking trick solve?",
+      "a": "Users request arbitrary context lengths, not multiples of 32. Masking a random number r of leading points of patch one exposes the model to every alignment during training."
+    },
+    {
+      "q": "Why is TimesFM competitive zero-shot on ETT against supervised PatchTST?",
+      "a": "Its pre-training corpus spans billions of points from trending, seasonal and irregular series, so ETT's load/temperature patterns are already familiar; per-dataset fitting adds little."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Causal attention",
+      "one_line": "Each position attends only to earlier positions",
+      "learn": "attention"
+    },
+    {
+      "concept": "Patching",
+      "one_line": "Fixed-size windows as tokens, borrowed from ViT/PatchTST",
+      "learn": "transformer"
+    },
+    {
+      "concept": "MAE",
+      "one_line": "Mean absolute error, the standard forecasting metric",
+      "learn": null
+    },
+    {
+      "concept": "ARMA / statistical baselines",
+      "one_line": "Classical linear forecasters TimesFM is compared against",
+      "learn": null
+    }
+  ],
+  "must_read": {
+    "reason": "The canonical zero-shot time-series foundation model; defines the recipe later forecasters follow.",
+    "citations": 1495,
+    "citations_source": "https://api.openalex.org/works/W4387796530",
+    "checked": "2026-12-25"
+  },
+  "animation": {
+    "src": "assets/anim/timesfm-icml2024.js",
+    "caption": "From raw series to 32-point patches, causal attention over tokens, the 32-to-128 output head, masking trick and autoregressive decoding, ending with the zero-shot ETT result."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/timesfm-icml2024/fig1-architecture.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "The full TimesFM training pipeline: an input time series is broken into patches, each patch becomes a vector via a residual block, positional encodings are added, $n_l$ transformer layers with causal self-attention and FFN process the tokens, and the last state is mapped through another residual block to an output-patch forecast.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The input series is split into input patches of length $32$ (blue dashed segments). Green rectangles highlight two patches whose forward path through the encoder is traced in the following steps.",
+        "focus": [[0.13, 0.72, 0.84, 0.96]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "A residual block (same network as the output-side block, `(same network)`) maps each input patch to a vector at the model dimension; positional encodings are added, giving the yellow Token+PE row that feeds the transformer stack.",
+        "focus": [[0.16, 0.46, 0.86, 0.72]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The gray panel is one of $n_l$ stacked transformer layers (the gray panel repeats $n_l$ times): a feed-forward network branch and multi-head causal self-attention (SA) over the token sequence, applied layer after layer.",
+        "focus": [[0.155, 0.203, 0.86, 0.487]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Output tokens are mapped through a residual block to an output of size $128$ — the forecast for the time window following the last input patch; green dashed arrows trace the two tracked patches up to the top residual block.",
+        "focus": [[0.155, 0.04, 0.86, 0.20], [0.27, 0.71, 0.73, 0.89]],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/timesfm-icml2024/fig1-architecture.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Input patches enter via a residual block, add positional encodings, flow through n_l causal transformer layers (SA + FFN), and the output head maps the last state to an output patch.",
+      "caption": "Figure 1. We provide an illustration of the TimesFM model architecture during training, where we show a input time-series of a specific length that can be broken down into input patches. Each patch along is processed into a vector by a residual block (as defined in the model definition) to the model dimension of the transformer layers. The vector is then added to positional encodings and fed into n_l stacked transformer layers. SA refers to self-attention (note that we use multi-head causal attention) and FFN is the fully connected layer in the transformer. The output tokens are then mapped through a residual block to an output of size output patch len, which is the forecast for the time window following the last input patch seen by the model so far."
+    },
+    {
+      "file": "assets/figs/timesfm-icml2024/fig2-zeroshot-bars.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Three bar panels: (a) Monash, (b) Darts, (c) ETT. TimesFM and llmtime are the only zero-shot baselines, yet TimesFM reaches the top-3 group.",
+      "caption": "Figure 2. We report average performance in three groups of datasets. In all figures, the lower the metric the better and the error bars represent one standard error. Note that among the baselines onlye TimesFM and llmtime are zero-shot. In (a) we report results on the Monash datasets. Since the datasets have different scales, we average the MAE's scaled by the MAE of a naive baseline. We can see that TimesFM is among the top-3 models. In (b), we report the similarly scaled MAE on the Darts benchmarks. TimesFM is within significance of the top of the best performing method which is ARIMA in this case. Note that these datasets have one time-series each and therefore statistical methods are competitive with deep learning ones. Finally, in (c) we report the average MAE for 96 and 192 horizon prediction tasks on 4 ETT datasets i.e 8 tasks in total. TimesFM and PatchTST are the best performing models in this case."
+    },
+    {
+      "file": "assets/figs/timesfm-icml2024/fig4-forecast-examples.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Eight real forecasts on Darts and Monash: ground truth vs TimesFM vs llmtime, with bottom rows zooming into the prediction horizon.",
+      "caption": "Figure 4. Forecasts visualized on Darts and Monash. The bottom row plots zoom in on the prediction horizon for the sake of clarity."
+    },
+    {
+      "file": "assets/figs/timesfm-icml2024/fig5-scaling.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Average scaled MAE on Monash for 200M, 70M and 17M parameters: error decreases monotonically with size.",
+      "caption": "Figure 5. Average scaled MAE on Monash datasets for three different TimesFM model sizes. We can see that the performance improves with increasing model size."
+    }
+  ]
+}

@@ -1,0 +1,897 @@
+{
+  "id": "consistency-models-icml2023",
+  "domain": "vision",
+  "title": "Consistency Models",
+  "authors": [
+    "Yang Song",
+    "Prafulla Dhariwal",
+    "Mark Chen",
+    "Ilya Sutskever"
+  ],
+  "year": 2023,
+  "venue": "ICML 2023",
+  "conference": "ICML",
+  "arxiv_id": "2303.01469",
+  "pdf_url": "https://arxiv.org/pdf/2303.01469",
+  "code_url": "https://github.com/openai/consistency_models",
+  "difficulty": 3,
+  "tags": [
+    "generative models",
+    "diffusion",
+    "distillation",
+    "one-step generation",
+    "image synthesis",
+    "ODE"
+  ],
+  "tldr": "Consistency models map any point on a diffusion probability-flow ODE trajectory directly back to the data origin, enabling high-quality one-step generation by design. Trained by distillation or standalone, they beat progressive distillation and enable zero-shot image editing.",
+  "one_liner": "Learn a network that maps every point of a diffusion ODE trajectory to its origin, so one network evaluation generates an image.",
+  "idea_in_5": "Diffusion models generate by solving an ODE with many steps, which is slow. A probability-flow ODE trajectory connects a data point to pure noise. The paper learns one function that maps any point on any such trajectory directly to its origin. Enforcing this self-consistency yields a model that generates in a single network evaluation, and multistep sampling still trades compute for quality. It can be distilled from a pretrained diffusion model or trained from scratch.",
+  "problem": "Diffusion models produce excellent samples but need 10-2000 iterative network evaluations per sample, making inference slow and blocking real-time use. Existing distillation approaches either require building large synthetic datasets from a diffusion model first (expensive) or, in the case of progressive distillation, halve the sampling schedule repeatedly and stay far behind GANs in one-step quality. Faster ODE solvers still need more than 10 steps for competitive samples.",
+  "why_it_matters": "It turned distillation into a one-shot, dataset-free procedure and established consistency models as a family of generative models in their own right. The one-step recipe directly seeded later fast diffusion systems, and the consistency idea spread to video, audio and 3D generation, including distillation of text-to-image models for interactive use.",
+  "prerequisites": "Comfort with diffusion/score-based models, the probability-flow ODE, and standard training tricks like EMA target networks. Familiarity with GANs and FID helps contextualize the comparisons.",
+  "prerequisites_v2": [
+    {
+      "concept": "Score-based diffusion / SDEs",
+      "one_line": "Diffusion perturbs data to noise via an SDE; a learned score field reverses it.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Probability-flow ODE",
+      "one_line": "A deterministic ODE with the same marginals as the diffusion SDE, solved backwards from noise.",
+      "learn": "flow-matching"
+    },
+    {
+      "concept": "Fréchet Inception Distance",
+      "one_line": "The standard sample-quality metric: distance between Inception feature distributions.",
+      "learn": "image-generation-metrics"
+    },
+    {
+      "concept": "EMA target networks",
+      "one_line": "A slow copy of the weights as regression target, borrowed from RL and contrastive learning.",
+      "learn": "self-supervised-learning"
+    },
+    {
+      "concept": "Distillation",
+      "one_line": "Training a small or fast model to imitate a slower, stronger teacher model.",
+      "learn": "knowledge-distillation"
+    }
+  ],
+  "keywords": [
+    {
+      "term": "consistency model",
+      "meaning": "Network f_θ mapping any point on a PF ODE trajectory to the trajectory's origin.",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "self-consistency",
+      "meaning": "All points of one ODE trajectory map to the same origin under f.",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "boundary condition",
+      "meaning": "f(x, ε) = x: near-clean input maps to itself.",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "consistency distillation (CD)",
+      "meaning": "Train f from a pretrained diffusion model by matching adjacent trajectory points.",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "consistency training (CT)",
+      "meaning": "Train f from data alone, replacing the teacher score with an unbiased estimator.",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "probability-flow ODE",
+      "meaning": "Deterministic flow with the diffusion SDE's marginals; trajectories connect data and noise.",
+      "foundation": "flow-matching"
+    },
+    {
+      "term": "LPIPS",
+      "meaning": "Deep-feature perceptual distance used as the consistency loss metric.",
+      "foundation": "image-generation-metrics"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  z[\"noise x_T ~ N(0, T^2 I)\"] --> F[\"consistency model f_theta\"]\n  F --> x0[\"sample x_0 in one step\"]\n  z -. \"multistep: alternate noise injection\" .-> F\n  D[\"dataset x\"] --> CD[\"CD loss: adjacent ODE points must match\"]\n  S[\"pretrained score s_phi\"] --> CD\n  CD --> F\n  D --> CT[\"CT loss: same loss, no teacher\"]\n  CT --> F",
+    "caption": "One consistency model, two training routes, and one-step generation: CD borrows a pretrained score model to build trajectory pairs, CT builds them directly from data."
+  },
+  "key_equations": [
+    {
+      "latex": "\\mathrm{d}\\mathbf{x}_t = \\bm{\\mu}(\\mathbf{x}_t, t)\\,\\mathrm{d}t + \\sigma(t)\\,\\mathrm{d}\\mathbf{w}_t",
+      "explanation": "Eq. (1): the forward diffusion SDE that turns data into noise. The paper adopts the variance-exploding setting of Karras et al. (2022) with $\\bm{\\mu}(\\mathbf{x}, t) = \\bm{0}$ and $\\sigma(t) = \\sqrt{2t}$.",
+      "intuition": "Like adding static to a photo over time: after long enough, the image is pure noise.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}_t",
+          "meaning": "the image at noise level t"
+        },
+        {
+          "symbol": "\\bm{\\mu}(\\cdot, \\cdot)",
+          "meaning": "drift coefficient (zero here)"
+        },
+        {
+          "symbol": "\\sigma(t)",
+          "meaning": "diffusion coefficient, √(2t)"
+        },
+        {
+          "symbol": "\\mathbf{w}_t",
+          "meaning": "standard Brownian motion (noise)"
+        },
+        {
+          "symbol": "t",
+          "meaning": "noise level / time, in [0, T]"
+        }
+      ]
+    },
+    {
+      "latex": "\\frac{\\mathrm{d}\\mathbf{x}_t}{\\mathrm{d}t} = -t\\, {\\bm{s}}_{\\bm{\\phi}}(\\mathbf{x}_t, t)",
+      "explanation": "Eq. (3): the empirical probability-flow ODE with $\\bm{\\mu} = \\bm{0}$, $\\sigma(t) = \\sqrt{2t}$ and the learned score ${\\bm{s}}_{\\bm{\\phi}} \\approx \\nabla \\log p_t$. Solving it backwards from $\\hat{\\mathbf{x}}_T \\sim \\mathcal{N}(\\bm{0}, T^2 {\\bm{I}})$ traces one trajectory from noise to data.",
+      "intuition": "Each noisy image slides along a fixed path to one specific clean image; the score field is the map.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}_t",
+          "meaning": "point on the ODE trajectory at time t"
+        },
+        {
+          "symbol": "{\\bm{s}}_{\\bm{\\phi}}",
+          "meaning": "neural score model estimating ∇ log pₜ"
+        },
+        {
+          "symbol": "t",
+          "meaning": "time; solver integrates from T down to ε"
+        },
+        {
+          "symbol": "\\phi",
+          "meaning": "score-model weights (fixed during CD)"
+        }
+      ]
+    },
+    {
+      "latex": "{\\bm{f}}: ({\\mathbf{x}}_t, t) \\mapsto {\\mathbf{x}}_\\epsilon",
+      "explanation": "The consistency function: it maps any point $(\\mathbf{x}_t, t)$ on a PF ODE trajectory to the trajectory's origin $\\mathbf{x}_\\epsilon \\approx \\mathbf{x}_0$. Self-consistency means every point of the same trajectory maps to the same origin; the boundary condition enforces $f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$.",
+      "intuition": "A shortcut map: stand anywhere on the road from noise to data, and one step lands you at the destination.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{x}_t",
+          "meaning": "input image at noise level t"
+        },
+        {
+          "symbol": "t",
+          "meaning": "noise level of the input"
+        },
+        {
+          "symbol": "\\mathbf{x}_\\epsilon",
+          "meaning": "the trajectory's origin, i.e. the generated sample"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "small positive stopping time; x_ε ≈ clean data"
+        }
+      ]
+    },
+    {
+      "latex": "{\\bm{f}}_{\\bm{\\theta}}({\\mathbf{x}}, t) = c_{\\text{skip}}(t)\\, {\\mathbf{x}} + c_{\\text{out}}(t)\\, F_{\\bm{\\theta}}({\\mathbf{x}}, t)",
+      "explanation": "Eq. (5): the parameterization used in all experiments. $c_{\\text{skip}}(\\epsilon) = 1$ and $c_{\\text{out}}(\\epsilon) = 0$ make the boundary condition $f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$ hold almost for free, and the skip connection keeps $f$ differentiable at $t = \\epsilon$ as required for continuous-time losses.",
+      "intuition": "Add a straight-through wire from the input, scaled so that at t = ε the network just passes the image unchanged.",
+      "symbols": [
+        {
+          "symbol": "f_\\theta",
+          "meaning": "the consistency model (full mapping)"
+        },
+        {
+          "symbol": "F_\\theta",
+          "meaning": "free-form neural network backbone"
+        },
+        {
+          "symbol": "c_{\\text{skip}}(t)",
+          "meaning": "differentiable scalar, =1 at t=ε"
+        },
+        {
+          "symbol": "c_{\\text{out}}(t)",
+          "meaning": "differentiable scalar, =0 at t=ε"
+        },
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "input image, same dimension as output"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{\\mathbf{x}}_{t_n}^{\\bm{\\phi}} = {\\mathbf{x}}_{t_{n+1}} - (t_n - t_{n+1})\\, t_{n+1}\\, {\\bm{s}}_{\\bm{\\phi}}({\\mathbf{x}}_{t_{n+1}}, t_{n+1})",
+      "explanation": "Eq. (6) for the Euler solver: one ODE step produces the paired point $\\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n}$ from $\\mathbf{x}_{t_{n+1}}$. Pairing adjacent points is all CD needs; higher-order solvers like Heun give slightly better estimates for the same step count.",
+      "intuition": "Take one small step down the trajectory with the teacher; the network learns this point and its neighbor agree.",
+      "symbols": [
+        {
+          "symbol": "\\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n}",
+          "meaning": "ODE-solver estimate of the point at tₙ"
+        },
+        {
+          "symbol": "\\mathbf{x}_{t_{n+1}}",
+          "meaning": "current point, one step later on the trajectory"
+        },
+        {
+          "symbol": "t_{n+1} - t_n",
+          "meaning": "discretization step size"
+        },
+        {
+          "symbol": "{\\bm{s}}_{\\bm{\\phi}}",
+          "meaning": "pretrained score model (teacher)"
+        },
+        {
+          "symbol": "\\Phi",
+          "meaning": "general one-step solver update (Eq. 6 generic form)"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\text{CD}}^N({\\bm{\\theta}}, {\\bm{\\theta}}^-; {\\bm{\\phi}}) = \\mathbb{E}\\big[ \\lambda(t_n)\\, d\\big( f_{\\bm{\\theta}}(\\mathbf{x}_{t_{n+1}}, t_{n+1}),\\; f_{{\\bm{\\theta}}^-}(\\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n}, t_n) \\big) \\big]",
+      "explanation": "Eq. (7): the consistency distillation loss. Two adjacent points of the same trajectory are pushed to the same output: the online network $f_\\theta$ sees the solver point, the EMA target network $f_{\\theta^-}$ sees the neighbor, with metric $d$ (LPIPS wins in experiments) and weight $\\lambda(t_n)$.",
+      "intuition": "Teach by self-consistency: neighbors on the same road must agree on the destination.",
+      "symbols": [
+        {
+          "symbol": "\\theta",
+          "meaning": "online network weights (gradient step)"
+        },
+        {
+          "symbol": "\\theta^-",
+          "meaning": "EMA target network weights (no gradient)"
+        },
+        {
+          "symbol": "\\lambda(t_n)",
+          "meaning": "positive weighting function of time"
+        },
+        {
+          "symbol": "d",
+          "meaning": "metric with d(u,v)=0 iff u=v; LPIPS here"
+        },
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "data point sampled from the dataset"
+        },
+        {
+          "symbol": "\\phi",
+          "meaning": "fixed pretrained score-model weights"
+        }
+      ]
+    },
+    {
+      "latex": "{\\bm{\\theta}}^- \\leftarrow \\operatorname{stopgrad}\\big( \\mu\\, {\\bm{\\theta}}^- + (1-\\mu)\\, {\\bm{\\theta}} \\big)",
+      "explanation": "Eq. (8): the EMA update of the target network after each optimization step, with decay $0 \\le \\mu < 1$. Compared to simply setting the target to the online weights, the EMA update and stopgrad greatly stabilize training and improve the final performance - the same trick as momentum contrastive learning and deep RL target networks.",
+      "intuition": "The target lags behind the student, so the student always chases a slightly older version of itself instead of collapsing.",
+      "symbols": [
+        {
+          "symbol": "\\theta^-",
+          "meaning": "target network weights"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "online network weights"
+        },
+        {
+          "symbol": "\\mu",
+          "meaning": "EMA decay rate, 0 ≤ μ < 1"
+        },
+        {
+          "symbol": "\\operatorname{stopgrad}",
+          "meaning": "treat target as constant for gradients"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{\\text{CT}}^N({\\bm{\\theta}}, {\\bm{\\theta}}^-) = \\mathbb{E}\\big[ \\lambda(t_n)\\, d\\big( f_{\\bm{\\theta}}(\\mathbf{x} + t_{n+1} \\mathbf{z},\\, t_{n+1}),\\; f_{{\\bm{\\theta}}^-}(\\mathbf{x} + t_n \\mathbf{z},\\, t_n) \\big) \\big]",
+      "explanation": "Eq. (10): the consistency training loss. With $\\mathbf{x}_t = \\mathbf{x} + t\\mathbf{z}$ the exact transition lets the score term be replaced by an unbiased estimate (Lemma 1), so no pretrained diffusion model is needed; the pair is built directly from data plus noise. $N$ and $\\mu$ schedules that grow during training balance convergence speed against final quality.",
+      "intuition": "Same 'neighbors must agree' lesson as CD, but the neighbors are manufactured from raw data instead of distilled from a teacher.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{z}",
+          "meaning": "standard Gaussian noise sample"
+        },
+        {
+          "symbol": "\\mathbf{x}",
+          "meaning": "data point from the dataset"
+        },
+        {
+          "symbol": "N",
+          "meaning": "discretization step-count schedule $N(\\cdot)$, grows during CT training"
+        },
+        {
+          "symbol": "\\mu",
+          "meaning": "EMA decay schedule, also grows"
+        },
+        {
+          "symbol": "\\lambda(t_n)",
+          "meaning": "time weighting function"
+        },
+        {
+          "symbol": "d",
+          "meaning": "metric function (LPIPS in experiments)"
+        }
+      ]
+    }
+  ],
+  "walkthrough": [
+    {
+      "title": "Start from a diffusion trajectory",
+      "what": "A pretrained score model ${\\bm{s}}_{\\bm{\\phi}}$ defines the empirical PF ODE $\\mathrm{d}\\mathbf{x}_t/\\mathrm{d}t = -t\\, {\\bm{s}}_{\\bm{\\phi}}(\\mathbf{x}_t, t)$, whose trajectories carry noise at $t=T$ to data at $t=0$.",
+      "why": "The consistency model does not replace the diffusion model's geometry; it learns a shortcut across the same geometry."
+    },
+    {
+      "title": "Build adjacent-point pairs",
+      "what": "Sample data $\\mathbf{x}$, add SDE noise to get $\\mathbf{x}_{t_{n+1}} = \\mathbf{x} + t_{n+1}\\mathbf{z}$, then take one solver step (Eq. 6) to estimate the neighbor $\\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n}$.",
+      "why": "Consistency only needs pairs of adjacent points on one trajectory; the teacher supplies them cheaply without storing a dataset."
+    },
+    {
+      "title": "Enforce consistency with an EMA target",
+      "what": "Minimize $\\mathcal{L}_{\\text{CD}}^N$ (Eq. 7): online $f_\\theta$ predicts from the solver point, target $f_{\\theta^-}$ from the neighbor, then update $\\theta^- \\leftarrow \\operatorname{stopgrad}(\\mu \\theta^- + (1-\\mu)\\theta)$ (Eq. 8).",
+      "why": "The lagging EMA target stabilizes training versus setting it to the online weights; stopgrad keeps gradients from flowing into the target."
+    },
+    {
+      "title": "Respect the boundary condition",
+      "what": "Parameterize with the skip form $f_\\theta(\\mathbf{x}, t) = c_{\\text{skip}}(t)\\mathbf{x} + c_{\\text{out}}(t)F_\\theta(\\mathbf{x}, t)$ so $f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$ holds by construction.",
+      "why": "The boundary condition anchors the whole objective; without it the loss has a trivial solution."
+    },
+    {
+      "title": "Generate in one step",
+      "what": "Draw $\\hat{\\mathbf{x}}_T \\sim \\mathcal{N}(\\bm{0}, T^2 {\\bm{I}})$ and evaluate $f_\\theta(\\hat{\\mathbf{x}}_T, T)$ once; the output is the sample.",
+      "why": "This is the design goal: single network evaluation instead of the 10-2000 solver steps diffusion models need."
+    },
+    {
+      "title": "Or trade compute for quality",
+      "what": "Multistep sampling (Algorithm 1) alternates a denoising evaluation with a small noise injection at greedily-chosen time points; more evaluations give better FID.",
+      "why": "Keeps diffusion's flexible quality/compute knob, and enables the zero-shot editing trick of replacing intermediate states."
+    },
+    {
+      "title": "Or drop the teacher entirely",
+      "what": "Consistency training (CT, Eq. 10) replaces the solver step with the unbiased pair $\\mathbf{x} + t_{n+1}\\mathbf{z}$ vs $\\mathbf{x} + t_n\\mathbf{z}$ and grows the schedules $N$ and $\\mu$ during training.",
+      "why": "Makes consistency models an independent generative family that matches one-step PD quality without any pretrained diffusion model."
+    }
+  ],
+  "pseudocode": "def train_CD(data, score_phi):                            # Step 1 - PF ODE fixed by teacher score s_phi\n    theta = init_theta()                                  # Step 2 - sample pair: x_t_next = x + t_next * z;\n    for step in range(N):                                 #         solver step gives neighbor x_hat_t\n        x = sample(data); z = randn_like(x)               # Step 3 - CD loss Eq.(7) on the pair (LPIPS metric)\n        t_next = sample_time(); t = next_smaller(t_next)  #         online f_theta vs EMA target f_theta_minus\n        x_hat = euler_step(x_t_next, t, score_phi)        # Step 4 - skip parameterization Eq.(5) fixes f(x,eps)=x\n        loss = lpips(f_theta(x_t_next, t_next),           # Step 5 - one-step sampling: x_T ~ N(0, T^2 I),\n                      f_theta_minus(x_hat, t))            #         output = f_theta(x_T, T)\n        loss.backward(); opt.step()                       # Step 6 - multistep sampling alternates evaluation\n        theta_minus = ema_update(theta_minus, theta)      #         and noise injection (Algorithm 1)\n\ndef train_CT(data):                                       # Step 7 - same loss without teacher: pair is\n    ...                                                   #         x+t_next*z vs x+t*z; grow N, mu\n        pass                                              #         (Eq. 10, Algorithm 3)",
+  "experiments": "## Setup\n\nBackbone: EDM (Karras et al., 2022) U-Net for CD (distilling an in-house pretrained EDM teacher); randomly initialized EDM-style networks for CT. Datasets: CIFAR-10 (32x32), ImageNet 64x64, LSUN Bedroom and LSUN Cat (256x256). Metrics: FID (lower better), IS (higher better), Precision/Recall. All training on Nvidia A100 clusters. NFE = number of network evaluations.\n\n## Main results\n\nOn CIFAR-10, CD reaches a then state-of-the-art one-step FID of 3.55 and two-step FID of 2.93 (Table 1), beating progressive distillation's 8.34/5.58 and dataset-requiring distillers like DFNO (4.12) and knowledge distillation (9.36). On ImageNet 64x64, CD hits record one-step FID 6.20 and two-step 4.70 vs PD's 15.39/8.95 (Table 2). Fig. 4 shows CD beating PD across all four datasets at 1-4 steps, the single exception being one-step Bedroom, where CD with $\\ell_2$ slightly underperforms PD with $\\ell_2$. CT, trained with no teacher, reaches CIFAR-10 FID 8.70 at one step and 5.83 at two steps - comparable to one-step PD samples - and beats all non-adversarial single-step models (flows, VAEs) on CIFAR-10.\n\n## Design choices (Fig. 3, CIFAR-10)\n\nLPIPS is uniformly the best CD metric; Heun beats Euler at equal step count (consistent with Theorem 1); CD becomes insensitive to N once N is large enough; CT convergence is highly sensitive to N, motivating the progressively growing N/mu schedules.\n\n## Same-noise structure (Fig. 5)\n\nEDM samples, one-step CT and two-step CT samples generated from the same initial noise share striking structural similarity even though CT and EDM are trained independently - evidence CT suffers far less mode collapse than GANs or EDM one-step sampling.",
+  "metrics": [
+    {
+      "name": "FID (Fréchet Inception Distance)",
+      "meaning": "Wasserstein-2 distance between Inception-v3 feature distributions of generated and real images",
+      "better": "lower",
+      "context": "Primary quality metric for all four datasets; NFE column records network evaluations per sample."
+    },
+    {
+      "name": "IS (Inception Score)",
+      "meaning": "Label-confidence and diversity measure from a pretrained Inception net",
+      "better": "higher",
+      "context": "Reported on CIFAR-10 in Table 1."
+    },
+    {
+      "name": "NFE",
+      "meaning": "Number of neural function evaluations needed to produce one sample",
+      "better": "lower",
+      "context": "The paper's core efficiency axis: 1-2 NFE vs 10-2000 for solvers."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Distillation without synthetic data: CD sets a new one-step state of the art on CIFAR-10 and ImageNet.",
+      "evidence": "CIFAR-10 one-step FID 3.55 (CD) vs 8.34 (PD) and 4.12 (DFNO, which needs synthetic data); ImageNet 64x64 one-step FID 6.20 (CD) vs 15.39 (PD).",
+      "source": "Tables 1 and 2"
+    },
+    {
+      "claim": "CD dominates PD at every step count and dataset tried, with one narrow exception.",
+      "evidence": "Fig. 4: CD beats PD at 1, 2, 3 and 4 steps on CIFAR-10, ImageNet, Bedroom and Cat; the only exception is single-step Bedroom, where CD with $\\ell_2$ slightly underperforms PD with $\\ell_2$.",
+      "source": "Figure 4"
+    },
+    {
+      "claim": "Teacher-free CT already matches one-step PD without any pretrained diffusion model.",
+      "evidence": "CT reaches CIFAR-10 FID 8.70 (1 step) / 5.83 (2 steps) from random init, near PD's 8.34 / 5.58, while beating all one-step non-adversarial models listed.",
+      "source": "Tables 1 and 2"
+    }
+  ],
+  "results_tables": [
+    {
+      "caption": "Sample quality on CIFAR-10. CD (1 NFE) reaches 3.55 FID, a new state of the art for one-step generation among non-adversarial methods, beating PD (8.34) and dataset-requiring distillers; CT (8.70) matches one-step PD without a teacher. * marks methods that require synthetic data construction for distillation.",
+      "columns": [
+        "Method",
+        "NFE",
+        "FID",
+        "IS"
+      ],
+      "rows": [
+        [
+          "DDIM (Song et al., 2020)",
+          "50",
+          "4.67",
+          "-"
+        ],
+        [
+          "3-DEIS (Zhang & Chen, 2022)",
+          "10",
+          "4.17",
+          "-"
+        ],
+        [
+          "Knowledge Distillation* (Luhman & Luhman, 2021)",
+          "1",
+          "9.36",
+          "-"
+        ],
+        [
+          "DFNO* (Zheng et al., 2022)",
+          "1",
+          "4.12",
+          "-"
+        ],
+        [
+          "PD (Salimans & Ho, 2022)",
+          "1",
+          "8.34",
+          "8.69"
+        ],
+        [
+          "CD (ours)",
+          "1",
+          "3.55",
+          "9.48"
+        ],
+        [
+          "PD (Salimans & Ho, 2022)",
+          "2",
+          "5.58",
+          "9.05"
+        ],
+        [
+          "CD (ours)",
+          "2",
+          "2.93",
+          "9.75"
+        ],
+        [
+          "StyleGAN2-ADA (Karras et al., 2020)",
+          "1",
+          "2.92",
+          "9.83"
+        ],
+        [
+          "EDM (Karras et al., 2022)",
+          "35",
+          "2.04",
+          "9.84"
+        ],
+        [
+          "CT (ours)",
+          "1",
+          "8.70",
+          "8.49"
+        ],
+        [
+          "CT (ours)",
+          "2",
+          "5.83",
+          "8.85"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Sample quality on ImageNet 64x64 and LSUN Bedroom / Cat 256x256. CD is marked as a distillation technique. On ImageNet, CD's 6.20 one-step FID is record-breaking against PD's 15.39; the same pattern holds on both LSUN datasets.",
+      "columns": [
+        "Dataset",
+        "Method",
+        "NFE",
+        "FID",
+        "Prec.",
+        "Rec."
+      ],
+      "rows": [
+        [
+          "ImageNet 64",
+          "PD",
+          "1",
+          "15.39",
+          "0.59",
+          "0.62"
+        ],
+        [
+          "ImageNet 64",
+          "CD",
+          "1",
+          "6.20",
+          "0.68",
+          "0.63"
+        ],
+        [
+          "ImageNet 64",
+          "PD",
+          "2",
+          "8.95",
+          "0.63",
+          "0.65"
+        ],
+        [
+          "ImageNet 64",
+          "CD",
+          "2",
+          "4.70",
+          "0.69",
+          "0.64"
+        ],
+        [
+          "ImageNet 64",
+          "EDM",
+          "79",
+          "2.44",
+          "0.71",
+          "0.67"
+        ],
+        [
+          "ImageNet 64",
+          "CT",
+          "1",
+          "13.0",
+          "0.71",
+          "0.47"
+        ],
+        [
+          "Bedroom 256",
+          "PD",
+          "1",
+          "16.92",
+          "0.47",
+          "0.27"
+        ],
+        [
+          "Bedroom 256",
+          "CD",
+          "1",
+          "7.80",
+          "0.66",
+          "0.34"
+        ],
+        [
+          "Bedroom 256",
+          "CT",
+          "1",
+          "16.0",
+          "0.60",
+          "0.17"
+        ],
+        [
+          "Cat 256",
+          "PD",
+          "1",
+          "29.6",
+          "0.51",
+          "0.25"
+        ],
+        [
+          "Cat 256",
+          "CD",
+          "1",
+          "11.0",
+          "0.65",
+          "0.36"
+        ],
+        [
+          "Cat 256",
+          "CT",
+          "1",
+          "20.7",
+          "0.56",
+          "0.23"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Teacher-free CT versus one-step, non-adversarial generative models on CIFAR-10 (FID, lower is better). CT beats normalizing flows and VAEs by a wide margin at the same one-evaluation budget.",
+      "columns": [
+        "Method",
+        "NFE",
+        "FID"
+      ],
+      "rows": [
+        [
+          "Glow (Kingma & Dhariwal, 2018)",
+          "1",
+          "48.9"
+        ],
+        [
+          "Residual Flow (Chen et al., 2019)",
+          "1",
+          "46.4"
+        ],
+        [
+          "GLFlow (Xiao et al., 2019)",
+          "1",
+          "44.6"
+        ],
+        [
+          "DenseFlow (Grcić et al., 2021)",
+          "1",
+          "34.9"
+        ],
+        [
+          "DC-VAE (Parmar et al., 2021)",
+          "1",
+          "17.9"
+        ],
+        [
+          "CT (ours)",
+          "1",
+          "8.70"
+        ],
+        [
+          "CT (ours)",
+          "2",
+          "5.83"
+        ]
+      ],
+      "source": "Table 1"
+    }
+  ],
+  "method": "## The consistency function\n\nConsistency models are built on the probability-flow (PF) ODE of continuous-time diffusion models. Starting from the diffusion SDE with drift $\\bm{\\mu}$ and diffusion coefficient $\\sigma(t)$, Song et al. (2021) showed an ODE with identical marginals exists; in the variance-exploding setting of Karras et al. (2022) ($\\bm{\\mu} = \\bm{0}$, $\\sigma(t) = \\sqrt{2t}$) the empirical PF ODE driven by a trained score model ${\\bm{s}}_{\\bm{\\phi}}$ reduces to $\\mathrm{d}\\mathbf{x}_t/\\mathrm{d}t = -t\\, {\\bm{s}}_{\\bm{\\phi}}(\\mathbf{x}_t, t)$. Its solution trajectories $\\{\\mathbf{x}_t\\}_{t \\in [0,T]}$ move from data ($t=0$) to $\\mathcal{N}(\\bm{0}, T^2 {\\bm{I}})$ ($t=T$).\n\nThe paper defines the consistency function $f: ({\\mathbf{x}}_t, t) \\mapsto {\\mathbf{x}}_\\epsilon$: it maps any point on a trajectory to the trajectory's origin. Its defining property is self-consistency - every pair of points on the same trajectory must map to the same origin. A consistency model $f_{\\bm{\\theta}}$ estimates this function. Sampling is then trivial: draw $\\hat{\\mathbf{x}}_T$ from the noise distribution and evaluate $f_{\\bm{\\theta}}$ once. Unlike neural flows, no invertibility is imposed.\n\n## Parameterization and the boundary condition\n\nSince $f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$ by definition, every consistency model must satisfy this boundary condition, which is also the only architectural constraint and the anchor that prevents trivial solutions. The paper implements it via skip connections: $f_{\\bm{\\theta}}({\\mathbf{x}}, t) = c_{\\text{skip}}(t)\\, {\\mathbf{x}} + c_{\\text{out}}(t)\\, F_{\\bm{\\theta}}({\\mathbf{x}}, t)$ with $c_{\\text{skip}}(\\epsilon) = 1$ and $c_{\\text{out}}(\\epsilon) = 0$. The skip term keeps $f$ differentiable at $\\epsilon$, which continuous-time losses need, and the form mirrors EDM-style diffusion networks so existing backbones transfer directly.\n\n## Consistency distillation (CD)\n\nCD distills a pretrained score model ${\\bm{s}}_{\\bm{\\phi}}$. The continuous time axis is discretized into boundaries $\\{t_n\\}$ following Karras et al. (2022). One step of a numerical ODE solver, applied to the empirical PF ODE, produces an adjacent pair $(\\mathbf{x}_{t_{n+1}}, \\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n})$ cheaply: the pair does not have to be stored in advance because $\\mathbf{x}_{t_{n+1}}$ is built by adding SDE noise $\\mathbf{x} + t_{n+1}\\mathbf{z}$ to a real data point. The consistency distillation loss (Eq. 7) is $\\mathcal{L}_{\\text{CD}}^N = \\mathbb{E}[\\lambda(t_n)\\, d( f_{\\bm{\\theta}}(\\mathbf{x}_{t_{n+1}}, t_{n+1}),\\, f_{{\\bm{\\theta}}^-}(\\hat{\\mathbf{x}}^{\\bm{\\phi}}_{t_n}, t_n) )]$ where $\\lambda$ is a positive time weight, $d$ is a metric (squared distance, $\\ell_1$, or LPIPS), $f_{\\bm{\\theta}}$ is the online network trained by SGD, and $f_{{\\bm{\\theta}}^-}$ is a target network updated by EMA (Eq. 8) with stopgrad. The EMA/stopgrad pair plays the role of the target network in deep RL or momentum contrastive learning: compared to simply setting the target to the online weights, it greatly stabilizes training and improves final performance. Theorem 1 bounds the resulting error: if the solver has local error $O((t_{n+1}-t_n)^{p+1})$ and the online/target models agree, the estimated consistency function converges to the true one as the step size shrinks - so higher-order solvers (Heun) do measurably better per step.\n\n## Consistency training (CT)\n\nCT removes the teacher. Lemma 1 gives an unbiased estimator of the exact transition score, so in the limit of small steps the solver in CD can be replaced by the identity pair $\\mathbf{x}_{t_{n+1}} = \\mathbf{x} + t_{n+1}\\mathbf{z}$ and $\\mathbf{x}_{t_n} = \\mathbf{x} + t_n\\mathbf{z}$ for real data $\\mathbf{x}$ and noise $\\mathbf{z}$. Theorem 2 shows the residual term vanishes, leaving the CT loss (Eq. 10) with the same $\\lambda$, $d$, online/target structure as CD. CT has more bias but less variance than CD, so the paper progressively grows the discretization step-count schedule $N$ and the EMA decay schedule $\\mu$ during training: small step counts early (large steps) speed convergence, larger counts later (small steps) give better final samples. CT makes consistency models an independent family of generative models - no diffusion model, no GAN discriminator, no synthetic dataset.\n\n## Sampling and zero-shot editing\n\nOne-step generation is a single evaluation at $t = T$. Multistep sampling (Algorithm 1) alternates a consistency evaluation with a noise injection, using greedily ternary-searched time points that optimize FID; it trades compute for quality and underpins the zero-shot editing demos: because the model recovers from any noisy input, replacing intermediate states with a partially edited image yields colorization, super-resolution, inpainting, denoising and stroke-guided generation without retraining.\n\n## Why consistency is learnable\n\nThe boundary condition does the heavy lifting: near $t = \\varepsilon$ the map is pinned to the identity, so consistency errors cannot accumulate downstream. Each training pair only asks two neighboring outputs to agree, and because the PF ODE is deterministic, agreeing neighbors imply a single well-defined trajectory map $f$ - no discriminator, no teacher logits, just a distance between two predictions of the origin.",
+  "limitations": "One-step quality still trails multi-step diffusion and GANs: CD at 1 NFE gets FID 3.55 on CIFAR-10 vs StyleGAN2-ADA's 2.92 and EDM's 2.04 at 35 NFE. CT is markedly weaker than CD (CIFAR-10 FID 8.70 vs 3.55) and its recall drops (ImageNet 0.47), hinting at mode-shrinkage. Training relies on EMA target networks and schedules that are sensitive and tuned per dataset (N and mu schedules in the appendix). No likelihood or density estimates: like GANs, consistency models cannot evaluate $p(\\mathbf{x})$. Experiments cover images up to 256x256; the continuous-time variants need forward-mode autodiff that frameworks support awkwardly.",
+  "impact": "Consistency models became a standard tool for making diffusion models interactive: one-step and few-step sampling via distillation entered mainstream text-to-image systems, and the 'map any point to the origin' idea was extended to video, audio, 3D and multi-step solvers (consistency trajectory models, shortcut models, and rectified-flow reflow descendants). The paper also formalized the teacher-free variant CT, positioning consistency models as a generative family separate from GANs and flows.",
+  "reading_guide": "## Reading guide\n\nA theory-light but conceptually dense paper: three equations carry the whole method.\n\n**Suggested path**:\n1. **Figure 1 + Section 3 (Definition)** - the consistency function and self-consistency; everything else is how to learn it.\n2. **Section 4 + Algorithm 2** - consistency distillation: adjacent ODE pairs, LPIPS, EMA target.\n3. **Section 5 + Theorem 2** - how the teacher disappears in consistency training.\n4. **Tables 1-2 + Figure 4** - the distillation win over PD, and where CT lands.\n5. **Section 6.3 + Figure 6** - zero-shot editing as a free consequence of multistep sampling.\n\nAppendix B (continuous-time losses) is optional but explains why skip parameterization is differentiable at $\\epsilon$.",
+  "discussion_questions": [
+    "Why do the EMA target network plus stopgrad greatly stabilize training versus setting the target to the online weights, and what role does the boundary condition play in ruling out trivial solutions?",
+    "Theorem 1 says higher-order solvers reduce estimation error at the same step size - why does Heun uniformly beat Euler in Figure 3b?",
+    "CT replaces the teacher score with an exact transition estimate; why does it still need growing schedules for N and mu rather than fixed values?",
+    "One-step CD beats all one-step non-adversarial models but loses to StyleGAN2-ADA; what does the remaining gap suggest about pixel-space LPIPS supervision?",
+    "Why does same-noise structural similarity across independently trained CT and EDM models indicate less mode collapse?"
+  ],
+  "glossary": [
+    {
+      "term": "probability-flow ODE",
+      "explanation": "Deterministic ODE whose trajectories have exactly the diffusion SDE's marginals; here it connects noise at $t=T$ to data at $t=0$."
+    },
+    {
+      "term": "consistency function",
+      "explanation": "The ideal map $f$ sending every point $(\\mathbf{x}_t, t)$ of a PF ODE trajectory to the trajectory's origin."
+    },
+    {
+      "term": "self-consistency",
+      "explanation": "Property that all points of one trajectory map to the same origin; the training objective enforces it between adjacent pairs."
+    },
+    {
+      "term": "boundary condition",
+      "explanation": "$f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$; anchors training and rules out the constant solution, implemented via the skip parameterization."
+    },
+    {
+      "term": "consistency distillation (CD)",
+      "explanation": "Learning $f$ from a pretrained score model by matching outputs on solver-adjacent trajectory points."
+    },
+    {
+      "term": "consistency training (CT)",
+      "explanation": "Teacher-free variant: trajectory pairs built directly from data plus Gaussian noise via the exact transition kernel."
+    },
+    {
+      "term": "target network",
+      "explanation": "EMA copy of the online weights that provides the regression target in Eq. (7); lag prevents collapse."
+    },
+    {
+      "term": "NFE",
+      "explanation": "Number of network function evaluations per sample; CD/CT reach 1-2 versus 10-2000 for solver-based diffusion."
+    }
+  ],
+  "self_check": [
+    {
+      "q": "What two properties make a trained network a consistency model?",
+      "a": "Self-consistency (all points of one PF ODE trajectory map to the same origin) and the boundary condition $f(\\mathbf{x}, \\epsilon) = \\mathbf{x}$, which the skip parameterization $c_{\\text{skip}}(\\epsilon)=1$, $c_{\\text{out}}(\\epsilon)=0$ enforces by construction."
+    },
+    {
+      "q": "How do CD and CT differ in where the trajectory pairs come from?",
+      "a": "CD takes one step of an ODE solver driven by a pretrained score model to get adjacent points; CT builds the pair from data plus noise ($\\mathbf{x} + t\\mathbf{z}$) using the exact transition kernel, so no diffusion model is needed."
+    },
+    {
+      "q": "Why can't CD collapse to a constant function?",
+      "a": "The EMA target network with stopgrad makes the regression target lag the online weights, and the boundary condition pins $f$ to the identity at $t=\\epsilon$; together they make the constant map inadmissible - the same mechanism as target networks in deep RL."
+    }
+  ],
+  "toy_example": "Take $T = 1$ and one trajectory: starting from data $\\mathbf{x}_0$ of a handwritten digit, the SDE noise path gives $\\mathbf{x}_t = \\mathbf{x}_0 + t\\mathbf{z}$. At $t = 1$ the image is noise; at $t = 0.5$ it is a smudge. Consistency training pulls $f$ so that $f(\\mathbf{x}_{1}, 1)$ and $f(\\mathbf{x}_{0.5}, 0.5)$ are both close to $\\mathbf{x}_0$. After training, feeding pure noise $\\hat{\\mathbf{x}}_1$ once outputs the digit - one evaluation instead of a solver's many steps.",
+  "analogy": "The diffusion ODE is a winding road from the airport (noise) to home (data). A consistency model is a GPS that, from any point on the road, tells you the direct route home; no need to drive the whole road, or take a few hops to double-check.",
+  "remember": [
+    "Consistency model: one network mapping any ODE-trajectory point straight to its origin.",
+    "Trained by adjacent-point matching with an EMA target, or teacher-free from data.",
+    "One-step FID 3.55 CIFAR-10, 6.20 ImageNet - record one-step distillation."
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2303.01469",
+    "https://proceedings.mlr.press/v202/song23a.html",
+    "https://github.com/openai/consistency_models"
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 45
+  },
+  "read_first": [
+    "ddpm-neurips2020",
+    "score-sde-iclr2021"
+  ],
+  "read_next": [
+    "edm-neurips2022",
+    "ddim-iclr2021",
+    "rectified-flow-iclr2023"
+  ],
+  "verified": true,
+  "must_read": {
+    "reason": "The most-cited shortcut to one-step diffusion generation; every fast sampler since builds on CD or CT.",
+    "citations": 2739,
+    "citations_source": "https://api.semanticscholar.org/graph/v1/paper/arXiv:2303.01469",
+    "checked": "2026-12-24"
+  },
+  "figure_anim": {
+    "figure": "assets/figs/consistency-models-icml2023/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "One network $f_\\theta$ maps any point of a probability-flow ODE trajectory straight back to the data, so generating an image takes a single network evaluation.",
+        "focus": []
+      },
+      {
+        "caption": "The forward diffusion's probability-flow ODE carries data at $t=0$ along smooth trajectories to Gaussian noise at $t=T$.",
+        "focus": [
+          [
+            0.02,
+            0.35,
+            0.17,
+            0.75
+          ],
+          [
+            0.3,
+            0.1,
+            0.72,
+            0.52
+          ],
+          [
+            0.84,
+            0.35,
+            0.99,
+            0.75
+          ]
+        ]
+      },
+      {
+        "caption": "Pick any point on a trajectory: $x_t$ at time $t$, $x_{t'}$ at $t'$, or $x_T$ at the noise end.",
+        "focus": [
+          [
+            0.415,
+            0.585,
+            0.465,
+            0.65
+          ],
+          [
+            0.65,
+            0.57,
+            0.7,
+            0.63
+          ],
+          [
+            0.883,
+            0.57,
+            0.93,
+            0.63
+          ]
+        ]
+      },
+      {
+        "caption": "The consistency function $f_\\theta$ maps each point straight back toward its origin on the data distribution, along a learned red curve.",
+        "focus": [
+          [
+            0.12,
+            0.55,
+            0.46,
+            0.7
+          ],
+          [
+            0.26,
+            0.5,
+            0.5,
+            0.62
+          ],
+          [
+            0.24,
+            0.72,
+            0.6,
+            0.8
+          ]
+        ]
+      },
+      {
+        "caption": "Self-consistency: all points of one trajectory share the same origin, and training pulls the mapped pairs toward each other.",
+        "focus": [
+          [
+            0.115,
+            0.64,
+            0.175,
+            0.71
+          ],
+          [
+            0.415,
+            0.585,
+            0.465,
+            0.65
+          ],
+          [
+            0.65,
+            0.57,
+            0.7,
+            0.63
+          ],
+          [
+            0.883,
+            0.57,
+            0.93,
+            0.63
+          ]
+        ]
+      },
+      {
+        "caption": "Start from pure noise and apply $f_\\theta$ once: the sample lands on the data distribution, turning diffusion into one-step generation.",
+        "focus": [
+          [
+            0.0,
+            0.05,
+            0.07,
+            0.97
+          ],
+          [
+            0.885,
+            0.05,
+            1.0,
+            0.62
+          ]
+        ]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "The whole idea in one picture: on a probability-flow trajectory, every point (xt, xt′, xT) is mapped straight back to the origin x0 — sampling becomes a single jump.",
+      "caption": "Figure 1: Given a Probability Flow (PF) ODE that smoothly converts data to noise, we learn to map any point (e.g., xt, xt′, and xT) on the ODE trajectory to its origin (e.g., x0) for generative modeling. Models of these mappings are called consistency models, as their outputs are trained to be consistent for points on the same trajectory."
+    },
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Training pushes neighboring trajectory points to the same output; the boundary condition at t = ε anchors the whole map.",
+      "caption": "Figure 2: Consistency models are trained to map points on any trajectory of the PF ODE to the trajectory’s origin."
+    },
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "FID vs number of sampling steps on four datasets: CD (green) beats progressive distillation (PD, orange) at every step count except single-step Bedroom.",
+      "caption": "Figure 4: Multistep image generation with consistency distillation (CD). CD outperforms progressive distillation (PD) across all datasets and sampling steps. The only exception is single-step generation on Bedroom 256 × 256."
+    },
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Same initial noise, three samplers: EDM (top) needs 79 steps, CT with one step (middle) and two steps (bottom) already look close at 64×64.",
+      "caption": "Figure 5: Samples generated by EDM (top), CT + single-step generation (middle), and CT + 2-step generation (Bottom). All corresponding images are generated from the same initial noise."
+    },
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig6.png",
+      "label": "Figure 6",
+      "section": "story",
+      "what_to_see": "Because f maps any noisy point to the origin, you can corrupt a bedroom image however you like and let one network jump back — colorization, super-resolution, stroke guidance, no retraining.",
+      "caption": "Figure 6: Zero-shot image editing with a consistency model trained by consistency distillation on LSUN Bedroom 256×256."
+    },
+    {
+      "file": "assets/figs/consistency-models-icml2023/fig7.png",
+      "label": "Figure 7",
+      "section": "method",
+      "what_to_see": "The discrete training loops (CD, CT) vs their continuous-time limits; growing N and μ closes the gap between the two.",
+      "caption": "Figure 7: Comparing discrete consistency distillation/training algorithms with continuous counterparts."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/consistency-models-icml2023.js",
+    "caption": "Six scenes: the many-NFE problem, the PF ODE shortcut, the skip parameterization, consistency distillation with an EMA target, teacher-free consistency training, and the 3.55 / 6.20 / 1-NFE headline."
+  },
+  "award": null
+}

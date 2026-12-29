@@ -1,0 +1,226 @@
+{
+  "id": "flashattention3-arxiv2024",
+  "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+  "authors": ["Jay Shah", "Ganesh Bikshandi", "Ying Zhang", "Vijay Thakkar", "Pradeep Ramani", "Tri Dao"],
+  "year": 2024,
+  "conference": "arXiv",
+  "venue": "arXiv 2024",
+  "domain": "ml",
+  "award": null,
+  "tags": ["gpu kernels", "attention", "cuda", "hopper", "fp8", "mixed precision", "inference", "training"],
+  "difficulty": 4,
+  "arxiv_id": "2407.08608",
+  "pdf_url": "https://arxiv.org/pdf/2407.08608",
+  "code_url": "https://github.com/Dao-AILab/flash-attention",
+  "sources": ["https://arxiv.org/abs/2407.08608", "https://github.com/Dao-AILab/flash-attention"],
+  "tldr": "FlashAttention-3 rewrites attention for NVIDIA Hopper: warp-specialized producer/consumer warpgroups, pingpong scheduling, and a two-stage GEMM-softmax pipeline reach 740 TFLOPs/s in FP16, while block quantization and incoherent processing make FP8 attention both fast and accurate.",
+  "why_it_matters": "Attention dominates long-context LLM cost, and FlashAttention-2 left the H100 at ~35% utilization. FA-3 closes much of the gap to peak matmul throughput (740 of ~989 TFLOPs/s) with no new silicon, and its FP8 recipe keeps numerical error low - every long-context model trained or served on Hopper benefits.",
+  "prerequisites": "You should know transformer attention and ideally how FlashAttention-2 tiles Q/K/V and carries an online-softmax state (read_first). Basic GPU ideas - warps, shared memory, tensor cores - help; everything Hopper-specific (TMA, WGMMA, FP8 E4M3) is explained here.",
+  "problem": "Standard attention materializes the $N \\times N$ score matrix in HBM, which FlashAttention-1/2 fixed by tiling and online softmax. But on the H100, FlashAttention-2's forward still reaches only about 35% of peak matmul throughput (~320 TFLOPs/s) while tuned GEMM libraries hit 80-90%. The cause: attention serially mixes tensor-core matmuls with slow exponential (special-function) work, and Hopper's new asynchronous engines - TMA loads, WGMMA matmuls, FP8 tensor cores - sit unused by a kernel written for Ampere. FA-3 asks how to restructure the kernel so the chip's mismatched units and async machinery all run at once, and whether attention can run in FP8 without losing accuracy.",
+  "method": "FlashAttention-3 (FA-3) keeps FlashAttention-2's tiling - block Q into row tiles, stream K/V column tiles, and carry a running softmax state (max $m$, sum $\\ell$, rescaled output $O$) so the $N \\times N$ score matrix never touches HBM - but rewrites the kernel around three ideas: exploit Hopper's asynchronous hardware fully, schedule the GPU's mismatched units so they overlap, and build an FP8 path that stays accurate.\n\nWhy FA-2 left performance on the table. On the H100, FA-2's forward achieves about 35% of peak matmul throughput (~320 TFLOPs/s) versus 80-90% for optimized GEMM libraries. The gap is not memory bandwidth; it is that attention mixes two kinds of work the chip runs at wildly different speeds. The H100 SXM5 delivers about 989 TFLOPS of FP16 matmul but only about 3.9 TFLOPS of special-function (exponential) throughput. For a forward pass with head dim 128, the matmul phase has roughly 512x more FLOPs than the softmax, yet exp throughput is 256x lower - run serially, exponentials can consume about half of all cycles. FA-2's kernel issued matmuls and softmax synchronously inside one warpgroup, so neither hid the other.\n\nHopper's new machinery. Three hardware features enable the overlap. TMA (Tensor Memory Accelerator) copies K/V tiles from global memory into shared memory asynchronously, without spending threads or registers on addressing. WGMMA (warpgroup matrix multiply-accumulate) lets a whole warpgroup - 128 threads, 4 warps - issue an asynchronous GEMM directly from shared memory. FP8 tensor cores double matmul throughput again. And setmaxnreg lets warpgroups hand registers to each other: the data-moving producer needs almost none, while the compute-heavy consumers need many.\n\nTechnique 1: warp specialization and pingpong scheduling. FA-3 splits an SM's threads into a producer warpgroup and consumer warpgroups. The producer runs TMA loads into a circular shared-memory buffer, synchronized with the consumers by async barriers (mbarriers); the consumers run GEMMs and softmax. With two consumer warpgroups, FA-3 adds pingpong scheduling: warpgroup 0's WGMMA matmuls run while warpgroup 1 computes softmax exponentials, and vice versa (Figure 1), because the two use disjoint hardware (tensor cores versus special-function units). setmaxnreg shifts registers from the lean producer to the register-hungry consumers. This alone lifted the FP16 forward at head dim 128, sequence length 8192, from about 570 to 620-640 TFLOPs/s.\n\nTechnique 2: 2-stage GEMM-softmax pipelining. Even within one warpgroup, WGMMA results were awaited before softmax in FA-2. FA-3's Algorithm 2 reorders the work: after computing softmax on score tile $t$ held in registers, it issues the WGMMA for tile $t+1$ with a commit-but-do-not-wait, then waits for tile $t$'s result only when actually needed - so the next GEMM runs during the current tile's softmax. An extra register-resident tile ($S_{next}$) makes this possible; a 3-stage variant appears in Appendix B.3.\n\nTechnique 3: accurate FP8 attention. FP8 (E4M3: 3 mantissa bits) halves memory traffic and doubles the tensor-core rate, but naive quantization fails. Two fixes apply. Block quantization: one FP32 scale per row-block ($B_r \\times d$ for Q, $B_c \\times d$ for K/V) instead of one scale per tensor, fused with rotary embedding so it costs nothing extra. Incoherent processing: multiply Q and K on the fly by a random orthogonal matrix $M$ - a random $\\pm 1$ diagonal times a Hadamard transform, applied in $O(d \\log d)$ - noting that scores are unchanged because $(QM)(KM)^\\top = QK^\\top$. The random signs and Hadamard mixing spread each row's outlier energy across the block, so the block scale describes typical magnitudes rather than one extreme value, shrinking quantization error. Measured RMSE against an FP64 reference on outlier-laden inputs drops from 2.4e-2 (per-tensor-scaling baseline) to 9.1e-3. Two layout obstacles also had to be solved: FP8 WGMMA wants operand A in k-major layout, so V tiles are transposed in-kernel in shared memory with ldmatrix/stmatrix at 128-byte granularity, and a byte-permute {d0 d1 d4 d5 d2 d3 d6 d7} reconciles the FP32 accumulator layout with the FP8 operand-A layout.\n\nThe result: FP16/BF16 forward 1.5-2.0x faster than FA-2 and backward 1.5-1.75x faster, up to 740 TFLOPs/s (about 75% utilization) at head dim 256; the FP8 forward approaches 1.2 PFLOPs/s with 2.6x lower numerical error than the FP8 baseline. The FP16 path uses a persistent kernel with load balancing; the FP8 path does not yet (Section 5 and footnote 10), the main reason FP8 lags cuDNN at causal masks and short sequences.",
+  "key_equations": [
+    {
+      "name": "Attention as three matmul-bound steps",
+      "latex": "S = \\frac{1}{\\sqrt{d}} QK^\\top, \\qquad P = \\mathrm{softmax}(S), \\qquad O = PV",
+      "explanation": "The object FA-3 accelerates. Q, K, V are the projected queries, keys, values of one head; S is the raw score matrix, P the row-softmaxed attention probabilities, O the output. Both matmuls run on tensor cores; the softmax between them runs on the slow special-function units - the very imbalance the scheduling exploits.",
+      "symbols": [
+        {"symbol": "Q, K, V", "meaning": "query, key, value matrices of one attention head"},
+        {"symbol": "d", "meaning": "head dimension; $1/\\sqrt{d}$ keeps score variances bounded"},
+        {"symbol": "S", "meaning": "raw score matrix $QK^\\top$ (never fully materialized)"},
+        {"symbol": "P", "meaning": "attention probabilities, row-wise softmax of $S$"},
+        {"symbol": "O", "meaning": "attention output $PV$"}
+      ]
+    },
+    {
+      "name": "Online softmax update per tile (the FA state)",
+      "latex": "m^{new} = \\max(m, \\mathrm{rowmax}(s)), \\quad \\ell^{new} = e^{m - m^{new}}\\, \\ell + \\mathrm{rowsum}(e^{s - m^{new}}), \\quad O^{new} = e^{m - m^{new}}\\, O + e^{s - m^{new}} V",
+      "explanation": "Processing one K/V tile $s$ of scores: FA carries the running row-max $m$, the running sum of exponentials $\\ell$, and the rescaled output $O$. Each new tile rescales the old state by $e^{m-m^{new}}$ so the final $O/\\ell$ equals exact softmax - this is why no $N \\times N$ matrix is ever stored, and why the accumulator must survive FP8-style rescaling.",
+      "symbols": [
+        {"symbol": "s", "meaning": "one score tile $Q_i K_j^\\top / \\sqrt{d}$ currently in registers"},
+        {"symbol": "m", "meaning": "running row maximum of scores so far"},
+        {"symbol": "\\ell", "meaning": "running row sum of exponentials so far"},
+        {"symbol": "O", "meaning": "running (rescaled) output accumulator"},
+        {"symbol": "V", "meaning": "the value tile paired with score tile $s$"}
+      ]
+    },
+    {
+      "name": "Incoherent processing (score-preserving random rotation)",
+      "latex": "(QM)(KM)^\\top = QK^\\top, \\qquad M = D H",
+      "explanation": "Before quantizing, Q and K are multiplied by a random orthogonal matrix $M$: a random $\\pm 1$ diagonal $D$ followed by a Hadamard transform $H$, applied in $O(d \\log d)$ inside the kernel. Orthogonality leaves every score exactly unchanged in exact arithmetic, but the mixing scatters each row's outlier energy over all coordinates, so the block quantization scale reflects typical values instead of one extreme.",
+      "symbols": [
+        {"symbol": "Q, K", "meaning": "query and key tiles being prepared for FP8"},
+        {"symbol": "M", "meaning": "random orthogonal matrix, product $DH$ of a sign diagonal and Hadamard transform"},
+        {"symbol": "D", "meaning": "diagonal matrix of random $\\pm 1$ signs"},
+        {"symbol": "H", "meaning": "normalized Hadamard transform matrix"}
+      ]
+    },
+    {
+      "name": "Block quantization to FP8 E4M3",
+      "latex": "\\tilde{Q} = \\mathrm{fp8}(Q / \\Delta), \\qquad \\Delta = \\frac{\\max_{q \\in \\mathrm{block}} |q|}{448}",
+      "explanation": "Each row-block of Q (size $B_r \\times d$), and each block of K/V, gets one shared FP32 scale $\\Delta$ chosen so the block's largest entry maps near E4M3's maximum magnitude 448; entries are rounded to FP8 and multiplied back by $\\Delta$ when used. One scale per tensor would let a single outlier crush everyone else's precision - hence blocks, fused with the rotary-embedding pass so quantization is free.",
+      "symbols": [
+        {"symbol": "\\Delta", "meaning": "one shared FP32 scale per block (of Q, K, or V)"},
+        {"symbol": "448", "meaning": "largest magnitude representable in FP8 E4M3"},
+        {"symbol": "\\mathrm{fp8}(\\cdot)", "meaning": "round-to-nearest into the E4M3 format (4-bit exponent, 3-bit mantissa)"},
+        {"symbol": "B_r, B_c", "meaning": "row-block and column-block sizes defining a quantization block"}
+      ]
+    }
+  ],
+  "experiments": "All benchmarks run on one H100 80GB SXM5 GPU with batch size 1 and 16k total tokens, sweeping sequence lengths 512 to 16k, hidden dim 2048, and head dims 64/128/256 (32/16/8 heads). Speed is reported in TFLOPs/s using forward FLOPs $4 \\cdot \\mathrm{seqlen}^2 \\cdot d_{head} \\cdot n_{\\mathrm{heads}}$ per layer (halved for causal masking) and backward cost 2.5x the forward; baselines are standard attention, FlashAttention-2, a Triton implementation, and cuDNN. The scheduling ablation (Table 2) uses batch 4, sequence length 8448, 16 heads, head dim 128. Numerical-error tests (Table 3) build Q, K, V entries as $\\mathcal{N}(0,1) + \\mathcal{N}(0,100)\\cdot\\mathrm{Bernoulli}(0.001)$ - dense Gaussians punctured by rare huge outliers - and measure RMSE of the attention output against an FP64 reference; FP8 variants use E4M3 with FP32 accumulation and FP16 softmax.",
+  "limitations": "The paper optimizes attention for the LLM workload on one Hopper GPU and says so: it does not address inference-specific optimizations (KV-cache layouts, decoding shapes), the FP8 path lacks the persistent kernel and load balancing the FP16 path has - which is exactly where cuDNN still wins (causal masks, short sequences) - and the effect of running full-scale training in low precision on model quality is left open. The techniques are Hopper-specific in their current form (TMA, WGMMA, setmaxnreg), though the authors expect the same overlap ideas to transfer to other accelerators.",
+  "impact": "FA-3 became the reference attention kernel for Hopper-era training and inference: the flash-attention library's Hopper path implements exactly these techniques, and its FP8 recipe (block quantization + incoherent processing) is the standard answer to 'can attention run in FP8 without hurting quality'. More broadly it is the canonical example of hardware-aware kernel co-design: identify which execution units are imbalanced (tensor cores vs special functions), then restructure the algorithm's schedule - not its math - to overlap them.",
+  "reading_guide": "Read Section 2 for the FA-2 baseline and the throughput-gap numbers (989 vs 3.9 TFLOPS), then Section 3 for the three techniques - Figures 1 and 2 are the whole story of the scheduling. Section 4's tables are small: Table 2 (ablation) and Table 3 (error) carry the quantitative claims; Figures 5-7 are the speed sweeps. Skip the layout details (LDSM/STSM, byte-permute) on first pass unless you are writing FP8 kernels yourself.",
+  "discussion_questions": [
+    "Pingpong scheduling needs two consumer warpgroups and enough shared memory for a circular tile buffer. On a GPU with less SMEM or fewer registers, which technique would you drop first, and what would it cost?",
+    "Incoherent processing is exact in infinite precision but adds a Hadamard round-trip per tile. Could a cheaper mixing (e.g., a fixed permutation or a random sign flip only) capture most of the 2.6x error reduction?",
+    "The FP8 path lacks a persistent kernel, and that is where it loses to cuDNN on causal/short sequences. What would persistent scheduling change about the FP8 kernel's tail effects?",
+    "Would you trust FP8 attention for training a 100B-parameter model? What experiments would convince you the 9.1e-3 RMSE does not compound over layers and steps?"
+  ],
+  "glossary": [
+    {"term": "warpgroup", "explanation": "4 consecutive warps (128 threads) executed as one unit; the granularity of Hopper's WGMMA instruction."},
+    {"term": "warp specialization", "explanation": "giving different warps different jobs in the same kernel - here, producers only load data while consumers only compute."},
+    {"term": "TMA (Tensor Memory Accelerator)", "explanation": "Hopper unit that copies multi-dimensional tiles from global memory to shared memory asynchronously, driven by one thread."},
+    {"term": "WGMMA", "explanation": "Warpgroup-level asynchronous matrix multiply-accumulate: a whole warpgroup issues a GEMM reading its operands straight from shared memory."},
+    {"term": "pingpong scheduling", "explanation": "alternating two worker groups so one group's slow-phase work (softmax exp) runs exactly during the other's fast-phase work (GEMM)."},
+    {"term": "mbarrier", "explanation": "asynchronous barrier primitive letting producer and consumer warpgroups hand off shared-memory buffers without spinning on data."},
+    {"term": "setmaxnreg", "explanation": "Hopper instruction that reassigns the register budget between warpgroups at runtime - starve the producer, feed the consumers."},
+    {"term": "FP8 E4M3", "explanation": "8-bit float format with 4 exponent bits and 3 mantissa bits; max magnitude 448; the format used for FA-3's low-precision path."},
+    {"term": "block quantization", "explanation": "one shared scale factor per small block of a tensor instead of one per tensor, so outliers damage only their own block."},
+    {"term": "incoherent processing", "explanation": "multiplying Q and K by a random orthogonal matrix (signs x Hadamard) before quantization; scores are mathematically unchanged but outlier energy is spread out."},
+    {"term": "Hadamard transform", "explanation": "a $\\pm$-valued orthogonal matrix (powers of 2 in size) enabling $O(d \\log d)$ mixing, like an FFT without complex numbers."},
+    {"term": "online softmax", "explanation": "computing softmax in one pass over tiles by carrying a running max and sum and rescaling - FlashAttention's core trick."},
+    {"term": "LDGM/STSM (ldmatrix/stmatrix)", "explanation": "shared-memory instructions that load/store matrix tiles with a transpose flavor, used here to rearrange V into the layout FP8 WGMMA requires."},
+    {"term": "persistent kernel", "explanation": "a kernel that stays resident on the GPU and loops over work items, amortizing launch and prologue costs and balancing load across SMs."}
+  ],
+  "verified": true,
+  "one_liner": "Restructure attention's schedule around Hopper's async engines: TMA-fed producer warps, pingponging consumers, and FP8 tamed by block quantization plus incoherent processing.",
+  "keywords": [
+    {"term": "warp specialization", "meaning": "splitting warps into dedicated producer (TMA loads) and consumer (compute) warpgroups."},
+    {"term": "pingpong scheduling", "meaning": "two consumer warpgroups alternate so one's exponential phase overlaps the other's matmul phase."},
+    {"term": "GEMM-softmax pipelining", "meaning": "2-stage async pipeline issuing the next WGMMA before waiting on the current score tile."},
+    {"term": "block quantization", "meaning": "per-row-block FP8 scales, fused with rotary embedding.", "foundation": "quantization"},
+    {"term": "incoherent processing", "meaning": "random signs x Hadamard pre-multiplication of Q and K; preserves scores, tames FP8 outliers."},
+    {"term": "TMA", "meaning": "Hopper's asynchronous tensor copy engine, global memory to shared memory."},
+    {"term": "WGMMA", "meaning": "warpgroup-level asynchronous GEMM reading operands from shared memory."},
+    {"term": "Hopper utilization", "meaning": "FA-3 reaches ~75% of H100 FP16 peak (740 TFLOPs/s) versus FA-2's ~35%."}
+  ],
+  "time_to_read": {"quick": 6, "full": 18},
+  "read_first": ["flashattention2-arxiv2023"],
+  "read_next": ["deepseek-v3-arxiv2024"],
+  "diagram": {
+    "mermaid": "flowchart LR\n  subgraph PROD[Producer warpgroup]\n    TMA[TMA load K/V tiles] --> BUF[(circular SMEM buffer)]\n  end\n  subgraph WG0[Consumer warpgroup 0]\n    G0[WGMMA QK matmul] --> S0[softmax exp] --> P0[WGMMA PV matmul]\n  end\n  subgraph WG1[Consumer warpgroup 1]\n    G1[WGMMA QK matmul] --> S1[softmax exp] --> P1[WGMMA PV matmul]\n  end\n  BUF --> G0\n  BUF --> G1\n  S0 -. pingpong: runs while WG1 matmuls .-> G1\n  S1 -. pingpong: runs while WG0 matmuls .-> G0",
+    "caption": "One producer warpgroup streams tiles through the circular shared-memory buffer (TMA + mbarriers) while two consumer warpgroups pingpong: each one's softmax runs during the other's WGMMA matmuls."
+  },
+  "idea_in_5": "FlashAttention-2 never materialized attention's $N \\times N$ matrix, yet used only ~35% of the H100's peak. FA-3's fix is scheduling, not math. One producer warpgroup streams tiles in via TMA while two consumers pingpong, so softmax hides behind GEMMs. A 2-stage pipeline hides WGMMA latency; block quantization plus incoherent processing tame FP8 outliers. Result: 740 TFLOPs/s in FP16 (75% utilization) and near 1.2 PFLOPs/s in FP8.",
+  "analogy": "It is a kitchen with one chef who chops (tensor cores) and one who plates delicate garnish (softmax). FA-3 assigns a porter to fetch ingredients (TMA), and makes the two chefs alternate: while one chops, the other plates - neither waits, and the pass stays full.",
+  "toy_example": "Take one Q row of length $d=8$: $[100, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]$ - one outlier, seven tiny values. Block quantization with E4M3 picks $\\Delta = 100/448 \\approx 0.22$, so every tiny value rounds to 0: the row is now $[100, 0, ..., 0]$ and the scores built from it are garbage for those coordinates. Incoherent processing first applies $M = DH$: the Hadamard part mixes the 100 into every coordinate (each becomes about $\\pm 100/\\sqrt{8} \\approx \\pm 35$) and the random signs decide which; now the block's dynamic range is modest, $\\Delta \\approx 35/448$, and the eight values keep usable precision. Because $(QM)(KM)^\\top = QK^\\top$ exactly (up to FP rounding), the scores the kernel computes are the same scores - just computed from better-behaved numbers.",
+  "walkthrough": [
+      {"title": "Tile queries and keys, run online softmax", "what": "Split Q into $B_r$-row blocks and K/V into $B_c$-row blocks; each block pair computes scores tile-by-tile, carrying running max $m$, sum $\\ell$, and output accumulator O.", "why": "This is the FlashAttention baseline: the $N \\times N$ score matrix never exists in HBM, so attention stays memory-bound-free and exact."},
+      {"title": "Split warps into producer and consumer warpgroups", "what": "One 128-thread warpgroup dedicates itself to TMA loads: fills a circular SMEM buffer of K/V tiles, signals readiness with mbarriers; all other warpgroups only compute.", "why": "TMA loads are asynchronous and single-threaded; dedicating a producer hides global-memory latency behind computation instead of making consumers wait in line for data."},
+      {"title": "Pingpong two consumer warpgroups", "what": "Two consumer warpgroups alternate phases: while warpgroup 0 runs WGMMA matmuls (QK, then PV), warpgroup 1 runs its softmax exponentials, and they swap roles each iteration.", "why": "At d=128, exp alone eats ~50% of cycles; pingpong hides it, lifting forward d=128 from 570 to 620-640 TFLOPs/s."},
+      {"title": "Rebalance registers with setmaxnreg", "what": "At each phase swap, setmaxnreg shifts the per-thread register budget: consumers give up surplus registers so the producer and the other consumer have enough for the WGMMA accumulators.", "why": "Register file is the scarcest resource in a warpgroup kernel; runtime reallocation lets all three warpgroups coexist without spills."},
+      {"title": "Pipeline GEMM and softmax in two stages", "what": "Within one warpgroup, issue the next tile's GEMM (commit but do not wait) into an extra register tile $S_{next}$, run softmax on the previous scores, then wait and consume.", "why": "WGMMA latency leaves the critical path; with pingpong this is the second big win: 661 TFLOPs/s full, 582 or 570 with a technique off."},
+      {"title": "Transpose V tiles in-kernel for FP8", "what": "FP8 WGMMA needs operand A in k-major layout; ldmatrix/stmatrix at 128-byte granularity transpose V tiles between shared memory and registers, and a byte-permute (done on the accumulator in registers) matches that layout for the second WGMMA.", "why": "Without the transpose, FP8 WGMMA would need a slow fallback; doing it in SMEM keeps the tensor cores fed at full rate."},
+      {"title": "Block-quantize Q, K, V to FP8", "what": "One FP32 scale per $B_r \\times d$ block of Q, V and per $B_c \\times d$ block of K (max/448), fused with the rotary-embedding pass; store operands as E4M3.", "why": "Per-tensor scales get crushed by one outlier; per-block scales confine the damage to the outlier's own block and halve memory traffic for the matmul operands."},
+      {"title": "Multiply Q and K by a random orthogonal matrix", "what": "Apply $M = D H$ - a random $\\pm1$ diagonal times a Hadamard transform - to both Q and K rows before quantization, costing $O(d \\log d)$ per row, so scores satisfy $(QM)(KM)^\\top = QK^\\top$.", "why": "It spreads an outlier's energy across the row, shrinking block dynamic range; RMSE vs FP64 drops 2.6x, from 2.4e-2 to 9.1e-3."}
+  ],
+  "figure_anim": {
+    "source": "Figure 1 of the paper",
+    "steps": [
+      { "focus": [], "caption": "This figure shows pingpong scheduling between two warpgroups on the GPU. Each row is one warpgroup, time runs to the right, and the colored blocks alternate between matrix multiplication work and softmax work." },
+      { "focus": [[0.04, 0.15, 0.52, 0.45]], "caption": "The top row is warpgroup 1. It computes matrix multiplications, then runs a softmax, then does more multiplications, moving through its attention tile one block at a time." },
+      { "focus": [[0.04, 0.48, 0.52, 0.78]], "caption": "The bottom row is warpgroup 2, which runs exactly the same pattern but shifted in time. While the top row does a matrix multiply, the bottom row is often busy with softmax." },
+      { "focus": [[0.52, 0.00, 1.00, 1.00]], "caption": "The dashed lines mark the handoff points. One warpgroup finishes its softmax while the other starts its matrix multiplication, so the expensive softmax unit and the tensor cores never idle." },
+      { "focus": [[0.52, 0.10, 0.98, 0.85]], "caption": "This alternating pingpong continues across all tiles. The colors change along each row to show which warpgroup owns which kind of work at each moment, which is the key to high throughput." }
+    ]
+  },
+  "pseudocode": {
+      "lang": "python",
+      "code": "# FA-3 forward, one SM's perspective (producer + 2 consumer warpgroups)\n# Step 2: producer warpgroup only loads; TMA fills circular SMEM buffer\nproducer:  # single warpgroup\n  for tile in assigned_kv_tiles:\n    tma_load(K[tile], buf[slot]);  tma_load(V[tile], buf[slot])\n    mbarrier.arrive(buf[slot])          # signal consumers\n    slot = (slot + 1) % n_slots\n\n# Step 1: each consumer keeps FA state for its row block\nstate = {m: -inf, l: 0, O: zeros(B_r, d)}\n\n# Steps 5, 7, 8 (FP8 mode): transform operands as tiles arrive\nfor consumer in [WG0, WG1]:            # Steps 3-4: pingpong + setmaxnreg\n  while buffer_has_tiles():\n    wait(mbarrier)\n    if fp8:\n      Q, K = incoherent_process(Q, K)  # Step 8: apply M = D @ H\n      Q, K, V = block_quantize(...)    # Step 7: one scale per B x d block\n      V = smem_transpose(V)            # Step 6: ldmatrix/stmatrix + permute\n    wgmma_commit(S_next, Q, K_tile)    # Step 5: do NOT wait yet\n    S = softmax(S_prev, m, l)          # exp overlaps other WG's GEMMs\n    wgmma_wait(S_next)\n    O = online_update(O, S, V_tile)    # Step 1: rescale and accumulate\n    m, l = update_stats(m, l)          # Step 1: running max and sum\nwrite(O, m, l) to HBM"
+  },
+  "results_tables": [
+    {
+      "name": "Ablation: each scheduling technique contributes (forward, FP16, batch 4, seqlen 8448, 16 heads, d=128)",
+      "headers": ["Variant", "Time (ms)", "TFLOPs/s"],
+      "rows": [
+        ["**FA-3 full (warp-spec + pipelining)**", "**3.538**", "**661**"],
+        ["warp-specialization, no GEMM-softmax pipelining", "4.021", "582"],
+        ["GEMM-softmax pipelining, no warp-specialization", "4.105", "570"]
+      ]
+    },
+    {
+      "name": "Attention forward speed, FP16/BF16, seqlen 16k total tokens (TFLOPs/s, higher is better)",
+      "headers": ["Method", "d=64 non-causal", "d=128 non-causal", "d=256 non-causal"],
+      "rows": [
+        ["FlashAttention-2", "324", "370", "326"],
+        ["Triton", "403", "395", "-"],
+        ["cuDNN", "413", "595", "581"],
+        ["**FA-3 (this paper)**", "**497**", "**648**", "**756**"]
+      ]
+    },
+    {
+      "name": "Attention forward speed, FP8, head dim 256, seqlen 16k (TFLOPs/s, higher is better)",
+      "headers": ["Method", "Non-causal", "Causal"],
+      "rows": [
+        ["Triton", "903", "663"],
+        ["cuDNN", "1139", "**1099**"],
+        ["**FA-3 (this paper)**", "**1171**", "1024"]
+      ]
+    },
+    {
+      "name": "Accuracy vs FP64 reference: RMSE on attention output (lower is better; Q,K,V ~ N(0,1) + N(0,100) with 0.1% outliers)",
+      "headers": ["Precision path", "RMSE vs FP64"],
+      "rows": [
+        ["FP16, standard attention baseline", "3.2e-4"],
+        ["FP16, FlashAttention-2", "1.9e-4"],
+        ["FP16, FA-3", "1.9e-4"],
+        ["FP8, naive baseline", "2.4e-2"],
+        ["FP8, FA-3 without block quantization", "9.3e-3"],
+        ["FP8, FA-3 without incoherent processing", "2.4e-2"],
+        ["**FP8, FA-3 full**", "**9.1e-3**"]
+      ]
+    }
+  ],
+  "metrics": [
+    {"name": "Attention throughput (TFLOPs/s)", "meaning": "Achieved floating-point throughput of the attention kernel on the H100; FP16 peak for this op class is ~989 TFLOPS for dense matmul.", "better": "higher", "context": "FA-2 ran at ~320 TFLOPs/s (35% utilization); FA-3 FP16 reaches up to 740 TFLOPs/s (75%), and the measured forward peak at d=256, 16k tokens is 756 TFLOPs/s."},
+    {"name": "Speedup vs FlashAttention-2", "meaning": "Kernel-time speedup of FA-3 over FA-2 on the same hardware.", "better": "higher", "context": "1.5-2.0x on forward and 1.5-1.75x on backward across the benchmarked sequence-length and head-dim grid."},
+    {"name": "RMSE vs FP64 reference output", "meaning": "Root-mean-square error of the attention output against a full-precision FP64 computation, on inputs with 0.1% large-magnitude outliers.", "better": "lower", "context": "FA-3 FP8 achieves 9.1e-3 versus 2.4e-2 for a naive FP8 baseline - a 2.6x reduction - while FP16 FA-3 matches FA-2 at 1.9e-4."}
+  ],
+  "results_takeaways": [
+    {"claim": "FA-3 hits 740 TFLOPs/s in FP16 - 75% utilization, 1.5-2.0x over FA-2 - and needs both scheduling techniques.", "evidence": "Abstract and Fig 5: forward at 16k tokens hits 497/648/756 TFLOPs/s for d=64/128/256 non-causal vs FA-2's 324/370/326; Table 2 ablation: full 661 TFLOPs/s, 582 without pipelining, 570 without warp-spec.", "source": "Abstract, Table 2, Fig 5"},
+    {"claim": "FP8 attention reaches near 1.2 PFLOPs/s, beating Triton and cuDNN on non-causal forward.", "evidence": "Fig 7(a), d=256, 16k tokens: FA-3 1171 TFLOPs/s vs cuDNN 1139, Triton 903; Fig 5: FA-3 passes cuDNN from ~1k tokens, except causal FP8, which lacks the persistent kernel (footnote 10).", "source": "Fig 7(a), Fig 5, Section 5"},
+    {"claim": "FP8 error drops 2.6x versus naive FP8, with incoherent processing contributing most of the gain.", "evidence": "Table 3: FA-3 FP8 RMSE 9.1e-3 vs baseline 2.4e-2; dropping incoherent processing alone returns the error to 2.4e-2, dropping block quantization gives 9.3e-3.", "source": "Table 3"}
+  ],
+  "remember": [
+    "Overlap softmax with GEMMs: producer loads via TMA, consumer warpgroups pingpong.",
+    "Two-stage pipelining: issue the next WGMMA before waiting on current scores.",
+    "FP8 works with block quantization plus random-orthogonal incoherent processing."
+  ],
+  "self_check": [
+    {
+      "q": "Why does pingpong scheduling help when softmax and matmul run on different hardware units anyway?",
+      "a": "Because in a single warpgroup the phases are serial: WGMMA then softmax then WGMMA, and the tensor cores idle during every exp. On H100, forward attention with d=128 does ~512x more matmul FLOPs but has ~256x lower exp throughput than dense matmul comparisons suggest, so exp occupies ~50% of cycles. Pingpong gives each consumer warpgroup the other's phase to fill its idle time: WG0's WGMMA runs exactly while WG1 computes exp, so both units stay busy without extra hardware."
+    },
+    {
+      "q": "If you removed incoherent processing but kept block quantization, what would happen to FP8 accuracy?",
+      "a": "RMSE against FP64 would jump from 9.1e-3 back to 2.4e-2 - a loss of the entire 2.6x improvement, per Table 3. Block quantization confines an outlier's damage to one block, but within that block the outlier still dominates the scale (e.g., a 100 among small values forces Delta ~ 100/448 and rounds the small values to zero). Incoherent processing (random signs x Hadamard) spreads that 100 across all coordinates first, so no block's dynamic range is extreme; it is the piece doing the heavy lifting for accuracy."
+    },
+    {
+      "q": "Why does the FP8 kernel transpose V tiles in shared memory instead of just letting WGMMA read them in the natural layout?",
+      "a": "FP8 WGMMA requires operand A in k-major (column-major along the contraction dimension) layout, and the naturally stored V tiles are n-major. FP8 has no in-register transpose path, so the kernel's in-kernel transpose writes a matching row permutation of the V tile while ldmatrix/stmatrix copy it at 128-byte granularity, and on the accumulator side a register byte-permute reorders the packed FP8 pairs {d0 d1 d4 d5 d2 d3 d6 d7} so the first WGMMA's output is already a valid operand for the second. Doing this without SMEM round-trips keeps the tensor cores fed at full rate instead of falling back to a slow layout."
+    }
+  ],
+  "prerequisites_v2": [
+    {"concept": "Online softmax / FlashAttention-2", "one_line": "Computing softmax tile-by-tile with a running max, sum, and rescaled output, so attention never materializes the $N \\times N$ score matrix.", "learn": "flashattention2-arxiv2023"},
+    {"concept": "FlashAttention-1 tiling", "one_line": "The original idea of tiling Q, K, V through shared memory with online softmax to make attention IO-aware.", "learn": "flashattention-neurips2022"},
+    {"concept": "Scaled dot-product attention", "one_line": "$\\mathrm{softmax}(QK^\\top/\\sqrt{d})V$ - the operation every attention kernel exists to compute fast.", "learn": "attention-neurips2017"},
+    {"concept": "GPU memory hierarchy and tensor cores", "one_line": "HBM vs shared memory vs registers, and how tensor-core instructions (WGMMA) achieve peak FLOPs only when fed from SMEM.", "learn": null}
+  ],
+  "paper_figures": [
+    {"file": "assets/figs/flashattention3-arxiv2024/fig1.png", "label": "Pingpong scheduling", "section": "idea", "what_to_see": "Timeline of two consumer warpgroups: each one's softmax (exp) phase is colored to sit inside the other's GEMM phases, so tensor cores and special-function units never idle at the same moment. This single picture is the paper's core idea.", "caption": "Pingpong scheduling for 2 warpgroups to overlap softmax and GEMMs: the softmax of one warpgroup should be scheduled when the GEMMs of another warpgroup are running. The same color denotes the same iteration."},
+    {"file": "assets/figs/flashattention3-arxiv2024/fig2.png", "label": "2-stage WGMMA-softmax pipelining", "section": "method", "what_to_see": "The per-warpgroup pipeline: while softmax consumes score tile S_prev, the next WGMMA for S_next is already committed to the tensor cores (the extra register tile), so GEMM latency hides behind the softmax instead of serializing with it.", "caption": "2-stage WGMMA-softmax pipelining"},
+    {"file": "assets/figs/flashattention3-arxiv2024/fig5.png", "label": "FP16 forward speed", "section": "results", "what_to_see": "Forward throughput vs sequence length for d=64/128/256, causal and non-causal: FA-3 (red) pulls ahead of FA-2, Triton, and cuDNN from ~1k tokens, peaking at 756 TFLOPs/s (d=256 non-causal, 16k tokens).", "caption": "Attention forward speed (FP16/BF16) on H100 GPU"},
+    {"file": "assets/figs/flashattention3-arxiv2024/fig6.png", "label": "FP16 backward speed", "section": "results", "what_to_see": "Backward pass bars for d=64 and d=128 across sequence lengths: FA-3's 1.5-1.75x backward speedup over FA-2 comes from the same warp-specialization and pipelining ideas applied to the richer backward dependency graph.", "caption": "Attention backward speed (FP16/BF16) on H100 GPU"},
+    {"file": "assets/figs/flashattention3-arxiv2024/fig7.png", "label": "FP8 forward speed", "section": "results", "what_to_see": "FP8 forward at head dim 256: non-causal FA-3 hits 1171 TFLOPs/s (near 1.2 PFLOPs/s), beating cuDNN's 1139; causal FA-3 trails cuDNN because the FP8 path lacks a persistent kernel.", "caption": "Attention forward speed (FP8) on H100 GPU"}
+  ]
+}

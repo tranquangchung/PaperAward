@@ -31,7 +31,7 @@
   "why_it_matters": "NeRF changed what people considered the default representation for 3D. Before it, high-fidelity view synthesis meant either explicit discretized grids (voxel grids, multiplane images — expensive in both memory and resolution) or opaque-surface models that could not express participating media, semi-transparent structures, or view-dependent effects like specular highlights. NeRF showed that a plain fully-connected network, trained purely by minimizing photometric error with a differentiable renderer in the loop, could encode complex geometry, materials, and lighting in ~5 MB of weights — a 3000× compression versus LLFF's 15 GB per scene — while beating every baseline by large margins (40.15 vs 34.38 PSNR on diffuse synthetic scenes). More than any single number, the paper established the *inverse rendering* recipe — optimize a continuous scene representation through a differentiable renderer — that spawned the entire neural radiance field literature (dynamic scenes, generative models, SLAM, autonomous driving, digital humans) and forced graphics and vision curricula to teach volume rendering and MLPs as scene representations. It is also a canonical example of a paper whose qualitative results (the supplementary video) mattered as much as its tables.",
   "prerequisites": "- Volume rendering fundamentals: the emission–absorption model, transmittance, alpha compositing, and numerical quadrature of the rendering integral (classical references like Max's volume-rendering review are cited in the paper)\n- Camera geometry: ray parameterization r(t) = o + t·d, camera intrinsics/extrinsics, and the meaning of 'posed' images\n- MLP basics and the spectral bias problem: networks preferentially fit low-frequency functions (Rahaman et al., cited in §5.1)\n- Gradient-based optimization through a rendering pipeline (photometric loss, backpropagation through the renderer)\n- Prior scene representations for context: voxel grids, DeepSDF-style implicit surfaces, multiplane images (MPIs), and baselines NV, SRN, LLFF discussed in §6.2",
   "problem": "View synthesis — rendering photorealistic images of a scene from viewpoints not present in the input capture — is a long-standing problem in graphics and vision, and prior neural approaches each hit a wall. Discretized volumetric representations (voxel grids, multiplane images) scale terribly: resolution is capped by memory, and the paper's own comparisons show baselines like Neural Volumes limited to 128³ grids and LLFF producing 15 GB of output per scene while struggling beyond 64 pixels of inter-view disparity. Surface-based implicit representations (Scene Representation Networks) march rays to a single opaque surface per ray, so they cannot represent participating media, fine translucent structure, or view-dependent appearance, and they produce heavily smoothed geometry. Meanwhile, the representation that *would* solve all of this — a continuous function emitting color and opacity from every point in space, the classical radiance field of computer graphics — had never been learned from sparse images at scale, because naively optimizing one fails to converge to high-resolution detail and is hopeless in sample count. The question NeRF answers: can a continuous 5D scene function, parameterized by an MLP and trained only on posed RGB images through a differentiable volume renderer, represent complex real-world scenes with geometry and materials at a quality that beats every prior method?",
-  "method": "**Scene representation.** A scene is a continuous 5D vector-valued function F_Θ: (x, d) → (c, σ): given a 3D location x = (x, y, z) and a viewing direction (expressed as a 3D unit vector d), the network outputs emitted RGB color c and a volume density σ. Density depends only on location — an explicit multiview-consistency constraint — while color depends on both, which is what allows specularities and other non-Lambertian effects to be represented (Figure 3 visualizes directional color distributions at fixed points; Figure 4 shows that removing view dependence destroys the reflection on a bulldozer tread). The MLP is fully convolutional-free: position x passes through 8 fully-connected ReLU layers of 256 channels each, with a DeepSDF-style skip connection concatenating the input to the fifth layer's activation; one output head rectifies σ with a ReLU (guaranteeing nonnegativity) and emits a 256-dimensional feature vector, which is concatenated with the encoded viewing direction and passed through one more 128-channel ReLU layer before a sigmoid-activated RGB head.\n\n**Differentiable volume rendering.** σ(x) is interpreted as the differential probability of a ray terminating at an infinitesimal particle at x. The expected color of a camera ray r(t) = o + t·d with bounds [t_n, t_f] is the classical emission–absorption integral C(r) = ∫ T(t) σ(r(t)) c(r(t), d) dt, where T(t) = $\\exp(-\\int_{t_n}^{t} \\sigma(r(s))\\, ds)$ is the accumulated transmittance — the probability the ray reaches t without hitting anything. Deterministic quadrature (fixed sample positions, as used for voxel grids) would cap the representation's resolution, so the paper uses *stratified* sampling: [t_n, t_f] is partitioned into N evenly-spaced bins and one sample is drawn uniformly at random from each. Over the course of optimization the MLP is thus evaluated at continuous, varying positions, preserving continuity while still estimating the integral by quadrature: Ĉ(r) = Σᵢ Tᵢ(1 − exp(−σᵢδᵢ))cᵢ with $T_i = \\exp(-\\sum_{j<i} \\sigma_j \\delta_j)$ and δᵢ the inter-sample distance. This reduces exactly to traditional alpha compositing with αᵢ = 1 − exp(−σᵢδᵢ), and is trivially differentiable, so photometric error alone supervises the entire representation.\n\n**Positional encoding.** A naive MLP operating directly on xyzθφ inputs fits high-frequency color and geometry poorly — consistent with the spectral bias result of Rahaman et al. that deep networks preferentially learn low-frequency functions. The fix reformulates the model as a composition F_Θ = F′_Θ ∘ γ, where γ maps each scalar coordinate p to a 2L-dimensional vector of sin/cos functions at frequencies $2⁰πp, …, 2^{L−1}πp$ (the same functional form as the Transformer positional encoding, but used here to lift continuous coordinates into a space where high frequencies are easy to fit, not to encode token order). γ is applied to each of the three coordinates of x (normalized to [−1, 1]) with L = 10, and to the three components of d with L = 4. The effect is dramatic: without it, renderings are drastically oversmoothed (Fig. 4, Table 2 row 2).\n\n**Hierarchical volume sampling.** Dense evaluation at N points per ray wastes samples on free space and occluded regions. Two networks — a *coarse* and a *fine* one — are optimized simultaneously. The coarse network is evaluated at N_c = 64 stratified samples; its alpha-composited color is rewritten as a weighted sum of per-sample weights wᵢ = Tᵢ(1 − exp(−σᵢδᵢ)), which after normalization forms a piecewise-constant PDF along the ray. N_f = 128 additional samples are drawn from that PDF by inverse transform sampling, and the final render uses all N_c + N_f samples with the fine network — allocating capacity where visible content is expected, in the spirit of importance sampling but as a nonuniform discretization of the integration domain rather than per-sample Monte Carlo estimates.\n\n**Optimization.** A separate network is fit per scene from RGB images plus camera poses, intrinsics, and bounds (ground truth for synthetic data; COLMAP structure-from-motion for real data). Each iteration samples a batch of 4096 rays from all dataset pixels, runs the hierarchical sampling, renders both coarse and fine colors, and minimizes the sum of squared photometric errors of *both* renderings — the coarse loss is kept so the coarse weight distribution stays usable for allocating fine samples. Adam with learning rate 5×10⁻⁴ decaying exponentially to 5×10⁻⁵ (β₁ = 0.9, β₂ = 0.999, ε = 10⁻⁷); convergence takes roughly 100–300k iterations, about 1–2 days on a single NVIDIA V100 GPU, and the final model is ~5 MB.",
+  "method": "**Scene representation.** A scene is a continuous 5D vector-valued function $F_$Θ: (x, d) → (c, σ): given a 3D location x = (x, y, z) and a viewing direction (expressed as a 3D unit vector d), the network outputs emitted RGB color c and a volume density σ. Density depends only on location — an explicit multiview-consistency constraint — while color depends on both, which is what allows specularities and other non-Lambertian effects to be represented (Figure 3 visualizes directional color distributions at fixed points; Figure 4 shows that removing view dependence destroys the reflection on a bulldozer tread). The MLP is fully convolutional-free: position x passes through 8 fully-connected ReLU layers of 256 channels each, with a DeepSDF-style skip connection concatenating the input to the fifth layer's activation; one output head rectifies σ with a ReLU (guaranteeing nonnegativity) and emits a 256-dimensional feature vector, which is concatenated with the encoded viewing direction and passed through one more 128-channel ReLU layer before a sigmoid-activated RGB head.\n\n**Differentiable volume rendering.** σ(x) is interpreted as the differential probability of a ray terminating at an infinitesimal particle at x. The expected color of a camera ray r(t) = o + t·d with bounds $[t_n, t_f]$ is the classical emission–absorption integral C(r) = ∫ T(t) σ(r(t)) c(r(t), d) dt, where T(t) = $\\exp(-\\int_{t_n}^{t} \\sigma(r(s))\\, ds)$ is the accumulated transmittance — the probability the ray reaches t without hitting anything. Deterministic quadrature (fixed sample positions, as used for voxel grids) would cap the representation's resolution, so the paper uses *stratified* sampling: $[t_n, t_f]$ is partitioned into N evenly-spaced bins and one sample is drawn uniformly at random from each. Over the course of optimization the MLP is thus evaluated at continuous, varying positions, preserving continuity while still estimating the integral by quadrature: Ĉ(r) = Σᵢ Tᵢ(1 − exp(−σᵢδᵢ))cᵢ with $T_i = \\exp(-\\sum_{j<i} \\sigma_j \\delta_j)$ and δᵢ the inter-sample distance. This reduces exactly to traditional alpha compositing with αᵢ = 1 − exp(−σᵢδᵢ), and is trivially differentiable, so photometric error alone supervises the entire representation.\n\n**Positional encoding.** A naive MLP operating directly on xyzθφ inputs fits high-frequency color and geometry poorly — consistent with the spectral bias result of Rahaman et al. that deep networks preferentially learn low-frequency functions. The fix reformulates the model as a composition $F_$Θ = F′_Θ ∘ γ, where γ maps each scalar coordinate p to a 2L-dimensional vector of sin/cos functions at frequencies $2⁰πp, …, 2^{L−1}πp$ (the same functional form as the Transformer positional encoding, but used here to lift continuous coordinates into a space where high frequencies are easy to fit, not to encode token order). γ is applied to each of the three coordinates of x (normalized to [−1, 1]) with L = 10, and to the three components of d with L = 4. The effect is dramatic: without it, renderings are drastically oversmoothed (Fig. 4, Table 2 row 2).\n\n**Hierarchical volume sampling.** Dense evaluation at N points per ray wastes samples on free space and occluded regions. Two networks — a *coarse* and a *fine* one — are optimized simultaneously. The coarse network is evaluated at $N_c = 64$ stratified samples; its alpha-composited color is rewritten as a weighted sum of per-sample weights wᵢ = Tᵢ(1 − exp(−σᵢδᵢ)), which after normalization forms a piecewise-constant PDF along the ray. $N_f = 128$ additional samples are drawn from that PDF by inverse transform sampling, and the final render uses all $N_c + N_f$ samples with the fine network — allocating capacity where visible content is expected, in the spirit of importance sampling but as a nonuniform discretization of the integration domain rather than per-sample Monte Carlo estimates.\n\n**Optimization.** A separate network is fit per scene from RGB images plus camera poses, intrinsics, and bounds (ground truth for synthetic data; COLMAP structure-from-motion for real data). Each iteration samples a batch of 4096 rays from all dataset pixels, runs the hierarchical sampling, renders both coarse and fine colors, and minimizes the sum of squared photometric errors of *both* renderings — the coarse loss is kept so the coarse weight distribution stays usable for allocating fine samples. Adam with learning rate 5×10⁻⁴ decaying exponentially to 5×10⁻⁵ (β₁ = 0.9, β₂ = 0.999, ε = 10⁻⁷); convergence takes roughly 100–300k iterations, about 1–2 days on a single NVIDIA V100 GPU, and the final model is ~5 MB.",
   "key_equations": [
     {
       "latex": "C(\\mathbf{r}) = \\int_{t_n}^{t_f} T(t)\\, \\sigma(\\mathbf{r}(t))\\, \\mathbf{c}(\\mathbf{r}(t), \\mathbf{d}) \\, dt",
@@ -72,7 +72,7 @@
       ]
     }
   ],
-  "experiments": "**Datasets.** Three evaluation sets. (1) *Diffuse Synthetic 360°* (DeepVoxels): 4 Lambertian objects with simple geometry, rendered at 512×512 from viewpoints on the upper hemisphere, 479 input / 1000 test views. (2) *Realistic Synthetic 360°* (new): 8 path-traced objects (Blender Cycles) with complicated geometry and non-Lambertian materials — 6 from upper-hemisphere viewpoints, 2 from a full sphere — 100 input / 200 test views at 800×800. (3) *Real Forward-Facing* (LLFF): 8 real scenes captured with a handheld cellphone (5 from the LLFF paper, 3 newly captured), 20–62 images per scene, 1/8 held out for test, all 1008×756. Baselines: **Neural Volumes (NV)** optimizes a deep 3D conv net over a discretized 128³ RGB-α voxel grid plus a 32³ warp grid, but only for objects inside a bounded volume with a separately captured background; **SRN** represents an opaque surface as an MLP feature field and trains an RNN to march rays to a single depth-and-color per ray; **LLFF** trains one 3D conv net on a large dataset to predict frustum-sampled RGB-α grids (multiplane images) per input view and blends nearby MPIs for novel views. All per-scene methods retrain per scene except LLFF.\n\n**Main results (Table 1; PSNR↑ / SSIM↑ / LPIPS↓).** *Diffuse Synthetic*: SRN 33.20/0.963/0.073; NV 29.62/0.929/0.099; LLFF 34.38/0.985/0.048; **NeRF 40.15/0.991/0.023** — a 5.8 dB PSNR gain over the best baseline. *Realistic Synthetic*: SRN 22.26/0.846/0.170; NV 26.05/0.893/0.160; LLFF 24.88/0.911/0.114; **NeRF 31.01/0.947/0.081** — 5.0 dB over LLFF, on scenes with specular materials where SRN's single-surface model and NV's 128³ grid both fail. *Real Forward-Facing*: SRN 22.84/0.668/0.378; NV not evaluable (bounded-volume assumption); LLFF 24.13/0.798/0.212; **NeRF 26.50/0.811/0.250**. NeRF wins every metric except LPIPS on the real dataset, where LLFF scores slightly better (0.212 vs 0.250); the paper notes LLFF blends between scene representations, producing perceptually distracting inconsistency that the supplementary video makes clear, while NeRF is more multiview-consistent.\n\n**Time vs. space tradeoffs (§6.3).** Every per-scene method (NeRF, NV, SRN) takes at least 12 hours of training per scene; LLFF processes a small input dataset in under 10 minutes but stores a large voxel grid per input image — over 15 GB for one Realistic Synthetic scene. NeRF needs only 5 MB for the network weights, a relative compression of 3000× versus LLFF, less memory than the input images alone. LLFF's own sampling guideline says not to exceed 64 pixels of disparity between input views, and it frequently fails on the synthetic datasets, which contain up to 400–500 pixels of disparity.\n\n**Ablations (Table 2, averaged over the 8 Realistic Synthetic scenes).** Complete model (PE L=10, view-dependence, hierarchical (64, 128), 100 images): 31.01/0.947/0.081. Removing components one at a time: no positional encoding → 28.77/0.924/0.108; no view-dependence → 27.66/0.925/0.117; no hierarchical sampling (256 uniform samples instead) → 30.06/0.938/0.109; all three removed (minimalist, xyz only, 256 samples) → 26.67/0.906/0.136. Positional encoding and view-dependence provide the largest quantitative benefit, followed by hierarchical sampling. Fewer inputs: 50 images → 29.79/0.940/0.096; 25 images → 27.78/0.925/0.107 — still exceeding NV, SRN, and LLFF *when those are given 100 images*. Frequency sweep: L = 5 → 30.59/0.944/0.088; L = 15 → 30.81/0.946/0.096; going from 10 to 15 frequencies does not improve, consistent with 2^L exceeding the maximum frequency present in the input images (~1024) beyond L ≈ 10.\n\n**Training setup (§5.3).** Batch of 4096 rays per iteration; N_c = 64 coarse and N_f = 128 fine samples per ray; Adam with learning rate 5×10⁻⁴ decaying exponentially to 5×10⁻⁵ (β₁ = 0.9, β₂ = 0.999, ε = 10⁻⁷); 100–300k iterations to converge, about 1–2 days on a single NVIDIA V100 GPU; per-scene optimization from images plus COLMAP-estimated poses for real data.",
+  "experiments": "**Datasets.** Three evaluation sets. (1) *Diffuse Synthetic 360°* (DeepVoxels): 4 Lambertian objects with simple geometry, rendered at 512×512 from viewpoints on the upper hemisphere, 479 input / 1000 test views. (2) *Realistic Synthetic 360°* (new): 8 path-traced objects (Blender Cycles) with complicated geometry and non-Lambertian materials — 6 from upper-hemisphere viewpoints, 2 from a full sphere — 100 input / 200 test views at 800×800. (3) *Real Forward-Facing* (LLFF): 8 real scenes captured with a handheld cellphone (5 from the LLFF paper, 3 newly captured), 20–62 images per scene, 1/8 held out for test, all 1008×756. Baselines: **Neural Volumes (NV)** optimizes a deep 3D conv net over a discretized 128³ RGB-α voxel grid plus a 32³ warp grid, but only for objects inside a bounded volume with a separately captured background; **SRN** represents an opaque surface as an MLP feature field and trains an RNN to march rays to a single depth-and-color per ray; **LLFF** trains one 3D conv net on a large dataset to predict frustum-sampled RGB-α grids (multiplane images) per input view and blends nearby MPIs for novel views. All per-scene methods retrain per scene except LLFF.\n\n**Main results (Table 1; PSNR↑ / SSIM↑ / LPIPS↓).** *Diffuse Synthetic*: SRN 33.20/0.963/0.073; NV 29.62/0.929/0.099; LLFF 34.38/0.985/0.048; **NeRF 40.15/0.991/0.023** — a 5.8 dB PSNR gain over the best baseline. *Realistic Synthetic*: SRN 22.26/0.846/0.170; NV 26.05/0.893/0.160; LLFF 24.88/0.911/0.114; **NeRF 31.01/0.947/0.081** — 5.0 dB over LLFF, on scenes with specular materials where SRN's single-surface model and NV's 128³ grid both fail. *Real Forward-Facing*: SRN 22.84/0.668/0.378; NV not evaluable (bounded-volume assumption); LLFF 24.13/0.798/0.212; **NeRF 26.50/0.811/0.250**. NeRF wins every metric except LPIPS on the real dataset, where LLFF scores slightly better (0.212 vs 0.250); the paper notes LLFF blends between scene representations, producing perceptually distracting inconsistency that the supplementary video makes clear, while NeRF is more multiview-consistent.\n\n**Time vs. space tradeoffs (§6.3).** Every per-scene method (NeRF, NV, SRN) takes at least 12 hours of training per scene; LLFF processes a small input dataset in under 10 minutes but stores a large voxel grid per input image — over 15 GB for one Realistic Synthetic scene. NeRF needs only 5 MB for the network weights, a relative compression of 3000× versus LLFF, less memory than the input images alone. LLFF's own sampling guideline says not to exceed 64 pixels of disparity between input views, and it frequently fails on the synthetic datasets, which contain up to 400–500 pixels of disparity.\n\n**Ablations (Table 2, averaged over the 8 Realistic Synthetic scenes).** Complete model (PE L=10, view-dependence, hierarchical (64, 128), 100 images): 31.01/0.947/0.081. Removing components one at a time: no positional encoding → 28.77/0.924/0.108; no view-dependence → 27.66/0.925/0.117; no hierarchical sampling (256 uniform samples instead) → 30.06/0.938/0.109; all three removed (minimalist, xyz only, 256 samples) → 26.67/0.906/0.136. Positional encoding and view-dependence provide the largest quantitative benefit, followed by hierarchical sampling. Fewer inputs: 50 images → 29.79/0.940/0.096; 25 images → 27.78/0.925/0.107 — still exceeding NV, SRN, and LLFF *when those are given 100 images*. Frequency sweep: L = 5 → 30.59/0.944/0.088; L = 15 → 30.81/0.946/0.096; going from 10 to 15 frequencies does not improve, consistent with $2^L$ exceeding the maximum frequency present in the input images (~1024) beyond L ≈ 10.\n\n**Training setup (§5.3).** Batch of 4096 rays per iteration; $N_c = 64$ coarse and $N_f = 128$ fine samples per ray; Adam with learning rate 5×10⁻⁴ decaying exponentially to 5×10⁻⁵ (β₁ = 0.9, β₂ = 0.999, ε = 10⁻⁷); 100–300k iterations to converge, about 1–2 days on a single NVIDIA V100 GPU; per-scene optimization from images plus COLMAP-estimated poses for real data.",
   "limitations": "The paper is refreshingly explicit about what it does not solve. (1) *Cost*: a separate network is optimized per scene, taking ~100–300k iterations and 1–2 days on a single V100, and rendering still requires densely evaluating the MLP along every ray — hierarchical sampling helps, but the authors state 'there is still much more progress to be made in investigating techniques to efficiently optimize and render neural radiance fields.' (2) *Static scenes only*: dynamic scenes, motion, and lighting changes are out of scope; the conclusion frames the vision as a future graphics pipeline where scenes are composed of per-object radiance fields optimized from real imagery. (3) *Input requirements*: known camera poses, intrinsics, and scene bounds are needed — ground truth for synthetic data, COLMAP structure-from-motion for real data, which can itself fail on textureless or forward-facing captures. (4) *Interpretability*: voxel grids and meshes admit reasoning about expected render quality and failure modes, but 'it is unclear how to analyze these issues when we encode scenes in the weights of a deep neural network.' (5) *Metric caveats*: on the real forward-facing dataset LLFF actually beats NeRF on LPIPS (0.212 vs 0.250) despite far worse PSNR/SSIM and visible blending inconsistencies — a reminder that no single metric captures perceptual quality, and that the authors urge watching the supplementary video. Finally, the model represents appearance but not semantics or editable structure: there is no mesh, no material decomposition, and no way to relight or edit the scene after optimization.",
   "impact": "NeRF is one of the most cited and imitated papers in modern vision. It received the ECCV 2020 Best Paper Honorable Mention and immediately seeded a research subfield: dynamic and deformable radiance fields, multi-scale variants (Mip-NeRF), hash-grid acceleration that cut training from days to seconds (Instant-NGP), surface-extraction hybrids, generative and compositional NeRFs, and applications spanning autonomous driving, medical imaging, robotics, digital humans, and archaeology. Its conceptual legacy is at least as large as its numerical one: (a) it established *inverse rendering through a differentiable renderer* as a first-class training paradigm for 3D vision; (b) it made the plain MLP a credible scene representation, displacing voxel grids and MPIs for high-fidelity synthesis at a fraction of the storage (5 MB vs 15 GB per scene); (c) its positional-encoding trick — mapping low-dimensional inputs through sinusoids to beat spectral bias — was absorbed into far more of the deep learning toolkit than just vision; and (d) its benchmarks (the Realistic Synthetic 360° scenes and forward-facing real captures) became standard evaluation suites. The 3D Gaussian Splatting line of work that later challenged NeRF on speed is defined in direct conversation with it, which is the mark of a foundational paper.",
   "reading_guide": "The paper is unusually well-organized for its length; read it in one pass if you can. §1–2 (intro, related work) frame the representation-space argument. §3 is two paragraphs: the 5D function and the view-dependence split — the conceptual core. §4 derives the rendering integral (Eq. 1), stratified sampling (Eq. 2), and the alpha-compositing quadrature (Eq. 3); if you know volume rendering, skim, but note *why* stratified rather than deterministic sampling preserves continuity. §5 is the payload: positional encoding (Eq. 4, with L = 10 for x and L = 4 for d and the spectral-bias motivation), hierarchical coarse-to-fine sampling (Eqs. 5–6), and §5.3's exact training recipe — read the implementation details closely if you plan to reproduce. §6.1 defines the three datasets; Table 1 and §6.2–6.3 give the comparisons and the time-vs-space argument; §6.4's Table 2 ablation quantifies each component. Figures: 2 (pipeline), 4 (what each component fixes, visually), 7 (network architecture with layer dimensions). The authors repeatedly urge watching the supplementary video — the multiview-consistency argument does not survive in static figures. Background worth 30 minutes each: Max's volume-rendering review (cited as [26] in the paper) and the spectral-bias result of Rahaman et al. (cited as [35]), which motivates the positional encoding.",
@@ -87,7 +87,7 @@
   "glossary": [
     {
       "term": "Neural radiance field (NeRF)",
-      "explanation": "A continuous 5D scene function F_Θ: (x, d) → (c, σ) parameterized by an MLP: given a 3D location and viewing direction, it outputs emitted RGB color and volume density. 'NeRF' names both the representation and the full method (representation + differentiable rendering + optimization)."
+      "explanation": "A continuous 5D scene function $F_$Θ: (x, d) → (c, σ) parameterized by an MLP: given a 3D location and viewing direction, it outputs emitted RGB color and volume density. 'NeRF' names both the representation and the full method (representation + differentiable rendering + optimization)."
     },
     {
       "term": "Volume density σ",
@@ -95,7 +95,7 @@
     },
     {
       "term": "Transmittance T(t)",
-      "explanation": "exp(−∫σ ds) along the ray: the probability that a ray reaching parameter t has not hit any particle between t_n and t. It discounts contributions from material hidden behind foreground content and couples all samples along a ray — the reason rendering is a global, not local, operation."
+      "explanation": "exp(−∫σ ds) along the ray: the probability that a ray reaching parameter t has not hit any particle between $t_n$ and t. It discounts contributions from material hidden behind foreground content and couples all samples along a ray — the reason rendering is a global, not local, operation."
     },
     {
       "term": "Alpha compositing",
@@ -103,7 +103,7 @@
     },
     {
       "term": "Stratified sampling",
-      "explanation": "Partitioning the ray interval [t_n, t_f] into N evenly-spaced bins and drawing one uniform random sample per bin (Eq. 2). Guarantees coverage of the whole ray (unlike pure random sampling) while keeping sample positions continuous across iterations (unlike deterministic quadrature), so the MLP can learn a genuinely continuous function."
+      "explanation": "Partitioning the ray interval $[t_n, t_f]$ into N evenly-spaced bins and drawing one uniform random sample per bin (Eq. 2). Guarantees coverage of the whole ray (unlike pure random sampling) while keeping sample positions continuous across iterations (unlike deterministic quadrature), so the MLP can learn a genuinely continuous function."
     },
     {
       "term": "Positional encoding γ",
@@ -133,14 +133,117 @@
   ],
   "verified": true,
   "one_liner": "One scene = one MLP: query any 3D point and view direction, get color and density; volume-render rays to train from photos alone.",
+  "figure_anim": {
+    "figure": "assets/figs/nerf-eccv2020/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "NeRF's pipeline in one row: sample 5D points along camera rays (a), the network predicts color and density (b), volume rendering composites them into a pixel (c), and a loss compares the render with ground truth (d)",
+        "focus": [
+          [
+            0.0,
+            0.05,
+            0.5,
+            0.98
+          ],
+          [
+            0.5,
+            0.05,
+            1.0,
+            0.98
+          ]
+        ]
+      },
+      {
+        "caption": "Panel (a): rays are cast from the cameras through the scene; sample points carry a position $(x,y,z)$ and a direction $(\\theta,\\phi)$ — five numbers the network will ask about. Two photos of the scene are the only supervision.",
+        "focus": [
+          [
+            0.01,
+            0.19,
+            0.338,
+            0.97
+          ]
+        ]
+      },
+      {
+        "caption": "The 5D input feeds the small MLP $F_\\Theta$; it maps position and direction to a color RGB and a density $\\sigma$",
+        "focus": [
+          [
+            0.22,
+            0.19,
+            0.412,
+            0.48
+          ],
+          [
+            0.38,
+            0.23,
+            0.49,
+            0.35
+          ]
+        ]
+      },
+      {
+        "caption": "Panel (b): colors and densities flow back to the sampled points; the two highlighted rays shoot through the scene, each carrying its own marked samples.",
+        "focus": [
+          [
+            0.38,
+            0.24,
+            0.706,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Panel (c): volume rendering integrates density along each ray — Ray 1's curve has one peak, Ray 2's has two; each peak is a surface the ray crosses",
+        "focus": [
+          [
+            0.635,
+            0.27,
+            0.855,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "Panel (d): the rendered color is compared to the ground truth with a squared $L_2$ loss; backpropagating this loss is what trains the scene.",
+        "focus": [
+          [
+            0.84,
+            0.26,
+            1.0,
+            0.96
+          ]
+        ]
+      },
+      {
+        "caption": "That's the whole method: one small network plus differentiable volume rendering learns a complete 3D scene from photos alone — no 3D supervision needed.",
+        "focus": [
+          [
+            0.0,
+            0.05,
+            0.5,
+            0.98
+          ],
+          [
+            0.5,
+            0.05,
+            1.0,
+            0.98
+          ]
+        ]
+      }
+    ]
+  },
   "keywords": [
     {
       "term": "neural radiance field",
-      "meaning": "scene stored as MLP weights: density and color at any 3D point"
+      "meaning": "scene stored as MLP weights: density and color at any 3D point",
+      "foundation": "nerf-rendering"
     },
     {
       "term": "volume rendering",
-      "meaning": "composites samples along a ray into a pixel; differentiable, so photos train it"
+      "meaning": "composites samples along a ray into a pixel; differentiable, so photos train it",
+      "foundation": "nerf-rendering"
     },
     {
       "term": "positional encoding",
@@ -149,11 +252,13 @@
     },
     {
       "term": "hierarchical sampling",
-      "meaning": "coarse pass finds where content is; fine pass concentrates samples there"
+      "meaning": "coarse pass finds where content is; fine pass concentrates samples there",
+      "foundation": "nerf-rendering"
     },
     {
       "term": "view dependence",
-      "meaning": "density depends only on position; color also on direction — multiview consistency"
+      "meaning": "density depends only on position; color also on direction — multiview consistency",
+      "foundation": "nerf-rendering"
     },
     {
       "term": "MLP",
@@ -276,8 +381,8 @@
   ],
   "results_takeaways": [
     {
-      "claim": "Positional encoding is the single largest accuracy factor.",
-      "evidence": "Removing it drops PSNR from 31.01 to 28.77; removing view dependence drops it to 27.66.",
+      "claim": "Positional encoding and view dependence each cost several PSNR points; view dependence costs the most.",
+      "evidence": "Removing positional encoding drops PSNR from 31.01 to 28.77 (ablation 2); removing view dependence drops it to 27.66 (ablation 3), the largest drop in the table; removing hierarchical sampling gives 30.06.",
       "source": "Table 2"
     },
     {
@@ -330,6 +435,50 @@
       "concept": "Positional encoding",
       "one_line": "Sine/cosine feature lift; the same formula Transformers use for token positions.",
       "learn": "transformer"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/nerf-eccv2020/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: 100 input photos of the Drums scene on a surrounding hemisphere; middle: camera frusta around it; right: two novel views rendered from the optimized NeRF, e.g. the red drum kit from new angles.",
+      "caption": "Fig. 1: We present a method that optimizes a continuous 5D neural radiance field representation (volume density and view-dependent color at any continuous location) of a scene from a set of input images. We use techniques from volume rendering to accumulate samples of this scene representation along rays to render the scene from any viewpoint. Here, we visualize the set of 100 input views of the synthetic Drums scene randomly captured on a surrounding hemisphere, and we show two novel views rendered from our optimized NeRF representation."
+    },
+    {
+      "file": "assets/figs/nerf-eccv2020/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Four panels: (a) rays sampling 5D position + direction (x,y,z,theta,phi), (b) network F_Theta outputting (RGB, sigma), (c) density sigma curves along rays composited by volume rendering, (d) loss against ground-truth images.",
+      "caption": "Fig. 2: An overview of our neural radiance field scene representation and differentiable rendering procedure. We synthesize images by sampling 5D coordinates (location and viewing direction) along camera rays (a), feeding those locations into an MLP to produce a color and volume density (b), and using volume rendering techniques to composite these values into an image (c). This rendering function is differentiable, so we can optimize our scene representation by minimizing the residual between synthesized and ground truth observed images (d)."
+    },
+    {
+      "file": "assets/figs/nerf-eccv2020/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "(a) View 1 and (b) View 2 of the Ship scene with orange insets (ship side) and blue insets (water); (c) the two points' radiance hemispheres show the color changing with viewing direction.",
+      "caption": "Fig. 3: A visualization of view-dependent emitted radiance. Our neural radiance field representation outputs RGB color as a 5D function of both spatial position x and viewing direction d. Here, we visualize example directional color distributions for two spatial locations in our neural representation of the Ship scene. In (a) and (b), we show the appearance of two fixed 3D points from two different camera positions: one on the side of the ship (orange insets) and one on the surface of the water (blue insets). Our method predicts the changing specular appearance of these two 3D points, and in (c) we show how this behavior generalizes continuously across the whole hemisphere of viewing directions."
+    },
+    {
+      "file": "assets/figs/nerf-eccv2020/fig7.png",
+      "label": "Figure 7",
+      "section": "method",
+      "what_to_see": "Green gamma(x) (60) feeds eight blue 256-channel ReLU layers; a skip re-concatenates gamma(x); a branch emits density sigma; features join gamma(d) (24) before the final RGB output.",
+      "caption": "Fig. 7: A visualization of our fully-connected network architecture. Input vectors are shown in green, intermediate hidden layers are shown in blue, output vectors are shown in red, and the number inside each block signifies the vector’s dimension. All layers are standard fully-connected layers, black arrows indicate layers with ReLU activations, orange arrows indicate layers with no activation, dashed black arrows indicate layers with sigmoid activation, and “+” denotes vector concatenation. The positional encoding of the input location (γ(x)) is passed through 8 fully-connected ReLU layers, each with 256 channels. We follow the DeepSDF [32] architecture and include a skip connection that concatenates this input to the fifth layer’s activation. An additional layer outputs the volume density σ (which is rectified using a ReLU to ensure that the output volume density is nonnegative) and a 256-dimensional feature vector. This feature vector is concatenated with the positional encoding of the input viewing direction (γ(d)), and is processed by an additional fully-connected ReLU layer with 128 channels. A final layer (with a sigmoid activation) outputs the emitted RGB radiance at position x, as viewed by a ray with direction d."
+    },
+    {
+      "file": "assets/figs/nerf-eccv2020/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Columns Ground Truth, NeRF (ours), LLFF, SRN, NV on Ship, Lego, Microphone, Materials: ours keeps rigging, gears and the mesh grille sharp; LLFF bands, SRN and NV blur or fail.",
+      "caption": "Fig. 5: Comparisons on test-set views for scenes from our new synthetic dataset generated with a physically-based renderer. Our method is able to recover fine details in both geometry and appearance, such as Ship’s rigging, Lego’s gear and treads, Microphone’s shiny stand and mesh grille, and Material’s non-Lambertian reflectance. LLFF exhibits banding artifacts on the Microphone stand and Material’s object edges and ghosting artifacts in Ship’s mast and inside the Lego object. SRN produces blurry and distorted renderings in every case. Neural Volumes cannot capture the details on the Microphone’s grille or Lego’s gears, and it completely fails to recover the geometry of Ship’s rigging."
+    },
+    {
+      "file": "assets/figs/nerf-eccv2020/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Real scenes Fern, T-Rex, Orchid with columns Ground Truth, NeRF (ours), LLFF, SRN: ours keeps leaves, skeleton ribs and railing consistent across crops; LLFF ghosts, SRN blurs fine detail.",
+      "caption": "Fig. 6: Comparisons on test-set views of real world scenes. LLFF is specifically designed for this use case (forward-facing captures of real scenes). Our method is able to represent fine geometry more consistently across rendered views than LLFF, as shown in Fern’s leaves and the skeleton ribs and railing in T-rex. Our method also correctly reconstructs partially occluded regions that LLFF struggles to render cleanly, such as the yellow shelves behind the leaves in the bottom Fern crop and green leaves in the background of the bottom Orchid crop. Blending between multiples renderings can also cause repeated edges in LLFF, as seen in the top Orchid crop. SRN captures the low-frequency geometry and color variation in each scene but is unable to reproduce any fine detail."
     }
   ]
 }

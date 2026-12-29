@@ -1,0 +1,992 @@
+{
+  "id": "switch-transformers-jmlr2022",
+  "title": "Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity",
+  "authors": [
+    "William Fedus",
+    "Barret Zoph",
+    "Noam Shazeer"
+  ],
+  "year": 2022,
+  "conference": "JMLR",
+  "venue": "JMLR 2022",
+  "domain": "nlp",
+  "award": "",
+  "tags": [
+    "mixture of experts",
+    "sparse models",
+    "top-1 routing",
+    "conditional computation",
+    "load balancing",
+    "transformer scaling",
+    "trillion parameter models",
+    "expert parallelism",
+    "T5",
+    "training stability"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2101.03961",
+  "pdf_url": "https://arxiv.org/abs/2101.03961",
+  "code_url": "https://github.com/google-research/t5x",
+  "tldr": "Replace each Transformer FFN with many experts; a small router sends every token to just one. Switch Transformers beat dense T5 at equal compute, train up to 7x faster, and scale to 1.6 trillion parameters.",
+  "why_it_matters": "Dense scaling laws tie model capacity to per-token compute: to get a better model you pay proportionally more FLOPs. Switch Transformers decouple the two. By routing each token to exactly one of many feed-forward experts, they reach the same quality with a fraction of the wall-clock time - a 64-expert Switch-Base matches T5-Base in one-seventh the training time - and push pre-trained models past one trillion parameters. The paper also pins down the practical recipes (load-balancing loss, expert capacity, selective float32 routing, reduced initialization scale, expert dropout) that made large sparse training reproducible, and its design directly shaped later large MoE systems.",
+  "prerequisites": "You should be comfortable with the encoder-decoder Transformer (T5 in particular), softmax gating, and basic perplexity as a metric. Helpful but not required: the Mixture-of-Experts idea from Shazeer et al. (2017) and GShard (Lepikhin et al., 2020) - this paper is a deliberate simplification of both; mixed-precision training (bfloat16 vs float32); and distributed training basics (data, model, and expert parallelism across TPU cores).",
+  "problem": "Scaling dense Transformers means every parameter fires on every token, so capacity and FLOPs grow together - the Kaplan-style scaling laws the paper cites as motivation. Mixture-of-Experts breaks this tie by making the FFN conditional: a router selects a few of $N$ expert FFNs per token. But the existing MoE recipes are heavy. GShard and Shazeer et al. route to the top-2 experts, so (1) the router must compute more, (2) each token's batch is split across two experts, doubling the expert-side computation per token relative to top-1, and (3) the two expert outputs must be mixed and communicated, which complicates and slows the all-to-all dispatch. Sparse models are also notoriously unstable: hard routing decisions plus low-precision (bfloat16) arithmetic can diverge training, and prior work fell back to expensive all-float32 training. The paper's question: can MoE be made as simple, stable, and fast as a dense Transformer while still scaling to trillion-parameter models?",
+  "method": "## The Switch layer: MoE reduced to top-1 routing\n\nThe Switch Transformer keeps the T5 encoder-decoder architecture and replaces the dense feed-forward network (FFN) at every other FFN layer with a **Switch FFN layer** built from $N$ parallel expert FFNs (each with its own weights, sharded across devices) plus one tiny **router**. Everything that makes the layer work fits in two equations.\n\n**Routing.** The router is a single linear layer followed by a softmax over the $N$ experts:\n\n$$p_i(x) = \\frac{e^{h(x)_i}}{\\sum_{j=1}^{N} e^{h(x)_j}}$$\n\nwhere $h(x) = W_r \\cdot x$ is the router logit for expert $i$ and $x$ is the token representation entering the layer. For a 128-expert model the router has just $d_{model} \\times 128$ parameters - negligible next to the experts themselves.\n\n**Output.** The layer returns a weighted sum of the selected experts' outputs:\n\n$$y = \\sum_{i \\in T} p_i(x)\\, E_i(x)$$\n\nwhere $T$ is the set of chosen experts and $E_i(x)$ is expert $i$'s FFN applied to the token. The whole design bet is setting $|T| = 1$: the **Switch Transformer** picks $i = \\arg\\max_i p_i(x)$ and uses only that expert. This one change buys three things, per the paper: router computation is reduced (one expert to score-and-dispatch instead of two), the expert batch is at least halved (each token activates one FFN instead of two), and communication is simpler and cheaper (a single destination per token, no mixing of two expert outputs, no auxiliary machinery to combine them). The router gate value $p_i(x)$ still scales the expert output, so gradients still flow to the router.\n\n## Expert capacity and token dropping\n\nBecause experts live on different devices, each expert is given a **fixed capacity** - a number of processing slots per batch:\n\n$$\\text{Expert Capacity} = \\left(\\frac{\\text{tokens per batch}}{\\text{number of experts}}\\right) \\times \\text{capacity factor}$$\n\nThe capacity factor (1.0-2.0 in experiments) is a knob trading computation and communication against dropped tokens. If tokens are routed unevenly, experts that overflow simply **drop** the excess: dropped tokens skip the FFN computation and pass straight through the residual connection unchanged. The paper reports dropped tokens are typically less than 1% of the batch. This turns an unbounded load-spike problem into a bounded one - every expert does exactly its share of work - at the cost of occasionally ignoring a token.\n\n## Load-balancing loss\n\nHard top-1 routing collapses into degenerate solutions where a few experts win everything, so training adds an auxiliary loss to the language-modeling loss:\n\n$$L_{aux} = \\alpha \\cdot N \\cdot \\sum_{i=1}^{N} f_i \\cdot P_i, \\qquad f_i = \\frac{1}{T}\\sum_{x \\in B} \\mathbb{1}\\{\\arg\\max p(x) = i\\}, \\qquad P_i = \\frac{1}{T}\\sum_{x \\in B} p_i(x)$$\n\nHere $B$ is the batch of $T$ tokens; $f_i$ is the fraction of tokens actually hard-routed to expert $i$ (non-differentiable), and $P_i$ is the mean router probability mass assigned to expert $i$ (differentiable, so gradients flow through this term). The product $f_i P_i$ is minimized when routing is spread uniformly, and multiplying by $N$ keeps the loss constant under uniform routing, so $\\alpha$ can be fixed. The paper uses $\\alpha = 10^{-2}$ (swept over powers of ten from $10^{-1}$ to $10^{-5}$). Note this is a load *balancer*, not a task-specializer: it equalizes work, it does not decide which expert should own which content.\n\n## Stability engineering: precision, initialization, dropout\n\nThree techniques keep sparse training stable:\n\n1. **Selective precision.** The router body (logits + softmax) is computed in float32 - it is local to one device, so nothing expensive crosses the network - while the dispatch and combine tensors are recast to bfloat16 before all-to-all communication. Result: float32-quality learning dynamics (-1.716 vs -1.718 NLP) at bfloat16 speed (1390 vs 1390 ex/s), where plain bfloat16 diverges (-3.780).\n2. **Smaller initialization.** Weights are drawn from a truncated normal with standard deviation $\\sigma = \\sqrt{s/n}$ ($n$ = fan-in); reducing the default scale $s$ from 1.0 to 0.1 improves average quality (-2.72 vs -3.60 NLP after 3.5k steps) and collapses run-to-run variance (std 0.01 vs 0.68). The same scheme trains models from 223M to over one trillion parameters.\n3. **Expert dropout at fine-tuning.** During fine-tuning, entire experts are dropped with probability 0.4 *inside* the Switch layers (while standard dropout 0.1 applies elsewhere), which regularizes the huge parameter count and posts the sweep's best GLUE score (85.2).\n\n## Distributed implementation\n\nExperts are placed with **expert parallelism** (each expert - or half an expert - on a device) combined with data parallelism, implemented in Mesh-TensorFlow (and later T5X in JAX). At trillion scale the paper composes data, model, and expert parallelism (Figure 9): Switch-C reaches 1.6T parameters with expert parallelism only, while the FLOP-matched Switch-XXL (395B) needs model parallelism too. All headline models pre-train on C4 with a batch of $2^{20}$ (1,048,576) tokens for 550k steps - 576B tokens - and fine-tune with a 1M-token batch for 16k steps.",
+  "key_equations": [
+    {
+      "latex": "p_i(x) = \\frac{e^{h(x)_i}}{\\sum_{j=1}^{N} e^{h(x)_j}}, \\qquad h(x) = W_r \\cdot x",
+      "explanation": "The router is one linear layer producing a logit $h(x)_i$ per expert; the softmax turns the $N$ logits into a probability distribution over experts for token $x$. In the 128-expert models this costs $d_{model} \\times 128$ parameters - nothing next to the experts.",
+      "intuition": "A receptionist reads each patient and votes on which specialist should see them.",
+      "symbols": [
+        {
+          "symbol": "p_i(x)",
+          "meaning": "router probability of sending token x to expert i"
+        },
+        {
+          "symbol": "h(x)_i",
+          "meaning": "raw router logit (score) for expert i"
+        },
+        {
+          "symbol": "W_r",
+          "meaning": "router weight matrix, shared per Switch layer"
+        },
+        {
+          "symbol": "x",
+          "meaning": "token representation entering the Switch FFN layer"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of experts (128 in the benchmark models)"
+        }
+      ]
+    },
+    {
+      "latex": "y = \\sum_{i \\in T} p_i(x)\\, E_i(x), \\qquad T = \\{\\arg\\max_i p_i(x)\\}",
+      "explanation": "The layer output is the selected expert's FFN result $E_i(x)$ scaled by its router probability. General MoE sums over the top-2 experts; Switch takes $|T| = 1$, which halves router work, expert-side computation, and dispatch communication, and removes the output-mixing step entirely.",
+      "intuition": "One token, one specialist - and the specialist's report is weighted by how confident the referral was.",
+      "symbols": [
+        {
+          "symbol": "y",
+          "meaning": "output of the Switch FFN layer for token x"
+        },
+        {
+          "symbol": "T",
+          "meaning": "set of selected experts (exactly one for Switch)"
+        },
+        {
+          "symbol": "E_i(x)",
+          "meaning": "expert i's feed-forward network applied to token x"
+        },
+        {
+          "symbol": "p_i(x)",
+          "meaning": "router gate value multiplying the expert output"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{Expert Capacity} = \\left(\\frac{\\text{tokens per batch}}{\\text{number of experts}}\\right) \\times \\text{capacity factor}",
+      "explanation": "Each expert gets a fixed number of processing slots per batch, set by the average load times a tunable factor (1.0-2.0 in the paper's runs; batches hold $2^{20}$ tokens). Tokens routed to a full expert are dropped - they skip the FFN and pass through the residual - which bounds every expert's work. Dropped tokens are typically under 1% of the batch.",
+      "intuition": "Fixed appointment slots per specialist: overflow patients go home and try again later instead of clogging the queue.",
+      "symbols": [
+        {
+          "symbol": "tokens per batch",
+          "meaning": "batch size in tokens, 2²⁰ = 1,048,576 in pre-training"
+        },
+        {
+          "symbol": "number of experts",
+          "meaning": "N, e.g. 128"
+        },
+        {
+          "symbol": "capacity factor",
+          "meaning": "slack multiplier on the average load; 1.0-2.0 tested"
+        }
+      ]
+    },
+    {
+      "latex": "L_{aux} = \\alpha \\cdot N \\cdot \\sum_{i=1}^{N} f_i \\cdot P_i",
+      "explanation": "An auxiliary loss added to the language-modeling loss. $f_i$ is the hard-routed token fraction of expert $i$ (no gradient) and $P_i$ the mean router probability for expert $i$ (gradient flows here), so pushing the product down spreads routing. The factor $N$ keeps the loss value constant under uniform routing; $\\alpha = 10^{-2}$ was used after sweeping $10^{-1}$ to $10^{-5}$.",
+      "intuition": "A scheduler that dissuades everyone from crowding one specialist's office, without saying which patients belong where.",
+      "symbols": [
+        {
+          "symbol": "f_i",
+          "meaning": "fraction of batch tokens whose argmax expert is i"
+        },
+        {
+          "symbol": "P_i",
+          "meaning": "mean router probability mass assigned to expert i"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "loss weight, 1e-2"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of experts"
+        }
+      ]
+    },
+    {
+      "latex": "f_i = \\frac{1}{T}\\sum_{x \\in B} \\mathbb{1}\\{\\arg\\max\\, p(x) = i\\}, \\qquad P_i = \\frac{1}{T}\\sum_{x \\in B} p_i(x)",
+      "explanation": "The two factors of the balance loss measured over batch $B$ of $T$ tokens: $f_i$ counts actual top-1 assignments (indicators), $P_i$ averages the soft router probabilities. Balancing both - discrete traffic and soft confidence - is what keeps all experts alive; balancing only one lets the other drift.",
+      "intuition": "Count how many patients each specialist actually saw, and how urgently the receptionist recommended them; penalize the mismatch.",
+      "symbols": [
+        {
+          "symbol": "B",
+          "meaning": "the training batch"
+        },
+        {
+          "symbol": "T",
+          "meaning": "number of tokens in the batch"
+        },
+        {
+          "symbol": "\\mathbb{1}\\{\\cdot\\}",
+          "meaning": "indicator: 1 if the token's argmax expert is i"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Head-to-head benchmark (Table 1, §2.3)\n\nAll models train 100k steps on 32 TPUv3 cores with equal computation; all MoE/Switch models use 128 experts at every other FFN layer; the quality threshold is Neg. Log Perp. $= -1.50$. T5-Base (-1.731 at 100k steps) never reaches the threshold in the run; T5-Large needs 131.1 h at 470 ex/s. MoE-Base at capacity factors 2.0/1.25/1.0 needs 68.7/80.7/80.1 h at 840/790/860 ex/s. Switch-Base at the same factors needs 72.8/65.0/62.8 h at 860/910/1000 ex/s - the 1.25 and 1.0 rows are strictly faster in time-to-quality than the matching MoE rows, and Switch prefers smaller capacity factors (1.0-1.25), the memory-scarce regime. Growing Switch-Base+ (hidden 768 to 896, heads 14 to 16) to match MoE's speed reaches -1.534 in 67.6 h, beating every MoE and dense variant per step as well as per time.\n\n## Stability ablations (Tables 2-4, §2.4)\n\nSelective precision (32 experts, early-training fixed step count): float32 -1.718 NLP at 1160 ex/s; bfloat16 diverges (-3.780) at 1390 ex/s; selective precision -1.716 at 1390 ex/s. Initialization: at 3.5k steps over 3 seeds (32 experts), 0.1x-init gives -2.72 with std 0.01 vs 1.0x-init -3.60 with std 0.68. Fine-tuning regularization (34B-token C4 pre-train): dropout 0.1/0.2/0.3 on Switch-Base gives SuperGLUE 73.0/73.2/70.7 vs T5-Base 72.4; adding expert dropout 0.4 inside Switch layers with d=0.1 gives its strongest row - the table's best GLUE score, 85.2 (also CNNDM 19.6, SQuAD 83.7, SuperGLUE 73.0).\n\n## Scaling studies (§3)\n\nExpert-count sweep at equal compute (Figure 4): doubling experts from 2 to 256 (14.7B), starting from the 223M T5-Base point, consistently lowers test loss, with diminishing returns after ~32-64 experts; on a per-step basis 128-expert Switch-Base beats T5-Base throughout (128e/64e/32e/16e ordered best to worst among Switch rows, purple T5-Base last). Time-basis (Figures 5-6, 32 TPUv3 cores, equal FLOPs per example): the 64-expert Switch-Base matches T5-Base quality in one-seventh the training time; Switch-Base is more sample-efficient than T5-Large, which applies 3.5x more FLOPs per token, and still 2.5x faster on a wall-clock basis. A FLOP-matched Switch-Large is used for the downstream comparisons below.\n\n## Downstream fine-tuning (Table 5, §4.1)\n\nPre-training: 550k steps at $2^{20}$ tokens per batch on revised C4 (576B tokens); fine-tuning: 1M-token batch, 16k steps, dropout 0.1 (0.4 in expert layers). FLOP-matched Switch beats T5 on nearly everything: SuperGLUE 79.5 vs 75.1 (Base) and 84.7 vs 82.7 (Large) - the paper highlights +4.4 and +2 points over the two baselines; GLUE 86.7 vs 84.3 and 88.5 vs 87.8; SQuAD 87.2 vs 85.5 and 88.6 vs 88.1; Winogrande XL 73.3 vs 66.6 and 83.0 vs 79.1; XSum Rouge-2 20.3 vs 18.7 and 22.3 vs 20.9; closed-book QA gains are large (TriviaQA 30.7 vs 24.5, 36.9 vs 29.5). The only losses: ARC Challenge (Switch-Base 32.8 vs T5-Base 35.5) and ARC Easy at Large size (66.0 vs 68.8).\n\n## Distillation (Tables 6-8, §4.2)\n\nDistilling Switch-Base (3,800M, -1.444) into T5-Base (223M, -1.636): plain distillation keeps 3% of the gain; initializing the student's non-expert weights from the teacher lifts this to 20% (-1.598); mixing 0.75 ground-truth with 0.25 teacher probabilities reaches 29% (-1.580) - about 30% of the quality gain at 1/20th the parameters. The init-only baseline is useless (-1.639). Compression sweep (Table 7): teachers from 1.1B to 14.7B compress 82% to 99% into the 223M student while preserving 37%/32%/30%/27%/28% of the teacher's gain. Distilling a SuperGLUE-fine-tuned 7.4B Switch-Base (81.3) into T5-Base (74.6) yields 76.6 - again 30% of the teacher's gain at 97% compression.\n\n## Multilingual (Figure 7, §4.3)\n\nmT5-style multi-task pre-training on mC4 covering 101 languages (107 tasks) for 1M steps: the FLOP-matched mSwitch-Base improves negative log perplexity on all 101 languages over mT5-Base, with a mean 5x per-step speedup and 91% of languages achieving at least 4x.\n\n## Trillion-parameter models (Table 9, §5.6)\n\nSwitch-XXL (395B params, FLOP-matched to T5-XXL, model-parallel) reaches -1.086 at 250k steps vs T5-XXL -1.147 - a gap of 0.061, which T5-XXL needed another 250k steps to close by 0.052; by 500k the gap is 0.087 (-1.008 vs -1.095). Switch-C (1571B params, 2048 experts, expert-parallel only) shows no instability at all, while Switch-XXL (nearly 10x the FLOPs per sequence) is sometimes unstable; Switch-C is 4x faster to a fixed perplexity than T5-XXL. From a 503B-token checkpoint (about half of T5-XXL's text): SQuAD val 89.7 (SOTA 91.3), SuperGLUE test 87.5 (T5 89.3, SOTA 90.0), ANLI 65.7 vs prior best 49.4; closed-book: Natural Questions 34.4 vs 32.8, WebQuestions 41.0 vs 37.2, TriviaQA 47.5 vs 42.9 - upstream gains translate to knowledge tasks better than to reasoning tasks.",
+  "limitations": "The balance loss equalizes load but says nothing about which expert should handle which content - specialization is left to chance, and the paper itself flags expert-extraction at fine-tuning as future work. Token dropping is lossy: any token routed to a full expert skips the FFN entirely, so quality depends on the capacity factor staying high enough (the paper's sweet spot is 1.0-1.25 with <1% dropped, but that is empirical, not guaranteed). Large-scale training remains fragile in places: the 1.6T Switch-C was rock solid, yet the FLOP-heavier Switch-XXL showed sporadic instability and was not trained the full 1M steps. Downstream translation is uneven - upstream perplexity gains do not fully become SOTA reasoning results (SQuAD 89.7 vs 91.3, SuperGLUE 87.5 vs 90.0), and ARC is one of the few benchmarks where dense T5 wins. Distillation recovers only about 30% of the teacher's gain, so deployment still requires the sparse giant. Finally, all-to-all expert communication is a real cost that grows with expert count, and every speed number in the paper is measured on TPUv3 with a specific implementation - the authors caution that speed depends on both algorithm and engineering.",
+  "impact": "Switch Transformers became the reference design for sparse Transformer scaling. Simplifying MoE to top-1 routing removed the output-mixing complexity that had kept MoE out of mainstream architectures, and the stability recipes - selective float32 routing, reduced initialization scale, expert dropout, the $\\alpha N \\sum f_i P_i$ balance loss - were reused almost verbatim by subsequent large MoE systems and by the JAX/T5X ecosystem the authors released code into. The trillion-parameter result (1.6T, Switch-C, with 4x speed over T5-XXL at equal compute) showed conditional computation was the practical path past dense scaling limits, a conclusion that shaped the following generation of very large language models. The paper is also the standard benchmark reference point when new sparse architectures claim speed-quality advantages, and its tables (time-to-threshold, distillation compression rates) set the reporting conventions for the subfield.",
+  "reading_guide": "Read §2.1-2.2 first - the Switch layer and its two defining equations are only two pages, and everything else is engineering around them. Then Table 1, the head-to-head that motivates the paper. §2.4's three stability tricks are short and worth internalizing since they recur everywhere in sparse training. §3 (Figures 4-6) is the scaling evidence: read the left panels for per-step and right panels for wall-clock - the distinction is the whole point. §4 is downstream evidence you can skim the tables of; §5.6 is the trillion-parameter story. Appendix B's routing details and the No-Token-Left-Behind variant (Figure 11) matter only if you are implementing.",
+  "discussion_questions": [
+    "The balance loss equalizes token counts across experts but never asks whether expert i is good at expert-content. What failure modes would that produce at fine-tuning time, and how would you measure specialization?",
+    "Token dropping trades quality for bounded computation: dropped tokens pass through the residual unchanged. Where else in ML systems could 'drop under load, keep the bound' beat 'wait, keep everything'?",
+    "Switch-XXL (395B, FLOP-matched to T5-XXL) beat T5-XXL by 0.087 NLP at 500k steps, yet its downstream SQuAD/SuperGLUE scores trail the dense-influenced SOTA. What does that gap say about using pre-training perplexity as the objective to optimize?"
+  ],
+  "glossary": [
+    {
+      "term": "expert",
+      "explanation": "One of the N parallel feed-forward networks in a Switch layer, each with its own weights, typically sharded onto its own device(s)."
+    },
+    {
+      "term": "router",
+      "explanation": "A single linear layer plus softmax that scores all experts for each token; in Switch it selects exactly one expert (top-1)."
+    },
+    {
+      "term": "top-1 routing",
+      "explanation": "Sending each token to its single highest-probability expert. Switch's defining simplification vs top-2 MoE."
+    },
+    {
+      "term": "expert capacity",
+      "explanation": "The fixed per-batch slot budget of one expert: (tokens per batch / number of experts) x capacity factor."
+    },
+    {
+      "term": "capacity factor",
+      "explanation": "Multiplier on expert capacity; larger values reduce dropped tokens but cost more computation and communication."
+    },
+    {
+      "term": "token dropping (overflow)",
+      "explanation": "Tokens routed to a full expert skip the FFN and pass through the residual; typically under 1% of tokens."
+    },
+    {
+      "term": "load-balancing auxiliary loss",
+      "explanation": "$\\alpha N \\sum_i f_i P_i$ added to the LM loss to spread routing evenly across experts; alpha = 1e-2 in the paper."
+    },
+    {
+      "term": "selective precision",
+      "explanation": "Computing the router in float32 (device-local) while dispatch/combine tensors travel in bfloat16 - stability without communication cost."
+    },
+    {
+      "term": "expert dropout",
+      "explanation": "Fine-tuning regularizer that drops entire experts (probability 0.4 inside Switch layers) to tame the huge parameter count."
+    },
+    {
+      "term": "FLOP-matched",
+      "explanation": "Comparing a sparse model to a dense one that uses the same FLOPs per token per step, so quality comparisons isolate architecture, not compute."
+    },
+    {
+      "term": "expert parallelism",
+      "explanation": "Distributed strategy placing different experts on different devices; combined with data and model parallelism for trillion-parameter runs."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2101.03961",
+    "https://www.jmlr.org/papers/v23/21-0998.html",
+    "https://github.com/google-research/t5x",
+    "https://github.com/tensorflow/mesh/blob/master/mesh_tensorflow/transformer/moe.py"
+  ],
+  "verified": true,
+  "one_liner": "Route each token to exactly one of many FFN experts: more parameters at equal compute, up to 7x faster training, trillion-parameter scale.",
+  "keywords": [
+    {
+      "term": "Switch Transformer",
+      "meaning": "Transformer whose FFN layers route each token to a single expert of many",
+      "foundation": "mixture-of-experts"
+    },
+    {
+      "term": "sparse activation",
+      "meaning": "only the routed expert computes; the other experts stay idle for that token",
+      "foundation": "mixture-of-experts"
+    },
+    {
+      "term": "capacity factor",
+      "meaning": "slack on expert slot budgets; trades dropped tokens against compute",
+      "foundation": "mixture-of-experts"
+    },
+    {
+      "term": "load balancing",
+      "meaning": "auxiliary loss keeping token traffic spread across experts",
+      "foundation": "mixture-of-experts"
+    },
+    {
+      "term": "conditional computation",
+      "meaning": "FLOPs per token grow sub-linearly with parameter count"
+    },
+    {
+      "term": "expert parallelism",
+      "meaning": "one device (or shard) per expert across the TPU pod"
+    }
+  ],
+  "time_to_read": {
+    "quick": 7,
+    "full": 22
+  },
+  "read_first": [],
+  "read_next": [],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Token x entering Switch FFN layer] --> B[Router: linear + softmax over N=128 experts]\n  B --> C{Top-1 pick i = argmax p_i(x)}\n  C --> D{Expert i has free capacity slot?}\n  D -- yes --> E[Expert i FFN computes on x]\n  D -- no --> F[Drop x: skip FFN, pass through residual]\n  E --> G[Output y = p_i(x) * E_i(x), add to residual]\n  B --> H[Balance loss alpha N sum f_i P_i added to LM loss]"
+  },
+  "animation": {
+    "src": "assets/anim/switch-transformers-jmlr2022.js",
+    "caption": "6 animated steps: Dense Transformers pay for size on every token: T5 grows from 0.2B to 11B parameters and all of  ... Switch Transformers made sparsity practical: route every token to exactly one expert, cap expert ."
+  },
+  "idea_in_5": "Dense Transformers pay for every parameter on every token, so capacity and compute grow together. Mixture-of-Experts splits the FFN into many experts and a router picks which ones each token uses. Prior MoE routed to two experts and blended outputs. Switch routes each token to exactly one expert: $y = p_i(x)E_i(x)$. Router compute, expert compute, and all-to-all communication are all cheaper, and the saved complexity goes into stability: load-balancing loss, expert capacity, selective precision, and careful init.",
+  "analogy": "A hospital with 128 specialists and one receptionist. Every patient (token) sees the single best specialist (expert), and no specialist sees more patients than their fixed appointment slots hold. Overflow patients skip the visit (are dropped), and a scheduler (balance loss) stops everyone crowding one specialist's office.",
+  "toy_example": "Pre-train a 128-expert Switch-Base with a batch of $2^{20}$ tokens and capacity factor 1.25: each expert owns $2^{20}/128 \\times 1.25$ slots. Say the token 'Paris' gets router probabilities with 0.42 on expert 7 (the max). Only expert 7 runs its FFN on 'Paris', and the layer emits $0.42 \\times E_7(\\text{'Paris'})$ added to the residual. Meanwhile 30,000 tokens in the same batch all chose expert 3; its slots fill, and the overflow skips the layer untouched - typically under 1% of the batch overall. After the step, the balance loss sees expert 3's huge $f_3$ and pushes router mass elsewhere for the next batch.",
+  "walkthrough": [
+    {
+      "title": "Token enters a Switch FFN layer",
+      "what": "The T5 encoder-decoder processes tokens normally until a Switch layer - placed at every other FFN position - receives each token's representation $x$.",
+      "input": "batch $B$ of $2^{20}$ token embeddings entering the layer",
+      "output": "per-token representations handed to the router",
+      "why": "Switch layers replace dense FFNs only at alternating positions, keeping attention and embeddings dense and standard."
+    },
+    {
+      "title": "Router scores all experts",
+      "what": "One linear layer computes a logit $h(x)_i$ per expert; the softmax turns the $N = 128$ logits into routing probabilities $p_i(x)$ for this token.",
+      "input": "token representation $x$; router weights $W_r$",
+      "output": "probability vector over the 128 experts",
+      "why": "The router is the only per-token decision point; it costs $d_{model} \\times 128$ parameters and runs in float32 on one device."
+    },
+    {
+      "title": "Top-1 selection",
+      "what": "Pick the single expert $i = \\arg\\max_i p_i(x)$ and remember the gate value $p_i(x)$; the other 127 experts will not touch this token.",
+      "input": "router probabilities $p_i(x)$",
+      "output": "one chosen expert index plus its gate probability",
+      "why": "Top-1 is the whole simplification: half the router work, half the expert computation, one destination to communicate, no output mixing."
+    },
+    {
+      "title": "Compute expert capacity",
+      "what": "Each expert's slot budget is $(\\text{tokens per batch} / 128) \\times \\text{capacity factor}$, with capacity factor 1.0-2.0 (1.25 and 1.0 win the benchmarks).",
+      "input": "batch size, expert count, capacity factor",
+      "output": "fixed slot count per expert for this batch",
+      "why": "Bounding every expert's load makes the sparse layer's cost predictable and its memory footprint fixed across devices."
+    },
+    {
+      "title": "Dispatch tokens, drop overflow",
+      "what": "All-to-all communication ships each token to its chosen expert's device; tokens arriving at a full expert are dropped - they skip computation and ride the residual through.",
+      "input": "token-to-expert assignments",
+      "output": "per-expert token lists (with a few tokens dropped, typically <1%)",
+      "why": "Dropping converts unpredictable load spikes into bounded work; the residual path means dropped tokens still contribute to the model."
+    },
+    {
+      "title": "Experts compute their FFN",
+      "what": "Each expert runs its standard feed-forward network only on the tokens it received, in bfloat16 - the bulk of the layer's FLOPs lands on ~1/128 of the batch per expert.",
+      "input": "assigned tokens per expert",
+      "output": "expert outputs $E_i(x)$ for assigned tokens",
+      "why": "This is where the capacity win lives: 128 experts' worth of parameters, one expert's worth of compute per token."
+    },
+    {
+      "title": "Combine with the router gate",
+      "what": "Dispatch/combine tensors are recast to bfloat16, each expert output is multiplied by its token's router probability $p_i(x)$, and the result is added back to the residual stream.",
+      "input": "expert outputs and gate probabilities",
+      "output": "layer output $y = p_i(x) E_i(x)$ per token",
+      "why": "Multiplying by the gate keeps the router in the gradient path, so routing decisions improve during training."
+    },
+    {
+      "title": "Add the balance loss and train",
+      "what": "Training minimizes LM loss plus $\\alpha N \\sum_i f_i P_i$ with $\\alpha = 10^{-2}$; at fine-tuning, expert dropout (0.4 inside Switch layers) additionally regularizes.",
+      "input": "per-batch routing statistics $f_i$, $P_i$",
+      "output": "gradients updating router and expert weights",
+      "why": "The auxiliary term is what prevents collapse onto a few experts; expert dropout tames the fine-tuning of billions of mostly-idle parameters."
+    }
+  ],
+  "pseudocode": "# One Switch FFN layer, one batch B (tokens_per_batch = 2^20), N = 128 experts\nfor x in B:                                    # step 1: token enters the layer\n    p = softmax(W_r @ x)                       # step 2: router scores N experts (float32)\n    i, gate = argmax(p), max(p)                # step 3: top-1 expert + gate value\ncapacity = (len(B) // N) * capacity_factor     # step 4: slots per expert\nfor x in B:\n    if slots[i(x)] < capacity:                 # step 5: dispatch...\n        send(x, to=expert_device[i(x)])\n    else:\n        drop(x)                                # ...or drop overflow (rides residual)\nfor e in experts:                              # step 6: each expert runs its FFN\n    out[e] = E_e(tokens[e])                    #          (bfloat16)\nfor x in B:\n    y[x] = gate(x) * E_i(x) + x                # step 7: combine + residual add\nloss = lm_loss + alpha * N * sum(f_i * P_i)    # step 8: balance loss (alpha = 1e-2)\nloss.backward()                                #          + expert dropout 0.4 at fine-tune",
+  "results_tables": [
+    {
+      "caption": "Head-to-head: Switch vs MoE vs dense T5 (128 experts, 100k steps, 32 TPUv3 cores, equal compute; threshold Neg. Log Perp. = -1.50)",
+      "columns": [
+        "Model",
+        "Capacity factor",
+        "Quality @100k steps (NLP, higher better)",
+        "Time to -1.50 (hours, lower better)",
+        "Speed (examples/sec, higher better)"
+      ],
+      "rows": [
+        [
+          "T5-Base",
+          "-",
+          "-1.731",
+          "Not achieved",
+          "1600"
+        ],
+        [
+          "T5-Large",
+          "-",
+          "-1.550",
+          "131.1",
+          "470"
+        ],
+        [
+          "MoE-Base",
+          "2.0",
+          "-1.547",
+          "68.7",
+          "840"
+        ],
+        [
+          "Switch-Base",
+          "2.0",
+          "-1.554",
+          "72.8",
+          "860"
+        ],
+        [
+          "MoE-Base",
+          "1.25",
+          "-1.559",
+          "80.7",
+          "790"
+        ],
+        [
+          "Switch-Base",
+          "1.25",
+          "-1.553",
+          "65.0",
+          "910"
+        ],
+        [
+          "MoE-Base",
+          "1.0",
+          "-1.572",
+          "80.1",
+          "860"
+        ],
+        [
+          "Switch-Base",
+          "1.0",
+          "-1.561",
+          "62.8",
+          "1000"
+        ],
+        [
+          "Switch-Base+ (h=896, 16 heads)",
+          "1.0",
+          "-1.534",
+          "67.6",
+          "780"
+        ]
+      ],
+      "source": "Table 1, Section 2.3"
+    },
+    {
+      "caption": "Selective precision: router in float32, communication in bfloat16 (32 experts, fixed early-training step count)",
+      "columns": [
+        "Precision",
+        "Quality (Neg. Log Perp., higher better)",
+        "Speed (examples/sec, higher better)"
+      ],
+      "rows": [
+        [
+          "Switch-Base (float32)",
+          "-1.718",
+          "1160"
+        ],
+        [
+          "Switch-Base (bfloat16)",
+          "-3.780 [diverged]",
+          "1390"
+        ],
+        [
+          "Switch-Base (selective precision)",
+          "-1.716",
+          "1390"
+        ]
+      ],
+      "source": "Table 2, Section 2.4"
+    },
+    {
+      "caption": "Initialization scale (32 experts, 3.5k steps, 3 seeds)",
+      "columns": [
+        "Init scale",
+        "Average quality (Neg. Log Perp.)",
+        "Std. dev. of quality"
+      ],
+      "rows": [
+        [
+          "0.1x-init",
+          "-2.72",
+          "0.01"
+        ],
+        [
+          "1.0x-init",
+          "-3.60",
+          "0.68"
+        ]
+      ],
+      "source": "Table 3, Section 2.4"
+    },
+    {
+      "caption": "Fine-tuning regularization (pre-trained on 34B-token C4; d = standard dropout, ed = expert dropout)",
+      "columns": [
+        "Model (dropout)",
+        "GLUE",
+        "CNNDM",
+        "SQuAD",
+        "SuperGLUE"
+      ],
+      "rows": [
+        [
+          "T5-Base (d=0.1)",
+          "82.9",
+          "19.6",
+          "83.5",
+          "72.4"
+        ],
+        [
+          "Switch-Base (d=0.1)",
+          "84.7",
+          "19.1",
+          "83.7",
+          "73.0"
+        ],
+        [
+          "Switch-Base (d=0.2)",
+          "84.4",
+          "19.2",
+          "83.9",
+          "73.2"
+        ],
+        [
+          "Switch-Base (d=0.3)",
+          "83.9",
+          "19.6",
+          "83.4",
+          "70.7"
+        ],
+        [
+          "Switch-Base (d=0.1, ed=0.4)",
+          "85.2",
+          "19.6",
+          "83.7",
+          "73.0"
+        ]
+      ],
+      "source": "Table 4, Section 2.4"
+    },
+    {
+      "caption": "Downstream fine-tuning results, FLOP-matched comparisons (validation sets, higher better; Rouge-2 for summarization, exact match for QA)",
+      "columns": [
+        "Model",
+        "GLUE",
+        "SQuAD",
+        "SuperGLUE",
+        "Winogrande XL",
+        "XSum",
+        "ANLI R3",
+        "ARC Easy",
+        "ARC Chal.",
+        "CB Web QA",
+        "CB Natural QA",
+        "CB Trivia QA"
+      ],
+      "rows": [
+        [
+          "T5-Base",
+          "84.3",
+          "85.5",
+          "75.1",
+          "66.6",
+          "18.7",
+          "51.8",
+          "56.7",
+          "35.5",
+          "26.6",
+          "25.8",
+          "24.5"
+        ],
+        [
+          "Switch-Base",
+          "86.7",
+          "87.2",
+          "79.5",
+          "73.3",
+          "20.3",
+          "54.0",
+          "61.3",
+          "32.8",
+          "27.4",
+          "26.8",
+          "30.7"
+        ],
+        [
+          "T5-Large",
+          "87.8",
+          "88.1",
+          "82.7",
+          "79.1",
+          "20.9",
+          "56.6",
+          "68.8",
+          "35.5",
+          "27.7",
+          "27.6",
+          "29.5"
+        ],
+        [
+          "Switch-Large",
+          "88.5",
+          "88.6",
+          "84.7",
+          "83.0",
+          "22.3",
+          "58.6",
+          "66.0",
+          "35.5",
+          "31.3",
+          "29.5",
+          "36.9"
+        ]
+      ],
+      "source": "Table 5, Section 4.1"
+    },
+    {
+      "caption": "Distilling Switch-Base (teacher, 3,800M) into T5-Base (student, 223M); quality gain = percent of the teacher-minus-student quality difference preserved",
+      "columns": [
+        "Technique",
+        "Parameters",
+        "Quality gain",
+        "Neg. Log Perp. (higher better)"
+      ],
+      "rows": [
+        [
+          "T5-Base (student baseline)",
+          "223M",
+          "-",
+          "-1.636"
+        ],
+        [
+          "Switch-Base (teacher)",
+          "3,800M",
+          "-",
+          "-1.444"
+        ],
+        [
+          "Distillation",
+          "223M",
+          "3%",
+          "-1.631"
+        ],
+        [
+          "+ init. non-expert weights from teacher",
+          "223M",
+          "20%",
+          "-1.598"
+        ],
+        [
+          "+ 0.75 mix of hard and soft loss",
+          "223M",
+          "29%",
+          "-1.580"
+        ],
+        [
+          "Init. baseline (no distillation)",
+          "223M",
+          "-",
+          "-1.639"
+        ]
+      ],
+      "source": "Table 6, Section 4.2"
+    },
+    {
+      "caption": "Distillation compression sweep: sparse teachers distilled into the same 223M dense student (baseline T5-Base quality -1.636)",
+      "columns": [
+        "Metric",
+        "1.1B teacher",
+        "2.0B",
+        "3.8B",
+        "7.4B",
+        "14.7B"
+      ],
+      "rows": [
+        [
+          "Pre-trained Neg. Log Perp.",
+          "-1.505",
+          "-1.474",
+          "-1.444",
+          "-1.432",
+          "-1.427"
+        ],
+        [
+          "Distilled Neg. Log Perp.",
+          "-1.587",
+          "-1.585",
+          "-1.579",
+          "-1.582",
+          "-1.578"
+        ],
+        [
+          "Percent of teacher performance",
+          "37%",
+          "32%",
+          "30%",
+          "27%",
+          "28%"
+        ],
+        [
+          "Compression percent",
+          "82%",
+          "90%",
+          "95%",
+          "97%",
+          "99%"
+        ]
+      ],
+      "source": "Table 7, Section 4.2"
+    },
+    {
+      "caption": "Distilling a SuperGLUE-fine-tuned sparse model into dense T5-Base (FLOPs per sequence held at 124B)",
+      "columns": [
+        "Model",
+        "Parameters",
+        "FLOPs",
+        "SuperGLUE (higher better)"
+      ],
+      "rows": [
+        [
+          "T5-Base",
+          "223M",
+          "124B",
+          "74.6"
+        ],
+        [
+          "Switch-Base",
+          "7410M",
+          "124B",
+          "81.3"
+        ],
+        [
+          "Distilled T5-Base",
+          "223M",
+          "124B",
+          "76.6 (30% of gain)"
+        ]
+      ],
+      "source": "Table 8, Section 4.2"
+    },
+    {
+      "caption": "Trillion-parameter design and C4 pre-training quality (Neg. Log Perp. at 250k / 500k steps; Switch layers at every other FFN for FLOP-matched variants, every layer for Switch-C)",
+      "columns": [
+        "Model",
+        "Parameters",
+        "FLOPs/seq",
+        "Layers",
+        "Experts",
+        "NLP @250k",
+        "NLP @500k"
+      ],
+      "rows": [
+        [
+          "T5-Base",
+          "0.2B",
+          "124B",
+          "12",
+          "-",
+          "-1.599",
+          "-1.556"
+        ],
+        [
+          "T5-Large",
+          "0.7B",
+          "425B",
+          "24",
+          "-",
+          "-1.402",
+          "-1.350"
+        ],
+        [
+          "T5-XXL",
+          "11B",
+          "6.3T",
+          "24",
+          "-",
+          "-1.147",
+          "-1.095"
+        ],
+        [
+          "Switch-Base",
+          "7B",
+          "124B",
+          "12",
+          "128",
+          "-1.370",
+          "-1.306"
+        ],
+        [
+          "Switch-Large",
+          "26B",
+          "425B",
+          "24",
+          "128",
+          "-1.248",
+          "-1.177"
+        ],
+        [
+          "Switch-XXL",
+          "395B",
+          "6.3T",
+          "24",
+          "64",
+          "-1.086",
+          "-1.008"
+        ],
+        [
+          "Switch-C",
+          "1571B",
+          "890B",
+          "15",
+          "2048",
+          "-1.096",
+          "-1.043"
+        ]
+      ],
+      "source": "Table 9, Section 5.6"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Negative log perplexity on C4 (Neg. Log Perp.)",
+      "meaning": "log-base-e language-modeling quality on the C4 pre-training corpus; higher (less negative) is better; the paper's primary pre-training metric",
+      "better": "higher",
+      "context": "Switch-Base 128e hits -1.306 at 500k steps vs T5-Base -1.556 (Table 9); Switch-XXL beats T5-XXL by 0.061 at 250k and 0.087 at 500k steps (Table 9)."
+    },
+    {
+      "name": "Time-to-quality threshold / wall-clock speedup",
+      "meaning": "hours to reach Neg. Log Perp. -1.50 at equal compute, and the ratio of dense training time to reach the same quality; measures the practical payoff of sparsity",
+      "better": "lower",
+      "context": "64-expert Switch-Base matches T5-Base quality in 1/7 the time (Figure 5); 2.5x speedup over T5-Large despite its 3.5x FLOPs/token (Figure 6); Switch-C is 4x faster than T5-XXL (Table 9 caption)."
+    },
+    {
+      "name": "Downstream fine-tuning scores",
+      "meaning": "task metrics after fine-tuning: GLUE/SuperGLUE averages, Rouge-2 for CNNDM/XSum, exact match for SQuAD and closed-book QA, accuracy for ARC/ANLI/Winogrande",
+      "better": "higher",
+      "context": "FLOP-matched Switch-Base beats T5-Base on 10 of 11 tasks (SuperGLUE 79.5 vs 75.1; TriviaQA 30.7 vs 24.5); Switch-XXL sets ANLI SOTA at 65.7 vs 49.4."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Top-1 routing matches or beats top-2 MoE at lower cost, per step and per hour.",
+      "evidence": "At matched capacity factor, Switch-Base beats MoE-Base on time-to-threshold: 65.0 vs 80.7 h at 1.25 and 62.8 vs 80.1 h at 1.0, with higher throughput (910 vs 790, 1000 vs 860 ex/s); upsized Switch-Base+ reaches -1.534, better than every MoE and dense row per step.",
+      "source": "Table 1, Section 2.3"
+    },
+    {
+      "claim": "Sparsity buys sample efficiency that compounds with expert count, at constant compute.",
+      "evidence": "Doubling experts from 2 to 256 (14.7B), starting from the 223M T5-Base point, steadily lowers test loss (Figure 4); 64-expert Switch-Base matches T5-Base in 1/7 the training time and stays 2.5x ahead of T5-Large on wall-clock despite its 3.5x FLOPs per token (Figures 5-6).",
+      "source": "Figures 4-6, Section 3"
+    },
+    {
+      "claim": "Conditional computation is the practical route past dense limits - to trillions of parameters.",
+      "evidence": "1.6T-parameter Switch-C (2048 experts) trains with no instability and is 4x faster to fixed perplexity than T5-XXL; Switch-XXL beats T5-XXL by 0.087 NLP at 500k steps and, from half the pre-training text, posts ANLI 65.7 vs prior best 49.4 and TriviaQA 47.5 vs 42.9.",
+      "source": "Table 9 and Section 5.6"
+    }
+  ],
+  "remember": [
+    "Top-1 routing: each token goes to exactly one expert, cheaper than top-2 MoE.",
+    "Balance loss $\\alpha N \\sum_i f_i P_i$, with $\\alpha = 0.01$, keeps experts evenly utilized.",
+    "At equal FLOPs, Switch trains up to 7x faster and scales to 1.6 trillion parameters."
+  ],
+  "self_check": [
+    {
+      "q": "Why does routing each token to one expert instead of two make dispatch cheaper, beyond halving expert FLOPs?",
+      "a": "With top-2, every token must be sent to two devices, both expert outputs must come back, and the two results must be mixed - two all-to-all payloads plus a blend step. With top-1 there is a single destination, a single returned tensor scaled by one gate value, and no mixing, so both communication volume and router computation drop, and the implementation gets simpler enough to slot into standard Mesh-TensorFlow/T5X code."
+    },
+    {
+      "q": "What exactly happens to a token when its chosen expert's capacity is full, and why is that acceptable?",
+      "a": "The token is dropped from that expert: it skips the FFN computation entirely and passes through the residual connection unchanged, so it still contributes to later layers and the model's prediction. It is acceptable because dropping is rare (typically under 1% of tokens at the paper's capacity factors) and because bounding each expert's batch makes memory and communication predictable - the alternative is letting load spikes stall the whole sparse layer."
+    },
+    {
+      "q": "The balance loss can be driven to zero only by uniform routing, yet uniform routing is not the same as useful routing. What does the paper's evidence suggest about this gap?",
+      "a": "The evidence shows balanced-but-unspecialized routing still wins big on pre-training quality (Switch beats T5 everywhere upstream) and downstream on knowledge tasks, but the upstream gains translate less well to reasoning (SQuAD 89.7 vs 91.3 SOTA; ARC where dense T5 wins), and the authors list expert extraction and better specialization as future work - so balance is a stability mechanism, not the source of the gains, and closing the specialization gap is flagged as open."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Transformer encoder-decoder (T5)",
+      "one_line": "Attention-plus-FFN blocks in encoder and decoder; Switch keeps everything except replaces alternating FFNs with sparse expert layers.",
+      "learn": "transformer"
+    },
+    {
+      "concept": "Mixture of Experts",
+      "one_line": "Many FFN copies with a router choosing which fire per token; Switch is this with top-1 instead of top-2 routing.",
+      "learn": "mixture-of-experts"
+    },
+    {
+      "concept": "Softmax gating",
+      "one_line": "Turning router logits into per-expert probabilities; the gate value also scales the expert output.",
+      "learn": "softmax"
+    },
+    {
+      "concept": "Distributed parallelism strategies",
+      "one_line": "Data, model, and expert parallelism decide what each of the 32-2048 TPU cores holds; Switch-C uses expert-parallel only.",
+      "learn": "distributed-training"
+    },
+    {
+      "concept": "Mixed precision",
+      "one_line": "bfloat16 for speed, float32 for stability; selective precision runs the router in float32 only.",
+      "learn": "mixed-precision"
+    },
+    {
+      "concept": "Fine-tuning with regularization",
+      "one_line": "Adapting a pre-trained model to tasks with dropout - here including dropping whole experts (ed=0.4).",
+      "learn": "fine-tuning"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/switch-transformers-jmlr2022/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Two token paths flow through one encoder block: after Self-Attention, the Switch FFN layer routes each token to exactly one of four experts. The left panel zooms into that replaced layer.",
+        "focus": []
+      },
+      {
+        "caption": "Tokens $x_1$ ('More') and $x_2$ ('Parameters') enter the block at the bottom, and a positional embedding is added at each ⊕ before processing.",
+        "focus": [
+          [
+            0.51,
+            0.84,
+            0.97,
+            0.99
+          ]
+        ]
+      },
+      {
+        "caption": "First, Self-Attention mixes the tokens; the residual Add + Normalize combines it with the input, and the result enters the FFN stage.",
+        "focus": [
+          [
+            0.51,
+            0.67,
+            0.87,
+            0.83
+          ]
+        ]
+      },
+      {
+        "caption": "The dense FFN is replaced by a Switch FFN layer (left, blue): four expert FFNs plus one Router that decides which expert each token uses.",
+        "focus": [
+          [
+            0.0,
+            0.36,
+            0.23,
+            0.79
+          ],
+          [
+            0.41,
+            0.36,
+            0.98,
+            0.67
+          ]
+        ]
+      },
+      {
+        "caption": "For 'More', the Router picks the top expert FFN 2 with probability $p = 0.65$; the gate ⊗ then scales that expert's output.",
+        "focus": [
+          [
+            0.42,
+            0.36,
+            0.7,
+            0.66
+          ]
+        ]
+      },
+      {
+        "caption": "'Parameters' goes to a different expert, FFN 1 ($p = 0.8$). Each token reaches exactly one expert, so compute per token stays constant.",
+        "focus": [
+          [
+            0.69,
+            0.36,
+            0.96,
+            0.66
+          ]
+        ]
+      },
+      {
+        "caption": "The gated expert output is added back via Add + Normalize, producing the block outputs $y_1$ and $y_2$ for the next layer.",
+        "focus": [
+          [
+            0.51,
+            0.2,
+            0.88,
+            0.36
+          ]
+        ]
+      },
+      {
+        "caption": "Takeaway: routing each token to one expert grows the parameter count at equal per-token compute — the paper scales to trillion-parameter models and up to 7x faster training.",
+        "focus": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Two panels: left, test loss keeps falling as experts double from 2 to 256 at equal compute; right, every Switch curve (16e-128e) sits above dense T5-Base on negative log perplexity per training step.",
+      "caption": "Figure 1: Scaling and sample efficiency of Switch Transformers. Left Plot: Scaling properties for increasingly sparse (more experts) Switch Transformers. Right Plot: Negative log perplexity comparing Switch Transformers to T5 (Raffel et al., 2019) models using the same compute budget."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Switch encoder block: dense FFN (light blue) becomes four FFN experts plus a green Router; the word 'More' routes (solid arrow) to one expert, and dotted paths show the gate scaling the selected expert's output.",
+      "caption": "Figure 2: Illustration of a Switch Transformer encoder block. We replace the dense feed forward network (FFN) layer present in the Transformer with a sparse Switch FFN layer (light blue). The layer operates independently on the tokens in the sequence. We diagram two tokens (x1 = “More” and x2 = “Parameters” below) being routed (solid lines) across four FFN experts, where the router independently routes each token. The switch FFN layer returns the output of the selected FFN multiplied by the router gate value (dotted-line)."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Token routing under two capacity factors: at 1.0 one expert overflows and drops a token (dotted red arrow); at 1.5 padded white slots absorb the same load - more buffer, more computation and communication.",
+      "caption": "Figure 3: Illustration of token routing dynamics. Each expert processes a fixed batch-size of tokens modulated by the capacity factor. Each token is routed to the expert with the highest router probability, but each expert has a fixed batch size of (total tokens / num experts) × capacity factor. If the tokens are unevenly dispatched then certain experts will overflow (denoted by dotted red lines), resulting in these tokens not being processed by this layer. A larger capacity factor alleviates this overflow issue, but also increases computation and communication costs (depicted by padded white/empty slots)."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig5.png",
+      "label": "Figure 5",
+      "section": "results",
+      "what_to_see": "Wall-clock speed result: the horizontal double arrow marks where Switch-Base (64e) and T5-Base reach the same quality - Switch at ~50 time units, T5-Base ~350, the labeled 7x speedup.",
+      "caption": "Figure 5: Speed advantage of Switch Transformer. All models trained on 32 TPUv3 cores with equal FLOPs per example. For a fixed amount of computation and training time, Switch Transformers significantly outperform the dense Transformer baseline. Our 64 expert Switch-Base model achieves the same quality in one-seventh the time of the T5-Base and continues to improve."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Sparse layers vs dense widening: on steps, Switch-Base 64e matches T5-Large (3.5x its FLOPs) early and passes it; on wall-clock the arrows show 2.5x speedup over T5-Large and 7.0x over T5-Base.",
+      "caption": "Figure 6: Scaling Transformer models with Switch layers or with standard dense model scaling. Left Plot: Switch-Base is more sample efficient than both the T5-Base, and T5-Large variant, which applies 3.5x more FLOPS per token. Right Plot: As before, on a wall-clock basis, we find that Switch-Base is still faster, and yields a 2.5x speedup over T5-Large."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Per-language perplexity for 101 languages: the blue Switch dots sit above the orange dense dots everywhere - no language where sparsity loses - with the biggest margins at the easier and harder ends (ja, sg).",
+      "caption": "Figure 7: Multilingual pre-training on 101 languages. Improvements of Switch T5 Base model over dense baseline when multi-task training on 101 languages. We observe Switch Transformers to do quite well in the multi-task training setup and yield improvements on all 101 languages."
+    },
+    {
+      "file": "assets/figs/switch-transformers-jmlr2022/fig9.png",
+      "label": "Figure 9",
+      "section": "method",
+      "what_to_see": "Partitioning zoo on 4x4 core grids: data, model, model+data, expert+data, expert+model+data - how weights (top) and token batches (bottom) split. Expert+data gives each core whole experts, letting 1.6T parameters fit without model parallelism.",
+      "caption": "Figure 9: Data and weight partitioning strategies. Each 4×4 dotted-line grid represents 16 cores and the shaded squares are the data contained on that core (either model weights or batch of tokens). We illustrate both how the model weights and the data tensors are split for each strategy. First Row: illustration of how model weights are split across the cores. Shapes of different sizes in this row represent larger weight matrices in the Feed Forward Network (FFN) layers (e.g larger dff sizes). Each color of the shaded squares identifies a unique weight matrix. The number of parameters per core is fixed, but larger weight matrices will apply more computation to each token. Second Row: illustration of how the data batch is split across cores. Each core holds the same number of tokens which maintains a fixed memory usage across all strategies. The partitioning strategies have different properties of allowing each core to either have the same tokens or different tokens across cores, which is what the different colors symbolize."
+    }
+  ]
+}

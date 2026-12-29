@@ -1,0 +1,566 @@
+{
+  "id": "audiogen-iclr2023",
+  "title": "AudioGen: Textually Guided Audio Generation",
+  "authors": [
+    "Felix Kreuk",
+    "Gabriel Synnaeve",
+    "Adam Polyak",
+    "Uriel Singer",
+    "Alexandre Défossez",
+    "Jade Copet",
+    "Devi Parikh",
+    "Yaniv Taigman",
+    "Yossi Adi"
+  ],
+  "year": 2023,
+  "conference": "ICLR",
+  "venue": "ICLR 2023",
+  "domain": "speech",
+  "award": null,
+  "tags": [
+    "audio-generation",
+    "text-to-audio",
+    "language-model",
+    "vector-quantization",
+    "autoregressive",
+    "sound-effects"
+  ],
+  "difficulty": 5,
+  "arxiv_id": "2209.15352",
+  "pdf_url": "https://arxiv.org/pdf/2209.15352",
+  "code_url": null,
+  "tldr": "AudioGen turns text-to-audio into language modeling: a convolutional autoencoder with a single vector-quantization codebook compresses 16 kHz audio to 2048-entry discrete tokens, then a GPT-like transformer with cross-attention over frozen T5 text embeddings autoregressively predicts the token sequence.",
+  "why_it_matters": "Before AudioGen, text-conditioned audio generation was dominated by diffusion models on mel spectrograms. This paper showed the simpler recipe that later ruled general audio generation — discrete tokens plus an autoregressive transformer — the same recipe VALL-E and AudioLM made work for speech. Its mixing augmentation, which fuses pairs of audio clips and captions to teach unseen compositions, and its application of classifier-free guidance to autoregressive models both became standard practice in the AudioLM family of systems.",
+  "prerequisites": "- **Autoregressive language modeling** — next-token prediction over discrete sequences; see the foundations page for transformers.\n- **Vector quantization** — mapping continuous vectors to codebook entries; see the VQ page.\n- **Mel spectrograms** — the frequency representation used in the loss and evaluation; see the spectrogram page.\n- **Classifier-free guidance** — trading sample diversity for conditioning strength; see the diffusion foundations page.",
+  "problem": "Text-to-audio generation had to synthesize general sound effects — a dog barking, rain on a tin roof, a goat bleating — not just one speaker's voice. Diffusion-based systems like DiffSound generated mel spectrograms conditioned on text via CLIP embeddings, but they were slow, produced only short clips, and their quality lagged human perception. Audio generation also faces a sequence-length problem: representing 16 kHz audio at even a modest compression rate yields hundreds of tokens per second, far longer than speech token sequences, so a plain single-stream autoregressive model over such sequences is expensive and brittle. Finally, general audio training data is scarce in natural-language descriptions: most sound-effect datasets ship with multi-label tags, not captions, so a model must learn from tag pseudo-sentences like \"dog bark park\" as well as real captions, and must compose sounds it has never seen together.",
+  "method": "AudioGen has two components, trained separately: an audio representation model (autoencoder) that turns raw waveforms into discrete tokens, and an audio language model (ALM) that predicts token sequences from text.\n\n**Audio representation model.** The encoder E is a 1D convolutional stack with C = 32 channels followed by B = 4 convolutional blocks; each block is a residual unit plus a strided-convolution down-sampling layer with kernel size twice the stride, doubling channels on every down-sample. Convolutional blocks are followed by a two-layer LSTM for sequence modeling and a final 1D convolution with kernel size 7. Strides are (2, 2, 2, 4), giving an overall down-sampling factor of 32 — each token spans 2 ms, so one second of audio becomes 500 tokens at the 16 kHz sample rate. The continuous latent is quantized by a single vector-quantization codebook of 2048 entries, each a 128-dimensional vector: the encoder output is snapped to the nearest codebook entry, which is what makes the sequence modelable by a discrete language model. The decoder mirrors the encoder with transposed convolutions in reverse stride order and reconstructs the waveform.\n\nThe autoencoder is trained with a GAN-style objective combining a time-domain L1 loss, a multi-scale mel loss, an adversarial term, and a feature-matching term. The multi-scale mel loss $\\ell_f$ compares 64-bin mel spectrograms computed with STFT windows of size $2^i$ for scales $e = 5, \\ldots, 11$, summing L1 and L2 terms with scalar coefficients $\\alpha_i = 1$. The discriminator is a multi-scale STFT (MS-STFT) network: five identically structured sub-networks operate on complex-valued STFTs with window lengths 2048, 1024, 512, 256 and 128, each a 2D convolution (kernel 3×8, 32 channels) followed by dilated convolutions and a stride-2 frequency convolution. On top of the adversarial loss the generator also minimizes a feature-matching loss pulling intermediate discriminator features of real and generated audio together.\n\n**Audio language model.** Given a text caption c, a frozen pre-trained T5 text encoder maps it to a dense representation u, while a look-up table embeds the audio tokens $\\hat{z}_q$ into vectors v. Text and audio embeddings are concatenated over the time dimension into one sequence, and a GPT2-like transformer decoder with causal self-attention blocks — each augmented with cross-attention over the text representation — predicts the next audio token with cross-entropy loss. The whole system can be read as an encoder-decoder model whose encoder (T5) is fixed. Two sizes are trained: base with 285M parameters (hidden 768, 24 layers, 16 heads, T5-base) and large with 1B parameters (hidden 1280, 36 layers, 20 heads, T5-large). Training uses Adam, batch size 256, learning rate 5e-4 with 3k warm-up steps and inverse-square-root decay, for 200k steps on 64 A100 GPUs (base, ~5 days) or 128 A100 GPUs (large, ~1 week). Sampling is top-p with p = 0.25.\n\n**Classifier-free guidance for autoregressive models.** During training the text conditioning is randomly dropped in 10% of samples, so the model learns both conditional and unconditional token distributions. At inference the next-token distribution is interpolated in log-space between conditional and unconditional predictions with guidance scale $\\gamma$: $\\gamma = 1$ is vanilla sampling. Sweeping $\\gamma \\in \\{1, 2, 3\\}$, FAD reaches its minimum at $\\gamma = 3.0$ while KL keeps decreasing up to $\\gamma = 4.0$, so $\\gamma = 3.0$ is used as the best quality-diversity trade-off.\n\n**Mixing augmentation.** To teach compositions never seen in a single caption, AudioGen fuses training examples: given two clips $x_1, x_2$ with captions $c_1, c_2$, a random temporal offset aligns them, a random SNR in [−5, 5] dB is drawn, the audios are mixed and the captions concatenated, creating pseudo-compositions like \"dog bark park bird chirp\".\n\n**Multi-stream modeling.** A single stream over 500 tokens per second makes long-sequence modeling hard. The k-stream variant generalizes the single codebook to residual vector quantization: k parallel codebooks of size 2048/k reduce each stream to $T_v/k$ steps, fed as k embedding layers averaged at each time step, with k independent LM prediction heads. Down-sampling factors of ×32, ×64, ×128 use 1, 2, 4 codebooks respectively, keeping 2048 total codes.\n\n**Data.** Ten datasets — AudioSet, BBC sound effects, AudioCaps, Clotho v2, VGG-Sound, FSD50K, Free To Use Sounds, Sonniss Game Effects, WeSoundEffects, Paramount Motion — all resampled to 16 kHz, totaling ~4k hours after cleaning. Tag-based datasets are turned into pseudo-captions by concatenating labels; captions are lemmatized and stop-words removed; samples containing \"speech\" are filtered out to de-emphasize the dominant class.",
+  "key_equations": [
+    {
+      "latex": "\\ell_f(x, \\hat{x}) = \\frac{1}{|\\alpha| \\cdot |s|} \\sum_{\\alpha_i \\in \\alpha} \\sum_{i \\in e} \\| S_i(x) - S_i(\\hat{x}) \\|_1 + \\alpha_i \\| S_i(x) - S_i(\\hat{x}) \\|_2",
+      "explanation": "The multi-scale mel reconstruction loss. The STFT is computed at scales i = 5..11 (windows of $2^i$ samples, hop $2^i/4$), each giving a 64-bin mel spectrogram $S_i$; L1 and L2 distances between real x and reconstructed waveforms' mel features are summed with balancing coefficients $\\alpha_i = 1$.",
+      "intuition": "Comparing mel spectrograms at several resolutions catches coarse spectral shape (large windows) and fine transient detail (small windows) — neither a single window nor time-domain L1 alone gives crisp audio.",
+      "symbols": [
+        {
+          "symbol": "x, \\hat{x}",
+          "meaning": "original and reconstructed raw audio waveforms"
+        },
+        {
+          "symbol": "S_i",
+          "meaning": "64-bin mel spectrogram computed with normalized STFT window 2ⁱ, hop 2ⁱ/4"
+        },
+        {
+          "symbol": "e = 5, \\ldots, 11",
+          "meaning": "the set of time scales (STFT window exponents) compared"
+        },
+        {
+          "symbol": "\\alpha_i",
+          "meaning": "scalar coefficient balancing L1 vs L2 terms, set to 1"
+        },
+        {
+          "symbol": "|\\alpha|, |s|",
+          "meaning": "normalizing counts of coefficients and scales"
+        }
+      ]
+    },
+    {
+      "latex": "\\ell_g(\\hat{x}) = \\frac{1}{K} \\sum_{k} \\max(0, 1 - D_k(\\hat{x}))",
+      "explanation": "The generator's adversarial loss over K MS-STFT discriminators; $D_k$ is the k-th discriminator's output score for the generated audio, and the hinge-style max(0, 1 − D) term pushes $D_k(\\hat{x})$ above 1.",
+      "intuition": "Five discriminators listen at different STFT resolutions, so the generator is pushed to fool them all — no single time-frequency scale can hide an artifact.",
+      "symbols": [
+        {
+          "symbol": "D_k",
+          "meaning": "output of the k-th multi-scale STFT discriminator"
+        },
+        {
+          "symbol": "K",
+          "meaning": "number of discriminator networks (5 scales: 2048…128)"
+        },
+        {
+          "symbol": "\\hat{x}",
+          "meaning": "generated waveform from the decoder"
+        }
+      ]
+    },
+    {
+      "latex": "\\ell_{feat}(x, \\hat{x}) = \\frac{1}{K L} \\sum_{k=1}^{K} \\sum_{l=1}^{L} \\| D^l_k(x) - D^l_k(\\hat{x}) \\|_1",
+      "explanation": "Feature-matching loss: the L1 distance between intermediate discriminator features $D^l_k$ for real and generated audio, averaged over all K discriminators and their L layers.",
+      "intuition": "Instead of only fooling the final verdict, the generator matches the discriminators' internal feature statistics — a stable training signal borrowed from neural vocoders.",
+      "symbols": [
+        {
+          "symbol": "D^l_k",
+          "meaning": "activation at layer l of discriminator k"
+        },
+        {
+          "symbol": "L",
+          "meaning": "number of layers in each discriminator"
+        },
+        {
+          "symbol": "x, \\hat{x}",
+          "meaning": "real and generated audio"
+        }
+      ]
+    },
+    {
+      "latex": "L_G = \\lambda_t \\cdot \\ell_t(x, \\hat{x}) + \\lambda_f \\cdot \\ell_f(x, \\hat{x}) + \\lambda_g \\cdot \\ell_g(\\hat{x}) + \\lambda_{feat} \\cdot \\ell_{feat}(x, \\hat{x})",
+      "explanation": "The full generator objective for the autoencoder: time-domain L1 ($\\ell_t = \\|x - \\hat{x}\\|_1$) plus multi-scale mel, adversarial and feature-matching losses, each weighted by $\\lambda$. The discriminators minimize a hinge loss on real/fake scores.",
+      "intuition": "Reconstruction losses keep the waveform faithful; GAN terms remove the blurry, over-smoothed artifacts pure regression produces — the standard recipe that made SoundStream/EnCodec codecs work.",
+      "symbols": [
+        {
+          "symbol": "\\ell_t",
+          "meaning": "L1 distance in the time domain"
+        },
+        {
+          "symbol": "\\ell_f, \\ell_g, \\ell_{feat}",
+          "meaning": "multi-scale mel, adversarial, feature-matching losses"
+        },
+        {
+          "symbol": "\\lambda_t, \\lambda_f, \\lambda_g, \\lambda_{feat}",
+          "meaning": "loss weights balancing the four terms"
+        }
+      ]
+    },
+    {
+      "latex": "L_{LM} = - \\sum_{i=1}^{N} \\sum_{j=1}^{T_v} \\log p_\\theta(v^i_j \\mid u^1_1, \\ldots, u^i_{T_u}, v^1_1, \\ldots, v^i_{j-1})",
+      "explanation": "Cross-entropy training loss of the audio language model. For each training example i, the transformer predicts audio token embedding $v^i_j$ conditioned on the full text representation $u^1_1..u^i_{T_u}$ and all previous audio tokens; N examples are summed over $T_v$ token positions.",
+      "intuition": "Exactly GPT training, except the vocabulary is the 2048-entry audio codebook and every layer can also peek at the frozen T5 text embedding through cross-attention.",
+      "symbols": [
+        {
+          "symbol": "u^1_1..u^i_{T_u}",
+          "meaning": "T5 text-encoder representation of caption i (Tᵤ vectors)"
+        },
+        {
+          "symbol": "v^1_1..v^i_{j-1}",
+          "meaning": "embedded audio tokens preceding position j"
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "transformer-decoder parameters"
+        },
+        {
+          "symbol": "N, T_v",
+          "meaning": "number of training examples, audio sequence length"
+        }
+      ]
+    },
+    {
+      "latex": "\\gamma \\log p_\\theta(v^i_j \\mid u^1_1, \\ldots, u^i_{T_u}, v^1_1, \\ldots, v^i_{j-1}) + (1 - \\gamma) \\log p_\\theta(v^i_j \\mid v^1_1, \\ldots, v^i_{j-1})",
+      "explanation": "Classifier-free guidance applied at sampling time: the next-token log-probability is a linear combination of the conditional distribution (text + audio prefix) and the unconditional one (audio prefix only), scaled by the guidance scale $\\gamma$. $\\gamma = 1$ recovers plain conditional sampling; the model learns both branches by dropping text in 10% of training samples.",
+      "intuition": "Pushing probability mass away from the unconditional distribution sharpens adherence to the caption — the diffusion trick transplanted, unchanged, into an autoregressive model.",
+      "symbols": [
+        {
+          "symbol": "\\gamma",
+          "meaning": "guidance scale; 3.0 used (FAD minimum)"
+        },
+        {
+          "symbol": "p_\\theta(\\cdot \\mid u, v)",
+          "meaning": "conditional next-token distribution"
+        },
+        {
+          "symbol": "p_\\theta(\\cdot \\mid v)",
+          "meaning": "unconditional next-token distribution"
+        }
+      ]
+    }
+  ],
+  "experiments": "The main comparison is against DiffSound on the AudioCaps test set, using objective metrics FAD (Fréchet Audio Distance, quality) and KL divergence of a pre-trained audio classifier's label distribution (semantic match), plus MUSHRA-style human ratings of overall quality (OVL) and text relevance (REL) on 100 AudioCaps test samples with at least 5 raters each, filtered with CrowdMOS. All models are trained on AudioSet and fine-tuned on AudioCaps for this comparison; on that exact setup AudioGen-base reaches KL 2.46 vs DiffSound's 2.57 and FAD 4.39 vs 7.39. Human evaluation: reference recordings score OVL 92.08 / REL 92.97, AudioGen-large 71.85 / 68.73 — well above DiffSound's 65.68 / 55.91 — and AudioGen-base at 285M parameters beats DiffSound (400M) on every metric. Audio continuation experiments feed prompts of 0.5–4 s and vary the text (none / matching SRC / random RND): short prompts leave room for text guidance, the two influences balance at ~1.5 s, and even 4 s prompts still benefit from text. The guidance-scale sweep shows FAD minimized at $\\gamma = 3.0$ while KL decreases monotonically through $\\gamma = 4.0$. The multi-stream ablation compares 1/2/4 streams (×32/×64/×128 down-sampling, 2048 codes total): more streams buy inference speed-up (up to ×5.1 for base, ×3.6 for large) at a clear FAD/KL cost, with single-stream best on quality. A text-encoder × ALM size ablation (T5-base/large × ALM-base/large) shows the larger ALM helps FAD much more (3.13 → 2.27 at T5-base) than the larger text encoder helps KL (2.09 → 1.92 at ALM-base), and the largest combination wins overall (KL 1.69, FAD 1.82).",
+  "limitations": "Token sequences are extremely long (500 tokens per second at the ×32 down-sampling factor), which makes long-range modeling hard and inference slow; the multi-stream remedy trades quality for speed. Problems worsen for higher-resolution audio such as 48 kHz. The mixing augmentation teaches source separation and co-occurrence but not temporal ordering — \"a dog barks then a bird chirps\" is as likely as the reverse. KL evaluation depends on the fixed audio classifier and ignores fine acoustic detail not covered by its labels. And like all token-based models, quality is capped by the autoencoder's reconstruction: SI-SNR of 5.1 dB shows the codec itself is lossy.",
+  "impact": "AudioGen established the discrete-token + autoregressive-transformer recipe for general audio and has been cited as the direct ancestor of a generation of systems — AudioLM-style audio continuation, VALL-E for speech, Make-an-Audio, and the token-based branches of modern text-to-audio and text-to-speech work all cite it. Its classifier-free guidance for autoregressive models is now routinely applied across AR audio and speech systems, and its mixing augmentation is the standard way later models teach unseen sound compositions. The paper also became the reference point for the FAD + KL evaluation pair still used in text-to-audio benchmarks.",
+  "reading_guide": "Read Section 3 first — the two-component split (autoencoder, then language model) is the whole paper. Figure 1 shows both halves side by side. If you know EnCodec or SoundStream, skim Section 3.1: the codec is a standard conv autoencoder with a single 2048-entry codebook; what matters is the training objective (Equations 1–4). Spend your time on Section 3.2: the CFG-for-AR trick (Equation 4) and the multi-stream idea are the paper's original contributions. Section 4's ablations (Figures 2–3, Tables 2 and 5) quantify each choice — Table 2 is the one to remember: streams buy speed, not quality.",
+  "discussion_questions": [
+    "Why does dropping text conditioning in 10% of training samples suffice to enable classifier-free guidance at inference, and what breaks if you never train the unconditional branch?",
+    "Multi-stream modeling halves sequence length per stream but degrades FAD badly (3.13 → 10.35 for base). Is the information loss caused by residual quantization itself, or by the LM's averaging of k embeddings?",
+    "The single-stream codec already achieves only 5.1 dB SI-SNR. How much of AudioGen's FAD is set by codec reconstruction quality versus the language model?",
+    "Mixing augmentation creates compositions by concatenating captions, but has no notion of event order. What data or objective would teach temporal structure like \"bark then chirp\"?",
+    "FAD and KL are complementary but each blind in one direction (acoustics vs labels). If you had to pick one metric to optimize for a product, which would you pick and why?"
+  ],
+  "glossary": [
+    {
+      "term": "FAD (Fréchet Audio Distance)",
+      "explanation": "Fréchet distance between feature distributions of real and generated audio; correlates with perceived quality, lower is better."
+    },
+    {
+      "term": "KL divergence (audio)",
+      "explanation": "Divergence between label distributions predicted by a pre-trained audio classifier on generated vs real audio; measures semantic match to the caption."
+    },
+    {
+      "term": "Classifier-free guidance (CFG)",
+      "explanation": "Sampling trick interpolating conditional and unconditional model outputs with scale γ; trades diversity for conditioning adherence."
+    },
+    {
+      "term": "Audio language model (ALM)",
+      "explanation": "The GPT-like transformer that autoregressively predicts audio-codebook tokens from a text embedding."
+    },
+    {
+      "term": "Multi-stream modeling",
+      "explanation": "Splitting one long token sequence into k parallel shorter streams via residual VQ, traded against per-stream quality for inference speed."
+    },
+    {
+      "term": "Down-sampling factor (DSF)",
+      "explanation": "How many raw waveform samples each token represents; AudioGen uses ×32, i.e. 2 ms per token, 500 tokens per second."
+    },
+    {
+      "term": "MS-STFT discriminator",
+      "explanation": "Multiple discriminator networks each operating on a complex STFT at a different window size, catching artifacts at all time-frequency scales."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2209.15352",
+    "https://felixkreuk.github.io/audiogen",
+    "https://arxiv.org/pdf/2209.15352v2"
+  ],
+  "verified": true,
+  "one_liner": "Text-to-audio as language modeling: VQ tokens from a conv autoencoder, predicted autoregressively by a T5-conditioned transformer with classifier-free guidance.",
+  "keywords": [
+    {
+      "term": "FAD",
+      "meaning": "Fréchet Audio Distance between feature distributions of real and generated audio",
+      "foundation": "classification-metrics"
+    },
+    {
+      "term": "classifier-free guidance",
+      "meaning": "interpolating conditional and unconditional log-probabilities with scale γ at sampling",
+      "foundation": "classifier-free-guidance"
+    },
+    {
+      "term": "audio tokens",
+      "meaning": "discrete codebook entries representing 2 ms of 16 kHz waveform",
+      "foundation": "audio-codec-tokens"
+    },
+    {
+      "term": "multi-stream",
+      "meaning": "k parallel shorter token streams from residual VQ, bought for inference speed",
+      "foundation": "vector-quantization"
+    },
+    {
+      "term": "mixing augmentation",
+      "meaning": "training compositions by mixing audio pairs at random SNR and concatenating captions",
+      "foundation": "data-augmentation"
+    },
+    {
+      "term": "multi-scale mel loss",
+      "meaning": "L1+L2 mel-spectrogram distance computed at several STFT window sizes",
+      "foundation": "spectrogram"
+    }
+  ],
+  "time_to_read": {
+    "quick": 10,
+    "full": 25
+  },
+  "read_first": [
+    "encodec-arxiv2022"
+  ],
+  "read_next": [
+    "audiolm-arxiv2022",
+    "musicgen-neurips2023",
+    "vall-e-arxiv2023"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n    W[16 kHz waveform] --> E[Conv encoder C=32, B=4, strides 2,2,2,4]\n    E --> VQ[VQ codebook: 2048 x 128]\n    VQ --> D[Mirrored transposed-conv decoder]\n    D --> W2[Reconstructed audio]\n    T[Caption text] --> T5[Frozen T5 text encoder]\n    VQ --> LM[Transformer decoder 285M or 1B with cross-attention]\n    T5 --> LM\n    LM -->|top-p 0.25, CFG gamma=3| NEW[New audio token sequence]\n    NEW --> D",
+    "caption": "AudioGen pipeline: left half learns a discrete audio codec, right half models tokens from text."
+  },
+  "idea_in_5": "AudioGen compresses raw 16 kHz audio into discrete tokens with a convolutional autoencoder and one 2048-entry vector-quantization codebook. A GPT-like transformer predicts token sequences autoregressively, conditioned on frozen T5 text embeddings via cross-attention. Training both conditionally and unconditionally enables classifier-free guidance at sampling, with scale γ = 3 giving the best FAD. Mixing audio clips and captions at random offsets and SNRs teaches unseen compositions. On AudioCaps it beats DiffSound on FAD, KL, and human ratings.",
+  "analogy": "A DJ owns 2048 one-second sound chips. The codec describes any recording as a chip list; the language model is the DJ who, given a request like \"rain and distant thunder,\" improvises a plausible chip sequence — and guidance is the client reminding them, louder each beat, to play thunder.",
+  "toy_example": "Take the caption \"dog bark park\". T5 encodes it into $T_u$ vectors. The model emits audio tokens one at a time — say 500 tokens per second of audio, each drawn from the 2048-entry codebook under $\\gamma \\log p_\\theta(v_j \\mid u, v_{<j}) + (1-\\gamma)\\log p_\\theta(v_j \\mid v_{<j})$ with $\\gamma = 3$ and top-p 0.25. Feeding the resulting token list to the decoder's transposed convolutions upsamples ×32 back to a 16 kHz waveform containing a barking dog in a park.",
+  "walkthrough": [
+    {
+      "title": "Encode the waveform",
+      "what": "A 1D conv stack (C = 32 channels, 4 residual blocks, strides 2/2/2/4) plus a two-layer LSTM maps 16 kHz audio to continuous latents, down-sampling ×32.",
+      "why": "Each token now spans 2 ms — 500 tokens per second — short enough to model, long enough to reconstruct."
+    },
+    {
+      "title": "Quantize to codes",
+      "what": "Every latent vector is snapped to the nearest entry of a single 2048 × 128 vector-quantization codebook, producing a discrete token sequence.",
+      "why": "Discrete tokens are what make next-token prediction — the whole language-modeling trick — applicable to audio."
+    },
+    {
+      "title": "Train the codec with a GAN",
+      "what": "A mirrored transposed-convolution decoder reconstructs the waveform; train jointly on time-domain L1, multi-scale mel loss, an MS-STFT adversarial loss, and feature matching.",
+      "why": "Pure regression losses produce blurry audio; the multi-scale discriminator forces artifacts to vanish at every time-frequency scale."
+    },
+    {
+      "title": "Embed the caption",
+      "what": "A frozen pre-trained T5 text encoder maps the caption to a dense representation u; audio token embeddings v come from a look-up table.",
+      "why": "A fixed, strong text encoder generalizes to unseen words and frees all model capacity for audio."
+    },
+    {
+      "title": "Concatenate and model",
+      "what": "Text and audio embeddings are concatenated over time and fed to a GPT2-like transformer decoder whose self-attention blocks each include cross-attention over u.",
+      "why": "One sequence, one model — the system is just an encoder-decoder LM with the encoder frozen."
+    },
+    {
+      "title": "Train with dropout on text",
+      "what": "Minimize cross-entropy over audio tokens (Eq. 3), randomly dropping the text conditioning in 10% of samples so the model learns conditional and unconditional branches.",
+      "why": "The 10% dropout is exactly what later makes classifier-free guidance possible at inference."
+    },
+    {
+      "title": "Sample with guidance",
+      "what": "Generate token-by-token with top-p 0.25 sampling, combining conditional and unconditional log-probs at γ = 3, then decode the token sequence back to waveform.",
+      "why": "γ = 3 minimizes FAD; the decoder turns discrete codes into the final 16 kHz audio."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: encode waveform (conv stack C=32, B=4, strides 2/2/2/4 + LSTM)\nh = lstm(conv_blocks(conv1d(waveform)))          # down-sample x32\n# Step 2: quantize to codebook tokens (2048 x 128)\ntokens = vq.nearest(h)                            # 2 ms per token\n# Step 3: decode + GAN training objective\nx_hat = decoder(tokens)                           # Eq: L_G = l_t + l_f + l_g + l_feat\n# Step 4: embed caption with frozen T5\nu = t5_encoder(caption)\n# Step 5: concatenate text + audio embeddings over time\nZ = concat(u, lut(tokens))\n# Step 6: train transformer LM with 10% text dropout\nloss = -log p_theta(v_j | u, v_<j)                # Eq 3\n# Step 7: sample with CFG gamma=3, top-p=0.25, then decode\nlogits = gamma * logp_cond + (1 - gamma) * logp_uncond   # Eq 4\naudio = decoder(sample(logits))",
+    "caption": "The full AudioGen loop: codec first (Steps 1–3), then the token language model (Steps 4–7)."
+  },
+  "results_tables": [
+    {
+      "caption": "Main text-to-audio results on AudioCaps: AudioGen-large beats diffusion-based DiffSound on every metric despite DiffSound's 400M parameters vs AudioGen-base's 285M.",
+      "columns": [
+        "Model",
+        "OVL (%) ↑",
+        "REL (%) ↑",
+        "FAD ↓",
+        "KL ↓"
+      ],
+      "rows": [
+        [
+          "Reference",
+          "92.08 ± 1.16",
+          "92.97 ± 0.85",
+          "—",
+          "—"
+        ],
+        [
+          "DiffSound (400M)",
+          "65.68 ± 1.58",
+          "55.91 ± 1.75",
+          "7.39",
+          "2.57"
+        ],
+        [
+          "AudioGen-base (285M, no aug)",
+          "70.85 ± 1.06",
+          "63.23 ± 1.65",
+          "2.84",
+          "2.14"
+        ],
+        [
+          "AudioGen-base (285M, Mix)",
+          "71.68 ± 1.89",
+          "66.01 ± 1.79",
+          "3.13",
+          "2.09"
+        ],
+        [
+          "AudioGen-large (1B, Mix)",
+          "71.85 ± 1.07",
+          "68.73 ± 1.61",
+          "1.82",
+          "1.69"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Multi-stream VQ: k shorter streams speed up generation but cost quality — the base model's FAD degrades from 3.13 (×32) to 9.68 (×128) while runtime drops 5.1×.",
+      "columns": [
+        "Streams × length",
+        "Bitrate (kbps)",
+        "SI-SNR",
+        "ViSQOL",
+        "FAD",
+        "KL",
+        "Speedup"
+      ],
+      "rows": [
+        [
+          "1 × 32 (codec)",
+          "5.37",
+          "5.1",
+          "3.95",
+          "—",
+          "—",
+          "—"
+        ],
+        [
+          "1 × 32 (base gen)",
+          "—",
+          "—",
+          "—",
+          "3.13",
+          "2.09",
+          "×1.0"
+        ],
+        [
+          "1 × 32 (large gen)",
+          "—",
+          "—",
+          "—",
+          "1.82",
+          "1.69",
+          "×1.0"
+        ],
+        [
+          "2 × 64 (base gen)",
+          "—",
+          "—",
+          "—",
+          "10.35",
+          "2.17",
+          "×2.0"
+        ],
+        [
+          "4 × 128 (base gen)",
+          "—",
+          "—",
+          "—",
+          "9.68",
+          "2.36",
+          "×5.1"
+        ],
+        [
+          "4 × 128 (large gen)",
+          "—",
+          "—",
+          "—",
+          "10.89",
+          "2.59",
+          "×3.6"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Text-model ablation: swapping the frozen T5-base for T5-large (text encoder) helps most; scaling the LM also helps; the two are complementary.",
+      "columns": [
+        "Text model",
+        "LM model",
+        "KL ↓",
+        "FAD ↓"
+      ],
+      "rows": [
+        [
+          "Base",
+          "Base",
+          "2.09",
+          "3.13"
+        ],
+        [
+          "Base",
+          "Large",
+          "1.92",
+          "2.27"
+        ],
+        [
+          "Large",
+          "Base",
+          "1.91",
+          "3.03"
+        ],
+        [
+          "Large",
+          "Large",
+          "1.69",
+          "1.82"
+        ]
+      ],
+      "source": "Table 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "FAD",
+      "meaning": "Fréchet Audio Distance between VGGish features of real and generated audio sets",
+      "better": "lower",
+      "context": "AudioGen-large reaches 1.82 vs DiffSound's 7.39 on AudioCaps"
+    },
+    {
+      "name": "KL",
+      "meaning": "KL divergence between class-posterior distributions (PaSST classifier) of real vs generated audio",
+      "better": "lower",
+      "context": "1.69 for AudioGen-large; KL converges as guidance scale passes 4"
+    },
+    {
+      "name": "OVL",
+      "meaning": "MOS-style human rating of whether the generation overlaps with its text prompt",
+      "better": "higher",
+      "context": "71.85 for AudioGen-large vs reference recordings' 92.08"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Autoregressive LM + VQ beats diffusion on FAD by a wide margin",
+      "evidence": "1.82 FAD vs DiffSound's 7.39, with AudioGen-base (285M) already beating DiffSound (400M) on every metric",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Guidance scale γ = 3 is the sweet spot for FAD",
+      "evidence": "γ sweep {1, 2, 3}: FAD drops monotonically to its minimum at 3.0 while KL keeps improving until ≈4",
+      "source": "Figure 3"
+    },
+    {
+      "claim": "Mixing augmentation teaches composition without hurting single-sound quality",
+      "evidence": "Mix variant improves REL from 63.23 to 66.01 and keeps KL at 2.09 vs 2.14, at a small FAD cost (3.13 vs 2.84)",
+      "source": "Table 1"
+    }
+  ],
+  "remember": [
+    "AudioGen = EnCodec-style VQ tokens + a T5-conditioned GPT predicting them.",
+    "Classifier-free guidance at γ = 3 gives the best FAD (1.82).",
+    "Multi-stream VQ buys up to 5.1× faster generation at quality cost."
+  ],
+  "self_check": [
+    {
+      "q": "Why drop the text conditioning in 10% of training samples?",
+      "a": "So one model learns both conditional and unconditional distributions; at sampling time it interpolates their log-probs with weight γ, which is exactly classifier-free guidance."
+    },
+    {
+      "q": "What does the ×32 down-sampling factor mean for token rate?",
+      "a": "Each token spans 2 ms of 16 kHz audio, so a 10-second clip is about 5000 tokens — long, but far shorter than 160k samples, which is what makes next-token prediction tractable."
+    },
+    {
+      "q": "Why does splitting into 2 or 4 parallel streams speed up generation, and what does it cost?",
+      "a": "Each step emits several tokens in one pass over the transformer (Table 2: ×5.1 speedup with 4 streams), but the streams are noisier individually, so FAD degrades from 3.13 to 9.68 on the base model."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vector quantization",
+      "one_line": "Snapping continuous vectors to nearest codebook entries to get discrete tokens.",
+      "learn": "vector-quantization"
+    },
+    {
+      "concept": "Autoregressive generation",
+      "one_line": "Predicting the next token conditioned on all previous ones, as in GPT.",
+      "learn": "autoregressive-generation"
+    },
+    {
+      "concept": "Classifier-free guidance",
+      "one_line": "Sharpening conditional generation by mixing in the unconditional model at sampling.",
+      "learn": "classifier-free-guidance"
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/audiogen-iclr2023.js",
+    "caption": "6 animated steps: First, a codec turns raw audio into discrete tokens: a conv stack down-samples ×32, a single 2048-entry VQ codebook ... The headline: on AudioCaps, AudioGen-large (1B) reaches FAD 1.82 and KL 1.69 against DiffSound's 7.39 and 2.57 — and."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/audiogen-iclr2023/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Left: the conv autoencoder compressing waveform to VQ tokens and reconstructing. Right: the token language model, where frozen T5 text embeddings and audio token embeddings are concatenated and fed through causal self-attention and cross-attention blocks.",
+      "caption": "Figure 1: A general overview of the AUDIOGEN system. Left: the audio representation model. Right: the audio language model. Both text and audio embeddings are concatenated over the time dimension and fed in K causal self-attention and cross-attention blocks with the embedded text."
+    },
+    {
+      "file": "assets/figs/audiogen-iclr2023/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "FAD (left) keeps improving as the guidance scale γ rises to 3, while KL (right) keeps improving until about 4 — the paper's chosen γ = 3 balances the two.",
+      "caption": "Figure 3: Results of FAD (left) and KL (right) as a function of the guidance scale."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/audiogen-iclr2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"caption": "AudioGen splits the job in two: a convolutional autoencoder compresses sound into discrete tokens, and a transformer language model predicts those tokens from a text caption."},
+      {"caption": "The autoencoder's convolution stack squeezes the 16 kHz waveform into short frames, and a single vector-quantization codebook snaps each frame to one of 2048 discrete audio tokens.", "focus": [[0.6167, 0.3577, 0.7230, 0.8084]]},
+      {"caption": "A multi-scale STFT discriminator with five window sizes tries to tell real sound from generated sound; its loss pushes the autoencoder toward more realistic reconstructions.", "focus": [[0.5151, 0.1277, 0.5881, 0.3668]]},
+      {"caption": "Frozen T5 text embeddings and embedded audio tokens are concatenated over time and fed through K blocks of causal self-attention and cross-attention, predicting the next audio token autoregressively.", "focus": [[0.1635, 0.4270, 0.4881, 0.7007]]},
+      {"caption": "The audio decoder expands the sampled token sequence back into a waveform - this generated sound is what the caption asked for.", "focus": [[0.3103, 0.2026, 0.4881, 0.4270]]},
+      {"caption": "With classifier-free guidance at $\\gamma=3$, AudioGen-base beats DiffSound on every metric - FAD 4.39 vs 7.39 - and humans rate AudioGen-large far above DiffSound."}
+    ]
+  }
+}

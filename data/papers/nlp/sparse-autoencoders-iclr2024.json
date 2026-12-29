@@ -1,0 +1,597 @@
+{
+  "id": "sparse-autoencoders-iclr2024",
+  "title": "Sparse Autoencoders Find Highly Interpretable Features in Language Models",
+  "authors": [
+    "Hoagy Cunningham",
+    "Aidan Ewart",
+    "Logan Riggs",
+    "Robert Huben",
+    "Lee Sharkey"
+  ],
+  "year": 2024,
+  "conference": "ICLR",
+  "venue": "ICLR 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "interpretability",
+    "sparse autoencoders",
+    "superposition",
+    "mechanistic interpretability",
+    "language models",
+    "activation patching"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2309.08600",
+  "pdf_url": "https://arxiv.org/pdf/2309.08600",
+  "code_url": "https://github.com/HoagyC/sparse_coding",
+  "tldr": "Train sparse autoencoders on a language model's internal activations to recover an overcomplete dictionary of monosemantic features; these score higher on auto-interpretability and pinpoint causal features for counterfactual behaviour more precisely than PCA or ICA.",
+  "why_it_matters": "Neurons in trained networks are polysemantic: one unit fires for unrelated concepts, so we cannot read what a model computes. This paper shows a scalable, unsupervised recipe — sparse dictionary learning — that untangles superposition into human-named features, and proves those features are causally pinpointable, a prerequisite for auditing and steering models we cannot otherwise inspect.",
+  "prerequisites": "Linear algebra (vectors, overcomplete bases, L1 norms), the transformer residual stream, and basic autoencoder training; KL divergence and activation patching help but are explained inline.",
+  "problem": "Mechanistic interpretability wants to reverse-engineer what a neural network computes by breaking it into analysable units. Neurons fail as units because they are polysemantic — a single residual-stream direction can fire for apostrophes in one context and legal terms in another. Elhage et al. (2022) hypothesise why: superposition. A layer with $d$ dimensions may need to represent far more distinct features, so it stores them as an overcomplete set of non-orthogonal directions that only work because each feature activates rarely. If features are sparse combinations of directions, recovering them is the classical sparse dictionary learning problem — but nobody had shown that solving it on real language-model activations yields features that are interpretable and causally responsible for behaviour.",
+  "method": "The starting hypothesis is superposition: the model learns more features than it has neuron dimensions, packing them into an overcomplete, non-orthogonal basis of directions, which is viable only because features activate sparsely — dense overlap would interfere and destroy the gain. If that is true, the features are recoverable: find directions such that every activation vector is reconstructed from a sparse linear combination of them. That is sparse dictionary learning (Olshausen & Field, 1997), and the authors implement it with a sparse autoencoder, following Sharkey et al. (2023).\n\nThe autoencoder has one hidden layer of size $d_{hid} = R \\cdot d_{in}$, where $d_{in}$ is the model activation dimension ($512$ for Pythia-70M, $1024$ for Pythia-410M) and $R$ is a hyperparameter setting the dictionary size relative to the model dimension. An input activation $x$ is encoded as $c = \\mathrm{ReLU}(Mx + b)$ and reconstructed as $\\hat{x} = M^{T}c = \\sum_i c_i f_i$: the rows $f_i$ of $M$ are the dictionary features and $c$ holds their coefficients. Weights are tied (encoder and decoder are transposes) because the direction that detects a feature should be the direction that writes it; rows of $M$ are normalised so the model cannot cheat the sparsity penalty by inflating feature norms. A ReLU hidden layer keeps coefficients non-negative.\n\nTraining minimises $\\mathcal{L}(x) = \\|x - \\hat{x}\\|_2^2 + \\alpha \\|c\\|_1$: reconstruction fidelity plus an L1 penalty that pays per active feature, so each reconstruction uses few dictionary directions. L1-penalised reconstruction can recover the ground-truth generative features, empirically (Sharkey et al., 2023) and theoretically (Wright & Ma, 2022). Data are the model's own activations: Pythia is run over The Pile and residual-stream vectors are cached at the target layer — $5$-$50$M activation vectors for $1$-$3$ epochs with Adam at learning rate $10^{-3}$, under an hour on a single A40 GPU, orders of magnitude less compute than pretraining the model. $\\alpha$ trades sparsity against reconstruction accuracy with a smooth curve and no knee; the paper settles on $\\alpha = 8.6\\mathrm{e}{-4}$ for residual streams and $\\alpha = 3.2\\mathrm{e}{-4}$ for MLPs, with $R \\in \\{0.5, 1, 2, 4, 8\\}$. Residual-stream dictionaries stay at least $4\\times$ overcomplete before features drop out, while MLP dictionaries grow dead features (never active), mitigated by untied encoder/decoder matrices.\n\nTo judge interpretability at scale the authors adopt OpenAI's autointerpretability protocol (Bills et al., 2023): from the first $50{,}000$ lines of OpenWebText they take $64$-token fragments, rescale feature activations to integers $0$-$10$, send the top-$20$ fragments' activations to GPT-4 for a human-readable description, then have GPT-3.5 predict per-token activations on five highly activating plus five random fragments; the correlation between predicted and actual activations is the feature's top-and-random score. Features are compared against four baselines on equal footing ($150$ features each): the default residual basis with negatives zeroed, random directions, online PCA on the same data volume, and ICA on $2$GB. Sparse-dictionary features win at every layer of Pythia-70M's residual stream (Figure 2), with the margin shrinking later in the model — comparable to ICA by layer $4$ and minimal in the final layer. Robustness checks matter: random-only scoring still favours sparse coding, a top-K control on PCA/ICA rules out the 'fewer active directions' artefact, and scores correlate with activation skew ($0.20$) and kurtosis ($0.15$), exactly the heavy-tailedness that superposition predicts.\n\nThe causal test uses the Indirect Object Identification (IOI) task (Wang et al., 2022): the model completes 'Then, Alice and Bob went to the store. Alice gave a snack to'. Dictionaries are trained task-agnostically on the first $10{,}000$ elements of The Pile ($\\approx 7$M activations) for layer $11$ of Pythia-410M. For a counterfactual target sentence (Bob replaced by, say, Vanessa), the encoded features $\\bar{c}_{i,j}$ are saved; when rerunning the base sentence, the residual stream at token $i$ is patched as $x'_i = x_i + \\sum_{j \\in F} (\\bar{c}_{i,j} - c_{i,j}) f_j$, swapping in the target's coefficients for a chosen feature subset $F$ and leaving all other directions untouched. $F$ is built greedily by the ACDC algorithm (Conmy et al., 2023) treating features as a flat graph, averaged over $50$ IOI datapoints, and applied separately per decomposition. Sparse dictionaries reach a given KL divergence from the target's logits with fewer patches and smaller mean edit magnitude than PCA or non-sparse ($\\alpha = 0$) dictionaries — an improved Pareto frontier — while larger $\\alpha$ dictionaries reconstruct worse, showing up as a higher minimum KL. Other layers ($3, 7, 11, 15, 19, 23$) behave similarly (Appendix F).\n\nCase studies close the loop. Dictionary feature $556$ activates overwhelmingly on apostrophes, and ablating it (less-than-rank-one, lowering the activation only until the feature is inactive) mostly suppresses the logit for the token 's' — precisely what an apostrophe detector used for possessives and contractions like 'let's' should do; by contrast the residual basis dimension that best represents apostrophes is polysemantic (Figure 11). Feature $52027$, in the final layer, unembeds to closing-parenthesis variations, and ablating upstream features reconstructs a causal tree (Figure 5) in which earlier features detect numbers, acronyms and open brackets. The reconstruction is not lossless — replacing layer $2$ of Pythia-70M's residual stream with it raises Pile perplexity from $25$ to $40$ — but the authors' conclusion stands: superposition in language models is resolvable by a scalable, unsupervised method, a step toward enumerative safety, where a model's behaviour is explained by a complete list of its features.",
+  "key_equations": [
+    {
+      "latex": "c = \\mathrm{ReLU}(Mx + b)",
+      "explanation": "The encoder maps a model activation $x$ to the sparse code $c$: each candidate feature votes with its projection $Mx$, a bias $b$ shifts the vote, and ReLU keeps only positive votes. Rows of $M$ are normalised so a feature cannot win votes by having a large norm.",
+      "intuition": "Each feature votes on whether the input contains it; only features whose vote beats the bias survive, giving a sparse code.",
+      "symbols": [
+        {
+          "symbol": "x",
+          "meaning": "input internal activation vector of the language model (e.g. a residual-stream vector)"
+        },
+        {
+          "symbol": "M",
+          "meaning": "learned weight matrix; its rows are the dictionary features, normalised row-wise"
+        },
+        {
+          "symbol": "b",
+          "meaning": "bias vector, one per dictionary feature (always negative in practice)"
+        },
+        {
+          "symbol": "c",
+          "meaning": "hidden code: non-negative coefficients saying which features fire and how strongly"
+        },
+        {
+          "symbol": "\\mathrm{ReLU}",
+          "meaning": "rectified linear unit; zeroes negative votes so the code stays non-negative and sparse"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{x} = M^{T}c = \\sum_{i=0}^{d_{hid}-1} c_i f_i",
+      "explanation": "The decoder rebuilds the activation as a linear combination of dictionary feature directions $f_i$ (rows of $M$, used transposed as the decoder because weights are tied). Only the few features with nonzero coefficients $c_i$ contribute, so the reconstruction is sparse by construction.",
+      "intuition": "Reconstruct the vector as a short list of named directions instead of one opaque mixture.",
+      "symbols": [
+        {
+          "symbol": "\\hat{x}",
+          "meaning": "reconstructed activation vector, the autoencoder's output"
+        },
+        {
+          "symbol": "M^{T}",
+          "meaning": "transpose of the weight matrix; the decoder, tied to the encoder"
+        },
+        {
+          "symbol": "f_i",
+          "meaning": "the i-th dictionary feature: a direction in activation space"
+        },
+        {
+          "symbol": "c_i",
+          "meaning": "coefficient (activation) of feature i in this reconstruction"
+        },
+        {
+          "symbol": "d_{hid}",
+          "meaning": "hidden-layer size = number of dictionary features, R · dᵢₙ"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}(x) = \\|x - \\hat{x}\\|_2^2 + \\alpha \\|c\\|_1",
+      "explanation": "The training objective: squared reconstruction error keeps the dictionary faithful, while the L1 penalty $\\alpha \\|c\\|_1$ charges for every active feature, forcing each activation to be explained by few directions. $\\alpha$ tunes the smooth sparsity-accuracy tradeoff ($8.6\\mathrm{e}{-4}$ for residual streams, $3.2\\mathrm{e}{-4}$ for MLPs here).",
+      "intuition": "Rebuild faithfully, but pay per active feature, so features stay separable instead of merging into dense mixtures.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}(x)",
+          "meaning": "total loss for one activation vector"
+        },
+        {
+          "symbol": "\\|x - \\hat{x}\\|_2^2",
+          "meaning": "reconstruction loss: squared L2 distance between input and reconstruction"
+        },
+        {
+          "symbol": "\\|c\\|_1",
+          "meaning": "L1 norm of the code: sum of absolute coefficients, large only for active features"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "sparsity hyperparameter trading reconstruction accuracy against code sparsity"
+        }
+      ]
+    },
+    {
+      "latex": "x'_i = x_i + \\sum_{j \\in F} (\\bar{c}_{i,j} - c_{i,j})\\, f_j",
+      "explanation": "Activation patching for the IOI experiment: run the base sentence, and at each token add to the residual stream the difference between the counterfactual target run's encoded coefficients $\\bar{c}_{i,j}$ and the base run's $c_{i,j}$, but only for features in the selected subset $F$ (ordered by ACDC). Every other direction is left untouched, so behaviour changes are attributable to those few features.",
+      "intuition": "Surgically swap the counterfactual's feature values into the base run, touching nothing else.",
+      "symbols": [
+        {
+          "symbol": "x'_i",
+          "meaning": "patched residual-stream vector at token i"
+        },
+        {
+          "symbol": "x_i",
+          "meaning": "original residual-stream vector at token i from the base sentence"
+        },
+        {
+          "symbol": "\\bar{c}_{i,j}",
+          "meaning": "coefficient of feature j at token i when running the counterfactual target sentence"
+        },
+        {
+          "symbol": "c_{i,j}",
+          "meaning": "coefficient of feature j at token i when running the base sentence"
+        },
+        {
+          "symbol": "F",
+          "meaning": "subset of dictionary features being intervened on, ranked by ACDC"
+        },
+        {
+          "symbol": "f_j",
+          "meaning": "direction of feature j"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Automated interpretability (Figure 2, Table 1)\n\nDictionary features (trained $10$ epochs, $\\alpha = .00086$, $R = 2$) are compared with $150$ features each against the default residual basis (negatives zeroed), random directions, online PCA on the same data, and ICA on $2$GB ($\\approx 4$M residual-stream activations). Sparse coding scores higher at every layer of Pythia-70M's residual stream — about $0.30$ versus $\\approx 0.14$ for ICA at layer $0$ by eye from Figure 2 — with the margin closing to ICA-level by layer $4$ and minimal gain in the final layer. Table 1 shows the first five layer-1 features with GPT-4 descriptions: surname parts ($0.33$), actions performed ($-0.11$), letter 'W' ($0.55$), the number '5' ($0.57$), legal terms ($0.19$). Robustness: random-only scores remain below baselines-matched controls yet still favour sparse coding (Figure 9); top-K PCA/ICA controls show the active-count difference explains only a small fraction (Figure 18); scores correlate with skew $0.20$ and kurtosis $0.15$ (Table 2, $R \\in \\{0.5,1,2,4,8\\}$); interpretability holds even for under-complete dictionaries ($R < 1$, Figure 8, trained on $20$M Pythia-70M activations at $\\alpha = .00086$).\n\n## Causal localisation on IOI (Figure 3, Figure 17)\n\nOn layer $11$ of Pythia-410M, dictionaries trained on the first $10{,}000$ Pile elements ($\\approx 7$M activations): patching ACDC-ordered sparse features reaches a target KL divergence with fewer patches and smaller mean edit magnitude than PCA, nonneg. PCA or $\\alpha = 0$ dictionaries (left and right panels of Figure 3), i.e. a better Pareto frontier of edit magnitude vs thoroughness. Larger $\\alpha$ raises the minimum attainable KL because reconstruction is worse. Figure 17 repeats the sweep on layers $3, 7, 11, 15, 19, 23$ (Pythia-410M has $24$ layers, indexed $0..23$) with the same ordering.\n\n## Case studies (Figures 4, 5, 11)\n\nFeature $556$ (residual stream) fires overwhelmingly on apostrophes at high activation ranges, with nearby punctuation at low ranges; ablating it suppresses the 's' logit the most ($12$k logits negatively affected; $0.1$ threshold for the plot), matching possessives/contractions like 'let's'. The residual-basis dimension for apostrophes (dimension $21$) is polysemantic (Figure 11). Feature $52027$ in the final layer unembeds to closing-parenthesis variants; ablating upstream features in $20$ contexts with activations in $[M/2, M]$ (M = max activation) yields the causal tree of Figure 5.\n\n## Training behaviour (Figures 6, 7, 16)\n\nSparsity vs unexplained variance is smooth with no knee (Figures 6-7); residual-stream dictionaries stay $\\ge 4\\times$ overcomplete before dropout, while MLP dictionaries accumulate dead features even at $\\alpha = 0$ (Figure 16: features active $>10$ times across $10$M datapoints), motivating $\\alpha = 8.6\\mathrm{e}{-4}$ / $3.2\\mathrm{e}{-4}$ and untied MLP encoders. Replacing layer $2$ of Pythia-70M with the reconstruction raises Pile perplexity from $25$ to $40$: the dictionary is interpretable but not yet lossless.",
+  "limitations": "Reconstruction is not lossless: swapping in reconstructed activations degrades the model (Pile perplexity $25 \\to 40$ at layer $2$ of Pythia-70M), so the dictionary misses some information. The interpretability margin over ICA shrinks in later layers and is minimal in the final layer. Autointerpretability itself has blind spots (patterns centred on neighbouring tokens, no verification via output changes). MLP dictionaries suffer dead features and the pipeline cannot robustly learn overcomplete bases in middle MLP layers; attention sublayers are left for future work. Whether a few task-relevant features per behaviour generalises beyond IOI is asserted but unconfirmed.",
+  "impact": "This is the paper that made sparse autoencoder feature dictionaries the workhorse of mechanistic interpretability: the recipe (cache activations, train an L1-penalised tied-weight autoencoder, score features automatically) is cheap — under an hour on one A40 per dictionary — and was subsequently scaled to frontier models and used for circuit tracing, feature-level steering, and safety auditing. It also reframed superposition from hypothesis to measurable phenomenon and gave the field a shared, unsupervised unit of analysis.",
+  "reading_guide": "Read Section 2 for the autoencoder and its loss, then Figure 2 and Table 1 for the interpretability evidence, then Section 4 with Figure 3 for the causal argument — that is the paper's spine. Section 5's apostrophe and parenthesis case studies make the monosemanticity claim concrete. Appendices A (autointerpretation protocol), B (training details) and C (robustness: random-only scores, dictionary sizes, MLP results) contain the checks that make the main claims trustworthy.",
+  "discussion_questions": [
+    "Why does the interpretability advantage of sparse dictionaries shrink in later layers, and is that a property of the model or of the metric?",
+    "The reconstruction is not lossless (perplexity $25 \\to 40$): what would a better objective — minimising change in model outputs rather than activation error — recover that L1 misses?",
+    "If behaviours depend on few task-relevant features, can ACDC-ordered patching at this granularity generalise beyond IOI to arbitrary behaviours?",
+    "Dead features plague MLP dictionaries: is reinitialisation, or a different non-linearity, the right fix for overcomplete bases inside MLPs?"
+  ],
+  "glossary": [
+    {
+      "term": "polysemanticity",
+      "explanation": "a single neuron or direction firing for several unrelated concepts, blocking readable explanations"
+    },
+    {
+      "term": "superposition",
+      "explanation": "hypothesis that networks store more features than dimensions by packing them into overlapping, overcomplete directions that work only because features are sparse"
+    },
+    {
+      "term": "sparse autoencoder",
+      "explanation": "autoencoder whose hidden code is penalised by an L1 term, so reconstructions use few dictionary directions"
+    },
+    {
+      "term": "dictionary feature",
+      "explanation": "a row of the autoencoder's weight matrix M: a candidate direction (feature) in activation space"
+    },
+    {
+      "term": "monosemantic",
+      "explanation": "a feature that activates for one human-understandable concept only"
+    },
+    {
+      "term": "autointerpretability",
+      "explanation": "Bills et al. (2023) protocol: an LLM writes a feature description, then predicts its activations; correlation with actual activations is the score"
+    },
+    {
+      "term": "activation patching",
+      "explanation": "causal mediation: swap internal activations between a base run and a counterfactual run to attribute behaviour to components"
+    },
+    {
+      "term": "IOI task",
+      "explanation": "indirect object identification (Wang et al., 2022): completing 'Alice gave a snack to ___' by naming the recipient"
+    },
+    {
+      "term": "ACDC",
+      "explanation": "Automated Circuit Discovery (Conmy et al., 2023): greedily orders components by how much patching each reduces the output divergence"
+    },
+    {
+      "term": "dead feature",
+      "explanation": "a dictionary feature that never activates across the corpus; common in MLP dictionaries"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2309.08600",
+    "https://github.com/HoagyC/sparse_coding",
+    "https://www.alignmentforum.org/posts/z6QQJbtpkEAX3Aojj/interim-research-report-taking-features-out-of-superposition"
+  ],
+  "verified": true,
+  "one_liner": "Sparse autoencoders trained on layer activations recover monosemantic, causally pinpointable features, resolving superposition in language models.",
+  "keywords": [
+    {
+      "term": "superposition",
+      "meaning": "more features than neurons, stored as overlapping sparse directions",
+      "foundation": null
+    },
+    {
+      "term": "sparse dictionary learning",
+      "meaning": "recovering features as sparse linear combinations of directions",
+      "foundation": null
+    },
+    {
+      "term": "L1 sparsity penalty",
+      "meaning": "L1 cost on code coefficients forces few active features per token",
+      "foundation": null
+    },
+    {
+      "term": "autointerpretability",
+      "meaning": "LLM-written descriptions scored by predicting feature activations",
+      "foundation": null
+    },
+    {
+      "term": "activation patching",
+      "meaning": "swapping internal activations to attribute behaviour causally",
+      "foundation": null
+    },
+    {
+      "term": "residual stream",
+      "meaning": "the running vector each transformer block reads and writes",
+      "foundation": "attention"
+    },
+    {
+      "term": "monosemanticity",
+      "meaning": "one feature, one meaning: the interpretability ideal",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 15,
+    "full": 40
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "gpt3-neurips2020",
+    "pile-arxiv2020"
+  ],
+  "read_next": [
+    "emergent-abilities-tmlr2022",
+    "constitutional-ai-arxiv2022"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  A[Pythia over The Pile] -->|cache activations| B[Residual-stream vectors x]\n  B --> C[Sparse autoencoder: c = ReLU(Mx + b)]\n  C --> D[Loss: reconstruction + alpha * L1(c)]\n  C --> E[Feature dictionary M: rows f_i]\n  E --> F[Autointerpretability scores]\n  E --> G[ACDC-ordered activation patching on IOI]\n  G --> H[KL divergence from counterfactual logits]",
+    "caption": "Pipeline: cache model activations, train an L1-penalised autoencoder whose weight rows are candidate features, then evaluate the dictionary by automated interpretation and causal patching."
+  },
+  "animation": {
+    "src": "assets/anim/sparse-autoencoders-iclr2024.js",
+    "caption": "Six scenes: the polysemanticity problem; the sparse autoencoder and its loss; what training buys; interpretability scores versus baselines; causal patching on IOI; and the monosemantic apostrophe feature as the headline result."
+  },
+  "idea_in_5": "Networks hide more features than they have neurons by stacking them in overlapping directions. A sparse autoencoder trained on layer activations unstacks them into a readable feature dictionary. Each dictionary feature activates sparsely and monosemantically: one fires only on apostrophes. Automated interpretability scores rank these features above neurons, PCA, ICA and random baselines. Patching a few features transfers counterfactual behaviour, pinpointing causal circuits finely.",
+  "analogy": "Think of an orchestra storing melodies as sparse chords: in any moment most players are silent, so every melody owns a distinct staff direction. A sparse autoencoder finds those directions; ablate one player and you hear exactly one melody drop out.",
+  "toy_example": "Take one residual-stream vector that is the sum of three directions: an apostrophe detector, a digit-5 detector, and a surname-parts detector. An autoencoder with $R = 2$ and a strong L1 code it as roughly $(3.1, 0, 0.4)$ instead of one opaque mixture. Now the apostrophe feature is addressable: set its coefficient to zero (ablation) and the model's logit for the next token 's' collapses — the causal fingerprint of a feature you can name.",
+  "walkthrough": [
+    {
+      "title": "Sample activations",
+      "what": "Run Pythia over The Pile and cache residual-stream vectors at one layer: 5-50M vectors per dictionary.",
+      "why": "The dictionary must be learned from the model's own representation, with no labels or task data."
+    },
+    {
+      "title": "Train the sparse autoencoder",
+      "what": "Minimise reconstruction error plus alpha times the L1 norm of the code; tied weights, row-normalised dictionary, Adam at 1e-3.",
+      "why": "The L1 penalty keeps codes sparse, which is exactly the condition under which superposed features can separate."
+    },
+    {
+      "title": "Read the dictionary",
+      "what": "Rows of M are candidate features; find fragments where each fires and inspect the top activations.",
+      "why": "A direction only becomes a feature once you can say what fires it."
+    },
+    {
+      "title": "Score interpretability automatically",
+      "what": "GPT-4 writes a description from top fragments; GPT-3.5 predicts per-token activations; correlation is the score.",
+      "why": "Thousands of features need an automated metric, not human eyeballing."
+    },
+    {
+      "title": "Compare against baselines",
+      "what": "Same protocol on default basis, random directions, PCA and ICA, 150 features each, per layer.",
+      "why": "Shows the win comes from sparsity, not from any particular decomposition."
+    },
+    {
+      "title": "Order features causally with ACDC",
+      "what": "Greedily rank features by how much patching each reduces KL divergence on 50 IOI datapoints.",
+      "why": "Patching must start with the features that actually carry the behaviour."
+    },
+    {
+      "title": "Patch and measure",
+      "what": "Swap target-run coefficients into the base run for the top-k features; track KL divergence and edit magnitude.",
+      "why": "Fewer patches and smaller edits at equal divergence mean tighter causal localisation."
+    },
+    {
+      "title": "Case-study single features",
+      "what": "Inspect the apostrophe feature 556 and the closing-parenthesis feature 52027 with ablations and causal trees.",
+      "why": "Confirms monosemanticity and predictable causal effects end to end."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# Step 1: sample activations\nX = [forward(model, text)[layer] for text in pile_shard]   # 5-50M vectors\n# Step 2: train sparse autoencoder\nloss = ((X - Xhat)**2).sum() + alpha * c.abs().sum()\nopt.step(loss)   # Adam, lr 1e-3, 1-3 epochs\n# Step 3: read the dictionary: rows of M are features\nfeatures = rows_of(M)\n# Step 4: score interpretability automatically\nfor f in features[:K]:\n    desc = gpt4(describe(top_fragments(f)))\n    score = corr(gpt35.predict(desc), f.activations)\n# Step 5: baselines = identity basis, random, PCA, ICA (same protocol)\n# Step 6: ACDC orders features by patch-induced KL drop\nF = acdc_order(features, ioi_datapoints)\n# Step 7: patch top-k and measure KL divergence\nfor k in range(1, 501):\n    kl[k] = kl_div(patch(base_run, F[:k]), target_logits)\n# Step 8: ablate single features; inspect logits and causal trees"
+  },
+  "results_tables": [
+    {
+      "caption": "Table 1: first five layer-1 residual-stream features with GPT-4 descriptions and interpretability scores.",
+      "columns": [
+        "Feature",
+        "Description (generated by GPT-4)",
+        "Interpretability score"
+      ],
+      "rows": [
+        [
+          "1-0000",
+          "parts of individual names, especially last names",
+          "0.33"
+        ],
+        [
+          "1-0001",
+          "actions performed by a subject or object",
+          "-0.11"
+        ],
+        [
+          "1-0002",
+          "instances of the letter 'W' and words beginning with 'w'",
+          "0.55"
+        ],
+        [
+          "1-0003",
+          "the number '5' and also moderate-to-low activation for personal names and some nouns",
+          "0.57"
+        ],
+        [
+          "1-0004",
+          "legal terms and court case references",
+          "0.19"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Figure 2: average top-and-random autointerpretability score per layer, 150 features each, dictionaries trained 10 epochs at alpha = .00086 and R = 2 (Pythia-70M residual stream).",
+      "columns": [
+        "Method",
+        "Behaviour across layers 0-5"
+      ],
+      "rows": [
+        [
+          "Sparse coding (this paper)",
+          "highest at every layer (~0.30 at layer 0 by eye from the figure)"
+        ],
+        [
+          "ICA",
+          "second best (~0.14 at layer 0); catches up to sparse coding by layer 4"
+        ],
+        [
+          "PCA",
+          "middle (~0.06-0.12); minimal improvement in final layer for sparse coding"
+        ],
+        [
+          "Identity ReLU (neurons)",
+          "low (~0.06-0.11)"
+        ],
+        [
+          "Random directions",
+          "lowest (~0.05-0.09)"
+        ]
+      ],
+      "source": "Figure 2"
+    },
+    {
+      "caption": "Figure 3: activation patching on IOI, layer 11 of Pythia-410M; dictionaries trained on first 10,000 Pile elements (~7M activations); 50 IOI datapoints; ACDC-ordered patches.",
+      "columns": [
+        "Comparison",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Sparse dictionaries vs PCA",
+          "same KL divergence reached with fewer patches and smaller mean edit magnitude (better Pareto frontier)"
+        ],
+        [
+          "Sparse vs non-sparse (alpha = 0)",
+          "alpha = 0 dictionary shows no localisation advantage"
+        ],
+        [
+          "Larger alpha",
+          "lower reconstruction accuracy appears as a larger minimum KL divergence"
+        ],
+        [
+          "Other layers",
+          "same ordering on layers 3, 7, 11, 15, 19, 23 (Figure 17)"
+        ]
+      ],
+      "source": "Figure 3, Figure 17"
+    },
+    {
+      "caption": "Table 2: correlation of top-and-random interpretability score with feature activation moments, all residual-stream layers, R in {0.5, 1, 2, 4, 8}.",
+      "columns": [
+        "Moment",
+        "Correlation with score"
+      ],
+      "rows": [
+        [
+          "Mean",
+          "-0.09"
+        ],
+        [
+          "Variance",
+          "0.02"
+        ],
+        [
+          "Skew",
+          "0.20"
+        ],
+        [
+          "Kurtosis",
+          "0.15"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Figures 6, 7 and 16: training behaviour — sparsity/accuracy tradeoff and active-feature counts.",
+      "columns": [
+        "Observation",
+        "Detail"
+      ],
+      "rows": [
+        [
+          "Tradeoff is smooth",
+          "no bump or knee between active features and unexplained variance (MLP layer 0; alpha sweeps over epochs)"
+        ],
+        [
+          "Residual stream stays overcomplete",
+          "at least 4x overcomplete before features drop out (active = >10 activations across 10M datapoints)"
+        ],
+        [
+          "MLP dictionaries go dead",
+          "many never-active features even at alpha = 0; mitigated by untied encoder/decoder matrices"
+        ],
+        [
+          "Chosen hyperparameters",
+          "alpha = 8.6e-4 (residual stream), alpha = 3.2e-4 (MLP); R in {0.5, 1, 2, 4, 8}"
+        ]
+      ],
+      "source": "Figure 6, Figure 7, Figure 16"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Top-and-random autointerpretability score",
+      "meaning": "correlation between GPT-3.5's simulated per-token activations and the feature's actual activations",
+      "better": "higher",
+      "context": "150 features per method per layer, Pythia-70M residual stream (Figure 2)"
+    },
+    {
+      "name": "KL divergence after activation patching (IOI)",
+      "meaning": "divergence between patched model's logits and the counterfactual target's logits",
+      "better": "lower, with fewer and smaller patches",
+      "context": "layer 11 of Pythia-410M, 50 IOI datapoints (Figure 3)"
+    },
+    {
+      "name": "Pile perplexity under reconstructed activations",
+      "meaning": "perplexity when a layer's activations are replaced by the autoencoder reconstruction",
+      "better": "lower",
+      "context": "layer 2 of Pythia-70M: 25 unpatched vs 40 patched with the dictionary"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Sparse-dictionary features beat ICA, PCA, the default basis and random directions on autointerpretability, but the lead shrinks in later layers (comparable to ICA at layer 4, little gain at the final layer).",
+      "evidence": "Figure 2: sparse coding leads ICA, PCA, default basis (ReLU) and random directions, using 150 features each (Figure 2 caption).",
+      "source": "Figure 2"
+    },
+    {
+      "claim": "Fewer sparse features need patching to reach a given KL divergence on the IOI task than PCA components or alpha = 0 dictionaries.",
+      "evidence": "Figure 3: equal KL divergence at fewer patched features and smaller edit magnitude than PCA or alpha = 0 dictionaries.",
+      "source": "Figure 3"
+    },
+    {
+      "claim": "Individual features are monosemantic with predictable causal effects.",
+      "evidence": "Feature 556 fires on apostrophes and ablating it suppresses the 's' logit; feature 52027 unembeds to closing parentheses.",
+      "source": "Figures 4, 5"
+    }
+  ],
+  "remember": [
+    "Superposition: more features than neurons, stored as overlapping sparse directions.",
+    "The L1 penalty alpha forces each code to activate few dictionary features.",
+    "Sparse features beat neurons, PCA and ICA on interpretability and causal pinpointing."
+  ],
+  "self_check": [
+    {
+      "q": "Why does an L1 penalty help recover interpretable features rather than just smaller ones?",
+      "a": "Sparsity is the precondition of superposition: features only coexist in overlapping directions if each fires rarely, so penalising active coefficients finds the same sparse decomposition the model used."
+    },
+    {
+      "q": "What makes the IOI result causal rather than correlational?",
+      "a": "Patching writes counterfactual feature coefficients into the base run and measures KL divergence of the output; if a few features suffice to move the distribution, those features carry the behaviour."
+    },
+    {
+      "q": "Why is the reconstruction not good enough to replace activations without hurting the model?",
+      "a": "L1 minimises activation error, not behavioural fidelity: the dictionary misses variance, so swapped-in reconstructions raise Pile perplexity from 25 to 40 at layer 2 of Pythia-70M."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Vectors and overcomplete bases",
+      "one_line": "Features are directions in activation space; superposition is an overcomplete, non-orthogonal basis.",
+      "learn": null
+    },
+    {
+      "concept": "Transformers and the residual stream",
+      "one_line": "The vectors being decomposed are the transformer residual-stream activations between blocks.",
+      "learn": "attention"
+    },
+    {
+      "concept": "Autoencoders",
+      "one_line": "Encode to a hidden code, decode back to the input; here the code must stay sparse.",
+      "learn": "encoder-decoder"
+    },
+    {
+      "concept": "L1 regularisation",
+      "one_line": "An absolute-value penalty pushes most code coefficients to exactly zero.",
+      "learn": null
+    },
+    {
+      "concept": "KL divergence",
+      "one_line": "Distance between the patched model's output distribution and the target's.",
+      "learn": null
+    },
+    {
+      "concept": "Causal mediation / activation patching",
+      "one_line": "Swap internal activations between runs to attribute behaviour to components.",
+      "learn": null
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/sparse-autoencoders-iclr2024/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      { "caption": "Overview: sparse autoencoders find interpretable features in three stages — sample activations from a language model, train an autoencoder that learns a feature dictionary, then interpret the dictionary.", "focus": [], "arrows": [], "labels": [] },
+      { "caption": "Step a, sample activations: the text corpus flows through the language model — embedding, N transformer blocks, unembedding — and internal activations are sampled from it.", "focus": [[0.01, 0.02, 0.30, 0.95]], "arrows": [], "labels": [] },
+      { "caption": "Step b: an activation vector is compressed by the encoder matrix, bias and ReLU are applied, leaving sparse feature coefficients; the decoder matrix reconstructs the vector.", "focus": [[0.31, 0.09, 0.61, 0.75]], "arrows": [], "labels": [] },
+      { "caption": "Step c, interpret: the weights form a feature dictionary — k-0001 means words ending in 'ing', k-2048 means chemistry terms — each with an interpretability score.", "focus": [[0.62, 0.02, 0.98, 0.66]], "arrows": [], "labels": [] }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Three panels: sample activations from the LM, train the sparse autoencoder whose tied matrices form the dictionary, then interpret features with autointerpretability scores.",
+      "caption": "Figure 1: An overview of our method. We a) sample the internal activations of a language model, either the residual stream, MLP sublayer, or attention head sublayer; b) use these activations to train a neural network, a sparse autoencoder whose weights form a feature dictionary; c) interpret the resulting features with techniques such as OpenAI's autointerpretability scores."
+    },
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Sparse coding (red) sits above ICA, PCA, Identity ReLU and Random at every layer; the gap narrows in later layers.",
+      "caption": "Figure 2: Average top-and-random autointerpretability score of our learned directions in the residual stream, compared to a number of baselines, using 150 features each. Error bars show 95% confidence intervals around means. The feature dictionaries used here were trained for 10 epochs using α = .00086 and R = 2."
+    },
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Left: KL divergence falls fastest for sparse dictionaries as patches accumulate. Right: same divergence at smaller mean edit magnitude — a better Pareto frontier than PCA.",
+      "caption": "Figure 3: (Left) Number of features patched vs KL divergence from target, using various residual stream decompositions. We find that patching a relatively small number of dictionary features is more effective than patching PCA components and features from the non-sparse α = 0 dictionary. (Right) Mean edit magnitude vs KL divergence from target as we increase the number of patched features. We find that our sparse dictionaries improve the Pareto frontier of edit magnitude vs thoroughness of editing. In both figures, the feature dictionaries were trained on the first 10,000 elements of the Pile (Gao et al., 2020) (approximately 7 million activations) using the indicated α and R values, on layer 11 of Pythia-410M (see Appendix F for results on other layers)."
+    },
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig4.png",
+      "label": "Figure 4",
+      "section": "story",
+      "what_to_see": "Left: feature 556's activations are dominated by apostrophes. Right: ablating it suppresses the 's' logit the most — the causal fingerprint of an apostrophe detector.",
+      "caption": "Figure 4: Histogram of token counts for dictionary feature 556. (Left) For all datapoints that activate dictionary feature 556, we show the count of each token in each activation range. The majority of activations are apostrophes, particularly for higher activations. Notably the lower activating tokens are conceptually similar to apostrophes, such as other punctuation. (Right) We show which token predictions are suppressed by ablating the feature, as measured by the difference in logits between the ablated and unablated model. We find that the token whose prediction decreases the most is the \"s\" token. Note that there are 12k logits negatively effected, but we set a threshold of 0.1 for visual clarity."
+    },
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig5.png",
+      "label": "Figure 5",
+      "section": "story",
+      "what_to_see": "A causal tree: earlier-layer features (numbers, acronyms, open brackets) feed the layer-5 closing-parenthesis feature; edge thickness is ablation-measured causal strength.",
+      "caption": "Figure 5: Circuit for the closing parenthesis dictionary feature, with human interpretations of each feature shown. Edge thickness indicates the strength of the causal effect between dictionary features in successive residual stream layers, as measured by ablations. Many dictionary features across layers correspond to similar real-world features and often point in similar directions in activation space, as measured by cosine similarity."
+    },
+    {
+      "file": "assets/figs/sparse-autoencoders-iclr2024/fig6.png",
+      "label": "Figure 6",
+      "section": "story",
+      "what_to_see": "The residual-basis dimension for apostrophes is polysemantic: huge activations for ordinary tokens like 'and', with apostrophes only a sliver of the variance.",
+      "caption": "Figure 6: Histogram of token counts in the neuron basis. Although there are a large fraction of apostrophes in the upper activation range, this only explains a very small fraction of the variance for middle-to-lower activation ranges."
+    }
+  ]
+}

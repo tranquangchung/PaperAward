@@ -1,0 +1,598 @@
+{
+  "id": "snapkv-neurips2024",
+  "title": "SnapKV: LLM Knows What You are Looking for Before Generation",
+  "authors": [
+    "Yuhong Li",
+    "Yingbing Huang",
+    "Bowen Yang",
+    "Bharat Venkitesh",
+    "Acyr Locatelli",
+    "Hanchen Ye",
+    "Tianle Cai",
+    "Patrick Lewis",
+    "Deming Chen"
+  ],
+  "year": 2024,
+  "conference": "NeurIPS",
+  "venue": "NeurIPS 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "nlp",
+    "llm",
+    "kv-cache",
+    "efficiency",
+    "long-context",
+    "inference"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2404.14469",
+  "pdf_url": "https://arxiv.org/pdf/2404.14469v2",
+  "code_url": "https://github.com/FasterDecoding/SnapKV",
+  "tldr": "A training-free KV-cache compressor: the prompt's last tokens vote on which prefix keys matter; keep top-k per head plus the window. 3.6x faster decoding, 8.2x less memory at 16K tokens.",
+  "one_liner": "The prompt's newest tokens vote on which cached keys matter, so decoding runs with a tiny cache.",
+  "why_it_matters": "The KV cache is the memory wall of long-context LLMs: it grows linearly with prompt length and dominates decode latency and GPU memory. Existing eviction methods (H2O, ScissorHands) decide importance while generating, and can throw away keys generation still needs. SnapKV makes the decision once, before generation, using the evidence that attention patterns on important prefix keys stay consistent across all generation windows - so a cheap observation window can predict them. It runs on stock models, composes with Medusa-style speculative decoding, and pushed practical contexts to 380K tokens on a single A100.",
+  "keywords": [
+    {
+      "term": "KV cache",
+      "meaning": "Stored keys/values of past tokens; grows with length, dominates long-context memory.",
+      "foundation": null
+    },
+    {
+      "term": "Observation window",
+      "meaning": "Last $L_{\\text{obs}}$ prompt tokens (32); their attention proxies what generation will need.",
+      "foundation": null
+    },
+    {
+      "term": "Clustering vote",
+      "meaning": "Sum attention over window queries ($\\mathbf{C} = \\sum_i \\mathbf{W}_{\\text{obs}}[:, i, :]$), then max-pool to keep spans.",
+      "foundation": null
+    },
+    {
+      "term": "Training-free",
+      "meaning": "No weight changes or fine-tuning; a cache routine after prompt processing.",
+      "foundation": null
+    },
+    {
+      "term": "Hit rate",
+      "meaning": "Fraction of truly-attended prefix keys ($\\mathbf{A}_{\\text{cur}} > \\theta$) the early vote already kept.",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 25
+  },
+  "read_first": [
+    "attention-neurips2017",
+    "flashattention-neurips2022",
+    "gqa-emnlp2023"
+  ],
+  "read_next": [
+    "vllm-sosp2023",
+    "llama2-arxiv2023",
+    "mistral-7b-arxiv2023"
+  ],
+  "verified": true,
+  "sources": [
+    "https://arxiv.org/abs/2404.14469",
+    "https://github.com/FasterDecoding/SnapKV",
+    "https://ar5iv.labs.arxiv.org/html/2404.14469"
+  ],
+  "problem": "A transformer LLM generating text stores a key/value vector for every token it has read - the KV cache. For a 16K-token prompt this cache is gigabytes per request: it eats GPU memory, and because every decode step must read the whole cache, generation slows to a crawl. The standard fix - evicting 'unimportant' cache entries - has two failure modes. First, importance judged during generation is myopic: H2O-style methods evict keys that look unimportant now but are needed later, and once evicted they are gone forever. Second, most methods need calibration or per-model tuning. SnapKV's question: can the model itself tell you, before it generates a single token, which prefix keys it will need throughout generation - and keep only those?",
+  "method": "SnapKV exploits three empirical observations about attention in long prompts. (1) Pattern consistency: for any generation window, the prefix keys that receive high attention are essentially the same keys across all later windows - tested with responses longer than 512 tokens, prompts longer than 3K tokens, and multi-turn Ultrachat dialogues, with 4 successive generation windows and an observation window. (2) Position invariance: the important prefix keys do not depend on whether the instruction appears before or after the long context. (3) Context dependency: different instructions over the same document select different keys - so the selection must be computed from the actual prompt, not hard-coded. Observation (1) is the license to decide early: if the future will keep asking for the same keys, the last $L_{\\text{obs}}$ tokens of the prompt - whose attention is already computed for free during prompt processing - can vote for them.\n\nThe algorithm runs once, right after the prompt is processed. Split the prompt into a prefix of $L_{\\text{prefix}}$ tokens and an observation window of the last $L_{\\text{obs}}$ tokens, so $L_{\\text{prompt}} = L_{\\text{obs}} + L_{\\text{prefix}}$ (Eq. 1). For each attention head, take the attention weights $\\mathbf{W}_{\\text{obs}} \\in \\mathbb{R}^{N \\times L_{\\text{obs}} \\times L_{\\text{prefix}}}$ from the observation-window queries to all prefix keys (softmax-normalized, causal mask not a factor since the window attends to the whole prefix). Sum over the $L_{\\text{obs}}$ query positions to get a vote score per prefix key: $\\mathbf{C} = \\sum_{i=0}^{L_{\\text{obs}}} \\mathbf{W}_{\\text{obs}}[:, i, :]$ (Eq. 2). This raw vote is spiky and scattered - taking the naive top-k can keep an isolated token (say the country code of a phone number) while dropping the rest of the number, and induction heads that copy continuations then hallucinate. So the paper pools $\\mathbf{C}$ with a 1-D max-pool (kernel 7 in LongBench runs; average pooling performs almost identically, max is the default), which merges each key with its neighbors and keeps contiguous important spans intact. Finally select the top-k positions, $I = \\text{Top}_k(\\mathbf{C}, k)$ with $k = \\lfloor p \\times L_{\\text{prefix}} \\rfloor$ for a compression budget $p$ (Eq. 3, where $p$ is the compression rate), gather those keys and values, and concatenate with the full observation-window KVs. The cache is replaced in place and generation proceeds normally - no weights change, no extra forward pass beyond attention weights that were already computed.\n\nThe reference implementation (Listing 1) is a small function on the attention module: if the prompt is shorter than the cache capacity it returns unchanged; otherwise it computes the observation-window attention, sums over the window dimension, pools, top-k's the prefix scores, and gathers. The paper validates the vote with a hit-rate protocol (Eqs. 4-8): mark the selected prefix positions in a mask $\\mathbf{M}_{\\text{vote\\_obs}}$, threshold the true attention of each generation window at the predefined $\\theta$ to get $\\mathbf{M}_{\\text{threshold\\_cur}}$, AND them, and report $H = \\frac{\\sum \\mathbf{O}}{\\sum \\mathbf{M}_{\\text{threshold\\_cur}}}$ - the fraction of truly-important keys the vote caught. Hit rates stay high across generation windows and turn counts, which is the empirical backbone of the whole method.\n\nResults: on LongBench with four open models (LWM-Text-Chat-1M, LongChat-7b-v1.5-32k, Mistral-7B-Instruct-v0.2, Mixtral-8x7B-Instruct-v0.1) at cache sizes 1024/2048/4096 (92%/68% compression at the small end), SnapKV-1024 beats H2O-4096 on 11 of 16 benchmarks with Mistral. On Cohere's Command-R (35B, 128K context) with a 4096-token cache, needle-in-a-haystack scores drop only 0.5% (9.866 $\\to$ 9.819) and RAG quality retains 98.8%; at ~200 documents SnapKV even improves bioasq scores (+5.4 average) by pruning noise. Efficiency: $3.6\\times$ faster generation and $8.2\\times$ memory efficiency at 16K tokens; baseline goes OOM beyond 16K at batch size 2 while SnapKV serves 131K tokens; with minor changes to a HuggingFace implementation it reaches 380K-token prompts (380x compression, cache 1024) on a single A100-80GB, and combines with Medusa for $1.3\\times$ over Medusa and $2.2\\times$ over native decoding at 10K tokens. Ablation: on LongEval-Lines, 1-D max pooling (kernel 5, window 16) significantly improves retrieval compared to no pooling, and hit rates stay high as prompts stretch beyond 3k tokens and multi-turn dialogues grow.",
+  "key_equations": [
+    {
+      "name": "Prompt split (Eq. 1)",
+      "latex": "L_{\\text{prompt}} = L_{\\text{obs}} + L_{\\text{prefix}}",
+      "intuition": "The prompt is divided into two parts: a long prefix whose cache will be compressed, and a short observation window at the end whose cache is always kept whole. Everything SnapKV does happens at this boundary.",
+      "symbols": [
+        {
+          "symbol": "L_{\\text{prompt}}",
+          "meaning": "Total prompt length in tokens."
+        },
+        {
+          "symbol": "L_{\\text{obs}}",
+          "meaning": "Observation-window size: the last tokens of the prompt (32 in LongBench runs, 16 in ablations)."
+        },
+        {
+          "symbol": "L_{\\text{prefix}}",
+          "meaning": "Number of prefix tokens; the part eligible for eviction."
+        }
+      ],
+      "explanation": "The split is fixed by the cache budget, not by content. With a 4096-token cache and a 13K-token average LongBench prompt, the prefix carries almost all of the compression."
+    },
+    {
+      "name": "Vote score per prefix key (Eq. 2)",
+      "latex": "\\mathbf{C} = \\sum_{i=0}^{L_{\\text{obs}}} \\mathbf{W}_{\\text{obs}}[:, i, :]",
+      "intuition": "Each of the $L_{\\text{obs}}$ observation-window queries already computed how much it attends to every prefix key; summing those weights gives each key a total vote. Keys the recent context leans on the most get the biggest scores.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{C}",
+          "meaning": "Vote-score vector, one score per prefix key, per attention head."
+        },
+        {
+          "symbol": "\\mathbf{W}_{\\text{obs}}",
+          "meaning": "Attention weights $\\in \\mathbb{R}^{N \\times L_{\\text{obs}} \\times L_{\\text{prefix}}}$ from observation-window queries to prefix keys; softmax-normalized over keys."
+        },
+        {
+          "symbol": "N",
+          "meaning": "Number of attention heads - the vote is computed per head, not averaged across heads."
+        },
+        {
+          "symbol": "i",
+          "meaning": "Index over observation-window query positions being summed out."
+        }
+      ],
+      "explanation": "This is the whole trick: the vote costs nothing extra because prompt processing already computed $\\mathbf{W}_{\\text{obs}}$. Per-head (rather than pooled across heads) matters because different heads specialize - some track induction/copying, some track syntax."
+    },
+    {
+      "name": "Top-k selection with pooling (Eq. 3 + Listing 1)",
+      "latex": "I = \\text{Top}_k\\big(\\text{pool1d}(\\mathbf{C}),\\ k\\big), \\quad k = \\lfloor p \\times L_{\\text{prefix}} \\rfloor",
+      "intuition": "Before selecting, a 1-D max-pool spreads each key's score over its neighbors so that important spans stay contiguous; then the top-$k$ scoring positions per head are kept. Without pooling the selection is scattered and copying-based heads hallucinate.",
+      "symbols": [
+        {
+          "symbol": "I",
+          "meaning": "Indices of surviving prefix positions, gathered per head to build the compressed cache."
+        },
+        {
+          "symbol": "k",
+          "meaning": "Cache budget per head: a fraction $p$ of the prefix, the compression rate."
+        },
+        {
+          "symbol": "\\text{pool1d}",
+          "meaning": "1-D max-pooling with kernel 7 (LongBench), 13 (Command-R), or 5 (ablations); average pooling performs nearly identically."
+        },
+        {
+          "symbol": "p",
+          "meaning": "Compression ratio: kept prefix fraction per head."
+        }
+      ],
+      "explanation": "The kept cache is the $k$ selected prefix positions plus all $L_{\\text{obs}}$ observation-window positions, so the total capacity is $k + L_{\\text{obs}}$. Listing 1's guard: if the prompt is shorter than capacity, return the cache unchanged."
+    },
+    {
+      "name": "Hit-rate validation (Eqs. 4-8)",
+      "latex": "\\mathbf{O} = \\mathbf{M}_{\\text{vote\\_obs}} \\land \\mathbf{M}_{\\text{threshold\\_cur}}, \\quad H = \\frac{\\sum \\mathbf{O}}{\\sum \\mathbf{M}_{\\text{threshold\\_cur}}}",
+      "intuition": "Does the vote actually predict what generation needs? Threshold each generation window's true attention, intersect with the vote's selection, and measure the overlap. High hit rates across windows prove the observation window knows what the future will ask for.",
+      "symbols": [
+        {
+          "symbol": "\\mathbf{A}_{\\text{cur}}",
+          "meaning": "True attention of the current generation window over prefix keys, $\\in \\mathbb{R}^{N \\times L_{\\text{prefix}}}$."
+        },
+        {
+          "symbol": "\\mathbf{M}_{\\text{threshold\\_cur}}",
+          "meaning": "Boolean mask $\\mathbf{1}(\\mathbf{A}_{\\text{cur}} > \\theta)$: keys the current window truly leans on."
+        },
+        {
+          "symbol": "\\mathbf{M}_{\\text{vote\\_obs}}",
+          "meaning": "Boolean mask that is 1 exactly at positions selected by the observation-window vote (Eq. 3)."
+        },
+        {
+          "symbol": "\\theta",
+          "meaning": "Predefined attention threshold: a key counts as 'important' if the current generation query attends to it above $\\theta$."
+        },
+        {
+          "symbol": "H",
+          "meaning": "Hit rate: fraction of truly-used prefix keys that the early vote had already kept."
+        }
+      ],
+      "explanation": "Measured on Mistral-7B-Instruct-v0.2 over 4 successive generation windows and multi-turn dialogues, hit rates stay high for every window - the empirical license for deciding importance before generation starts."
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  P[\"Long prompt L_prompt\"] --> S[\"Split: prefix L_prefix + obs window L_obs\"]\n  S --> V[\"Vote: sum obs-window attention over prefix keys -> C per head (Eq.2)\"]\n  V --> Q[\"1-D max-pool C (kernel 7): keep important spans contiguous\"]\n  Q --> T[\"Top-k per head, k = floor(p * L_prefix) (Eq.3)\"]\n  T --> G[\"Gather selected prefix KVs + keep all obs-window KVs\"]\n  G --> C[\"Compressed KV cache: k + L_obs per head\"]\n  C --> D[\"Decode normally - 3.6x faster, 8.2x memory at 16K tokens\"]"
+  },
+  "idea_in_5": "An LLM reading a long prompt already computed, for free, which old tokens its newest ones lean on. SnapKV sums those leans into per-key votes. It pools them so important spans survive, keeps top-$k$ per head, drops the rest. Attention on important keys stays consistent across all later windows, so the early decision is right. Result: 3.6x faster decoding, 8.2x less memory, near-zero loss.",
+  "analogy": "A librarian reads your 500-page case file, then watches which pages you flipped to in the last ten minutes. She keeps those pages plus their neighbors (pooling), shelves the rest. You will keep asking for the same pages - so the desk stays fast.",
+  "toy_example": "Prompt: a 2,000-token support ticket plus the question 'What is the refund policy?' Split with $L_{\\text{obs}} = 32$: the question plus the last lines of the ticket form the observation window; the other 1,968 tokens are the prefix. Suppose the vote $\\mathbf{C}$ (Eq. 2) gives the paragraphs about 'refund window' and 'receipt required' scores of 0.8 and 0.6, and 500 paragraphs about billing history score below 0.05. With $p = 0.05$ and $k = \\lfloor 0.05 \\times 1968 \\rfloor = 98$, pooling keeps the refund paragraphs' neighborhoods intact and the top-98 slots are filled mostly by refund-related spans. The cache shrinks from 2,000 to $98 + 32 = 130$ positions per head - 93.5% smaller - and when generation later asks 'and how long is the window?', those exact keys are still there, so the answer is unchanged.",
+  "walkthrough": [
+    {
+      "step": 1,
+      "title": "Process the prompt normally",
+      "what": "Run the prompt normally; every layer fills the KV cache, and the last $L_{\\text{obs}}$ tokens' attention to the prefix comes for free.",
+      "why": "SnapKV needs no extra forward pass - the vote is read out of computation the model already did."
+    },
+    {
+      "step": 2,
+      "title": "Split prompt into prefix and observation window",
+      "what": "$L_{\\text{prompt}} = L_{\\text{obs}} + L_{\\text{prefix}}$ (Eq. 1): the last $L_{\\text{obs}}$ tokens (32 in LongBench runs) are the observation window; everything before is the prefix.",
+      "why": "The cache budget is spent on prefix positions; the window is always kept whole because it is where 'what the user is asking about' lives."
+    },
+    {
+      "step": 3,
+      "title": "Each head votes on every prefix key",
+      "what": "Take $\\mathbf{W}_{\\text{obs}} \\in \\mathbb{R}^{N \\times L_{\\text{obs}} \\times L_{\\text{prefix}}}$ and sum over the $L_{\\text{obs}}$ queries: $\\mathbf{C} = \\sum_{i} \\mathbf{W}_{\\text{obs}}[:, i, :]$ (Eq. 2), computed separately per attention head.",
+      "why": "Pattern-consistency experiments show the keys generation will lean on are already the keys the window leans on; per-head voting preserves head specialization (copying vs syntax)."
+    },
+    {
+      "step": 4,
+      "title": "Pool the votes to keep spans contiguous",
+      "what": "Apply 1-D max-pooling to $\\mathbf{C}$ (kernel 7 in LongBench, 13 for Command-R) before selecting.",
+      "why": "Naive top-k keeps isolated tokens (a country code without its digits); induction heads then hallucinate. Pooling keeps neighborhoods intact."
+    },
+    {
+      "step": 5,
+      "title": "Select top-k prefix positions per head",
+      "what": "$I = \\text{Top}_k(\\text{pool}(\\mathbf{C}), k)$ with $k = \\lfloor p \\times L_{\\text{prefix}} \\rfloor$ per head (Eq. 3); gather the corresponding keys and values.",
+      "why": "The compression ratio $p$ sets the budget directly, as a top-$p$ fraction of keys per head."
+    },
+    {
+      "step": 6,
+      "title": "Build the compressed cache",
+      "what": "Concatenate the gathered prefix KVs with the full observation-window KVs and replace the cache in place; if the prompt is shorter than capacity, change nothing (Listing 1 guard).",
+      "why": "The kept cache is $k + L_{\\text{obs}}$ positions per head - e.g., 92% smaller at cache 1024 on LongBench prompts averaging 12.5K-13.4K tokens."
+    },
+    {
+      "step": 7,
+      "title": "Decode normally with the small cache",
+      "what": "Generation proceeds with the standard attention kernel over the compressed cache; no weights, no tuning, no per-model calibration.",
+      "why": "This is where the wins land: 3.6x faster decoding and 8.2x memory efficiency at 16K tokens, because every step reads a far smaller cache."
+    }
+  ],
+  "pseudocode": "# Listing 1 - SnapKV (runs once, after prompt processing)\nfunction snap_kv(query_states, key_states, value_states,\n                 window_size, max_capacity_prompt, kernel_size):\n    if q_len < max_capacity_prompt:          # Step 1: prompt fits the budget\n        return key_states, value_states      #         -> cache unchanged\n    # attention of the last window_size queries over all keys (already computed)\n    attn_weights = compute_attn(query_states[..., -window_size:, :], key_states, mask)\n    # Step 2-3: split prefix vs obs window; each key's vote = sum of\n    # window-query attention weights over the window dimension\n    attn_weights_sum = attn_weights[..., -window_size:, :-window_size].sum(dim=-2)\n    # Step 4: 1-D max-pool so important spans stay contiguous\n    attn_cache = pool1d(attn_weights_sum, kernel_size,\n                        padding=kernel_size // 2, stride=1)\n    # Step 5: top-k prefix positions per head\n    indices = attn_cache.topk(max_capacity_prompt - window_size).indices\n    # Step 6: gather selected prefix KVs, concat with the full obs window\n    new_keys   = torch.cat([key_states[..., indices, :],   key_states[..., -window_size:, :]], dim=-2)\n    new_values = torch.cat([value_states[..., indices, :], value_states[..., -window_size:, :]], dim=-2)\n    return new_keys, new_values              # Step 7: decode normally from here",
+  "results_tables": [
+    {
+      "caption": "LongBench: SnapKV vs full KV cache vs H2O (6 of 16 benchmarks shown; LWMChat and Mistral blocks, cache 1024/2048/4096, max-pool kernel 7, obs window 32)",
+      "columns": [
+        "Model",
+        "Method",
+        "NrtvQA",
+        "Qasper",
+        "GovReport",
+        "TREC",
+        "SAMSum",
+        "Lcc"
+      ],
+      "rows": [
+        [
+          "LWMChat-1M",
+          "All KV",
+          "18.18",
+          "25.56",
+          "27.97",
+          "71.0",
+          "39.73",
+          "44.4"
+        ],
+        [
+          "LWMChat-1M",
+          "SnapKV-1024",
+          "18.02",
+          "23.73",
+          "19.79",
+          "70.0",
+          "39.64",
+          "43.34"
+        ],
+        [
+          "LWMChat-1M",
+          "SnapKV-4096",
+          "17.92",
+          "25.47",
+          "25.34",
+          "70.5",
+          "39.62",
+          "44.49"
+        ],
+        [
+          "LWMChat-1M",
+          "H2O-4096",
+          "13.17",
+          "24.82",
+          "25.77",
+          "71.0",
+          "40.33",
+          "41.52"
+        ],
+        [
+          "Mistral-7B",
+          "All KV",
+          "26.82",
+          "33.06",
+          "32.85",
+          "71.0",
+          "42.98",
+          "55.51"
+        ],
+        [
+          "Mistral-7B",
+          "SnapKV-1024",
+          "25.54",
+          "29.51",
+          "25.89",
+          "69.5",
+          "42.06",
+          "55.65"
+        ],
+        [
+          "Mistral-7B",
+          "SnapKV-4096",
+          "26.41",
+          "33.36",
+          "30.74",
+          "71.0",
+          "43.01",
+          "55.62"
+        ],
+        [
+          "Mistral-7B",
+          "H2O-4096",
+          "22.61",
+          "29.06",
+          "30.0",
+          "70.5",
+          "42.97",
+          "53.72"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Needle-in-a-haystack on Command-R (35B, 128K context): cache 4096 (2x-32x compression), kernel 13, window 64; score aggregated over 8 context permutations",
+      "columns": [
+        "Setting",
+        "Full KV",
+        "SnapKV-4096",
+        "Drop"
+      ],
+      "rows": [
+        [
+          "NIAH score (avg over 8 permutations)",
+          "9.866",
+          "9.819",
+          "-0.5%"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "RAG on internal Cohere benchmark (100 docs per prompt, 20K-40K tokens, cache 4096, 5x-10x compression)",
+      "columns": [
+        "Metric",
+        "Retention vs full KV"
+      ],
+      "rows": [
+        [
+          "Citation F1",
+          "-1.2%"
+        ],
+        [
+          "End-to-end F1",
+          "-2.1% (retains 98.8%)"
+        ]
+      ],
+      "source": "Table 3"
+    },
+    {
+      "caption": "Bioasq generation with documents at different positions (avg score change vs full KV, %): SnapKV improves when many documents are given - pruning noise beats keeping it",
+      "columns": [
+        "Docs (tokens)",
+        "Beginning",
+        "Middle",
+        "End",
+        "Average"
+      ],
+      "rows": [
+        [
+          "30 docs (8K)",
+          "-1.8",
+          "0.0",
+          "-3.4",
+          "-1.7"
+        ],
+        [
+          "100 docs (14K)",
+          "-1.2",
+          "+0.9",
+          "-0.9",
+          "-0.6"
+        ],
+        [
+          "200 docs (24K)",
+          "+4.9",
+          "+4.9",
+          "+6.4",
+          "+5.4"
+        ]
+      ],
+      "source": "Table 4"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Generation speedup @16K tokens",
+      "value": "3.6x",
+      "meaning": "End-to-end generation speed vs baseline cache; at batch 2 each decode step drops from >0.1 s to <0.04 s.",
+      "better": "higher",
+      "context": "Long-context decoding, Fig. 6 / Sec. 5.3"
+    },
+    {
+      "name": "Memory efficiency @16K",
+      "value": "8.2x",
+      "meaning": "Baseline goes OOM beyond 16K tokens at batch size 2; SnapKV serves up to 131K tokens on the same GPU.",
+      "better": "higher",
+      "context": "Sec. 5.3"
+    },
+    {
+      "name": "Longest prompt on one A100-80GB",
+      "value": "380K tokens",
+      "meaning": "380x compression (cache 1024, kernel 5, window 16); NIAH needle still retrieved, where baseline OOMs at 33K.",
+      "better": "higher",
+      "context": "Sec. 5.3"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Deciding cache importance BEFORE generation loses almost nothing.",
+      "evidence": "SnapKV-1024 beats H2O-4096 on 11 of 16 LongBench benchmarks with Mistral, despite keeping 4x fewer tokens.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Hit rates validate the observation-window vote.",
+      "evidence": "With the predefined threshold and top-k selection on Mistral-7B, hit rates stay high across 4 successive generation windows and multi-turn dialogues.",
+      "source": "Eqs. 4-8, Sec. 3"
+    },
+    {
+      "claim": "It is a drop-in systems win.",
+      "evidence": "3.6x faster decoding and 8.2x memory efficiency at 16K tokens; 380K-token prompts on a single A100; composes with Medusa for 1.3x further speedup.",
+      "source": "Sec. 5.3-5.4"
+    }
+  ],
+  "remember": [
+    "The observation window votes on which prefix keys matter - and predicts generation needs.",
+    "Pool before top-k: keep important spans contiguous or copying/induction heads hallucinate.",
+    "Training-free cache compression composes with everything: GQA models, Medusa, even noise-pruning that raises scores."
+  ],
+  "self_check": [
+    {
+      "q": "Why can SnapKV decide which keys to evict before generation even starts?",
+      "a": "Because attention on important prefix keys is consistent across all generation windows (pattern consistency, verified on prompts longer than 3K tokens and multi-turn dialogues): the observation window's attention already reflects what the future windows will ask for."
+    },
+    {
+      "q": "What breaks if you skip the max-pooling step?",
+      "a": "Selection becomes scattered: isolated high-scoring tokens survive (e.g., a phone number's country code without its digits), and induction heads that copy continuations have nothing coherent to copy from, so they hallucinate."
+    },
+    {
+      "q": "Why does SnapKV sometimes beat the full cache?",
+      "a": "Eviction doubles as denoising: on bioasq with 200 documents, dropping irrelevant docs' keys removes attention noise and lifts the average score by +5.4% (Table 4)."
+    }
+  ],
+  "experiments": "Evaluation spans four open long-context models on LongBench (LWM-Text-Chat-1M, LongChat-7b-v1.5-32k, Mistral-7B-Instruct-v0.2, Mixtral-8x7B-Instruct-v0.1; caches 1024/2048/4096, kernel 7, window 32) against full KV and H2O at equal or larger budgets; Cohere Command-R (35B, 128K) on needle-in-a-haystack and two RAG suites (internal Cohere benchmark; bioasq with documents at beginning/middle/end positions); observation and hit-rate experiments on Mistral-7B-Instruct-v0.2; efficiency benchmarks of decode latency, peak memory, and OOM limits at batch 2, plus a Medusa combination and a 380K-token single-GPU demo.",
+  "reading_guide": "If you serve long-context LLMs: read Sec. 3 (the three observations and the hit-rate protocol), Listing 1, and Table 1 - that is the method and its cost. Practitioners should note the hyperparameters per setup: LongBench uses kernel 7 / window 32; Command-R uses kernel 13 / window 64; the 380K demo uses kernel 5 / window 16. If you research KV eviction, compare against H2O's generation-time eviction (Table 1 shows SnapKV-1024 > H2O-4096) and read the pooling argument in Sec. 4 - contiguity is the paper's most transferable insight. Skip the appendix tables on first pass; the LongChat and Mixtral blocks of Table 1 behave like the LWMChat and Mistral blocks shown above.",
+  "limitations": "Selection is one-shot after the prompt: a long generation that shifts the topic mid-answer can outgrow the chosen keys (the paper mitigates this by keeping the observation window whole, but hit rates do decay slightly with distance). The vote is heuristic attention, not calibrated importance - thresholds and pooling choices (kernel size, window size) are set per model family. Evaluation is benchmark-based (LongBench, NIAH, RAG); open-ended long-form generation quality is measured less. And like all cache compression, it changes numerics slightly: scores drop are small (0.5% NIAH, 1.2-2.1% RAG) but nonzero, and bioasq shows both directions (-1.7% to +5.4%).",
+  "impact": "SnapKV made 'the model already knows what it needs' a practical inference optimization: a training-free, drop-in cache compressor that pairs with any long-context model and any serving stack. It became a standard baseline in KV-cache compression literature alongside H2O and ScissorHands, influenced production features (Cohere's Command-R deployments, vLLM-adjacent cache budgeting), and its 380K-token single-GPU demo pushed what a single 80GB card could serve. The hit-rate protocol also gave the field a cheap way to validate any 'predict the future attention' heuristic before building it.",
+  "discussion_questions": [
+    "Hit rates decay slightly with generation distance - when does topic drift in long outputs make one-shot selection the wrong bet, and what would a re-vote policy cost?",
+    "Max-pool and average-pool perform nearly identically here; is span contiguity the real invariant, or an artifact of how induction heads work in current LLMs?",
+    "SnapKV votes from attention only. Could logit lens or gradient-free probes pick better keys at the same cost?",
+    "With GQA shrinking caches architecturally, does per-head voting still pay off, or do shared key groups change what should be evicted?"
+  ],
+  "prerequisites": "Transformer self-attention and the KV cache (see Attention Is All You Need); causal decoding and why decode steps read the whole cache; the idea of attention-weight-based eviction (H2O); basic 1-D convolution/pooling.",
+  "prerequisites_v2": [
+    {
+      "concept": "Self-attention / Q-K-V",
+      "one_line": "Queries score keys, scores weight values; the cache stores past keys and values.",
+      "learn": "attention-neurips2017"
+    },
+    {
+      "concept": "KV cache and decode latency",
+      "one_line": "Generation re-reads the cache every step, so cache size sets both memory and speed.",
+      "learn": "vllm-sosp2023"
+    },
+    {
+      "concept": "Grouped-query attention",
+      "one_line": "Sharing key/value heads shrinks the cache architecturally - a different lever on the same tensor.",
+      "learn": "gqa-emnlp2023"
+    },
+    {
+      "concept": "FlashAttention",
+      "one_line": "Fast exact attention compute; complements SnapKV's smaller-cache memory win.",
+      "learn": "flashattention-neurips2022"
+    },
+    {
+      "concept": "Sliding-window / sparse attention",
+      "one_line": "Restricting which tokens attend to which; SnapKV instead restricts WHICH tokens survive in the cache.",
+      "learn": "mistral-7b-arxiv2023"
+    }
+  ],
+  "glossary": [
+    {
+      "term": "KV cache",
+      "explanation": "Per-layer storage of past keys and values; size grows linearly with context length and dominates long-context memory and decode time."
+    },
+    {
+      "term": "Observation window",
+      "explanation": "The last $L_{\\text{obs}}$ prompt tokens whose attention to the prefix drives the selection vote; always kept in full."
+    },
+    {
+      "term": "Vote score",
+      "explanation": "Sum of attention weights over observation-window queries for each prefix key (Eq. 2), computed per attention head."
+    },
+    {
+      "term": "Hit rate",
+      "explanation": "Fraction of a generation window's truly-attended prefix keys ($\\mathbf{A}_{\\text{cur}} > \\theta$) that the early vote had kept; the paper's validation metric."
+    },
+    {
+      "term": "Pooling before top-k",
+      "explanation": "1-D max-pooling of vote scores so selected positions come in contiguous spans, keeping copied content coherent."
+    },
+    {
+      "term": "Compression budget $p$",
+      "explanation": "Fraction of prefix positions kept per head; $k = \\lfloor p \\times L_{\\text{prefix}} \\rfloor$ slots, plus the observation window."
+    },
+    {
+      "term": "Eviction vs selection",
+      "explanation": "H2O-style methods evict during generation using running statistics (myopic); SnapKV selects once before generation using the observation window."
+    },
+    {
+      "term": "Induction head",
+      "explanation": "A head that copies a token following a previously seen pattern; sensitive to scattered cache selection, which is why pooling matters."
+    },
+    {
+      "term": "NIAH",
+      "explanation": "Needle-in-a-haystack: retrieve a hidden fact from a long context; SnapKV loses only 0.5% on Command-R at 128K (Table 2)."
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/snapkv-neurips2024/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {"caption": "SnapKV at a glance: a multi-query prompt enters on the left, a compact KV cache is built in the middle before any token is generated, and the answer is produced on the right from that cache alone.", "focus": []},
+      {"caption": "The user prompt stacks many unrelated queries — rephrasing an email, buying a gift, KV caches — alongside the question that actually needs answering. Each of them still occupies KV-cache space.", "focus": [[0.085, 0.13, 0.30, 0.885]]},
+      {"caption": "Only the green question — R&D expenses of Q4 — must be answered. The orange-highlighted line and the rest are distractors, yet the model cannot know that in advance: the selection has to come from the prompt itself.", "focus": [[0.10, 0.165, 0.295, 0.34], [0.10, 0.695, 0.295, 0.85]]},
+      {"caption": "Inside the model, the prompt becomes stacked key-value layers: a long Prefix (gray) plus the Obs. window of recent tokens (green), duplicated across layers.", "focus": [[0.325, 0.135, 0.73, 0.34]]},
+      {"caption": "Attention Weight Calc. lets each Obs.-window token attend over all prefix keys. The votes are pooled per head at the ⊗ symbol, and the top-voted prefix positions are selected — 'Voting & Selecting Important Features'.", "focus": [[0.43, 0.32, 0.72, 0.465]]},
+      {"caption": "The selected prefix positions appear as orange blocks — one cluster per head. A small fraction of the prefix carries the votes for the question, so most of it can be discarded.", "focus": [[0.335, 0.46, 0.72, 0.66]]},
+      {"caption": "Clustering & Concatenating Features compresses the orange blocks into a few new key-value pairs. Together with the Obs. window they form the final cache — the 'Snap' — used for generation.", "focus": [[0.42, 0.67, 0.72, 0.99]]},
+      {"caption": "Decoding then reads only this compact cache: selected prefix features plus the observation window — so long-context generation stays fast and memory-cheap without hurting the answer.", "focus": [[0.745, 0.185, 0.91, 0.73]]}
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig1.png",
+      "label": "Figure 1",
+      "section": "method",
+      "what_to_see": "Attention weights from the orange Obs. window vote on prefix keys (⊗), then Clustering & Concatenating Features compresses them into Compressed KV plus the Obs. window — Snap; speech bubbles show an R&D-expense question.",
+      "caption": "Figure 1: The graph shows the simplified workflow of SnapKV, where the orange area represents the cluster of features per head selected by SnapKV. These features are then used to form new Key-Value pairs concatenated with the features in the observation window. Together, the selected prefix and observation windows constitute the new KV cache utilized for the generation."
+    },
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig3.png",
+      "label": "Figure 3",
+      "section": "idea",
+      "what_to_see": "Left: within-prompt overlap (Hit rate vs Window #) rises from ~0.6-0.85 to 1.0 at window 20 across layers. Right: within 512 generated tokens, hit rate stays ~0.87-1.0 across 32 layers for windows 0-3.",
+      "caption": "Figure 3: The layer-wise overlap rates between input sequence attention features selected by the last window of input sequence and those selected by 4 windows along generation."
+    },
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Two panels (question at beginning / at end): Hit rate vs Layer 0-30 for QMSum, Openreview, SPACE. Curves stay near 1.0 with shared dip near layer 15 (~0.65-0.73); patterns look alike in both placements.",
+      "caption": "Figure 5: The layer-wise average hit rate of important positions used by prompts with questions at the beginning and the end."
+    },
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "Heatmap, Depth Percent vs Token Limit 7.5K-379K, Score colorbar 0-1: almost all green (1.0); yellow patches (~0.4-0.6) appear past ~154K, deepest near the 100% rows; white dashed line at 33364.",
+      "caption": "Figure 6: Needle-in-a-Haystack test performance comparison on single A100-80GB GPU, native HuggingFace implementation with only a few lines of code changed. The x-axis denotes the length of the document (the “haystack”) from 1K to 380K tokens; the y-axis indicates the position that the “needle” (a short sentence) is located within the document. For example, 50% indicates that the needle is placed in the middle of the document. Here LWMChat with SnapKV is able to retrieve the needle correctly before 140k and with only a little accuracy drop after. Meanwhile, the original implementation encounters OOM error with 33k input tokens (white dashed line)."
+    },
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig7.png",
+      "label": "Figure 7",
+      "section": "results",
+      "what_to_see": "Decode latency vs input length 4096-262144. Blue Optimized curves (batches 1-8) stay flat 8-96 ms/token; green Baseline climbs steeply, hitting OOM (gray x) past 8K-32K; red dashed line at 32768.",
+      "caption": "Figure 7: Decoding latency comparison of baseline implementation and SnapKV optimized solutions on various batch sizes. The x-axis denotes the input sequence length; the y-axis indicates decoding latency (ms/token). All experiments are conducted on an A100 80GB GPU. The red dotted line denotes the common context length of state-of-the-art long sequence models."
+    },
+    {
+      "file": "assets/figs/snapkv-neurips2024/fig8.png",
+      "label": "Figure 8",
+      "section": "results",
+      "what_to_see": "Two heatmaps, Depth Percent vs Token Limit 4K-30K: left runs red/pink (scores ~0.2-0.4) across middle depths; right stays green with yellow patches only past ~20K.",
+      "caption": "Figure 8: Ablation study of pooling on LongEval-Lines. The evaluation includes inputs, each comprised of lines formatted as \"line makeshift-penguin: REGISTER_CONTENT is <10536>\", where the key is an adjective-noun pair and the value is a random 5-digit number. The model needs to retrieve the value based on a given key. The x-axis denotes the length of the input; the y-axis indicates the position of the groundtruth, from 5K to 30K tokens. With the pooling, the model can retrieve correct values before 16k and performs significantly better than the one without pooling."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/snapkv-neurips2024.js",
+    "caption": "The observation window votes on the prefix: sum of attention -> max-pool -> top-k per head -> compressed cache; then 3.6x faster decoding and 8.2x less memory at 16K tokens."
+  }
+}

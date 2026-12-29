@@ -1,0 +1,275 @@
+{
+  "id": "m3-embedding-acl2024",
+  "title": "M3-Embedding: Multi-Linguality, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation",
+  "authors": [
+    "Jianlyu Chen",
+    "Shitao Xiao",
+    "Peitian Zhang",
+    "Kun Luo",
+    "Defu Lian",
+    "Zheng Liu"
+  ],
+  "year": 2024,
+  "conference": "ACL",
+  "venue": "Findings of ACL 2024",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "text embeddings",
+    "dense retrieval",
+    "sparse retrieval",
+    "multi-vector retrieval",
+    "multilingual",
+    "long-document retrieval",
+    "knowledge distillation",
+    "RAG"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2402.03216",
+  "pdf_url": "https://arxiv.org/pdf/2402.03216",
+  "code_url": "https://github.com/FlagOpen/FlagEmbedding",
+  "tldr": "One XLM-RoBERTa encoder emits dense, sparse, and multi-vector embeddings. Their weighted ensemble score is the teacher: self-knowledge distillation pulls each mode toward it, yielding SOTA on MIRACL, MLDR, and NarrativeQA.",
+  "why_it_matters": "Retrieval teams used to pick one recipe: BM25 keywords, a dense vector model, or ColBERT-style multi-vector — each with its own model, index, and language coverage. This paper shows a single encoder can serve all three at once, in more than 100 languages, over inputs from one sentence to 8192 tokens, and that the modes actually help each other when trained jointly with self-knowledge distillation. It became the training recipe behind BGE-M3, one of the most widely used open-source embedding models for multilingual RAG. The batching tricks (length-grouped sampling, split-batch, cross-GPU broadcast) also became a standard recipe for anyone training embedding models on long text. If you retrieve text for a multilingual product, this is the paper that made one-model hybrid retrieval the default expectation.",
+  "prerequisites": "Contrastive learning and InfoNCE loss; bi-encoder retrieval with in-batch negatives; BM25-style lexical matching; ColBERT-style late interaction; knowledge distillation basics",
+  "problem": "Text embeddings in 2024 came in three incompatible flavors. Dense vectors match by meaning but miss rare keywords and are expensive per token; sparse (lexical-weight) methods match keywords well but ignore semantics; multi-vector methods are accurate but costly. Each flavor was trained as its own model, so a multilingual product needing all three maintained three encoders, three indexes, and three sets of training data — and English-heavy training left low-resource languages behind. Long documents up to 8192 tokens made matters worse: padding waste shrinks batches, and batches are where contrastive learning gets its negatives. The question: can one encoder learn all three functionalities at once, in 100+ languages, at long granularity, without any mode dragging the others down?",
+  "method": "## One encoder, three functionalities\n\nThe model starts from an XLM-RoBERTa-large encoder that has been adapted for retrieval by RetroMAE-style masked-autoencoder pretraining. The same encoder feeds three retrieval modes, read off different token positions:\n\n- **Dense**: the `[CLS]` embedding, matched by cosine similarity — the classic single-vector retriever.\n- **Sparse (lexical)**: per-token embeddings turned into learned token weights, producing an interpretable BM25-like score over the vocabulary — but with weights learned instead of counted.\n- **Multi-vector**: per-token embeddings kept whole and matched with ColBERT-style late interaction.\n\nEvery mode is trained with the same contrastive objective (InfoNCE): a query is pulled toward its positive passage and pushed away from in-batch and hard negatives (ANCE-mined), with a temperature `\\(\\tau\\)`.\n\n## Why naive joint training fails\n\nDense and sparse retrieval optimize different score geometries: dense rewards semantic similarity even with zero shared tokens, while sparse rewards shared tokens even when meaning diverges. Trained side by side, they fight — the paper's ablation shows that without any special handling, the sparse head collapses (MIRACL nDCG@10 36.7 vs 53.9 with the fix), and the three losses averaged together just dilute each other.\n\n## Self-knowledge distillation\n\nThe fix turns the model's own ensemble into its teacher. The three scores for the same query-passage pair are combined into an integrated score `\\(s_{\\mathrm{inter}} = w_1 s_{\\mathrm{dense}} + w_2 s_{\\mathrm{lex}} + w_3 s_{\\mathrm{mul}}\\)` with `\\(w_1 = 1, w_2 = 0.3, w_3 = 1\\)`. Each head then gets two signals per pair: its ordinary InfoNCE loss, and a distillation loss that pushes its softmax-score distribution to match the softmax of `\\(s_{\\mathrm{inter}}\\)`. The final loss is the average of the plain joint loss and the distillation loss, `\\((\\mathcal{L} + \\mathcal{L}')/2\\)`, with `\\(\\lambda_1 = 1, \\lambda_2 = 0.1, \\lambda_3 = 1\\)` weighting the three heads. The ensemble is stronger than any member, and every member becomes every other member's teacher — no external model involved.\n\n## Training 8192-token inputs without OOM\n\nThree engineering choices keep long-document training affordable:\n\n1. **Length-grouped batching**: training data is bucketed by sequence length (0–500, 500–1000, …, 7000–8192) and each batch is sampled within one bucket, so padding waste nearly disappears. A fixed random seed across GPUs keeps the buckets load-balanced.\n2. **Split-batch + gradient checkpointing**: a long batch is encoded in sub-batches with checkpointed activations, then embeddings are broadcast across GPUs so every GPU sees the full set of negatives.\n3. The payoff: at 8192 tokens the effective batch size grows more than 20× versus naive batching — e.g. total batch size 67,200 for 0–500-token pairs but 9,984 still at 7000–8192 (Table 9), which contrastive learning needs.\n\nStage 1 (unsupervised, dense-only) runs on 32 A100-40GB GPUs for 20k steps with per-device batch 32 and gradient accumulation 16; stage 2 (supervised + synthesized, all three modes with ANCE hard negatives) on 96 A800-80GB; the self-KD stage gets a ~6000-step warm-up first, on 24 A800-80GB.\n\n## MCLS at inference\n\nFor documents longer than anything seen in training, MCLS inserts several `[CLS]` tokens into the long document and averages their embeddings. It needs no fine-tuning and lifts MLDR dense retrieval from 41.2 to 45.0 nDCG@10.\n\n## Data\n\n1.2 billion text pairs covering 194 languages and 2,655 cross-lingual correspondences, drawn from unsupervised corpora (Wikipedia, S2ORC, xP3, mC4, CC-News, MTP), parallel data (NLLB, CCMatrix), supervised retrieval sets, and synthesized data.\n\n## Results at a glance\n\nOn MIRACL the dense-only M3 already beats mE5-large (69.2 vs 66.6 avg nDCG@10), and the sparse plus multi-vector heads push the ensemble to 71.5. On NarrativeQA the ensemble reaches 61.7, well past OpenAI text-embedding-3-large at 51.6, and on MLDR long-document retrieval it hits 65.0. The ablation explains why the design works: removing self-distillation costs the sparse head 17.2 points (53.9 down to 36.7) but the dense head only 0.5 (69.2 to 68.7), so the teacher is doing exactly one job — keeping the heterogeneous heads from collapsing — not lifting all three equally. Every number above comes from the same encoder, run in one pass over the same corpus.",
+  "key_equations": [
+    {
+      "latex": "\\mathcal{L}_{s(\\cdot)} = -\\log \\frac{\\exp\\left(s(q, p^{*})/\\tau\\right)}{\\sum_{p \\in \\{p^{*}, P'\\}} \\exp\\left(s(q, p)/\\tau\\right)}",
+      "explanation": "All three functionalities share this contrastive loss: similarity score s is swapped among dense, lexical, and multi-vector; p* is the positive passage, P' the negatives (in-batch plus ANCE hard negatives), and τ the temperature.",
+      "intuition": "Pull the query toward its positive, push it from every negative. Only the score function changes between modes, so one training loop feeds all three heads.",
+      "symbols": [
+        {"symbol": "q", "meaning": "the query text"},
+        {"symbol": "p^{*}", "meaning": "the positive passage paired with q"},
+        {"symbol": "P'", "meaning": "set of negative passages for the contrastive sum"},
+        {"symbol": "s(\\cdot)", "meaning": "similarity of a pair under one functionality: $s_{\\mathrm{dense}}$, $s_{\\mathrm{lex}}$, or $s_{\\mathrm{mul}}$"},
+        {"symbol": "\\tau", "meaning": "temperature scaling all similarity scores"},
+        {"symbol": "\\mathcal{L}_{s(\\cdot)}", "meaning": "the InfoNCE loss for that functionality"}
+      ]
+    },
+    {
+      "latex": "s_{\\mathrm{inter}} = w_{1} \\cdot s_{\\mathrm{dense}} + w_{2} \\cdot s_{\\mathrm{lex}} + w_{3} \\cdot s_{\\mathrm{mul}}",
+      "explanation": "The three scores for the same query-passage pair are weighted into one ensemble score, used with w1=1, w2=0.3, w3=1 at inference-time hybrid ranking.",
+      "intuition": "An ensemble of three heterogeneous retrievers beats any single one. This ensemble score then plays the teacher in self-knowledge distillation.",
+      "symbols": [
+        {"symbol": "s_{\\mathrm{dense}}", "meaning": "dense similarity from the [CLS] embedding"},
+        {"symbol": "s_{\\mathrm{lex}}", "meaning": "lexical similarity from learned per-token weights"},
+        {"symbol": "s_{\\mathrm{mul}}", "meaning": "multi-vector (late-interaction) similarity"},
+        {"symbol": "w_{1}, w_{2}, w_{3}", "meaning": "combination weights, set to 1, 0.3, 1"},
+        {"symbol": "s_{\\mathrm{inter}}", "meaning": "the integrated ensemble score (the teacher)"}
+      ]
+    },
+    {
+      "latex": "\\mathcal{L} = \\left(\\lambda_{1} \\cdot \\mathcal{L}_{\\mathrm{dense}} + \\lambda_{2} \\cdot \\mathcal{L}_{\\mathrm{lex}} + \\lambda_{3} \\cdot \\mathcal{L}_{\\mathrm{mul}} + \\mathcal{L}_{\\mathrm{inter}}\\right) / 4",
+      "explanation": "The plain joint objective: each head's InfoNCE loss plus the ensemble's own loss, averaged with head weights λ1=1, λ2=0.1, λ3=1. The small λ2 down-weights the sparse loss, which starts near-random because its token-weight table is randomly initialized.",
+      "intuition": "Without distillation this is all there is — and it is not enough: the three geometries still fight, and sparse retrieval ends up weak.",
+      "symbols": [
+        {"symbol": "\\mathcal{L}_{\\mathrm{dense}}, \\mathcal{L}_{\\mathrm{lex}}, \\mathcal{L}_{\\mathrm{mul}}", "meaning": "InfoNCE losses of the three functionalities"},
+        {"symbol": "\\mathcal{L}_{\\mathrm{inter}}", "meaning": "InfoNCE loss computed on the ensemble score"},
+        {"symbol": "\\lambda_{1}, \\lambda_{2}, \\lambda_{3}", "meaning": "head weights 1, 0.1, 1"}
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}'_{*} \\leftarrow -\\, p\\left(s_{\\mathrm{inter}}\\right) \\log p\\left(s_{*}\\right), \\qquad \\mathcal{L}' = \\left(\\lambda_{1} \\cdot \\mathcal{L}'_{\\mathrm{dense}} + \\lambda_{2} \\cdot \\mathcal{L}'_{\\mathrm{lex}} + \\lambda_{3} \\cdot \\mathcal{L}'_{\\mathrm{mul}}\\right) / 3, \\qquad \\mathcal{L}_{\\mathrm{final}} = \\left(\\mathcal{L} + \\mathcal{L}'\\right) / 2",
+      "explanation": "The self-KD loss: softmax over the teacher score s_inter becomes a soft target that each student head s* matches. Final objective averages the plain loss L and the distillation loss L'.",
+      "intuition": "The model teaches itself. Each mode keeps its own contrastive signal but also drifts toward the stronger ensemble opinion, so dense, sparse, and multi-vector improve each other.",
+      "symbols": [
+        {"symbol": "p(\\cdot)", "meaning": "softmax turning scores into distributions over the batch"},
+        {"symbol": "s_{*}", "meaning": "student score of one functionality (dense, lex, or mul)"},
+        {"symbol": "\\mathcal{L}'_{*}", "meaning": "distillation loss for that functionality"},
+        {"symbol": "\\mathcal{L}_{\\mathrm{final}}", "meaning": "final training objective, average of L and L'"}
+      ]
+    }
+  ],
+  "experiments": "## Setup\n\nBenchmarks cover all three M's. **MIRACL** (18 languages, same-language ad-hoc retrieval) with nDCG@10 via Pyserini; dense retrieves top-1000 with Faiss, sparse top-1000 with Lucene, multi-vector re-ranks dense's top-200. **MKQA** (queries in 25 non-English languages against English Wikipedia) with Recall@100. **MLDR** (multilingual long-document retrieval over Wikipedia/Wudao/mC4 articles) and **NarrativeQA** (English, long inputs) test the 8192-token granularity. Baselines: BM25, mDPR, mContriever, mE5-large, E5-mistral-7b, OpenAI-3, and for long docs OpenAI ada-002/3-large and jina-embeddings-v2.\n\n## Multilingual retrieval (MIRACL)\n\nEvery M3 variant beats every baseline on the 18-language average. Dense alone (69.2) tops mE5-large (66.6); multi-vector reaches 70.5; the all-in-one hybrid ranks best at 71.5, versus 31.9 for BM25. Sparse (53.9) beats BM25 in every language despite using learned weights instead of counts.\n\n## Long-document retrieval (MLDR, NarrativeQA)\n\nThe functionality split flips on long inputs: sparse (62.2) beats dense (52.5) by ~10 points, multi-vector adds +5.1 over dense, and the hybrid \"All\" wins at 65.0. On NarrativeQA the M3 hybrid (61.7) beats text-embedding-3-large (51.6), and the advantage grows as sequence length grows (Figure 5).\n\n## Ablations\n\n**Self-KD** (Table 5): removing it costs sparse the most — 53.9 → 36.7 — while dense barely moves (69.2 → 68.7). Distillation is what makes the sparse head viable inside the shared encoder. **Training stages** (Table 6): fine-tuning raw XLM-RoBERTa gives 60.5; adding RetroMAE pretraining gives 66.1; adding the 1.2B-pair unsupervised stage gives 69.2. **MCLS**: for documents too long for training, averaging multiple [CLS] embeddings lifts dense on MLDR from 41.2 to 45.0 with no fine-tuning.\n\n## Honest caveats\n\nOn MLDR the M3 sparse mode still does not surpass BM25 (it stays competitive), and on MKQA it is far behind the other modes because cross-lingual pairs share few tokens. The tokenizer choice for sparse weights (Lucene analyzer vs XLM-R tokenizer: 1056 vs 1451 unique terms per MLDR article) is flagged as future work.",
+  "limitations": "The authors are candid: (1) generalization to diverse datasets and real-world scenarios beyond the benchmarks needs further investigation; (2) inputs beyond 8192 tokens pose unresolved compute and efficiency challenges; (3) although more than 100 languages are supported, performance variation across languages is not thoroughly analyzed — and the paper's ethics section notes that uneven language coverage in training data can make the model perform unequally, which could read as discriminatory. Additionally, the learned sparse mode does not beat BM25 on long-document retrieval, and it is weak on cross-lingual matching where few tokens co-occur.",
+  "impact": "Released as BGE-M3 inside FlagEmbedding, this became one of the most downloaded open embedding models and the default choice for multilingual hybrid RAG: one model, one checkpoint, three retrieval modes. The self-KD recipe and the length-grouped/split-batch training tricks were adopted across the open-embedding ecosystem. MCLS is used as a training-free long-document upgrade in production stacks. The paper also set the evaluation bar for multilingual and long-document retrieval (MIRACL/MLDR results were SOTA at publication).",
+  "reading_guide": "## Suggested path\n\n1. **Skim** the intro for the three M's (multi-lingual, multi-functional, multi-granular) and Figure 3 for the batching idea.\n2. **Core**: Section 3 — the three functionalities, then equations (3)–(5): ensemble score, plain loss, self-KD loss. This is the whole idea.\n3. **Engineering**: Section 4 plus Appendix B — length-grouped batching, split-batch, cross-GPU broadcast, Table 9 batch sizes, stage-by-stage hardware.\n4. **Evidence**: Table 1 (MIRACL), Table 3 + Figure 5 (long docs), Table 5 (self-KD ablation — the one that justifies the title), Table 6 (stage ablation).\n5. Skip Tables 12–13 (Recall@100/20 per language) unless you need language-level detail.",
+  "discussion_questions": [
+    "Self-KD uses the model's own ensemble as teacher. What stops this from collapsing into a degenerate solution where all three modes become copies of dense?",
+    "The sparse head's token weights start from a random init, which is why λ2 = 0.1 and why a 6000-step warm-up precedes self-KD. Would a smarter initialization (e.g. BM25 weights) remove that scaffolding?",
+    "MCLS averages several [CLS] embeddings at inference. Could the same trick be applied during training, or does it break the contrastive objective?"
+  ],
+  "glossary": [
+    {"term": "dense retrieval", "explanation": "Match query and passage by cosine similarity of single embedding vectors"},
+    {"term": "sparse retrieval", "explanation": "Lexical matching with learned per-token weights, a trainable BM25"},
+    {"term": "multi-vector retrieval", "explanation": "Keep one embedding per token and match with late interaction (ColBERT-style)"},
+    {"term": "self-knowledge distillation", "explanation": "Distilling the model's own ensemble score back into each of its modes"},
+    {"term": "MCLS", "explanation": "Multi-CLS: average several [CLS] embeddings of a long document at inference"},
+    {"term": "nDCG@10", "explanation": "Normalized discounted cumulative gain over the top 10 results"},
+    {"term": "in-batch negatives", "explanation": "Other passages in the same batch used as contrastive negatives — bigger batches help"},
+    {"term": "ANCE hard negatives", "explanation": "Negatives mined from the model's own near-misses from an earlier checkpoint"}
+  ],
+  "sources": [
+    "https://aclanthology.org/2024.findings-acl.137/",
+    "https://arxiv.org/abs/2402.03216",
+    "https://github.com/FlagOpen/FlagEmbedding"
+  ],
+  "verified": true,
+  "one_liner": "One encoder emits dense, sparse, and multi-vector embeddings; each functionality teaches the others via self-knowledge distillation, reaching SOTA on 100+ language and long-document retrieval.",
+  "figure_anim": {
+    "figure": "assets/figs/m3-embedding-acl2024/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {"caption": "Left panel, the dense score: the Query and the Answer each pass through an M3 encoder, giving one blue dot cluster per side, and the two clusters combine at the node under the dense score label.", "focus": [[0, 0, 0.3986, 0.6872]]},
+      {"caption": "Right panel, the inter score: Query and Answer now yield three dot clusters each, and the nodes labeled dense, multi-vec, and lex above combine all of them, so the inter score is an ensemble of the three modes.", "focus": [[0.4766, 0, 1.0, 0.6872]]},
+      {"caption": "Bottom band, the two training stages: Pre-Training runs on 1.2 Billion multilingual unsupervised data, and the arrow leads to Fine-Tuning, which adds labeled data (EN, ZH, Mul) and synthetic data (Long).", "focus": [[0, 0.6872, 1.0, 1.0]]},
+      {"caption": "Whole figure: the multi-stage training process of M3-Embedding with self-knowledge distillation, from the dense-only pretraining score to the inter-score fine-tuning stage."}
+    ]
+  },
+  "keywords": [
+    {"term": "self-knowledge distillation", "meaning": "the three modes' ensemble score becomes the teacher distilled into each mode", "foundation": "knowledge-distillation"},
+    {"term": "dense retrieval", "meaning": "single [CLS] vector matched by cosine similarity", "foundation": "embeddings"},
+    {"term": "sparse retrieval", "meaning": "learned per-token weights, a trainable replacement for BM25", "foundation": "rag-retrieval"},
+    {"term": "multi-vector retrieval", "meaning": "per-token embeddings matched by ColBERT-style late interaction", "foundation": "embeddings"},
+    {"term": "hybrid retrieval", "meaning": "combine dense, sparse, and multi-vector scores for one ranking", "foundation": "rag-retrieval"},
+    {"term": "MCLS", "meaning": "average several [CLS] embeddings for training-free long-document retrieval"},
+    {"term": "length-grouped batching", "meaning": "sample same-length texts together to cut padding and grow batches"},
+    {"term": "contrastive learning", "meaning": "pull queries toward positives, push from negatives (InfoNCE)", "foundation": "contrastive-learning"}
+  ],
+  "idea_in_5": "One encoder, three retrieval modes: [CLS] gives dense vectors, other tokens give sparse weights and multi-vector embeddings. Their objectives conflict, so naively training all three hurts. The fix: the ensemble score s_inter of the three becomes the teacher, distilling each into the others. Length-grouped batching and split-batch keep 8192-token training affordable. Result: SOTA on MIRACL, MKQA, MLDR, and NarrativeQA.",
+  "analogy": "Imagine three librarians — one judges by meaning, one by keywords, one by highlighted snippets. Instead of grading separately, they compare notes on the same queries and each adjusts toward the group's consensus. That mutual coaching is self-knowledge distillation.",
+  "toy_example": "Query q = \"how to build a chatbot\". Three candidate passages get scores from each mode (made up, 0–1 scale):\n\n- d1 (shares key terms, matches lexically): dense 0.62, sparse 0.80, multi-vec 0.55\n- d2 (semantic paraphrase, no shared keywords): dense 0.78, sparse 0.05, multi-vec 0.60\n- d3 (unrelated): dense 0.30, sparse 0.10, multi-vec 0.25\n\nDense alone ranks d2 first (0.78 > 0.62). Now the ensemble score s_inter = 1.0·dense + 0.3·sparse + 1.0·multi-vec: d1 → 0.62 + 0.24 + 0.55 = 1.41; d2 → 0.78 + 0.015 + 0.60 = 1.395; d3 → 0.30 + 0.03 + 0.25 = 0.58. The ensemble flips the ranking to d1 first — exactly the \"two heads better than one\" signal that self-KD turns into a training target for every mode.",
+  "walkthrough": [
+    {"title": "RetroMAE warm-up", "what": "Pretrain the XLM-RoBERTa encoder with RetroMAE-style masked-autoencoder reconstruction before any retrieval training.", "why": "Table 6: this lifts fine-tuned dense from 60.5 to 66.1 on MIRACL."},
+    {"title": "Curate 1.2B pairs", "what": "Gather 1.2 billion text pairs in 194 languages, 2655 cross-lingual pairs: unsupervised corpora, parallel data, supervised sets, synthesized.", "why": "Scale plus language spread is what makes the embeddings multilingual."},
+    {"title": "Group batches by length", "what": "Bucket data by sequence length (0–500 up to 7000–8192); sample each batch within one bucket, fixed seed across GPUs.", "why": "Similar lengths mean almost no padding waste, so batches grow huge."},
+    {"title": "Split-batch and broadcast", "what": "Encode long batches in sub-batches with gradient checkpointing, then broadcast embeddings across GPUs for shared negatives.", "why": "At 8192 tokens this grows batch size over 20× — contrastive learning needs negatives."},
+    {"title": "Unsupervised pretraining, dense only", "what": "Train dense retrieval on all pairs, 32 A100-40GB, 20k steps, per-device batch 32 with gradient accumulation 16.", "why": "Cheap broad signal first; the sparse head starts random, so it is down-weighted (λ2 = 0.1)."},
+    {"title": "Fine-tune with hard negatives", "what": "Fine-tune on supervised plus synthesized data with ANCE hard negatives, all three modes live, on 96 A800-80GB.", "why": "Pushes embeddings from coarse topical match to fine discrimination."},
+    {"title": "Switch on self-KD", "what": "After a ~6000-step warm-up, compute s_inter = 1.0·dense + 0.3·lex + 1.0·mul and distill it into every mode.", "why": "Each mode becomes each other's teacher: sparse nDCG@10 36.7 → 53.9."},
+    {"title": "Evaluate all three M's", "what": "MIRACL (18 languages), MKQA (25 query languages), MLDR and NarrativeQA (long documents up to 8192 tokens).", "why": "Tests multi-lingual, multi-functional, and multi-granular in one sweep."},
+    {"title": "MCLS at inference", "what": "For very long documents, insert several [CLS] tokens and average their embeddings — no fine-tuning needed.", "why": "Free upgrade: dense on MLDR 41.2 → 45.0 nDCG@10."}
+  ],
+  "pseudocode": [
+    "# Step 1: pretrain XLM-R encoder with RetroMAE, then curate 1.2B pairs in 194 languages",
+    "pairs = curate(unsup + parallel + supervised + synthesized)",
+    "# Step 2: length-grouped batches; split-batch + checkpointing; cross-GPU broadcast",
+    "batches = group_by_length(pairs, buckets=[0-500, ..., 7000-8192])",
+    "# Step 3: stage 1 - unsupervised dense pretraining on 32 A100s, 20k steps",
+    "for q, p_star, P_neg in batches:",
+    "    loss = infonce(s_dense(q, p), p_star, P_neg, tau)   # Eq. 1",
+    "# Step 4: stage 2 - fine-tune all three modes with ANCE hard negatives",
+    "for batch in fine_batches:",
+    "    s_dense, s_lex, s_mul = read_one_encoder(batch)     # [CLS] vs other tokens",
+    "# Step 5: self-KD - the ensemble score is the teacher",
+    "    s_inter = 1.0 * s_dense + 0.3 * s_lex + 1.0 * s_mul # Eq. 3",
+    "    L = (1.0 * L_dense + 0.1 * L_lex + 1.0 * L_mul + L_inter) / 4   # Eq. 4",
+    "    L_p = -softmax(s_inter) * log_softmax(s_*)         # Eq. 5, per mode",
+    "    loss = (L + L_p) / 2                                # Eq. 5",
+    "# Step 6: long-document inference - MCLS averages several [CLS] embeddings",
+    "emb = mean(multiple_[CLS]_embeddings)   # MLDR dense 41.2 -> 45.0"
+  ],
+  "results_tables": [
+    {
+      "title": "Multilingual retrieval on MIRACL (nDCG@10, average over 18 languages)",
+      "source": "Table 1",
+      "columns": ["Method", "Avg"],
+      "rows": [
+        ["BM25", "31.9"],
+        ["mDPR", "41.8"],
+        ["mE5-large", "66.6"],
+        ["E5-mistral-7b", "63.4"],
+        ["M3 Dense", "69.2"],
+        ["M3 All (hybrid)", "71.5"]
+      ]
+    },
+    {
+      "title": "Long-document retrieval on MLDR (nDCG@10, average)",
+      "source": "Table 3",
+      "columns": ["Variant", "Avg"],
+      "rows": [
+        ["M3 Dense, no long data", "41.2"],
+        ["Dense + MCLS", "45.0"],
+        ["M3 Dense", "52.5"],
+        ["M3 Sparse", "62.2"],
+        ["M3 Multi-vec", "57.6"],
+        ["M3 All (hybrid)", "65.0"]
+      ]
+    },
+    {
+      "title": "Self-knowledge distillation ablation (MIRACL, nDCG@10)",
+      "source": "Table 5",
+      "columns": ["Functionality", "w/ self-KD", "w/o self-KD"],
+      "rows": [
+        ["Dense", "69.2", "68.7"],
+        ["Sparse", "53.9", "36.7"],
+        ["Multi-vec", "70.5", "69.3"]
+      ]
+    },
+    {
+      "title": "Training stages ablation (MIRACL, nDCG@10, dense)",
+      "source": "Table 6",
+      "columns": ["Recipe", "Avg"],
+      "rows": [
+        ["Fine-tune from XLM-RoBERTa", "60.5"],
+        ["+ RetroMAE pretraining", "66.1"],
+        ["+ unsupervised pretraining (full)", "69.2"]
+      ]
+    },
+    {
+      "title": "Long-document QA retrieval on NarrativeQA (nDCG@10)",
+      "source": "Table 4",
+      "columns": ["Model", "nDCG@10"],
+      "rows": [
+        ["jina-embeddings-v2-base-en", "39.4"],
+        ["text-embedding-ada-002", "41.1"],
+        ["text-embedding-3-large", "51.6"],
+        ["M3 Dense", "48.7"],
+        ["M3 Sparse", "57.5"],
+        ["M3 All (hybrid)", "61.7"]
+      ]
+    }
+  ],
+  "metrics": [
+    {"name": "nDCG@10", "meaning": "ranking quality over the top 10 results with graded relevance", "better": "higher", "context": "primary metric on MIRACL, MLDR, and NarrativeQA"},
+    {"name": "Recall@100", "meaning": "share of queries whose gold passage appears in the top 100", "better": "higher", "context": "primary metric on MKQA cross-lingual retrieval"},
+    {"name": "Recall@20", "meaning": "tighter recall variant of Recall@100", "better": "higher", "context": "auxiliary metric reported for MIRACL and MKQA"}
+  ],
+  "results_takeaways": [
+    {"claim": "Every M3 functionality beats every baseline; the hybrid of all three is best.", "evidence": "MIRACL 18-language avg nDCG@10: M3 All 71.5 vs mE5-large 66.6, mDPR 41.8, BM25 31.9.", "source": "Table 1"},
+    {"claim": "Self-knowledge distillation is what makes the sparse mode viable in a shared encoder.", "evidence": "Removing it drops sparse 53.9 → 36.7 while dense barely moves 69.2 → 68.7.", "source": "Table 5"},
+    {"claim": "On long documents the functionality roles flip and the hybrid gap widens.", "evidence": "MLDR: sparse 62.2 beats dense 52.5; NarrativeQA: M3 All 61.7 vs text-embedding-3-large 51.6, growing with length.", "source": "Tables 3, 4"}
+  ],
+  "remember": [
+    "One XLM-R encoder emits dense, sparse, and multi-vector embeddings at once.",
+    "The ensemble score s_inter is distilled back into each mode: self-KD.",
+    "Length-grouped split-batching grows batch size over 20× at 8192 tokens."
+  ],
+  "self_check": [
+    {"q": "Why do the three functionalities conflict without self-knowledge distillation?", "a": "They optimize different score geometries; naively averaged losses leave sparse near-random (36.7 nDCG@10 on MIRACL) while dense and sparse cannot substitute for each other."},
+    {"q": "What exactly is the teacher in self-knowledge distillation?", "a": "The model's own integrated score s_inter — a weighted sum of its three similarity scores — turned into a softmax target for each student head. No external model is involved."},
+    {"q": "How does training at 8192 tokens avoid OOM and still get enough negatives?", "a": "Length-grouped batches remove padding waste, split-batch plus gradient checkpointing shrink memory, and cross-GPU broadcasting shares the full negative set — together growing batch size over 20×."}
+  ],
+  "prerequisites_v2": [
+    {"concept": "contrastive learning", "one_line": "Train embeddings by pulling queries toward positives and pushing negatives apart", "learn": "contrastive-learning"},
+    {"concept": "knowledge distillation", "one_line": "Train a student to match a teacher's score distribution", "learn": "knowledge-distillation"},
+    {"concept": "text embeddings", "one_line": "Fixed-length vectors that capture text meaning for similarity search", "learn": "embeddings"}
+  ],
+  "time_to_read": {"quick": 5, "full": 12},
+  "diagram": {"mermaid": "flowchart LR\n  Q[Query q] --> E[One XLM-RoBERTa encoder]\n  E --> D[\"[CLS] -> dense vector\"]\n  E --> S[\"other tokens -> sparse weights\"]\n  E --> M[\"other tokens -> multi-vectors\"]\n  D --> I[\"s_inter = 1.0 d + 0.3 s + 1.0 m\"]\n  S --> I\n  M --> I\n  I --> K[\"self-KD: teacher distilled into each mode\"]\n  K --> R[\"MIRACL 71.5 / MLDR 65.0 / NarrativeQA 61.7\"]"},
+  "animation": {"src": "assets/anim/m3-embedding-acl2024.js", "caption": "One encoder, three retrieval modes: [CLS] becomes dense, other tokens become sparse weights and multi-vectors, and their ensemble score becomes the teacher that pulls all three to SOTA."},
+  "paper_figures": [
+    {
+      "file": "assets/figs/m3-embedding-acl2024/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left: dense-only pretraining scores. Right: the fine-tuning stage where the inter score (ensemble of dense, multi-vec, lex) is distilled back into all three.",
+      "caption": "Figure 2: Multi-stage training process of M3-Embedding with self-knowledge distillation."
+    },
+    {
+      "file": "assets/figs/m3-embedding-acl2024/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "Sampling grouped by length (128/1024/4096/8192), then split-batch per GPU with cross-GPU broadcasting of negatives.",
+      "caption": "Figure 3: Efficient Batching. (Data is grouped and sampled by length. Gradient-checkpointing and cross- GPU broadcasting are enabled to save memory.)"
+    },
+    {
+      "file": "assets/figs/m3-embedding-acl2024/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "On NarrativeQA the M3 dense advantage over jina-embeddings-v2 grows with sequence length: 19.3 vs 19.6 at 128 tokens flips to 48.7 vs 39.4 at 8192.",
+      "caption": "Figure 4: NarrativeQA with variant sequence length."
+    }
+  ]
+}

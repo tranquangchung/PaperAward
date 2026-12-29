@@ -1,0 +1,494 @@
+{
+  "id": "anyflow-eccv2026",
+  "title": "AnyFlow: Any-Step Video Diffusion Model with On-Policy Flow Map Distillation",
+  "authors": [
+    "Yuchao Gu",
+    "Guian Fang",
+    "Yuxin Jiang",
+    "Weijia Mao",
+    "Song Han",
+    "Han Cai",
+    "Mike Zheng Shou"
+  ],
+  "year": 2026,
+  "conference": "ECCV",
+  "venue": "ECCV 2026",
+  "domain": "vision",
+  "arxiv_id": "2605.13724",
+  "pdf_url": "https://arxiv.org/pdf/2605.13724",
+  "code_url": "https://github.com/NVLabs/AnyFlow",
+  "award": null,
+  "verified": true,
+  "difficulty": 5,
+  "time_to_read": {
+    "quick": 12,
+    "full": 45
+  },
+  "tldr": "AnyFlow distills video diffusion models into a flow map that predicts transitions between any pair of timesteps, so one model samples well at 4 steps and keeps improving at 32 steps instead of degrading.",
+  "one_liner": "A two-time flow map trained with on-policy backward simulation makes few-step video diffusion scale with any sampling budget.",
+  "idea_in_5": "Consistency distillation learns a single noise-to-sample jump, so quality degrades as test-time steps are added. AnyFlow instead learns a flow map: from a state at time t it predicts the state at any time r. Forward training builds the any-step ability, and on-policy backward simulation on self-rollouts removes exposure bias. Shortcut segments make simulating larger budgets cheaper. One model beats consistency baselines at 4 NFEs and keeps improving at 32.",
+  "problem": "Few-step video diffusion usually relies on consistency distillation, which replaces the flow-matching ODE with a consistency trajectory that jumps from a noisy state straight to clean data. Training on that trajectory makes the student good at the trajectory, not at the true ODE, so two things break: quality degrades as test-time steps grow (bidirectional consistency models drop from 82.96 overall at 4 NFEs to 79.80 at 32 NFEs in Table 2), and exposure bias accumulates because the student only ever trains on re-noised intermediates, not on its own rollouts. Causal variants such as Self-Forcing fix streaming but still cannot scale with the sampling budget.",
+  "why_it_matters": "Video generators are too slow to deploy, and distillation is the standard fix, but every fast model built so far forces a fixed step budget. AnyFlow is the first any-step video distillation framework: one checkpoint serves 4-step real-time apps and high-quality 32-step rendering, and it works for both bidirectional and causal backbones at 1.3B and 14B scales.",
+  "analogy": "Consistency distillation is like teaching a courier only the direct route home: add extra stops and they wander. AnyFlow teaches the courier every possible shortcut between any two landmarks, so any delivery route they follow stays on the map.",
+  "toy_example": "Suppose a teacher flow takes 50 Euler steps from noise z_1 to video z_0. A consistency student learns one giant jump z_t to z_0 and fails when you insert extra intermediate stops. AnyFlow's student learns a small function that, given (z_t, t, r), predicts z_r for every pair with r < t. A 4-step sampler asks for four such jumps; a 32-step sampler asks for 32 shorter jumps from the same weights, and each hop is still trained because backward simulation rehearses exactly those hops.",
+  "method": "AnyFlow builds on a rectified-flow video backbone (Wan2.1), where generation is the numerical integration of an ODE from noise time t=1 to data time t=0. The key change is what the student is asked to learn. Instead of a consistency function that maps any state to the endpoint, AnyFlow trains a flow map f_θ(z_t, t, r) that predicts the state at any later time r for 1 ≥ t > r ≥ 0, with the boundary condition f_θ(z_t, t, t) = z_t and the composition property that chaining flow-map segments reproduces the full sampling path. Two design constraints shape everything else. First, the flow map must be trainable with a regression objective, not a costly second-order one. Second, training must see the states the model itself produces at test time, otherwise few-step errors compound.\n\nThe MeanFlow objective resolves the first constraint. Writing the flow map as f_θ(z_t, t, r) = z_t − (t−r)·u_θ(z_t, r, t), the target for the average velocity u_θ follows from the identity u_θ(z_t, r, t) = v(z_t, t) − (t−r)·du_θ/dt, where du_θ/dt is the total derivative of the average velocity. Differentiating through the network with a Jacobian-vector product would be expensive and awkward under sharded training, so AnyFlow estimates du_θ/dt with a central finite difference: it builds z+ = z_t + εv and z− = z_t − εv and computes the difference of two forward evaluations divided by 2ε. The full Stage-1 loop therefore costs a few extra forward passes but stays compatible with FSDP. On top of the base objective, Stage 1 adds four refinements. Timestep conditioning is interpolated, g·emb(t) + (1−g)·emb′(r) with g = 0.25 and emb′ initialized from the pretrained embedding, because the zero-init variant forces the embedding norm to grow and over-saturates outputs. A time sampler weights t and r with w(t) = Beta(2,1.5), which beats uniform and normal densities in Figure 10. Guidance-fused training folds classifier-free guidance into the prediction itself, u = (1/g)(u_c − (1−g)·sg(u_∅)), so the distilled student needs no guidance evaluation at test time. An adaptive loss reweighting puts half the batch on the boundary case t = r and otherwise normalizes the target distance.\n\nStage 2 is on-policy distillation, where two losses work together. The distribution-matching loss follows DMD: the student's rollout state is noised back to a valid time level and the student's score is matched against the teacher's, with the gradient proportional to the difference of the two scores times the flow-map Jacobian. The novelty is the sampling procedure inside this stage, which the paper calls flow map backward simulation. Given a rollout budget N, the algorithm picks a time t, sets r = t − T/N, and simulates the path in three shortcut segments: learned flow-map jumps from T down to t, the target transition from t to r, then another flow-map jump from r down to 0; the loss at the final state is backpropagated through the whole chain. Crucially, N is randomized during training, so the same run rehearses every budget and the model can later be sampled at any NFE with the standard Euler scheduler. This contrasts with consistency backward simulation, which must re-noise intermediate states and whose cost explodes as the simulated budget grows.\n\nFor causal generation, AnyFlow trains on top of the FAR pipeline, which compresses context with asymmetric patchification (kernel 2 for the first three chunks, kernel 4 afterwards) and a non-uniform chunk partition that keeps the first chunk at size 1 so the first frame can condition image-to-video generation. KV caches are reused across rollouts. Because the flow map is trained on real data in Stage 1 rather than only through self-rollouts, continued fine-tuning on downstream data (robot manipulation, autonomous driving) works directly, which Self-Forcing-style models struggle to do.",
+  "experiments": "## Setup\n\nAnyFlow is trained on Wan2.1 in Diffusers on a synthetic dataset of 256K prompt-video pairs generated from Wan2.1-T2V-14B (up to 81 frames, 480×832). Stage 1 runs 6,000 iterations for the 1.3B model (batch 32) and 4,000 for 14B (batch 16) at lr 5e-5; Stage 2 runs 800 iterations at lr 2e-6. Both stages use LoRA rank 256. Evaluation is VBench for text-to-video and VBench-I2V for image-to-video, with counterparts re-evaluated under a unified protocol.\n\n## Main results (Table 3, VBench T2V)\n\nAt 14B bidirectional, AnyFlow scores 84.04 at 4 NFEs versus rCM's 83.73, and rises to 84.10 at 32 NFEs (the base teacher with 50×2 steps scores 83.74). The causal AnyFlow-FAR-14B reaches 84.05 at 4 NFEs and 84.41 at 32 NFEs, beating community causal models Krea-Realtime-14B (83.25 at 4 NFEs). At 1.3B, AnyFlow scores 83.48 at 4 NFEs and 83.96 at 32, ahead of rCM-1.3B (82.51) and Self-Forcing (83.39 at 4 NFEs, which does not scale).\n\n## The degradation story (Table 2)\n\nThe ablation isolates why consistency baselines fail at large budgets. Consistency ODE-Init with consistency backward simulation starts at 82.96 overall (bidirectional, 4 NFE) but falls to 79.80 at 32 NFEs. Flow map training with consistency backward simulation is flat (83.55 → 82.96). Flow map training with flow map backward simulation, the full method, goes 83.48/83.54 at 4 NFEs and 83.96/83.96 at 32 NFEs — the only configuration that combines strong few-step scores with further improvement as steps increase.\n\n## Image-to-video (Table 4)\n\nAnyFlow-FAR-14B reaches a VBench-I2V score of 87.87 with only 4 NFEs, matching Wan2.1-I2V-14B at 50×2 NFEs (87.71) and surpassing FastVideo-Wan2.2-A14B-Preview (86.82).\n\n## Cost and ablations (Tables 5, 10)\n\nOn 8×H100 with Wan2.1-1.3B, flow map backward simulation costs 15.7% (causal) and 22.5% (bidirectional) more per iteration than consistency backward simulation at 4 steps, but at 16 steps it is 43.4% and 47.0% cheaper, because shortcut segments replace long re-noised chains. The time-weight ablation shows Beta(2,1.5) is best across both architectures, and interpolated timestep conditioning keeps embedding norms stable where zero-init over-saturates.",
+  "key_equations": [
+    {
+      "latex": "f_\\theta(z_t, t, r) \\approx z_r, \\quad f_\\theta(z_t, t, t) = z_t",
+      "explanation": "The student is a two-time flow map: from a state at time t it predicts the state at any later time r, and returns the state unchanged when r equals t. Chaining such jumps for decreasing r reproduces the teacher's sampling trajectory, so any number of segments works with the same weights.",
+      "intuition": "Learn every shortcut between any two times, not one giant jump to the end.",
+      "symbols": [
+        {
+          "symbol": "f_\\theta",
+          "meaning": "Student flow-map network with parameters theta"
+        },
+        {
+          "symbol": "z_t",
+          "meaning": "Latent video state at noise time t"
+        },
+        {
+          "symbol": "r",
+          "meaning": "Target time the map jumps to, with r < t"
+        },
+        {
+          "symbol": "t",
+          "meaning": "Current noise time, 1 is noise and 0 is data"
+        }
+      ]
+    },
+    {
+      "latex": "u_\\theta(z_t, r, t) = v(z_t, t) - (t - r)\\,\\frac{d u_\\theta}{d t}",
+      "explanation": "The MeanFlow identity linking the teacher's instantaneous velocity v to the student's average velocity u over the interval from t to r. It converts the hard flow-map regression into training u against a target built from v and a total-derivative term, estimated by central finite differences on z ± εv.",
+      "intuition": "The average velocity equals the teacher's instantaneous velocity minus a drift correction.",
+      "symbols": [
+        {
+          "symbol": "u_\\theta",
+          "meaning": "Average-velocity head of the flow map"
+        },
+        {
+          "symbol": "v(z_t, t)",
+          "meaning": "Teacher's instantaneous velocity at time t"
+        },
+        {
+          "symbol": "\\frac{d u_\\theta}{d t}",
+          "meaning": "Total derivative of average velocity over time"
+        },
+        {
+          "symbol": "\\epsilon",
+          "meaning": "Small perturbation for the finite-difference estimate"
+        }
+      ]
+    },
+    {
+      "latex": "u = \\frac{1}{g}\\left(u_c - (1-g)\\,\\mathrm{sg}(u_\\emptyset)\\right)",
+      "explanation": "Guidance-fused training folds classifier-free guidance into the training target itself: u_c is the conditional and u_∅ the unconditional prediction, stop-gradient on the unconditional branch. The distilled student inherits guided behavior from its weights, so test-time sampling needs a single forward pass per step instead of two.",
+      "intuition": "Bake the guidance arithmetic into training so inference stays cheap.",
+      "symbols": [
+        {
+          "symbol": "u_c",
+          "meaning": "Conditional velocity prediction"
+        },
+        {
+          "symbol": "u_\\emptyset",
+          "meaning": "Unconditional velocity prediction"
+        },
+        {
+          "symbol": "g",
+          "meaning": "Classifier-free guidance scale"
+        },
+        {
+          "symbol": "\\mathrm{sg}(\\cdot)",
+          "meaning": "Stop-gradient operator"
+        }
+      ]
+    }
+  ],
+  "pseudocode": {
+    "lang": "text",
+    "code": "# Stage 1: forward flow-map training (MeanFlow objective)\nsample x ~ data, e ~ noise, t, r ~ w(t) with t > r\nz = (1 - t) * x + t * e;  v = e - x\nu_c, u_empty = network(z, emb(t), emb'(r))     # guidance-fused\nu = (1/g) * (u_c - (1-g) * stopgrad(u_empty))\nz_plus  = z + eps * v;  z_minus = z - eps * v\ndu_dt = (fn(z_plus,  t + eps, r) - fn(z_minus, t - eps, r)) / (2 * eps * g)\nu_tgt = v - (t - r) * du_dt\nloss = metric(u, stopgrad(u_tgt))\n# Stage 2: on-policy distillation with flow map backward simulation\nN ~ U(1, T);  t ~ U(0, N);  r = t - T / N      # N randomized each step\nz_T    = randn_like(x)                          # on-policy start state\nz_t    = flow_map(z_T, T, t)                    # WITH grad, shortcut jump\nz_r    = flow_map(z_t, t, r)                    # WITH grad, target transition\nz_hat0 = flow_map(z_r, r, 0)                    # WITH grad, shortcut jump\nloss = dmd_loss(z_hat0, teacher) + meanflow_loss\n# Test time: standard Euler scheduler over ANY number of steps",
+    "caption": "Condensed Algorithm 1-2: the MeanFlow regression with finite-difference derivative, then on-policy distillation where flow-map jumps are chained through the rollout and the distribution-matching loss is taken at the end, at a randomized budget N."
+  },
+  "walkthrough": [
+    {
+      "title": "Sample a time pair",
+      "what": "Draw t and r from the Beta(2,1.5)-weighted sampler with t > r; half the batch uses the boundary t = r.",
+      "why": "Covers every shortcut length the test-time scheduler might ask for, while the boundary case anchors stability."
+    },
+    {
+      "title": "Build the interpolant",
+      "what": "Mix data and noise into z = (1-t)x + t·e and compute the teacher velocity v = e - x.",
+      "why": "Standard rectified-flow construction; the student only ever sees states on the same family the teacher was pretrained on."
+    },
+    {
+      "title": "Fuse guidance in training",
+      "what": "Run conditional and unconditional predictions and combine them as u = (1/g)(u_c − (1−g)sg(u_∅)).",
+      "why": "The distilled weights already contain the guidance arithmetic, so sampling never pays for two passes."
+    },
+    {
+      "title": "Estimate the derivative",
+      "what": "Perturb z to z±εv, evaluate the network twice more, and take the central difference as du/dt.",
+      "why": "Replaces the Jacobian-vector product of exact MeanFlow with two cheap forward passes that survive FSDP sharding."
+    },
+    {
+      "title": "Regress the average velocity",
+      "what": "Train u toward u_tgt = v − (t−r)·du/dt with stop-gradient on the target and adaptive reweighting.",
+      "why": "This is the flow-map training signal that gives the model its any-step ability."
+    },
+    {
+      "title": "Roll out on-policy",
+      "what": "In Stage 2, from fresh noise, chain the learned flow-map jumps T→t→r→0, all with gradient, and backpropagate the DMD loss at the final state.",
+      "why": "Training on self-generated states removes the exposure bias that plagues re-noised consistency simulation."
+    },
+    {
+      "title": "Randomize the budget",
+      "what": "Pick the simulated N randomly every iteration while r = t − T/N.",
+      "why": "One training run rehearses 4-step and 32-step behavior at once, and larger simulated budgets become cheaper thanks to shortcuts."
+    },
+    {
+      "title": "Sample with any scheduler",
+      "what": "At inference, run the standard Euler schedule over however many steps the user wants.",
+      "why": "No trajectory-specific sampler is needed: quality rises steadily with the budget instead of collapsing."
+    }
+  ],
+  "results_table": {
+    "caption": "VBench T2V overall scores under a unified protocol; AnyFlow matches or exceeds baselines at 4 NFEs and keeps improving up to 32 (higher is better).",
+    "columns": [
+      "Model",
+      "Arch",
+      "NFEs",
+      "VBench",
+      "Source"
+    ],
+    "rows": [
+      [
+        "rCM-Wan2.1-1.3B",
+        "bidirectional",
+        "4",
+        "82.51",
+        "Table 3"
+      ],
+      [
+        "AnyFlow-Wan2.1-1.3B",
+        "bidirectional",
+        "4",
+        "83.48",
+        "Table 3"
+      ],
+      [
+        "Self-Forcing-Wan2.1-1.3B",
+        "causal",
+        "4",
+        "83.39",
+        "Table 3"
+      ],
+      [
+        "Krea-Realtime-14B",
+        "causal",
+        "4",
+        "83.25",
+        "Table 3"
+      ],
+      [
+        "AnyFlow-FAR-Wan2.1-14B",
+        "causal",
+        "4",
+        "84.05",
+        "Table 3"
+      ],
+      [
+        "AnyFlow-FAR-Wan2.1-14B",
+        "causal",
+        "32",
+        "84.41",
+        "Table 3"
+      ]
+    ],
+    "source": "Tables 2-3 of the paper"
+  },
+  "results_takeaways": [
+    {
+      "claim": "Only flow-map training with backward simulation combines strong few-step quality with test-time scaling",
+      "evidence": "Consistency ODE-Init + consistency BS drops 82.96 → 79.80 from 4 to 32 NFEs, while AnyFlow rises 83.48 → 83.96 (Table 2).",
+      "source": "Table 2"
+    },
+    {
+      "claim": "Best-in-class few-step video at 14B",
+      "evidence": "AnyFlow-FAR-14B scores 84.05 at 4 NFEs and 84.41 at 32 NFEs, beating Krea-Realtime-14B (83.25) and rCM-14B (83.73).",
+      "source": "Table 3"
+    },
+    {
+      "claim": "Four NFEs match a 50-step teacher on image-to-video",
+      "evidence": "VBench-I2V score 87.87 at 4 NFEs versus 87.71 for Wan2.1-I2V-14B at 50×2 NFEs.",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "Flow map predicts z_r from z_t for any pair, not just the endpoint.",
+    "Backward simulation rehearses the student's own rollout chains.",
+    "Randomizing the rollout budget N makes one model any-step."
+  ],
+  "self_check": [
+    {
+      "q": "Why do consistency-distilled video models get worse with more sampling steps?",
+      "a": "They were trained on a consistency trajectory built by re-noising, which drifts away from the true ODE; extra test-time steps move the sample further along the wrong trajectory, so Table 2 shows 82.96 falling to 79.80 from 4 to 32 NFEs."
+    },
+    {
+      "q": "How is the MeanFlow total derivative estimated without second-order machinery?",
+      "a": "By a central finite difference: perturb z by ±ε along the teacher velocity and take the difference of two extra forward evaluations divided by 2εg, which stays FSDP-compatible."
+    },
+    {
+      "q": "Why is flow map backward simulation cheaper at large budgets?",
+      "a": "It decomposes the rollout into shortcut segments with a single gradient hop, so simulating 16 steps reuses learned long jumps and costs 43.4% (causal) / 47.0% (bidirectional) less than consistency backward simulation."
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Flow map",
+      "explanation": "A network predicting the state at any target time r from a state at time t, instead of mapping everything to the final clean sample."
+    },
+    {
+      "term": "Backward simulation",
+      "explanation": "A training procedure that simulates a partial sampling trajectory and backpropagates the final-state loss through the simulated chain."
+    },
+    {
+      "term": "MeanFlow",
+      "explanation": "An objective that trains the average velocity over a time interval to satisfy an identity with the instantaneous velocity."
+    },
+    {
+      "term": "Exposure bias",
+      "explanation": "The gap between states seen in training and the model's own imperfect outputs at inference, which compounds over sampling steps."
+    },
+    {
+      "term": "NFE",
+      "explanation": "Number of function evaluations, the standard count of network calls a sampler makes."
+    }
+  ],
+  "keywords": [
+    {
+      "term": "Flow matching",
+      "meaning": "Train a velocity field transporting noise to data along interpolants",
+      "foundation": "flow-matching"
+    },
+    {
+      "term": "Knowledge distillation",
+      "meaning": "Compress a slow teacher model into a fast student",
+      "foundation": "knowledge-distillation"
+    },
+    {
+      "term": "Classifier-free guidance",
+      "meaning": "Amplify the conditional signal over the unconditional one at sampling",
+      "foundation": "classifier-free-guidance"
+    },
+    {
+      "term": "Denoising diffusion",
+      "meaning": "Generate by reversing a learned noise-corruption process",
+      "foundation": "diffusion"
+    },
+    {
+      "term": "LoRA",
+      "meaning": "Fine-tune with low-rank adapters instead of full weights",
+      "foundation": "peft-lora"
+    },
+    {
+      "term": "KV cache",
+      "meaning": "Reuse stored key-value pairs across causal generation steps",
+      "foundation": "kv-cache"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "VBench overall score",
+      "meaning": "Composite quality-plus-semantics score over 16 fine-grained video dimensions",
+      "better": "higher",
+      "context": "Text-to-video main benchmark (Tables 3-4)"
+    },
+    {
+      "name": "VBench-I2V score",
+      "meaning": "Quality and first-frame faithfulness for image-to-video generation",
+      "better": "higher",
+      "context": "Image-to-video comparison in Table 4"
+    },
+    {
+      "name": "NFE",
+      "meaning": "Number of network function evaluations per generated video",
+      "better": "lower for fixed quality",
+      "context": "The budget axis AnyFlow scales along; 4 to 32 in Tables 2-4"
+    }
+  ],
+  "prerequisites": "Familiarity with diffusion and flow-matching generative models, classifier-free guidance, and the basic idea of distilling a teacher into a few-step student helps; the paper is readable without deep knowledge of video architectures.",
+  "prerequisites_v2": [
+    {
+      "concept": "Flow matching",
+      "one_line": "Regress a velocity field that transports noise to data.",
+      "learn": "flow-matching"
+    },
+    {
+      "concept": "Denoising diffusion",
+      "one_line": "Forward noise corruption plus a learned reverse process.",
+      "learn": "diffusion"
+    },
+    {
+      "concept": "Classifier-free guidance",
+      "one_line": "Trade unconditional likelihood for conditional fidelity at sampling time.",
+      "learn": "classifier-free-guidance"
+    },
+    {
+      "concept": "Knowledge distillation",
+      "one_line": "Train a student to imitate a larger teacher model.",
+      "learn": "knowledge-distillation"
+    },
+    {
+      "concept": "LoRA",
+      "one_line": "Low-rank adapters make fine-tuning cheap.",
+      "learn": "peft-lora"
+    }
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  A[Wan2.1 flow-matching teacher] --> B[Stage 1: forward flow-map training on synthetic data]\n  B --> C[MeanFlow loss with finite-difference derivative and fused guidance]\n  C --> D[Stage 2: on-policy distillation]\n  D --> E[Flow map backward simulation: student flow-map jumps T to t, t to r, r to 0, all with grad]\n  D --> F[DMD score-matching loss on noised rollout]\n  E --> G[Distilled any-step student]\n  F --> G\n  G --> H[Any NFE with standard Euler scheduler]\n  G --> I[Continued training on downstream data]",
+    "caption": "The two-stage recipe: forward flow-map training installs any-step ability, on-policy distillation with backward simulation removes test-time error, and the result samples at any budget."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/anyflow-eccv2026/fig4.png",
+      "label": "Figure 4",
+      "section": "method",
+      "what_to_see": "Left: the pipeline overview - the student u_theta(z_t', t, r) feeds forward flow map training on synthetic data and on-policy distillation from the teacher. Top right: the MeanFlow regression with the target u_tgt built from v and d u_tgt/dt. Bottom right: backward simulation where the learned flow-map jumps z_T -> z_t -> z_r -> z_0, all with gradient, are chained, and the distribution matching loss is taken at the end of the chain.",
+      "caption": "Figure 4 | Overview of the AnyFlow Pipeline. AnyFlow enables any-step video generation by jointly learning forward flow map training from synthetic data and on-policy distillation with flow map backward simulation under teacher guidance."
+    },
+    {
+      "file": "assets/figs/anyflow-eccv2026/fig5.png",
+      "label": "Figure 5",
+      "section": "method",
+      "what_to_see": "Top: consistency backward simulation chains endpoint jumps with re-noising, and all but the last hop is detached. Bottom: flow map backward simulation decomposes the full Euler rollout into shortcut segments; every jump is the learned flow map with gradient, and the distillation loss is taken at the end of the simulated chain.",
+      "caption": "Figure 5 | Comparison of Backward Simulation Paradigms. (a) Consistency backward simulation and sampling both follow consistency trajectories, where truncated gradients are used to reduce training cost of on-policy distillation. (b) Flow map backward simulation enables efficient simulation of Euler sampling trajectories. It decomposes the full rollout trajectory into shortcut segments to reduce the training cost of on-policy distillation."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/anyflow-eccv2026.js",
+    "caption": "AnyFlow in six scenes: the consistency degradation curve, the flow-map formulation, the MeanFlow training loop, the two-stage pipeline, the shortcut backward simulation, and headline VBench numbers."
+  },
+  "tags": [
+    "video generation",
+    "distillation",
+    "flow matching",
+    "consistency models",
+    "few-step sampling",
+    "causal diffusion"
+  ],
+  "read_first": [],
+  "read_next": [],
+  "reading_guide": "Read the introduction for the degradation phenomenon (Figure 1), then Section 3 for the MeanFlow objective, Section 4 for backward simulation, and Table 2 for the key ablation.",
+  "discussion_questions": [
+    "Would AnyFlow still scale with steps if Stage 1 used uniform time sampling instead of Beta(2,1.5)?",
+    "How would you extend flow map backward simulation to distilling both text-to-video and image-to-video in one causal model?",
+    "What breaks first if the synthetic training data distribution drifts far from the base model's pretraining distribution?"
+  ],
+  "impact": "First any-step video diffusion distillation framework, covering bidirectional and causal backbones at 1.3B and 14B, with code released; it turns the fixed-step-budget constraint of consistency distillation into a free test-time scaling knob for video.",
+  "limitations": "Flow map training relies on external (synthetic) data, so the training distribution can differ from the base model's pretraining distribution, introducing mild distribution shift such as smoother textures; this would be mitigated by training on the same data used to pretrain the base model.",
+  "sources": [
+    "https://arxiv.org/abs/2605.13724",
+    "https://doi.org/10.1007/978-3-032-37235-2_10",
+    "https://github.com/NVLabs/AnyFlow"
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/anyflow-eccv2026/fig4.png",
+    "source": "Figure 4 of the paper",
+    "steps": [
+      {
+        "caption": "AnyFlow trains one flow-map model with two stages: forward flow map training on synthetic data, then on-policy distillation where the student simulates its own trajectory under teacher guidance.",
+        "focus": null
+      },
+      {
+        "caption": "The student is a flow map $u_\\theta(z_t, t, r)$ that jumps from noise time $t$ to any later time $r$, so the same model can sample with few or many steps.",
+        "focus": [
+          [
+            0.008,
+            0.27,
+            0.148,
+            0.47
+          ]
+        ]
+      },
+      {
+        "caption": "For the forward stage, a teacher video model generates clips and prompts; these synthetic samples are stored in the training dataset.",
+        "focus": [
+          [
+            0.335,
+            0.205,
+            0.435,
+            0.4
+          ]
+        ]
+      },
+      {
+        "caption": "In forward flow map training, the student's prediction is regressed toward the target $u_{tgt}$, the average velocity estimated by central finite differences, with the teacher velocity detached.",
+        "focus": [
+          [
+            0.573,
+            0.315,
+            0.725,
+            0.475
+          ],
+          [
+            0.718,
+            0.23,
+            0.988,
+            0.46
+          ]
+        ]
+      },
+      {
+        "caption": "In on-policy distillation the student starts from noise $z_T$ and simulates its own Euler path to $\\hat{z}_{t'}$, so training sees the states the model actually produces.",
+        "focus": [
+          [
+            0.435,
+            0.7,
+            0.48,
+            0.77
+          ],
+          [
+            0.53,
+            0.655,
+            0.68,
+            0.83
+          ],
+          [
+            0.68,
+            0.7,
+            0.82,
+            0.78
+          ]
+        ]
+      },
+      {
+        "caption": "Each simulated state is scored by the teacher's real velocity field (frozen) and a fake one trained with LoRA; the gap $s_{real} - s_{fake}$ drives distribution matching.",
+        "focus": [
+          [
+            0.75,
+            0.585,
+            0.918,
+            0.75
+          ],
+          [
+            0.75,
+            0.755,
+            0.918,
+            0.92
+          ]
+        ]
+      },
+      {
+        "caption": "Gradients flow backward through the whole flow map chain $z_T \\to z_t \\to z_r \\to z_0$; LoRA parts update while the rest stays frozen, so few-step sampling keeps improving with more steps.",
+        "focus": [
+          [
+            0.515,
+            0.83,
+            0.86,
+            0.95
+          ]
+        ]
+      }
+    ]
+  }
+}

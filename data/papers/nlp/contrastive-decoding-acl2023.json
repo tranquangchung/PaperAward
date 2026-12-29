@@ -1,0 +1,835 @@
+{
+  "id": "contrastive-decoding-acl2023",
+  "title": "Contrastive Decoding: Open-ended Text Generation as Optimization",
+  "authors": [
+    "Xiang Lisa Li",
+    "Ari Holtzman",
+    "Daniel Fried",
+    "Percy Liang",
+    "Jason Eisner",
+    "Tatsunori Hashimoto",
+    "Luke Zettlemoyer",
+    "Mike Lewis"
+  ],
+  "year": 2023,
+  "conference": "ACL",
+  "venue": "ACL 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "decoding",
+    "text-generation",
+    "inference",
+    "language-models"
+  ],
+  "difficulty": 2,
+  "arxiv_id": "2210.15097",
+  "pdf_url": "https://arxiv.org/pdf/2210.15097",
+  "code_url": "https://github.com/XiangLi1999/ContrastiveDecoding",
+  "tldr": "Decode with two LMs: score tokens by how much a big expert prefers them over a small amateur, keeping only expert-plausible tokens. Zero training; beats nucleus, top-k and typical decoding on coherence and MAUVE across news, Wikipedia and stories.",
+  "why_it_matters": "Open-ended generation is where language models are weakest, and earlier fixes meant retraining or heavier search. CD shows the decode-time objective itself is the lever: add a small foil model and the big model's repetition and drift shrink, with zero training and no extra data. It became the template for a family of inference-time contrastive methods for LLMs.",
+  "problem": "Open-ended text generation from a short prompt has two failure modes that pull in opposite directions. Greedy and beam search maximize next-token probability, so they collapse into repetition and safe cliches. Nucleus and top-k sampling restore lexical diversity but let low-probability tails derail coherence. Training-time fixes are expensive and leave the decode-time objective untouched.",
+  "one_liner": "Score each candidate token by expert-minus-amateur log-probability, filter to the expert's plausible head, then beam-search the contrast.",
+  "analogy": "Like a picky food critic comparing two cooks: praise a dish only if the expert chef makes it far better than the apprentice - but never praise anything neither chef would serve. The critic rewards the expert's edge, filtered by the expert's own standards.",
+  "idea_in_5": "Small models fail loudly at open-ended generation - repetition, drift, cliches - more than big ones. Subtract the small model's log-probabilities and the shared failure patterns cancel, leaving what the expert uniquely likes. Pure subtraction breaks: garbage tokens the amateur hates score huge, and trivial tokens both models love score near zero. A plausibility constraint keeps only tokens near the expert's maximum, fixing both pathologies. Beam search then maximizes the contrast - no training, two forward passes per token.",
+  "keywords": [
+    {
+      "term": "Contrastive decoding",
+      "meaning": "decode by maximizing expert-minus-amateur log-probability",
+      "foundation": "decoding"
+    },
+    {
+      "term": "Expert LM",
+      "meaning": "the large frozen model whose preferences are rewarded",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "Amateur LM",
+      "meaning": "small frozen model whose bad habits get subtracted",
+      "foundation": "language-modeling"
+    },
+    {
+      "term": "Plausibility constraint",
+      "meaning": "keep only tokens within alpha of the expert's top probability",
+      "foundation": "decoding"
+    },
+    {
+      "term": "Beam search",
+      "meaning": "keep the k best partial sequences while decoding",
+      "foundation": "decoding"
+    },
+    {
+      "term": "Nucleus sampling",
+      "meaning": "sample from the smallest token set reaching probability p",
+      "foundation": null
+    },
+    {
+      "term": "Temperature",
+      "meaning": "sharpen or flatten a distribution before scoring or sampling",
+      "foundation": "softmax"
+    },
+    {
+      "term": "MAUVE",
+      "meaning": "embedding-based similarity between generated and human text pools",
+      "foundation": "llm-evaluation"
+    }
+  ],
+  "prerequisites": "Familiarity with autoregressive language models, next-token sampling strategies (greedy, top-k, nucleus), and beam search. No training concepts are needed - this is a pure inference-time method.",
+  "method": "Open-ended generation asks a language model to continue from a short prompt into a long, self-consistent passage. The standard recipes fail in two opposite directions: greedy or beam search maximizes the next-token probability and collapses into repetition, while nucleus or top-k sampling restores variety by letting the tail of the distribution speak, which wrecks coherence. Contrastive Decoding (CD) keeps the same trained models but changes the objective they are optimized over at decode time.\n\n## Two frozen models\n\nThe method runs an expert LM (e.g. OPT-13B or GPT-2 XL) and a much smaller amateur LM (e.g. OPT-125M or GPT-2 small) from the same family. The empirical anchor: failure modes of open-ended generation - repetition, drift, cliches - are far more common in small LMs than in large ones, because small models have not learned the rare but high-quality behaviors and have not fully unlearned their surface habits. If both models are run on the same prefix and their next-token log-probabilities are subtracted, patterns both models share (basic grammar, common collocations) largely cancel, and what remains is what only the expert favors. Formally the sequence-level objective is the contrastive log-likelihood $\\mathcal{L}_{\\text{CD}}$: the expert's log-probability of the continuation minus the amateur's, $\\log p_{\\text{exp}}(x_{\\text{cont}} \\mid x_{\\text{pre}}) - \\log p_{\\text{ama}}(x_{\\text{cont}} \\mid x_{\\text{pre}})$.\n\n## The objective alone breaks: false positives and false negatives\n\nTwo pathologies show why subtraction cannot stand alone. A false positive: at one decode step the paper's example gives the nonsense token 'NetMessage' expert probability $3 \\times 10^{-9}$ against amateur $8 \\times 10^{-14}$ - a contrast of $10.6$, higher than the contrast for plausible continuations like '1961' or 'Hawaii'. A decoder that only maximizes the contrast happily emits garbage. A false negative: after 'unic' both models put about $0.99$ on '#orn', so the contrast is $6 \\times 10^{-4}$, nearly zero; a trivially correct token scores below every interesting continuation. The fix is a plausibility constraint: keep only tokens whose expert probability is at least $\\alpha$ times the maximum expert probability at that step, with $\\alpha = 0.1$, and give every other token score $-\\infty$. The constraint is self-scaling: when the expert is confident, its distribution is peaked, the head shrinks to one or two tokens, the contrast is effectively switched off, and the obvious token wins; when the expert spreads probability mass, the head is wide and the contrast does the deciding.\n\n## Beam search over the CD-score\n\nThe sequence objective factorizes because both LMs are autoregressive: $p_{\\text{lm}}(x_{\\text{cont}} \\mid x_{\\text{pre}}) = \\prod_i p_{\\text{lm}}(x_i \\mid x_{<i})$, so the constrained maximum decomposes into per-step CD-scores - the log-ratio of expert to amateur probability for tokens inside the head, $-\\infty$ otherwise. The decoder maximizes the accumulated score with beam search (width 5 in the paper).\n\n## Three design choices shape the amateur\n\nScale: section 7.1 shows a bigger expert-amateur gap keeps improving results, while using the identical model as both expert and amateur produces highly repetitive text, and a trigram amateur caps MAUVE at 0.73. Temperature: the amateur's distribution is temperature-scaled - $\\tau = 0.5$ for GPT-2 and $\\tau = 1.0$ for OPT - and section 7.2 finds results robust for $\\tau$ in roughly $[0.5, 1.5]$, because a sharper amateur exaggerates its own bad habits and makes the contrast cleaner. Context: at the first generated token the amateur only sees the last prompt token $x_n$, not the full 32-word prefix, while the expert sees everything; since the amateur cannot track the topic, topic coherence survives only on the expert side and the contrast rewards it.\n\n## Reading it as pragmatic communication\n\nThe paper frames CD through Gricean pragmatics: a good continuator is informative and high quality, and subtracting the amateur's predictions upweights the informative part. Special cases confirm the framing: a uniform amateur recovers max-probability decoding, an n-gram amateur with tiny temperature becomes soft n-gram blocking, and the same LM with a restricted amateur context recovers MMI decoding from 2016. No training, no fine-tuning, no extra data - only two forward passes per decoded token.",
+  "key_equations": [
+    {
+      "name": "Autoregressive factorization",
+      "latex": "p_{\\text{lm}}(x_{\\text{cont}} \\mid x_{\\text{pre}}) = \\prod_{i=n+1}^{n+m} p_{\\text{lm}}(x_i \\mid x_{<i})",
+      "intuition": "Any decoder builds the continuation one token at a time, conditioned on everything before it - which is what makes the contrast decompose per step.",
+      "symbols": [
+        {
+          "symbol": "x_{\\text{pre}}",
+          "meaning": "the prompt (first $n$ tokens)"
+        },
+        {
+          "symbol": "x_{\\text{cont}}",
+          "meaning": "the generated continuation ($m$ tokens)"
+        },
+        {
+          "symbol": "p_{\\text{lm}}",
+          "meaning": "any language model's next-token distribution"
+        },
+        {
+          "symbol": "x_i",
+          "meaning": "the $i$-th generated token"
+        },
+        {
+          "symbol": "x_{<i}",
+          "meaning": "all tokens before position $i$"
+        },
+        {
+          "symbol": "n, m",
+          "meaning": "prompt length and continuation length"
+        }
+      ],
+      "explanation": "Both the expert and the amateur factorize this way, so their log-ratio over the whole continuation is a sum of per-token log-ratios - the sequence-level contrastive objective becomes something beam search can maximize."
+    },
+    {
+      "name": "Contrastive objective",
+      "latex": "\\mathcal{L}_{\\text{CD}}(x_{\\text{cont}}, x_{\\text{pre}}) = \\log p_{\\text{exp}}(x_{\\text{cont}} \\mid x_{\\text{pre}}) - \\log p_{\\text{ama}}(x_{\\text{cont}} \\mid x_{\\text{pre}})",
+      "intuition": "Subtract the small model's log-likelihood: shared patterns cancel, and what survives is the behavior only the expert has.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}_{\\text{CD}}",
+          "meaning": "the contrastive sequence-level objective to maximize"
+        },
+        {
+          "symbol": "p_{\\text{exp}}",
+          "meaning": "expert LM probability (e.g. OPT-13B, GPT-2 XL)"
+        },
+        {
+          "symbol": "p_{\\text{ama}}",
+          "meaning": "amateur LM probability (e.g. OPT-125M, GPT-2 small)"
+        },
+        {
+          "symbol": "x_{\\text{cont}}, x_{\\text{pre}}",
+          "meaning": "the candidate continuation and the prompt"
+        }
+      ],
+      "explanation": "Repetition and drift are more common in small LMs, so their log-probabilities are relatively inflated there; subtracting them down-weights exactly the failure patterns. What remains is the expert's preferred continuation - the 'contrast' in contrastive decoding."
+    },
+    {
+      "name": "Plausibility constraint",
+      "latex": "\\mathcal{V}_{\\text{head}}(x_{<i}) = \\{ x_i \\in \\mathcal{V} : p_{\\text{exp}}(x_i \\mid x_{<i}) \\geq \\alpha \\max_{w} p_{\\text{exp}}(w \\mid x_{<i}) \\}",
+      "intuition": "Only keep tokens the expert ranks within a factor alpha of its favorite; garbage can never win on contrast alone.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{V}_{\\text{head}}",
+          "meaning": "the set of admissible next tokens at this step"
+        },
+        {
+          "symbol": "\\mathcal{V}",
+          "meaning": "the full vocabulary"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "threshold ratio, set to $0.1$ in the paper"
+        },
+        {
+          "symbol": "\\max_{w} p_{\\text{exp}}(w \\mid x_{<i})",
+          "meaning": "the expert's highest next-token probability at this step"
+        }
+      ],
+      "explanation": "Kills the false positive ('NetMessage': contrast $10.6$ but expert probability $3\\times10^{-9}$ gets filtered out) and protects the false negative ('#orn': contrast $6\\times10^{-4}$ but both models are near-certain, so the head has collapsed to it). Relative to the max, the filter adapts to how uncertain the expert is."
+    },
+    {
+      "name": "Constrained optimization",
+      "latex": "\\max_{x_{\\text{cont}}} \\mathcal{L}_{\\text{CD}}(x_{\\text{cont}}, x_{\\text{pre}}) \\quad \\text{s.t.} \\quad x_i \\in \\mathcal{V}_{\\text{head}}(x_{<i})",
+      "intuition": "Search for the continuation with the highest expert-minus-amateur contrast among plausible continuations only.",
+      "symbols": [
+        {
+          "symbol": "x_{\\text{cont}}",
+          "meaning": "the continuation being optimized"
+        },
+        {
+          "symbol": "\\mathcal{L}_{\\text{CD}}",
+          "meaning": "contrastive objective from above"
+        },
+        {
+          "symbol": "\\mathcal{V}_{\\text{head}}(x_{<i})",
+          "meaning": "plausibility set at each step"
+        }
+      ],
+      "explanation": "This is the paper's stated goal - open-ended text generation as optimization. The constraint applies per token, so the optimum must be found step by step with a search algorithm rather than a single argmax."
+    },
+    {
+      "name": "CD-score (token level)",
+      "latex": "\\text{CD-score}(x_i; x_{<i}) = \\log \\frac{p_{\\text{exp}}(x_i \\mid x_{<i})}{p_{\\text{ama}}(x_i \\mid x_{<i})} \\ \\text{ if } x_i \\in \\mathcal{V}_{\\text{head}}(x_{<i}), \\quad -\\infty \\text{ otherwise}",
+      "intuition": "The factorized per-token score beam search actually accumulates; filtered tokens get score minus infinity.",
+      "symbols": [
+        {
+          "symbol": "\\text{CD-score}(x_i; x_{<i})",
+          "meaning": "score of token $x_i$ after prefix $x_{<i}$"
+        },
+        {
+          "symbol": "p_{\\text{exp}}, p_{\\text{ama}}",
+          "meaning": "expert and amateur next-token probabilities"
+        },
+        {
+          "symbol": "\\mathcal{V}_{\\text{head}}",
+          "meaning": "plausibility set from the previous equation"
+        }
+      ],
+      "explanation": "Because both LMs are autoregressive, the log of the sequence contrast is a sum of these per-token log-ratios. Maximizing accumulated CD-score under the constraint is exactly maximizing the constrained objective, greedily per step via beam search."
+    },
+    {
+      "name": "Truncated-context contrast",
+      "latex": "\\log \\frac{p_{\\text{exp}}(x_{\\text{cont}} \\mid x_{1:n})}{p_{\\text{ama}}(x_{\\text{cont}} \\mid x_n)}",
+      "intuition": "The amateur sees only the last prompt token, so only the expert's topic tracking survives the contrast.",
+      "symbols": [
+        {
+          "symbol": "x_{1:n}",
+          "meaning": "the full $n$-token prompt (seen by the expert)"
+        },
+        {
+          "symbol": "x_n",
+          "meaning": "the last prompt token only (seen by the amateur)"
+        },
+        {
+          "symbol": "x_{\\text{cont}}",
+          "meaning": "the generated continuation"
+        }
+      ],
+      "explanation": "A small model conditioned on one token cannot follow the topic, so any topic-coherent continuation gets a low amateur probability and a high contrast. This is the paper's 'restricted amateur context' variant; with the same LM and no restriction it reduces to MMI decoding."
+    },
+    {
+      "name": "Diversity metric",
+      "latex": "\\text{div} = \\prod_{n=2}^{4} \\frac{|\\text{unique } n\\text{-grams}(x_{\\text{cont}})|}{|\\text{total } n\\text{-grams}(x_{\\text{cont}})|}",
+      "intuition": "Product of unique-n-gram fractions over orders 2-4; repetition drags it toward zero.",
+      "symbols": [
+        {
+          "symbol": "\\text{div}",
+          "meaning": "diversity score (higher = more lexically varied)"
+        },
+        {
+          "symbol": "n",
+          "meaning": "n-gram order, ranging over $\\{2,3,4\\}$"
+        },
+        {
+          "symbol": "x_{\\text{cont}}",
+          "meaning": "the generated continuation"
+        }
+      ],
+      "explanation": "Measures whether the output repeats itself. Greedy decoding scores 0.08 or lower; CD matches or slightly trails nucleus and typical here, trading a little diversity for much better coherence and MAUVE."
+    },
+    {
+      "name": "Coherence metric",
+      "latex": "\\text{coh}(x_{\\text{pre}}, x_{\\text{cont}}) = \\frac{\\text{Emb}(x_{\\text{pre}}) \\cdot \\text{Emb}(x_{\\text{cont}})}{\\lVert \\text{Emb}(x_{\\text{pre}}) \\rVert \\cdot \\lVert \\text{Emb}(x_{\\text{cont}}) \\rVert}",
+      "intuition": "Cosine similarity of SimCSE embeddings - how closely the continuation stays on the prompt's topic.",
+      "symbols": [
+        {
+          "symbol": "\\text{coh}",
+          "meaning": "coherence score (higher = more on-topic)"
+        },
+        {
+          "symbol": "\\text{Emb}(\\cdot)",
+          "meaning": "SimCSE sentence embedding"
+        },
+        {
+          "symbol": "x_{\\text{pre}}, x_{\\text{cont}}",
+          "meaning": "prompt and continuation"
+        }
+      ],
+      "explanation": "The paper's main automatic measure of drift. CD reaches 0.69 on wikitext and story with both OPT-13B and GPT-2 XL, above every baseline's best (0.64 / 0.64)."
+    }
+  ],
+  "experiments": "## Setup\n\nThree open-ended domains: Wikinews (news), WikiText-103 (Wikipedia), and BookCorpus Project Gutenberg (stories). The prompt is the first 32 words of each passage and the model decodes 256 tokens. Experts: OPT-13B, OPT-6.7B, GPT-2 XL (1.5B); amateurs: OPT-125M, GPT-2 small (100M). Hyperparameters: $\\alpha = 0.1$, amateur temperature $\\tau = 1.0$ (OPT) or $0.5$ (GPT-2), beam width 5. Baselines: max-probability (greedy/beam), top-k ($k=50$), nucleus sampling ($p=0.95$), typical decoding ($\\tau=0.95$), and contrastive search (CSS).\n\n## Main results (Table 1)\n\nCD wins on MAUVE and coherence in every domain and at every scale. With OPT-13B on wikitext: CD MAUVE 0.91 / coh 0.69 vs the best baseline (nucleus 0.89 / 0.55, typical 0.86 / 0.58); on story: CD 0.94 / 0.62 vs typical 0.91 / 0.46. With GPT-2 XL the pattern repeats: CD story 0.94 / 0.64, wikitext 0.92 / 0.69. Diversity is close to the samplers: OPT-13B story div 0.89 (CD) vs 0.93-0.95 (nucleus/typical), and the gap shrinks as the expert grows - on story with GPT-2 XL div is 0.83 vs 0.96, while with OPT-13B it is 0.89 vs 0.95. Greedy decoding collapses on diversity everywhere (0.01-0.08).\n\n## Human evaluation (Table 2)\n\nMTurk pairwise judgments of fluency and coherence. For coherence, CD is preferred over nucleus sampling 2.6x as often as the reverse and over typical decoding 6.4x. Example cell: wikitext, GPT-2 XL vs nucleus - 71.4% prefer CD (significant), 8.3% same, 20.2% prefer nucleus; fluency 54.8% / 8.3% / 36.9%. Against typical decoding the margins widen: wikitext GPT-2 XL coherence 88.7% / 4.6% / 6.7%, fluency 70.3% / 8.2% / 21.5%.\n\n## Ablations\n\nScale (section 7.1, Figure 2): a bigger expert-amateur gap keeps improving results; the identical model as both expert and amateur is highly repetitive, and a trigram amateur caps MAUVE at 0.73. Temperature (section 7.2, Figure 3): results are robust for $\\tau \\in [0.5, 1.5]$. Search vs sampling and the constraint (Table 4, 1.5B): CD with beam search scores div 0.89 / MAUVE 0.92 / coh 0.69 / PPL 17.77, CD with sampling 0.81 / 0.85 / 0.68 / 18.48, and removing the plausibility constraint collapses quality - MAUVE 0.01, coh 0.23, PPL 2e5 (div saturates at 1.0 because the text is garbage, not diverse). Human eval of the ablations (Table 5) agrees: beam search beats sampling for coherence 53.5% vs 42.4% at 1.5B, and giving the amateur the full prompt context instead of only the last token is slightly worse (coherence 42.4% vs 40.4%).",
+  "limitations": "CD needs two models in memory and two forward passes per decoded token, so inference costs roughly double the expert-only baselines. Diversity stays slightly below nucleus and typical decoding. The sequence-level objective is only optimized greedily per step, so there is no global optimum guarantee. Evaluation covers open-ended continuations only - not QA, code, or translation - and the expert and amateur are assumed to come from the same model family. The amateur's role is heuristic: which small model, temperature, and context work best are tuned per family rather than derived.",
+  "impact": "CD made decode-time optimization a mainstream idea: instead of retraining, you change what the frozen model is optimized over at inference. It seeded a family of contrastive and inference-time alignment methods - contrasting against weaker models, against the model's own earlier states, or against prompts - and its pragmatic framing (a good continuator is informative yet high quality) is widely cited. The plausibility constraint and the truncated-context amateur remain standard tricks in later decoding papers, and the open-source implementation is a common baseline in generation-quality studies.",
+  "reading_guide": "Read sections 3.1-3.2 first for the contrast objective and the two pathologies (false positives and false negatives) - the whole method follows from them. Sections 3.3-3.4 give the beam-search formulation and the three amateur design choices; skip the derivations on a first pass. Section 6 (Tables 1-2) is the evidence; Table 4 and section 7 are the ablations that tell you which design choices actually matter. If you only need the recipe: $\\alpha = 0.1$, $\\tau \\in [0.5, 1.0]$, amateur context = last token, beam width 5.",
+  "discussion_questions": [
+    "When is the extra forward pass of an amateur worth it versus a single tuned sampler like nucleus or typical decoding?",
+    "Does the contrast survive when expert and amateur come from different families or were trained on different data?",
+    "How would you set the threshold alpha adaptively per step instead of a fixed 0.1?",
+    "Could the amateur's failure patterns be synthesized - a prompted weak model, or the expert itself at low temperature - instead of trained into a smaller model?",
+    "What happens when the expert is itself the source of repetition or bias - does subtracting a smaller version of the same model amplify those biases?"
+  ],
+  "glossary": [
+    {
+      "term": "Expert LM",
+      "explanation": "The large frozen model (OPT-13B, GPT-2 XL) whose preferences define quality; its probabilities form the numerator of the contrast."
+    },
+    {
+      "term": "Amateur LM",
+      "explanation": "The small frozen model (OPT-125M, GPT-2 small) whose habits get subtracted; repetition and drift live mostly here."
+    },
+    {
+      "term": "Plausibility constraint",
+      "explanation": "Restricts candidates to tokens whose expert probability is at least alpha times the step's maximum, so contrast can never select garbage."
+    },
+    {
+      "term": "CD-score",
+      "explanation": "Per-token expert-minus-amateur log-probability, minus infinity outside the head; the value beam search accumulates."
+    },
+    {
+      "term": "MAUVE",
+      "explanation": "Distribution-similarity score between generated and reference text pools computed from embeddings; higher is better."
+    },
+    {
+      "term": "Nucleus sampling",
+      "explanation": "Sample from the smallest token set whose cumulative probability reaches p; the paper's baseline uses p = 0.95."
+    },
+    {
+      "term": "Typical decoding",
+      "explanation": "Sample tokens whose surprisal is close to the distribution's entropy; baseline p = 0.95."
+    },
+    {
+      "term": "Contrastive search (CSS)",
+      "explanation": "Greedy decoding scoring by expert probability minus a look-ahead probability from the same model - a different contrast, same spirit."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2210.15097",
+    "https://aclanthology.org/2023.acl-long.687/",
+    "https://github.com/XiangLi1999/ContrastiveDecoding"
+  ],
+  "verified": true,
+  "time_to_read": {
+    "quick": 10,
+    "full": 30
+  },
+  "read_first": [
+    "nucleus-sampling-iclr2020"
+  ],
+  "read_next": [
+    "speculative-decoding-icml2023",
+    "gpt2-openai2019"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  P[\"Prompt x_1:n (32 words)\"] --> E[\"Expert LM (OPT-13B / GPT-2 XL)\"]\n  P --> A[\"Amateur LM, last token only (tau-scaled)\"]\n  E --> H[\"Head filter: p_exp >= alpha * max, alpha = 0.1\"]\n  H --> C[\"CD-score = log p_exp - log p_ama, else -inf\"]\n  A --> C\n  C --> B[\"Beam search, width 5\"]\n  B --> T[\"Next token; repeat for 256 tokens\"]"
+  },
+  "animation": {
+    "src": "assets/anim/contrastive-decoding-acl2023.js",
+    "caption": "From prompt to contrast: filter to the expert's plausible head, subtract the amateur's log-probs, beam-search the CD-score."
+  },
+  "toy_example": "One decode step, using the paper's own numbers. Suppose the expert's favorite token has probability 0.3, so with $\\alpha = 0.1$ the head keeps everything above $0.03$. '1961' has expert probability $0.1$ - it survives. The nonsense token 'NetMessage' has expert probability $3\\times10^{-9}$ but amateur $8\\times10^{-14}$, a contrast of $10.6$ that would beat '1961' if unconstrained - the head deletes it. At the other extreme, after 'unic' both models give '#orn' about $0.99$, so its contrast is only $6\\times10^{-4}$; but because the expert is confident, the head has shrunk to roughly that one token, and the constraint protects it. Contrast picks among the plausible; the head decides what counts as plausible.",
+  "walkthrough": [
+    {
+      "title": "Load two frozen LMs",
+      "what": "Expert (OPT-13B or GPT-2 XL) and amateur (OPT-125M or GPT-2 small) from the same family; tokenize the 32-word prompt.",
+      "why": "The amateur supplies the failure patterns to subtract; no training happens anywhere."
+    },
+    {
+      "title": "Score with the expert",
+      "what": "Run the expert over the full prefix and generated tokens so far to get its next-token distribution.",
+      "why": "Every candidate token needs an expert probability for both the head filter and the numerator."
+    },
+    {
+      "title": "Build the plausibility head",
+      "what": "Keep tokens with $p_{\\text{exp}}$ at least $\\alpha = 0.1$ times the max expert probability; score everything else $-\\infty$.",
+      "why": "Blocks false positives like 'NetMessage' while leaving room for diverse good tokens."
+    },
+    {
+      "title": "Score with the amateur",
+      "what": "Run the small model - temperature-scaled ($\\tau = 0.5$ GPT-2, $1.0$ OPT), and at step one conditioned only on the last prompt token.",
+      "why": "Its bad habits cancel; its blind topic-tracking makes coherence count only when the expert has it."
+    },
+    {
+      "title": "Compute CD-scores",
+      "what": "For each surviving token take $\\log p_{\\text{exp}} - \\log p_{\\text{ama}}$.",
+      "why": "The per-token factorization of the contrastive objective - the value beam search accumulates."
+    },
+    {
+      "title": "Beam search",
+      "what": "Keep the 5 best partial sequences by accumulated CD-score and expand each with its top candidates.",
+      "why": "Maximizes the sequence-level contrast instead of picking one token greedily per step."
+    },
+    {
+      "title": "Decode 256 tokens",
+      "what": "Repeat until the continuation reaches 256 tokens or an end token; return the top beam.",
+      "why": "Produces the full open-ended passage evaluated on diversity, MAUVE and coherence."
+    }
+  ],
+  "pseudocode": "# Step 1: load frozen expert LM (e.g. OPT-13B) and amateur LM (e.g. OPT-125M); tokenize prompt x_1:n (32 words)\n# Step 2: for each beam, compute the expert's next-token distribution p_exp over prefix + generated tokens\n# Step 3: V_head = { t : p_exp(t) >= alpha * max_w p_exp(w) }, alpha = 0.1; all other tokens get score -inf\n# Step 4: compute the amateur distribution p_ama with temperature tau (0.5 GPT-2, 1.0 OPT);\n#         at the first generated token, condition the amateur on x_n only\n# Step 5: CD-score(t) = log p_exp(t) - log p_ama(t) for t in V_head, else -inf\n# Step 6: keep the top-5 beams by accumulated CD-score; expand each with its best candidates\n# Step 7: repeat steps 2-6 until 256 tokens are decoded; return the highest-scoring sequence",
+  "results_tables": [
+    {
+      "caption": "Automatic evaluation with OPT-13B: diversity / MAUVE / coherence per domain (wikinews, wikitext, story).",
+      "columns": [
+        "Decoding",
+        "wikinews div",
+        "wikinews MAUVE",
+        "wikinews coh",
+        "wikitext div",
+        "wikitext MAUVE",
+        "wikitext coh",
+        "story div",
+        "story MAUVE",
+        "story coh"
+      ],
+      "rows": [
+        [
+          "max prob",
+          "0.08",
+          "0.3",
+          "0.65",
+          "0.03",
+          "0.08",
+          "0.63",
+          "0.02",
+          "0.05",
+          "0.51"
+        ],
+        [
+          "top-k (50)",
+          "0.91",
+          "0.92",
+          "0.64",
+          "0.72",
+          "0.77",
+          "0.64",
+          "0.91",
+          "0.9",
+          "0.51"
+        ],
+        [
+          "nucleus (0.95)",
+          "0.92",
+          "0.92",
+          "0.62",
+          "0.92",
+          "0.89",
+          "0.55",
+          "0.93",
+          "0.91",
+          "0.48"
+        ],
+        [
+          "typical (0.95)",
+          "0.94",
+          "0.9",
+          "0.59",
+          "0.89",
+          "0.86",
+          "0.58",
+          "0.95",
+          "0.91",
+          "0.46"
+        ],
+        [
+          "CSS",
+          "0.92",
+          "0.87",
+          "0.59",
+          "0.87",
+          "0.77",
+          "0.52",
+          "0.81",
+          "0.78",
+          "0.47"
+        ],
+        [
+          "CD",
+          "0.94",
+          "0.94",
+          "0.69",
+          "0.91",
+          "0.91",
+          "0.69",
+          "0.89",
+          "0.94",
+          "0.62"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Automatic evaluation with GPT-2 XL (1.5B): diversity / MAUVE / coherence per domain.",
+      "columns": [
+        "Decoding",
+        "wikinews div",
+        "wikinews MAUVE",
+        "wikinews coh",
+        "wikitext div",
+        "wikitext MAUVE",
+        "wikitext coh",
+        "story div",
+        "story MAUVE",
+        "story coh"
+      ],
+      "rows": [
+        [
+          "max prob",
+          "0.04",
+          "0.14",
+          "0.65",
+          "0.02",
+          "0.05",
+          "0.62",
+          "0.01",
+          "0.03",
+          "0.49"
+        ],
+        [
+          "top-k (50)",
+          "0.92",
+          "0.88",
+          "0.64",
+          "0.87",
+          "0.79",
+          "0.61",
+          "0.91",
+          "0.87",
+          "0.51"
+        ],
+        [
+          "nucleus (0.95)",
+          "0.94",
+          "0.9",
+          "0.6",
+          "0.92",
+          "0.87",
+          "0.57",
+          "0.94",
+          "0.91",
+          "0.46"
+        ],
+        [
+          "typical (0.95)",
+          "0.95",
+          "0.91",
+          "0.56",
+          "0.95",
+          "0.84",
+          "0.53",
+          "0.96",
+          "0.88",
+          "0.43"
+        ],
+        [
+          "CSS",
+          "0.93",
+          "0.82",
+          "0.62",
+          "0.86",
+          "0.75",
+          "0.59",
+          "0.88",
+          "0.78",
+          "0.48"
+        ],
+        [
+          "CD",
+          "0.92",
+          "0.94",
+          "0.69",
+          "0.89",
+          "0.92",
+          "0.69",
+          "0.83",
+          "0.94",
+          "0.64"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Human evaluation (MTurk pairwise): fraction preferring CD, tie, or the baseline. * = significant at p < 0.05.",
+      "columns": [
+        "Pairing",
+        "CD better (coh)",
+        "same",
+        "baseline better (coh)",
+        "CD better (flu)",
+        "same",
+        "baseline better (flu)"
+      ],
+      "rows": [
+        [
+          "wikitext, GPT-2 XL vs nucleus",
+          "0.714*",
+          "0.083",
+          "0.202",
+          "0.548",
+          "0.083",
+          "0.369"
+        ],
+        [
+          "wikitext, OPT-13B vs nucleus",
+          "0.556",
+          "0.202",
+          "0.242",
+          "0.419",
+          "0.197",
+          "0.384"
+        ],
+        [
+          "wikinews, GPT-2 XL vs nucleus",
+          "0.708*",
+          "0.042",
+          "0.25",
+          "0.583*",
+          "0.12",
+          "0.297"
+        ],
+        [
+          "story, GPT-2 XL vs nucleus",
+          "0.636*",
+          "0.045",
+          "0.318",
+          "0.404",
+          "0.106",
+          "0.49"
+        ],
+        [
+          "wikitext, GPT-2 XL vs typical",
+          "0.887*",
+          "0.046",
+          "0.067",
+          "0.703*",
+          "0.082",
+          "0.215"
+        ],
+        [
+          "wikinews, OPT-13B vs typical",
+          "0.693*",
+          "0.099",
+          "0.208",
+          "0.49",
+          "0.297",
+          "0.214"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Ablations at 1.5B: beam search vs sampling, and removing the plausibility constraint (-V_head).",
+      "columns": [
+        "Variant",
+        "div",
+        "MAUVE",
+        "coh",
+        "PPL"
+      ],
+      "rows": [
+        [
+          "CD (search)",
+          "0.89",
+          "0.92",
+          "0.69",
+          "17.77"
+        ],
+        [
+          "CD (sample)",
+          "0.81",
+          "0.85",
+          "0.68",
+          "18.48"
+        ],
+        [
+          "CD (full)",
+          "0.89",
+          "0.92",
+          "0.69",
+          "17.77"
+        ],
+        [
+          "CD (-V_head)",
+          "1.0",
+          "0.01",
+          "0.23",
+          "2e5"
+        ]
+      ],
+      "source": "Table 4"
+    },
+    {
+      "caption": "Human evaluation of ablations: A = first method listed, B = second. Coherence and fluency vote fractions.",
+      "columns": [
+        "Pairing",
+        "A better (coh)",
+        "same",
+        "B better (coh)",
+        "A better (flu)",
+        "same",
+        "B better (flu)"
+      ],
+      "rows": [
+        [
+          "1.5B: CD (search) vs CD (sample)",
+          "0.535",
+          "0.04",
+          "0.424",
+          "0.434",
+          "0.333",
+          "0.232"
+        ],
+        [
+          "13B: CD (search) vs CD (sample)",
+          "0.465",
+          "0.162",
+          "0.374",
+          "0.475",
+          "0.131",
+          "0.394"
+        ],
+        [
+          "1.5B: CD (full context) vs CD (-context)",
+          "0.424",
+          "0.172",
+          "0.404",
+          "0.364",
+          "0.283",
+          "0.354"
+        ]
+      ],
+      "source": "Table 5"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "MAUVE",
+      "meaning": "embedding-based distribution similarity between generated and human reference text pools",
+      "better": "higher",
+      "context": "Tables 1 and 4"
+    },
+    {
+      "name": "coh",
+      "meaning": "cosine similarity of SimCSE embeddings between prompt and continuation; measures topic drift",
+      "better": "higher",
+      "context": "Tables 1, 2 and 4"
+    },
+    {
+      "name": "div",
+      "meaning": "product over n-gram orders 2-4 of the unique-n-gram fraction; measures lexical diversity",
+      "better": "higher",
+      "context": "Tables 1 and 4"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "CD beats greedy, top-k, nucleus, typical and CSS on MAUVE and coherence across all three domains and both expert scales.",
+      "evidence": "OPT-13B wikitext coh 0.69 vs 0.64 best baseline; GPT-2 XL story MAUVE 0.94 vs 0.91",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Humans prefer CD's coherence 2.6x more than nucleus sampling and 6.4x more than typical decoding.",
+      "evidence": "MTurk pairwise votes across 3 domains and 2 model families; e.g. 88.7% vs 6.7% for typical on wikitext",
+      "source": "Table 2"
+    },
+    {
+      "claim": "The plausibility constraint is not optional - removing it collapses generation quality.",
+      "evidence": "Without V_head, MAUVE drops 0.92 to 0.01, coh 0.69 to 0.23, PPL explodes to 2e5",
+      "source": "Table 4"
+    }
+  ],
+  "remember": [
+    "Subtract the small model's log-probs; what remains is the expert's best behavior.",
+    "Without the plausibility constraint, contrast rewards garbage like 'NetMessage'.",
+    "Bigger expert-amateur gap, sharper amateur temperature, truncated amateur context: all help."
+  ],
+  "self_check": [
+    {
+      "q": "Why doesn't plain subtraction of log-probabilities work alone?",
+      "a": "False positives: implausible tokens the amateur hates more get huge contrast ('NetMessage': 10.6). False negatives: tokens both models nearly always produce score about 0 ('#orn': 6e-4). The head filter fixes both."
+    },
+    {
+      "q": "What happens to the candidate pool when the expert is highly confident?",
+      "a": "It shrinks to about one token, so the contrast is neutralized and the trivially correct token is emitted - exactly the behavior needed after 'unic'."
+    },
+    {
+      "q": "Why condition the amateur on only the last prompt token?",
+      "a": "The amateur cannot track the topic, so topic coherence survives only in the expert's probability; the contrast then rewards text that stays on topic."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Autoregressive generation",
+      "one_line": "Left-to-right, token-by-token sampling from a trained LM.",
+      "learn": "autoregressive-generation"
+    },
+    {
+      "concept": "Decoding strategies",
+      "one_line": "Greedy, beam search, top-k, nucleus - how tokens become text.",
+      "learn": "decoding"
+    },
+    {
+      "concept": "Softmax and temperature",
+      "one_line": "Turning scores into distributions; temperature sharpens or flattens.",
+      "learn": "softmax"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/contrastive-decoding-acl2023/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Two frozen language models compete: a large expert and a small amateur. Contrastive decoding picks tokens where they differ most, amplifying the expert's good behavior and canceling the amateur's failure patterns."
+      },
+      {
+        "caption": "Generation starts from the prompt: \"Barack Obama was born in Honolulu, Hawaii. He was born in\" — the models now have to agree on the next token.",
+        "focus": [[0.0, 0.575, 1.0, 0.67]]
+      },
+      {
+        "caption": "The frozen expert LM (GPT-2 XL) scores every candidate next token with probability $p_{\\mathrm{EXP}}$; the top candidates are listed inside the dashed box.",
+        "focus": [[0.06, 0.0, 0.58, 0.305]]
+      },
+      {
+        "caption": "A much smaller frozen amateur LM (GPT-2 small) from the same family gives its own distribution $p_{\\mathrm{AMA}}$ for the same candidates.",
+        "focus": [[0.06, 0.325, 0.58, 0.59]]
+      },
+      {
+        "caption": "The contrastive score $\\log p_{\\mathrm{EXP}} - \\log p_{\\mathrm{AMA}}$ ranks tokens: 1961 wins at 4.13, while Washington scores -0.73 because the amateur also likes it.",
+        "focus": [[0.585, 0.095, 0.995, 0.50]]
+      },
+      {
+        "caption": "The payoff: greedy decoding repeats the prompt, nucleus sampling drifts off topic, and contrastive decoding stays on it — \"1961 to a Kenyan father...\".",
+        "focus": [[0.0, 0.685, 1.0, 1.0]]
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/contrastive-decoding-acl2023/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Expert and amateur next-token distributions side by side; the grey box ranks tokens by log p_exp minus log p_ama, and the continuations show greedy repeating, nucleus drifting, and CD staying on topic.",
+      "caption": "Figure 1: Contrastive decoding exploits the contrasts between expert and amateur LM of different sizes by choosing tokens that maximize their log-likelihood difference. CD produces high-quality text that amplifies the good expert behavior and diminishes the undesired amateur behavior."
+    },
+    {
+      "file": "assets/figs/contrastive-decoding-acl2023/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Every expert-amateur size pair as one cell; diversity and MAUVE climb as the expert grows relative to the amateur.",
+      "caption": "Figure 2: Generation quality when applying contrastive decoding to expert and amateur LMs of different scales (§7.1). We explore the expert-amateur combination within GPT-2 family (OPT family results in the appendix). We find the larger scale gap between the expert and the amateur LMs, the more text quality improves."
+    },
+    {
+      "file": "assets/figs/contrastive-decoding-acl2023/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "MAUVE against diversity as the amateur temperature tau moves; the dots labelled 0.5 to 1.0 sit high, the extreme taus collapse.",
+      "caption": "Figure 3: Ablation studies for amateur temperature τ (§7.2). The figure shows how MAUVE and diversity score change as we vary the τ values, labeled next to each dot. We find that τ ∈[0.5, 1.0] robustly result in high generation quality. For main results we use τ = 0.5 for GPT-2 and τ = 1.0 for OPT."
+    },
+    {
+      "file": "assets/figs/contrastive-decoding-acl2023/fig6.png",
+      "label": "Figure 6",
+      "section": "results",
+      "what_to_see": "The same scale-gap heatmaps for both model families; within a family the wider the expert-amateur gap, the brighter the cell.",
+      "caption": "Figure 6: Generation quality when applying contrastive decoding to expert and amateur LMs of different scales (§7.1). The left two plots explore the expert-amateur combination within GPT-2 family. The right two plots explore size combination in the OPT family. We find that within the same LM family, the larger scale gap between the expert LM versus the amateur LM, the more text quality improves."
+    }
+  ]
+}

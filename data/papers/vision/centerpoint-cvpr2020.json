@@ -1,0 +1,1097 @@
+{
+  "id": "centerpoint-cvpr2020",
+  "title": "Center-based 3D Object Detection and Tracking",
+  "authors": [
+    "Tianwei Yin",
+    "Xingyi Zhou",
+    "Philipp Krähenbühl"
+  ],
+  "year": 2020,
+  "conference": "CVPR",
+  "venue": "CVPR 2020",
+  "domain": "vision",
+  "award": null,
+  "tags": [
+    "3D object detection",
+    "LiDAR",
+    "autonomous driving",
+    "anchor-free",
+    "3D tracking",
+    "bird's-eye view"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "2006.11275",
+  "pdf_url": "https://arxiv.org/pdf/2006.11275",
+  "code_url": "https://github.com/tianweiy/CenterPoint",
+  "tldr": "Objects are points, not anchors: a 2D CNN detects center heatmaps on bird's-eye-view features and regresses full 3D boxes; cheap two-stage refinement plus velocity-based tracking set new state of the art on Waymo and nuScenes.",
+  "why_it_matters": "Self-driving cars perceive the world mostly through LiDAR, and the 2020 state of the art was a set of anchor-based 3D detectors: anchor boxes placed at each location (two per location in the Waymo setup), matched against ground truth with IoU thresholds. CenterPoint showed that much of that machinery can be replaced by one center heatmap. An object is just its center point; the network predicts where centers are and regresses the rest. The detector became simpler and better on both major benchmarks - 80.2 vehicle mAP on Waymo test and 65.5 NDS on nuScenes - and it tracked objects for free, because each detection already carries a velocity vector.",
+  "prerequisites": "## Background needed\n\n- 2D object detection basics: bounding boxes, non-maximum suppression (NMS), average precision (foundation: papers `yolo-cvpr2016`, `faster-rcnn-neurips2015`).\n- Convolutional neural networks on regular grids - the detection head here is a plain 2D CNN (foundation: convolution).\n- What a LiDAR point cloud is: thousands of 3D points $(x, y, z, intensity)$ per frame, plus the idea of voxelizing space into a grid.\n- Bird's-eye-view (BEV) representation: a top-down map grid covering roughly $\\pm 75\\,m$ around the car.\n\n## Helpful but not required\n\n- CenterNet for 2D anchor-free detection - the heatmap-and-regress idea is imported directly from it (`fcos-iccv2019` on this site covers the same family).\n- Kalman filters, only to appreciate what the velocity-based tracker replaces.\n- Focal loss for class imbalance (`focal-loss-iccv2017`).",
+  "problem": "## The anchor problem in 3D\n\nIn 2020, the best LiDAR 3D detectors (VoxelNet, PointPillars and their descendants) followed the 2D recipe: pre-define a large set of 3D box anchors at every grid location - different sizes, heights, and yaw angles - label each anchor positive or negative by its IoU with ground truth, and classify/refine per anchor. This design has three costs:\n\n1. **Rotation misfit.** Anchors are axis-aligned with the ego-vehicle. On a straight road that is fine, but when the car turns, every object rotates in the vehicle frame and axis-aligned anchors cannot cover rotated vehicles or pedestrians - exactly the safety-critical cases (Figure 1, bottom row).\n2. **Hyperparameter debt.** Anchor sizes, yaw sets, and positive/negative IoU thresholds must be tuned per dataset; PV-RCNN alone uses different thresholds for vehicles and pedestrians.\n3. **Wasted computation.** Hundreds of anchor boxes per location, most of them instantly discarded.\n\nThe paper asks: can we drop anchors entirely and represent, detect, and *track* 3D objects with points instead - and be better at the same time?",
+  "method": "## Overview\n\nCenterPoint deletes the anchor machinery and represents every object by its center point. A 3D backbone (VoxelNet or PointPillars) encodes the LiDAR point cloud into a map-view feature tensor. On top of that map sits a small 2D-CNN detection head with three jobs: predict a per-class heatmap of object centers, regress the full box geometry from each center, and predict a velocity vector for tracking. At inference, local maxima of the heatmap are the candidate objects; each is decoded into a full 3D bounding box. A second stage inspects the predicted box geometry itself to re-score and refine every box, and tracking becomes a pure post-processing step built on the predicted velocities.\n\n## Why centers beat anchors\n\nAnchors in 3D are axis-aligned with the ego-vehicle frame. Driving straight is fine, but during a left turn every object rotates relative to the car, and axis-aligned anchors fail to cover rotated vehicles and pedestrians - the safety-critical cases shown in Figure 1. A center is rotation invariant: a point looks the same from every heading. Deleting anchors also deletes anchor matching: no positive/negative IoU thresholds per class, no anchor size sweep. One center and one Gaussian blob replace the entire anchor design.\n\n## Center heatmaps\n\nThe head predicts a $K$-channel heatmap on the map-view grid, one channel per class. Each ground-truth box drops a 2D Gaussian at its projected center, with standard deviation derived from the object's width and length and floored by a constant, so small objects get point-like targets and large ones get wider blobs. Because centers occupy a tiny fraction of the map, every channel is trained with focal loss, which down-weights the flood of easy background cells.\n\n## Regression heads\n\nA parallel set of channels regresses box geometry, evaluated with an $L_1$ loss only at ground-truth center locations: a sub-voxel offset that refines the center beyond grid resolution, the height of the box center above the ground plane, the log of the three box dimensions, the yaw angle encoded as a $(\\sin, \\cos)$ pair to avoid the discontinuity at $\\pm\\pi$, and the 2D velocity vector read from the current and previous map-view features.\n\n## Inference\n\nLocal maxima of each class channel become candidate centers after non-maximum suppression. From the center feature vector the box is decoded directly: offsets refine $(x, y)$, the height channel lifts the box off the ground - essential for buses and stacked objects - and exponentiating the log-dimension channels gives physical sizes.\n\n## Two-stage refinement\n\nA second stage costs under ten percent of runtime and buys about two mAP. For each candidate box it samples point features at five 3D locations: the box center and the centers of its four vertical faces. These are bilinearly interpolated from the map-view tensor and fed to an MLP that predicts an IoU-guided confidence - the regression target is the box's actual overlap with ground truth, linearly rescaled - plus a refinement of the box itself. Surface features are informative because LiDAR points landing inside a box mean the box hugs the object. Final confidence is the geometric mean of the heatmap score and the refined score; the top 500 boxes survive.\n\n## Tracking without a tracker\n\nEach detection already carries a constant-velocity vector, so matching frames needs no Kalman filter and no appearance model: project every current center backwards by its velocity into the previous frame, greedily pair the closest current-to-past centers, and keep unmatched tracks for three frames before deleting them. This beats a Kalman-filter tracker by 3.7 AMOTA on nuScenes while costing 1 ms instead of 73 ms.\n\n## Training setup\n\nBackbones and schedules follow prior work. Two-stage training samples 128 boxes per image at a 1:1 positive-to-negative ratio, positives chosen at a 0.55 IoU threshold. Runtimes are measured on an Intel Core i7 with a Titan RTX.",
+  "key_equations": [
+    {
+      "latex": "Y_{xyc} = \\exp\\left(-\\frac{(x-\\hat{x})^2 + (y-\\hat{y})^2}{2\\sigma^2}\\right)",
+      "explanation": "The heatmap target. Every ground-truth box stamps a 2D Gaussian onto class channel $c$ at its projected center $(\\hat{x}, \\hat{y})$; every other cell decays toward 0 with distance. Cells near the center carry high target values, distant cells near 0, and the width of the blob is set by $\\sigma$.",
+      "intuition": "Turning “is there a car here?” into a smooth field: the network need not land exactly on the center cell – any nearby cell earns partial credit.",
+      "symbols": [
+        {
+          "symbol": "Y_{xyc}",
+          "meaning": "heatmap target at grid cell (x, y) for class channel c"
+        },
+        {
+          "symbol": "(\\hat{x}, \\hat{y})",
+          "meaning": "bird's-eye-view coordinates of the ground-truth object center"
+        },
+        {
+          "symbol": "\\sigma",
+          "meaning": "Gaussian standard deviation (blob width), set by the object size"
+        },
+        {
+          "symbol": "c",
+          "meaning": "class channel index (vehicle, pedestrian, ...)"
+        }
+      ]
+    },
+    {
+      "latex": "\\sigma = \\max(f(w, l), \\tau) \\quad \\mathrm{with} \\quad \\tau = 2",
+      "explanation": "How wide each Gaussian is. $f$ maps the object's width $w$ and length $l$ to a standard deviation, so big vehicles paint wide blobs and pedestrians paint small ones; the floor $\\tau = 2$ cells keeps even the tiniest object a visible target rather than a single spike.",
+      "intuition": "Scale-aware targets: a truck and a pedestrian should not be held to the same pixel-exactness standard, and nothing should be so sharp that quantization makes it impossible to learn.",
+      "symbols": [
+        {
+          "symbol": "\\sigma",
+          "meaning": "standard deviation of the center Gaussian"
+        },
+        {
+          "symbol": "f(w, l)",
+          "meaning": "function of object width w and length l giving the blob width"
+        },
+        {
+          "symbol": "w, l",
+          "meaning": "object width and length in meters"
+        },
+        {
+          "symbol": "\\tau",
+          "meaning": "minimum std floor, 2 grid cells in the paper"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{p} = \\left(x_c + o_x,\\; y_c + o_y,\\; z_g + h_g,\\; e^{s_x},\\; e^{s_y},\\; e^{s_z},\\; \\sin\\alpha,\\; \\cos\\alpha\\right)",
+      "explanation": "Decoding a candidate center into a full 3D box. $(x_c, y_c)$ is the grid cell; the offset $(o_x, o_y)$ refines it to sub-voxel precision; $z_g$ is the ground height at that cell and $h_g$ lifts the box center above it; the log-dimensions $s$ are exponentiated back to meters; yaw is read from the $(\\sin\\alpha, \\cos\\alpha)$ pair. Every value comes out of the feature vector at the center cell – no anchors anywhere.",
+      "intuition": "One feature vector per object holds the whole box: position correction, height, physical size, heading, all at once – a box is a point plus a few numbers.",
+      "symbols": [
+        {
+          "symbol": "\\hat{p}",
+          "meaning": "decoded 3D bounding box"
+        },
+        {
+          "symbol": "(x_c, y_c)",
+          "meaning": "coarse grid-cell coordinates of the detected center"
+        },
+        {
+          "symbol": "(o_x, o_y)",
+          "meaning": "sub-voxel offset refining the center position"
+        },
+        {
+          "symbol": "z_g",
+          "meaning": "ground-plane height at the center cell"
+        },
+        {
+          "symbol": "h_g",
+          "meaning": "height of the box center above the ground plane"
+        },
+        {
+          "symbol": "s_x, s_y, s_z",
+          "meaning": "regressed log-dimensions of the box"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "yaw angle, predicted as sin/cos pair to avoid the ±π discontinuity"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathcal{L}_{reg} = \\frac{1}{N}\\sum_{i=1}^{N} \\left\\| y_i - \\hat{y}_i \\right\\|_1",
+      "explanation": "The regression loss. Only the $N$ locations that matched ground-truth centers contribute; $y_i$ stacks all regression channels (offset, height, log-dims, sin/cos yaw, velocity) and $\\hat{y}_i$ is what the network predicts there. L1 rather than L2 keeps one badly-off outlier from dominating the gradient.",
+      "intuition": "Teach geometry only where objects actually are – background cells carry the heatmap loss, object centers carry the shape loss, and the two never interfere.",
+      "symbols": [
+        {
+          "symbol": "\\mathcal{L}_{reg}",
+          "meaning": "regression loss term"
+        },
+        {
+          "symbol": "N",
+          "meaning": "number of ground-truth center locations (positive samples)"
+        },
+        {
+          "symbol": "y_i",
+          "meaning": "ground-truth regression vector at center i"
+        },
+        {
+          "symbol": "\\hat{y}_i",
+          "meaning": "predicted regression vector at center i"
+        }
+      ]
+    },
+    {
+      "latex": "FL(p) = -(1 - p)^{\\gamma} \\log p",
+      "explanation": "Focal loss on every heatmap channel, imported from CenterNet. $p$ is the network's predicted probability that a cell is an object center; $(1-p)^\\gamma$ shrinks the loss of easy cells (high $p$), which is essential because over $99\\%$ of map cells are background. The paper does not state the exact values of $\\gamma$ and $\\alpha$; it only says it uses focal loss.",
+      "intuition": "Centers are rare spots on a huge grid – cross-entropy drowns in background; focal loss makes the network work on hard cells, not memorize “everything is background.”",
+      "symbols": [
+        {
+          "symbol": "FL(p)",
+          "meaning": "focal loss for one cell"
+        },
+        {
+          "symbol": "p",
+          "meaning": "predicted probability that the cell is a center"
+        },
+        {
+          "symbol": "\\gamma",
+          "meaning": "focusing exponent (2 in the paper); down-weights easy cells"
+        },
+        {
+          "symbol": "\\alpha",
+          "meaning": "class-balance weight per channel"
+        }
+      ]
+    },
+    {
+      "latex": "I = \\min\\left(1, \\max\\left(0,\\; 2\\,\\mathrm{IoU}_t - 0.5\\right)\\right)",
+      "explanation": "Paper Equation (1): how the second stage turns a box's overlap with ground truth into a training target. Raw IoU is in $[0, 1]$ but the rescaled $I$ saturates: any box with IoU at least $0.75$ against a positive gets target 1, and boxes below IoU 0.25 get target 0. This spreads scores across the useful range instead of crowding near zero.",
+      "intuition": "Don't ask the second stage ‘is there a box here?’ again – ask ‘how well does this exact box fit?’, and compress the answer so the score is discriminative.",
+      "symbols": [
+        {
+          "symbol": "I",
+          "meaning": "rescaled IoU-guided score target in [0, 1]"
+        },
+        {
+          "symbol": "\\mathrm{IoU}_t",
+          "meaning": "raw 3D intersection-over-union of the proposal with ground truth"
+        }
+      ]
+    },
+    {
+      "latex": "L_{score} = -I_t \\log(\\hat{I}_t) - (1 - I_t)\\log(1 - \\hat{I}_t)",
+      "explanation": "Paper Equation (2): binary cross-entropy between the rescaled target $I_t$ from Equation (1) and the network's predicted score $\\hat{I}_t$. Unlike the heatmap head, this loss runs on the five-point-sampled features of each candidate box, and it is class-agnostic – geometry quality, not category.",
+      "intuition": "A dedicated second opinion on each proposed box: the classifier that watches the object's five surfaces knows better whether the box truly hugs the points than the map-cell feature alone.",
+      "symbols": [
+        {
+          "symbol": "L_{score}",
+          "meaning": "score loss of the second stage"
+        },
+        {
+          "symbol": "I_t",
+          "meaning": "rescaled IoU target (Equation 1) for the matched ground truth"
+        },
+        {
+          "symbol": "\\hat{I}_t",
+          "meaning": "network-predicted IoU-guided score"
+        }
+      ]
+    },
+    {
+      "latex": "\\hat{Q}_t = \\sqrt{\\hat{Y}_t \\, \\hat{I}_t}",
+      "explanation": "Final detection confidence: the geometric mean of the first-stage heatmap score $\\hat{Y}_t$ (‘is there a center here?’) and the second-stage IoU-guided score $\\hat{I}_t$ (‘is the refined box good?’). A box only survives ranking if both agree it is real; NMS then keeps the top 500.",
+      "intuition": "Two independent votes – the map view and the local surface features – multiplied together, so a confident heatmap on a badly-fitting box cannot slip through.",
+      "symbols": [
+        {
+          "symbol": "\\hat{Q}_t",
+          "meaning": "final confidence of detection t after both stages"
+        },
+        {
+          "symbol": "\\hat{Y}_t",
+          "meaning": "first-stage heatmap (center) score"
+        },
+        {
+          "symbol": "\\hat{I}_t",
+          "meaning": "second-stage IoU-guided score"
+        }
+      ]
+    },
+    {
+      "latex": "c_{t-1} \\approx c_t - \\mathbf{v}_t",
+      "explanation": "The whole tracker. Each detection carries a velocity $\\mathbf{v}_t$ regressed from consecutive map-view features; to link frame $t$ to frame $t-1$, project every current center backwards by its velocity and greedily pair each past center with its nearest projected current center. Unmatched tracks live on for $T = 3$ frames (SORT-style) before deletion – no Kalman filter, no appearance model, no learned association.",
+      "intuition": "If the detector already knows how fast each object moves, tracking is just arithmetic: step the points backwards in time and match the closest pairs.",
+      "symbols": [
+        {
+          "symbol": "c_t",
+          "meaning": "center position of a track at frame t"
+        },
+        {
+          "symbol": "c_{t-1}",
+          "meaning": "center position matched in the previous frame"
+        },
+        {
+          "symbol": "\\mathbf{v}_t",
+          "meaning": "predicted constant velocity vector of the object"
+        },
+        {
+          "symbol": "T",
+          "meaning": "frames an unmatched track is kept (3)"
+        }
+      ]
+    }
+  ],
+  "experiments": "## Benchmarks\n\n- **Waymo Open Dataset** (L1/L2 difficulty): 798 training / 202 validation sequences, 64-beam LiDAR, ~180k points per 0.1 s, X/Y $\\pm 75.2$ m. Metrics: mAP and mAPH (velocity-weighted) for vehicles and pedestrians.\n- **nuScenes**: 1000 scenes, 32-beam LiDAR (~30k points), 10 classes, 20 s at 20 FPS, X/Y $\\pm 51.2$ m. Metrics: mAP over BEV center-distance thresholds $\\{0.5, 1, 2, 4\\}$ m, NDS (mean mAP plus penalty terms including velocity), PKL (planner KL-divergence metric), and AMOTA for tracking.\n\n## Main results\n\n- Waymo test: **80.2 / 79.7 mAP / mAPH (vehicles)**, 78.3 / 72.1 (pedestrians) – +4.3 mAPH over anchor-based VoxelNet, ahead of RCD (72.0) by 8 points (Table 1).\n- nuScenes test: **58.0 mAP, 65.5 NDS**, PKL 0.69 – best on the test server at publication (Table 2).\n- Waymo tracking: 62.6 MOTA (vehicles, L1) vs 42.5 for AB3D (Table 3); nuScenes tracking: **63.8 AMOTA**, +8.8 over the previous best (Table 4).\n- 11 FPS on Waymo, 16 FPS on nuScenes (single Titan RTX).\n\n## Ablations\n\n- Center vs anchor, same backbone: +4.3–4.5 mAPH Waymo, +3.8–4.1 mAP nuScenes (Tables 5–6); the gain concentrates on pedestrians and on objects at 15–45° yaw (Tables 7–8).\n- Two-stage refinement: about +2 mAPH on Waymo val for under 10% extra runtime; no gain on 32-beam nuScenes (Tables 9–10).\n- Velocity tracker vs Kalman filter: +3.7 AMOTA on nuScenes at 1 ms vs 73 ms (Table 12).",
+  "reading_guide": "## 15-minute pass\n\nFigure 2 (the whole architecture), Table 1 (Waymo test numbers), and the tracking paragraph in Section 3.4 – that is the paper's skeleton.\n\n## Deeper pass\n\n1. Section 3.1 for the heatmap and regression targets (Equations 1–4 above).\n2. Section 3.2 + Equations (1)–(2) of the paper for the two-stage IoU-guided refinement – the five sample points are the part worth remembering.\n3. Section 3.3 for the velocity tracker; it is three sentences long.\n\n## Skippable\n\nImplementation details (voxel sizes, batch schedules) unless you are reproducing; the appendix tables if you only care about the headline comparisons.\n\n## Read alongside\n\nCenterNet (`zhou2019objects`, not in this site yet) for the 2D origin of heatmap+regress detection, and the VoxelNet/PointPillars papers for the backbones – neither has a page here yet.",
+  "limitations": "## From the paper\n\n- **Sparse LiDAR hurts the second stage.** On nuScenes (32-lane, about 30k points per frame, roughly 1/6 of Waymo) the five-point refinement gives no mAP gain; the paper attributes this to too few points for the second stage (Sec 5.2).\n- **Pedestrians remain the hard class.** On Waymo test, pedestrian mAP (78.3) trails vehicles (80.2) by 1.9 points, but on mAPH (72.1 vs 79.7) the gap is 7.6; with PointPillars, pedestrians typically occupy one pixel of the BEV input (Sec 5.2).\n- **Straight-line projection.** The tracker projects each object with its predicted velocity, so it leans on near-straight motion between frames.\n",
+  "impact": "## What changed\n\nCenterPoint killed the 3D anchor in mainstream LiDAR perception. Within two years, center-based heads were the default in detection transformers and BEV-perception stacks, and the official repository became the most widely forked 3D-detection codebase in autonomous-driving research – used verbatim as the baseline in the nuScenes challenge winners (three of the top four 2020 entries) and in countless follow-ups (PointPillars-Plus, Center-based with transformers, multi-modality fusions).\n\n## Concrete legacy\n\n- **Anchor-free 3D detection** is now standard practice; the heatmap-and-regress design transferred to radar, camera-LiDAR fusion, and 4D millimeter-wave detection.\n- **Velocity = tracking** showed that a detection head can own the tracking problem, influencing end-to-end perception stacks that skip a separate tracker.\n- The two-stage surface refinement is reused as a cheap quality model in production perception pipelines.\n\n## Numbers that stuck\n\n80.2 mAP on Waymo test and 65.5 NDS on nuScenes (2020) stood as reference points until 2021–2022, and the paper is among the most cited 3D detection papers of the decade.",
+  "discussion_questions": [
+    "Why does a center point survive object rotation while an axis-aligned anchor does not?",
+    "The heatmap Gaussian width is clamped below by tau = 2 cells. What would go wrong with tau = 0 for pedestrians?",
+    "Why is the regression loss evaluated only at ground-truth centers instead of at every heatmap peak?",
+    "Why encode yaw as (sin, cos) rather than regressing the angle directly?",
+    "The second stage gains ~2 mAP on Waymo but nothing on nuScenes. Which paper result explains why?",
+    "Velocity-based greedy tracking has no Kalman filter and no appearance model. In what scene would it fail, and what would you add?",
+    "Why multiply the heatmap score and the IoU score with a geometric mean instead of a weighted sum?",
+    "If you replaced VoxelNet with a stronger backbone, which ablation table predicts the gain would shrink, and why?"
+  ],
+  "glossary": [
+    {
+      "term": "Anchor-free detection",
+      "explanation": "Predicting objects as points/centers with regression, instead of classifying pre-placed reference boxes (anchors)."
+    },
+    {
+      "term": "Bird's-eye view (BEV)",
+      "explanation": "Top-down map grid around the vehicle; CenterPoint's feature map M lives in this representation."
+    },
+    {
+      "term": "VoxelNet / PointPillars",
+      "explanation": "3D backbones that turn raw LiDAR points into a map-view feature tensor; CenterPoint can plug into either."
+    },
+    {
+      "term": "Center heatmap",
+      "explanation": "Per-class map of Gaussian blobs stamped at object centers, trained with focal loss; peaks are detections."
+    },
+    {
+      "term": "Focal loss",
+      "explanation": "Loss that down-weights easy background cells so the rare center cells dominate training."
+    },
+    {
+      "term": "IoU-guided score",
+      "explanation": "Second-stage confidence trained against rescaled box-vs-ground-truth IoU instead of a binary label."
+    },
+    {
+      "term": "mAPH",
+      "explanation": "Waymo metric: mAP weighted by velocity-weighted AP; the headline Waymo number."
+    },
+    {
+      "term": "NDS",
+      "explanation": "nuScenes Detection Score: mean mAP across distance thresholds plus penalty terms for velocity, scale, attribute errors."
+    },
+    {
+      "term": "AMOTA",
+      "explanation": "Average MOTA over recall thresholds; the standard nuScenes tracking metric."
+    },
+    {
+      "term": "SORT-style track lifetime",
+      "explanation": "Keep a track for T frames without a match before deleting it; CenterPoint uses T = 3."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2006.11275",
+    "https://github.com/tianweiy/CenterPoint",
+    "https://openaccess.thecvf.com/content_CVPR_2020/html/Yin_Center-based_3D_Object_Detection_and_Tracking_CVPR_2020_paper.html"
+  ],
+  "verified": true,
+  "one_liner": "Detect 3D objects as center points, refine them at the surface, and track them with velocity – anchors are gone.",
+  "keywords": [
+    {
+      "term": "center-based detection",
+      "meaning": "objects represented by their center points instead of anchor boxes",
+      "foundation": null
+    },
+    {
+      "term": "heatmap regression",
+      "meaning": "Gaussian blobs at centers scored by a 2D CNN head",
+      "foundation": null
+    },
+    {
+      "term": "two-stage refinement",
+      "meaning": "five-point surface sampling that re-scores and rescales each box",
+      "foundation": null
+    },
+    {
+      "term": "velocity tracking",
+      "meaning": "constant-velocity projection replaces Kalman filtering for 3D tracking",
+      "foundation": null
+    },
+    {
+      "term": "LiDAR 3D detection",
+      "meaning": "detecting 3D boxes from point clouds for autonomous driving",
+      "foundation": null
+    },
+    {
+      "term": "focal loss",
+      "meaning": "imbalance-aware loss making rare center cells trainable",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 20
+  },
+  "read_first": [
+    "fcos-iccv2019",
+    "focal-loss-iccv2017"
+  ],
+  "read_next": [
+    "pnt-cvpr2017"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  P[LiDAR points] --> B[3D backbone\nVoxelNet or PointPillars]\n  B --> M[Map-view features M\nW x L x F]\n  M --> H[Heatmap head\nK-class center Gaussians]\n  M --> R[Regression heads\noffset, height, log-size, yaw, velocity]\n  H --> C[Peaks + NMS\ncandidate centers]\n  R --> X[Decode 3D boxes]\n  C --> S[Stage 2: 5-point MLP\nIoU-guided score + refine]\n  X --> S\n  S --> Q[Q = sqrt(Y x I)\ntop 500 boxes]\n  Q --> T[Tracking: shift by -v\ngreedy match, T=3]"
+  },
+  "idea_in_5": "Anchor-based 3D detectors fit axis-aligned boxes to rotated objects and drown in hyperparameters. CenterPoint represents each object as its center point: a 2D CNN stamps Gaussian heatmaps on bird's-eye-view features and regresses the full box – position, size, heading, velocity – from that point. A five-point second pass re-scores each box against the actual LiDAR points on its surfaces. Tracking becomes velocity projection and nearest-neighbor matching. State of the art on Waymo and nuScenes, detection and tracking in one model.",
+  "analogy": "Old way: hand the detector thousands of cardboard boxes and ask ‘which one fits?’ – wrong orientation on every turn. CenterPoint asks ‘where are the people?’ and lets each answer unfold into a box – like finding a crowd’s center, then measuring its spread, heading, and speed.",
+  "toy_example": "Illustrative (not from the paper): a 20 m BEV grid, 1 m cells, two vehicles: a bus centered at $(5, 8)$ with size $(3.0, 12.0)$ m and a car at $(14, 3)$ with size $(2.0, 4.5)$ m. The vehicle channel gets Gaussians at both centers with $\\sigma = \\max(f(w,l), 2)$ – the bus paints a wide blob, the car a narrow one. After training, peaks appear at cells $(5, 8)$ and $(14, 3)$ plus small offsets $(o_x, o_y)$ refining them; exp of the log-size channels returns $(3.0, 12.0)$ and $(2.0, 4.5)$ m. The bus reports velocity $(-1, 0.2)$ m/frame, so in the previous frame the tracker projects it to $(6, 7.8)$ and matches the closest past center there.",
+  "walkthrough": [
+    {
+      "title": "Points to map-view features",
+      "what": "LiDAR points are voxelized and encoded by a VoxelNet or PointPillars backbone into a map-view tensor $M \\in \\mathbb{R}^{W \\times L \\times F}$ – a top-down grid of learned features.",
+      "why": "All detection happens on a regular 2D grid, so any 2D-CNN machinery applies; the backbone is the only 3D-specific part."
+    },
+    {
+      "title": "Stamp the heatmap targets",
+      "what": "Each ground-truth box drops a Gaussian $Y = \\exp(-(r/\\sigma)^2/2)$ onto its class channel at the projected center, with $\\sigma = \\max(f(w, l), 2)$ so a bus paints a wide blob and a pedestrian a narrow one.",
+      "why": "Centers are rare on a huge grid; smooth targets let near-miss cells get partial credit and the size-aware $\\sigma$ keeps scales comparable."
+    },
+    {
+      "title": "Build the regression targets",
+      "what": "At every ground-truth center, stack offset $(o_x, o_y)$, above-ground height $h_g$, log-dimensions $\\log(w, l, h)$, yaw $(\\sin\\alpha, \\cos\\alpha)$, and velocity $\\mathbf{v}$ into one vector $y_i$.",
+      "why": "The full box hangs off the center point; sin/cos yaw avoids the discontinuity between $+\\pi$ and $-\\pi$."
+    },
+    {
+      "title": "Train: focal loss + L1",
+      "what": "Heatmap channels use focal loss $FL(p) = -(1-p)^\\gamma \\log p$ over all cells; regression channels use $\\mathcal{L}_{reg} = \\frac{1}{N}\\sum_i \\|y_i - \\hat{y}_i\\|_1$ evaluated only at ground-truth centers. Two-stage training samples 128 boxes per image, 1:1 positive:negative at IoU 0.55.",
+      "why": "Focal loss fights the >99% background; center-only L1 keeps shape gradients away from empty cells."
+    },
+    {
+      "title": "Find peaks",
+      "what": "At inference, take local maxima of each class channel and run NMS to get candidate centers – typically a few hundred on a 75 m grid.",
+      "why": "Peaks are the detection hypothesis: object present, at this cell, of this class."
+    },
+    {
+      "title": "Decode coarse boxes",
+      "what": "Read each peak's feature vector: $\\hat{x} = x_c + o_x$, $\\hat{y} = y_c + o_y$, $z = z_g + h_g$, sizes $= e^{s}$, heading from $(\\sin\\alpha, \\cos\\alpha)$.",
+      "why": "One forward pass per candidate yields the whole 3D box – no anchor scoring, no per-anchor refinement loops."
+    },
+    {
+      "title": "Second stage: sample the surfaces",
+      "what": "For every candidate box, bilinearly interpolate $M$ at five points – the box center and the centers of its four vertical faces – and push the five features through an MLP.",
+      "why": "LiDAR points landing on the box's faces mean the box hugs the object; surface features are free evidence the map cell alone cannot see."
+    },
+    {
+      "title": "Rescore and refine",
+      "what": "The MLP outputs an IoU-guided score trained against $I = \\min(1, \\max(0, 2\\,\\mathrm{IoU}_t - 0.5))$ with BCE (Equations 1–2), plus a regression that nudges the box. Final confidence is $\\hat{Q} = \\sqrt{\\hat{Y} \\hat{I}}$; keep the top 500 after NMS.",
+      "why": "Catches well-localized-but-wrong-size boxes the first stage cannot see; costs under 10% of runtime and buys ~2 mAP on Waymo."
+    },
+    {
+      "title": "Track with velocity",
+      "what": "Project each current center backwards: $c_{t-1} \\approx c_t - \\mathbf{v}_t$; greedily pair each projected center with the closest center in the previous frame; keep unmatched tracks for $T = 3$ frames, then delete.",
+      "why": "The detector already outputs velocity, so association is arithmetic – +3.7 AMOTA over Kalman filtering at 1 ms instead of 73 ms."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# CenterPoint: detect + track from one pass\nM = backbone(points)                    # W x L x F map-view features\n\n# --- training targets ---\n# Step 1: voxelize + encode -> M (done above)\nfor box in gt_boxes:\n    (x, y), (w, l, h), yaw, cls = box\n    sigma = max(f(w, l), 2)             # size-aware Gaussian width\n    Y[cls] += gauss(x, y, sigma)        # Step 2: heatmap target\n    R[center] = [dx, dy, h_g, log(w,l,h), sin(yaw), cos(yaw), v]  # Step 3\nloss = focal(heatmap_pred, Y) + mean_L1(reg_pred[gt_centers], R)  # Step 4\n\n# --- inference ---\npeaks = nms(local_maxima(heatmap_pred))                 # Step 5\nfor c in peaks:\n    box = decode(M[c])   # x+dx, y+dy, z_g+h_g, exp(s), sin/cos yaw  # Step 6\npts = bilinear(M, 5_points(box))    # box center + 4 face centers    # Step 7\niou_hat, refined = mlp(pts)          # IoU-guided score + refinement  # Step 8\n    Q = sqrt(Y_score * iou_hat);  keep top 500 by Q\n\nfor t in frames:\n    proj = {id: c - v for id, (c, v) in detections[t].items()}  # Step 9\n    match greedily by nearest distance to tracks[t-1]; unmatched live T=3",
+    "caption": "The whole model: heatmap + regress heads, five-point refinement, velocity tracking."
+  },
+  "results_tables": [
+    {
+      "caption": "Waymo Open test-set detection (mAP / mAPH)",
+      "columns": [
+        "Method",
+        "Veh mAP",
+        "Veh mAPH",
+        "Ped mAP",
+        "Ped mAPH"
+      ],
+      "rows": [
+        [
+          "StarNet (L1)",
+          "61.5",
+          "61.0",
+          "67.8",
+          "59.9"
+        ],
+        [
+          "PointPillars (L1)",
+          "63.3",
+          "62.8",
+          "62.1",
+          "50.2"
+        ],
+        [
+          "PPBA (L1)",
+          "67.5",
+          "67.0",
+          "69.7",
+          "61.7"
+        ],
+        [
+          "RCD (L1)",
+          "72.0",
+          "71.6",
+          "–",
+          "–"
+        ],
+        [
+          "CenterPoint (L1)",
+          "80.2",
+          "79.7",
+          "78.3",
+          "72.1"
+        ],
+        [
+          "StarNet (L2)",
+          "54.9",
+          "54.5",
+          "61.1",
+          "54.0"
+        ],
+        [
+          "PointPillars (L2)",
+          "55.6",
+          "55.1",
+          "55.9",
+          "45.1"
+        ],
+        [
+          "PPBA (L2)",
+          "59.6",
+          "59.1",
+          "63.0",
+          "55.8"
+        ],
+        [
+          "RCD (L2)",
+          "65.1",
+          "64.7",
+          "–",
+          "–"
+        ],
+        [
+          "CenterPoint (L2)",
+          "72.2",
+          "71.8",
+          "72.2",
+          "66.4"
+        ]
+      ],
+      "source": "Table 1 (RCD reports vehicle classes only)"
+    },
+    {
+      "caption": "nuScenes test-set detection and planner metrics",
+      "columns": [
+        "Method",
+        "mAP",
+        "NDS",
+        "PKL"
+      ],
+      "rows": [
+        [
+          "WYSIWYG",
+          "35.0",
+          "41.9",
+          "1.14"
+        ],
+        [
+          "PointPillars",
+          "40.1",
+          "55.0",
+          "1.00"
+        ],
+        [
+          "PointPainting",
+          "46.4",
+          "58.1",
+          "0.89"
+        ],
+        [
+          "PMPNet",
+          "45.4",
+          "53.1",
+          "0.81"
+        ],
+        [
+          "SSN",
+          "46.3",
+          "56.9",
+          "0.77"
+        ],
+        [
+          "CBGS",
+          "52.8",
+          "63.3",
+          "0.77"
+        ],
+        [
+          "CVCNet",
+          "55.3",
+          "64.4",
+          "0.92"
+        ],
+        [
+          "CenterPoint",
+          "58.0",
+          "65.5",
+          "0.69"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Waymo tracking (MOTA / MOTP, vehicle and pedestrian)",
+      "columns": [
+        "Level",
+        "Method",
+        "MOTA veh",
+        "MOTA ped",
+        "MOTP veh",
+        "MOTP ped"
+      ],
+      "rows": [
+        [
+          "L1",
+          "AB3D",
+          "42.5",
+          "38.9",
+          "18.6",
+          "34.0"
+        ],
+        [
+          "L1",
+          "CenterPoint",
+          "62.6",
+          "58.3",
+          "16.3",
+          "31.1"
+        ],
+        [
+          "L2",
+          "AB3D",
+          "40.1",
+          "37.7",
+          "18.6",
+          "34.0"
+        ],
+        [
+          "L2",
+          "CenterPoint",
+          "59.4",
+          "56.6",
+          "16.4",
+          "31.2"
+        ]
+      ],
+      "source": "Table 3 (+19.4 / +18.9 MOTA vehicles / pedestrians over AB3D at L2)"
+    },
+    {
+      "caption": "nuScenes test-set tracking",
+      "columns": [
+        "Method",
+        "AMOTA",
+        "FP",
+        "FN",
+        "IDS"
+      ],
+      "rows": [
+        [
+          "AB3D",
+          "15.1",
+          "15088",
+          "75730",
+          "9027"
+        ],
+        [
+          "Chiu et al.",
+          "55.0",
+          "17533",
+          "33216",
+          "950"
+        ],
+        [
+          "CenterPoint",
+          "63.8",
+          "18612",
+          "22928",
+          "760"
+        ]
+      ],
+      "source": "Table 4 (+8.8 AMOTA over the previous best)"
+    },
+    {
+      "caption": "Anchor vs center representation, Waymo val (L2 mAPH)",
+      "columns": [
+        "Backbone",
+        "Representation",
+        "Veh",
+        "Ped",
+        "Avg"
+      ],
+      "rows": [
+        [
+          "VoxelNet",
+          "Anchor-based",
+          "66.1",
+          "54.4",
+          "60.3"
+        ],
+        [
+          "VoxelNet",
+          "Center-based",
+          "66.5",
+          "62.7",
+          "64.6"
+        ],
+        [
+          "PointPillars",
+          "Anchor-based",
+          "64.1",
+          "50.8",
+          "57.5"
+        ],
+        [
+          "PointPillars",
+          "Center-based",
+          "66.5",
+          "57.4",
+          "62.0"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Anchor vs center representation, nuScenes val",
+      "columns": [
+        "Backbone",
+        "Representation",
+        "mAP",
+        "NDS"
+      ],
+      "rows": [
+        [
+          "VoxelNet",
+          "Anchor-based",
+          "52.6",
+          "63.0"
+        ],
+        [
+          "VoxelNet",
+          "Center-based",
+          "56.4",
+          "64.8"
+        ],
+        [
+          "PointPillars",
+          "Anchor-based",
+          "46.2",
+          "59.1"
+        ],
+        [
+          "PointPillars",
+          "Center-based",
+          "50.3",
+          "60.2"
+        ]
+      ],
+      "source": "Table 6"
+    },
+    {
+      "caption": "Waymo val L2 mAPH broken down by yaw angle (vehicle / pedestrian)",
+      "columns": [
+        "Method",
+        "Veh 0–15°",
+        "Veh 15–30°",
+        "Veh 30–45°",
+        "Ped 0–15°",
+        "Ped 15–30°",
+        "Ped 30–45°"
+      ],
+      "rows": [
+        [
+          "Anchor-based",
+          "67.1",
+          "47.7",
+          "45.4",
+          "55.9",
+          "32.0",
+          "26.5"
+        ],
+        [
+          "Center-based",
+          "67.8",
+          "46.4",
+          "51.6",
+          "64.0",
+          "42.1",
+          "35.7"
+        ]
+      ],
+      "source": "Table 7 (81.4% of vehicle and 71.4% of pedestrian annotations fall in 0–15°)"
+    },
+    {
+      "caption": "Two-stage refinement ablation, Waymo val L2 mAPH",
+      "columns": [
+        "Backbone",
+        "Stage-2 sampling",
+        "Veh",
+        "Ped",
+        "Extra time"
+      ],
+      "rows": [
+        [
+          "VoxelNet",
+          "First stage only",
+          "66.5",
+          "62.7",
+          "–"
+        ],
+        [
+          "VoxelNet",
+          "+ box center point",
+          "68.0",
+          "64.9",
+          "+5 ms"
+        ],
+        [
+          "VoxelNet",
+          "+ 4 surface centers",
+          "68.3",
+          "65.3",
+          "+6 ms"
+        ],
+        [
+          "VoxelNet",
+          "Dense 6×6 sampling",
+          "68.2",
+          "65.4",
+          "+8 ms"
+        ],
+        [
+          "PointPillars",
+          "First stage only",
+          "66.5",
+          "57.4",
+          "–"
+        ],
+        [
+          "PointPillars",
+          "+ box center point",
+          "67.3",
+          "57.4",
+          "+6 ms"
+        ],
+        [
+          "PointPillars",
+          "+ 4 surface centers",
+          "67.5",
+          "57.9",
+          "+7 ms"
+        ],
+        [
+          "PointPillars",
+          "Dense 6×6 sampling",
+          "67.3",
+          "57.9",
+          "+8 ms"
+        ]
+      ],
+      "source": "Table 9"
+    },
+    {
+      "caption": "Waymo val detection summary (vehicle / pedestrian)",
+      "columns": [
+        "Method",
+        "L1 Veh mAP",
+        "L1 Veh mAPH",
+        "L2 Veh mAP",
+        "L2 Veh mAPH",
+        "L2 Ped mAPH"
+      ],
+      "rows": [
+        [
+          "DOPS",
+          "56.4",
+          "–",
+          "–",
+          "–",
+          "–"
+        ],
+        [
+          "PointPillars",
+          "56.6",
+          "59.3",
+          "–",
+          "–",
+          "–"
+        ],
+        [
+          "PPBA",
+          "62.4",
+          "66.0",
+          "–",
+          "–",
+          "–"
+        ],
+        [
+          "MVF",
+          "62.9",
+          "65.3",
+          "–",
+          "–",
+          "–"
+        ],
+        [
+          "PV-RCNN",
+          "74.4",
+          "73.8",
+          "65.4",
+          "64.8",
+          "46.7"
+        ],
+        [
+          "CenterPoint-Pillar",
+          "76.1",
+          "75.5",
+          "68.0",
+          "67.5",
+          "57.9"
+        ],
+        [
+          "CenterPoint-Voxel",
+          "76.7",
+          "76.2",
+          "68.8",
+          "68.3",
+          "65.3"
+        ]
+      ],
+      "source": "Table 11 (many methods report only a subset of metrics)"
+    },
+    {
+      "caption": "nuScenes tracking ablation: point tracker vs Kalman filter",
+      "columns": [
+        "Detector",
+        "Tracker",
+        "AMOTA",
+        "AMOTP",
+        "Track time",
+        "Total time"
+      ],
+      "rows": [
+        [
+          "CenterPoint-Voxel",
+          "Point-based",
+          "63.7",
+          "0.606",
+          "1 ms",
+          "62 ms"
+        ],
+        [
+          "CBGS",
+          "Point-based",
+          "59.8",
+          "0.682",
+          "1 ms",
+          ">182 ms"
+        ],
+        [
+          "CenterPoint-Voxel",
+          "Kalman (M-KF)",
+          "60.0",
+          "0.765",
+          "73 ms",
+          "135 ms"
+        ],
+        [
+          "CBGS",
+          "Kalman (M-KF)",
+          "56.1",
+          "0.800",
+          "73 ms",
+          ">254 ms"
+        ]
+      ],
+      "source": "Table 12"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "mAPH",
+      "meaning": "Waymo's headline metric: average precision weighted by velocity-weighted AP, computed over IoU and heading ranges.",
+      "better": "higher",
+      "context": "80.2 / 79.7 mAP / mAPH on vehicles, Waymo test L1 (Table 1) – +4.3 mAPH over anchor-based VoxelNet with the same backbone."
+    },
+    {
+      "name": "NDS",
+      "meaning": "nuScenes Detection Score: mean mAP over BEV center-distance thresholds {0.5, 1, 2, 4} m plus penalty terms for velocity, scale and attribute errors.",
+      "better": "higher",
+      "context": "65.5 on the nuScenes test set with 58.0 mAP – the best published result at the time (Table 2)."
+    },
+    {
+      "name": "AMOTA",
+      "meaning": "Average MOTA over recall thresholds; the standard multi-object tracking metric combining detection, FP/FN and identity switches.",
+      "better": "higher",
+      "context": "63.8 on nuScenes test (Table 4), +8.8 over the previous best; the velocity tracker alone beats Kalman filtering by +3.7 AMOTA (Table 12)."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "Center representation beats anchors with the identical backbone.",
+      "evidence": "+4.3–4.5 mAPH on Waymo val and +3.8–4.1 mAP on nuScenes; Waymo val L2 mAPH by yaw (Table 7): pedestrians gain +10.1 at 15–30° and +9.2 at 30–45°; vehicles gain +6.2 at 30–45° but are 1.3 lower at 15–30°.",
+      "source": "Tables 5–7"
+    },
+    {
+      "claim": "The five-point second stage is cheap insurance – when points are dense enough.",
+      "evidence": "~+2 mAPH on Waymo val for under 10% extra runtime (Sec 5.2). The paper reports no gain on nuScenes, which has about 30k points per frame, roughly 1/6 of Waymo.",
+      "source": "Table 9"
+    },
+    {
+      "claim": "Velocity-based point matching beats the authors' Kalman variant at 1 ms instead of 73 ms.",
+      "evidence": "63.8 AMOTA on nuScenes test (+8.8 over prior best); on nuScenes val the point tracker reaches 63.7 vs 60.0 for the Kalman variant (+3.7 AMOTA) at 1 ms instead of 73 ms (Table 12). The text still says dedicated Kalman trackers have an edge in general.",
+      "source": "Tables 4, 12"
+    }
+  ],
+  "remember": [
+    "Objects are single points: a center heatmap plus regression heads, no anchors.",
+    "Focal loss trains the heatmap; the smallest Gaussian radius is $\\tau = 2$.",
+    "Five-point refinement rescores boxes; velocity projection replaces the Kalman filter."
+  ],
+  "self_check": [
+    {
+      "q": "Why does the anchor-based representation struggle during left turns?",
+      "a": "Anchors are axis-aligned in the ego-vehicle frame. When the car turns, objects keep a fixed world heading but rotate in ego coordinates, so axis-aligned boxes fit rotated objects badly – especially pedestrians, whose yaw is nearly unpredictable. Points are rotationally invariant."
+    },
+    {
+      "q": "Why use focal loss for the center heatmap instead of plain cross-entropy?",
+      "a": "Object centers occupy a tiny fraction of the BEV map. Cross-entropy would be dominated by easy background cells; focal loss down-weights them with the $(1-p)^\\gamma$ factor so gradient signal concentrates on hard near-center cells."
+    },
+    {
+      "q": "Why does the two-stage refinement help Waymo but not nuScenes?",
+      "a": "The second stage samples LiDAR points on the predicted box's five face centers and box center. Waymo has ~180k points per sweep (64 beams) vs ~30k on 32-beam nuScenes, so often there simply aren't points on the box surface to refine with."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "Convolutional features",
+      "one_line": "Stacked conv layers turn raw input into a spatial feature grid – here the 3D backbone produces the BEV map $M$.",
+      "learn": "convolution"
+    },
+    {
+      "concept": "Cross-entropy and focal loss",
+      "one_line": "The heatmap is trained as per-cell classification; focal loss fixes its extreme background imbalance.",
+      "learn": "cross-entropy"
+    },
+    {
+      "concept": "Classification metrics",
+      "one_line": "Precision/recall ideas behind mAP – the metric family (mAPH, NDS) the paper reports.",
+      "learn": "classification-metrics"
+    },
+    {
+      "concept": "Gradient descent training",
+      "one_line": "All heads are trained jointly end-to-end with backpropagation and Adam.",
+      "learn": "gradient-descent"
+    }
+  ],
+  "paper_figures": [
+    {
+      "file": "assets/figs/centerpoint-cvpr2020/fig1_motivation.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "During a safety-critical left turn (bottom row), anchor-based methods cannot fit axis-aligned boxes to rotated objects, while CenterPoint's rotationally invariant points detect them accurately.",
+      "caption": "Figure 1: We present a center-based framework to represent, detect and track objects. Previous anchor-based methods use axis-aligned anchors with respect to ego-vehicle coordinate. When the vehicle is driving in straight roads, both anchor- based and our center-based method are able to detect objects accurately (top). However, during a safety-critical left turn (bottom), anchor-based methods have difﬁculty ﬁtting axis- aligned bounding boxes to rotated objects. Our center-based model accurately detect objects through rotationally invari- ant points. Best viewed in color."
+    },
+    {
+      "file": "assets/figs/centerpoint-cvpr2020/fig2_framework.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "The full pipeline: 3D backbone → map-view features → heatmap + regression heads → five-point second stage rescores and refines boxes with an MLP.",
+      "caption": "Figure 2: Overview of our CenterPoint framework. We rely on a standard 3D backbone that extracts map-view feature representation from Lidar point-clouds. Then, a 2D CNN architecture detection head ﬁnds object centers and regress to full 3D bounding boxes using center features. This box prediction is used to extract point features at the 3D centers of each face of the estimated 3D bounding box, which are passed into MLP to predict an IoU-guided conﬁdence score and box regression reﬁnement. Best viewed in color."
+    },
+    {
+      "file": "assets/figs/centerpoint-cvpr2020/fig3_qualitative.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Qualitative Waymo validation results: raw LiDAR in blue, detections as green boxes, points inside boxes in red – tight fits even on vehicles at oblique angles.",
+      "caption": "Figure 3: Example qualitative results of CenterPoint on the Waymo validation. We show the raw point-cloud in blue, our detected objects in green bounding boxes, and Lidar points inside bounding boxes in red. Best viewed on screen."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/centerpoint-cvpr2020.js",
+    "caption": "Six scenes: LiDAR points become a BEV feature map; Gaussian centers with focal loss; per-center regression decodes full 3D boxes; the five-point second stage rescores with IoU-guided confidence; velocity projection tracks objects across frames; headline results on Waymo and nuScenes."
+  },
+  "figure_anim": {
+    "figure": "assets/figs/centerpoint-cvpr2020/fig2_framework.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "The CenterPoint pipeline, left to right: a LiDAR point cloud becomes a bird's-eye feature map, a head finds object centers and boxes, then a second stage scores and refines them.",
+        "focus": [
+          [
+            0.0,
+            0.02,
+            1.0,
+            0.86
+          ]
+        ]
+      },
+      {
+        "caption": "(a) The input is the raw LiDAR scan drawn as a top-down map around the car; the empty gap in the middle is the vehicle itself.",
+        "focus": [
+          [
+            0.0,
+            0.15,
+            0.19,
+            0.78
+          ]
+        ]
+      },
+      {
+        "caption": "(b) A 3D backbone turns the points into a map-view feature tensor, shown as stacked grid layers carrying the scene's features.",
+        "focus": [
+          [
+            0.18,
+            0.12,
+            0.46,
+            0.82
+          ]
+        ]
+      },
+      {
+        "caption": "(c) First stage: a 2D-CNN detection head on the map predicts object centers (red dots) and regresses a full 3D bounding box for each center.",
+        "focus": [
+          [
+            0.455,
+            0.09,
+            0.73,
+            0.83
+          ]
+        ]
+      },
+      {
+        "caption": "(d) Second stage: features from each predicted box go into MLPs that output a confidence score (e.g. 0.765) and a refined 3D box.",
+        "focus": [
+          [
+            0.73,
+            0.1,
+            1.0,
+            0.81
+          ]
+        ]
+      },
+      {
+        "caption": "Takeaway: the predicted boxes loop back onto the map so point features can be re-examined -- detection built only from center points, no anchors.",
+        "focus": [
+          [
+            0.18,
+            0.02,
+            0.8,
+            0.91
+          ]
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,579 @@
+{
+  "id": "flashattention2-arxiv2023",
+  "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+  "authors": [
+    "Tri Dao"
+  ],
+  "year": 2023,
+  "conference": "arXiv",
+  "venue": "arXiv 2023",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "attention",
+    "GPU kernels",
+    "CUDA",
+    "efficient training",
+    "transformer"
+  ],
+  "difficulty": 4,
+  "arxiv_id": "2307.08691",
+  "pdf_url": "https://arxiv.org/pdf/2307.08691",
+  "code_url": "https://github.com/Dao-AILab/flash-attention",
+  "tldr": "FlashAttention-2 makes attention roughly twice as fast as FlashAttention by cutting non-matmul FLOPs, parallelizing over the sequence length in both directions, and partitioning work between warps - reaching 50-73% of the A100's theoretical peak.",
+  "why_it_matters": "Attention is the compute bottleneck of every long-context transformer, and naive implementations spend most of their time shuttling the $N \\times N$ score matrix through GPU memory. FlashAttention-2 does not change the math at all - it is a pure systems win - yet it makes training with 16k context roughly as cheap as the 8k context models of the previous generation, and it is the kernel inside essentially every serious LLM training run and inference stack today.",
+  "prerequisites": "Comfort with the transformer block and scaled dot-product attention, the memory hierarchy of a GPU (HBM vs on-chip SRAM, streaming multiprocessors, thread blocks and warps), and the idea of online softmax from FlashAttention-1. No CUDA experience needed to follow the paper, though it helps for Section 3.3.",
+  "problem": "FlashAttention-1 already avoided materializing the quadratic $N \\times N$ attention matrices in high-bandwidth memory, but it still ran at only 25-40% of the A100's theoretical maximum FLOPs/s - 30-50% on the forward pass and 25-35% on the backward - while plain matrix multiplication (GEMM) on the same GPU reaches 80-90%. The gap matters because on the A100 a non-matmul FP32 FLOP is 16x more expensive than an FP16/BF16 matmul FLOP (312 TFLOPs/s vs 19.5 TFLOPs/s), and FlashAttention-1 burns a large share of its cycles on exactly those expensive operations: rescaling the output block, exponentials, and row reductions inside the online-softmax loop. FlashAttention-1 also parallelized only over batch and heads, leaving the GPU's 108 SMs underused for long sequences with small batch sizes, and its within-block 'split-K' warp layout forced warps to communicate through shared memory.",
+  "method": "FlashAttention-2 keeps FlashAttention-1's IO-aware tiling - load blocks of $Q$, $K$, $V$ into the GPU's tiny on-chip SRAM, compute attention block by block with the online-softmax recurrence, and never write the $N \\times N$ score matrix $S$ or probability matrix $P$ to high-bandwidth memory (HBM) - and then attacks the remaining inefficiency with three targeted changes. The first change is algorithmic. In FlashAttention-1's inner loop, every time the running row maximum $m$ changes, the partially accumulated output has to be rescaled, and the running softmax denominator $\\ell$ is carried alongside $m$ for the backward pass. FlashAttention-2 makes two tweaks: it maintains an 'un-scaled' accumulator $\\tilde{O}$ that is divided by $\\ell$ only once, at the very end of the loop, via $O = \\mathrm{diag}(\\ell)^{-1}\\tilde{O}$; and it stores a single per-row statistic, the logsumexp $L = m + \\log \\ell$, instead of both $m$ and $\\ell$, with the backward pass recovering $P = \\exp(S - L)$ from $L$ alone. Both tweaks remove non-matmul FLOPs from the hot loop, which is where the A100 is 16x slower per FLOP. The second change is parallelism. FlashAttention-1 used one thread block per (batch, head) pair, which starves the 108 SMs whenever batch size or head count is small. FlashAttention-2 swaps the loop nest of the forward pass so that one thread block owns one block of rows of the output and loops over every block of columns of $K$ and $V$; rows are independent, so no communication between blocks is needed. The paper credits the loop-swap idea to Phil Tillet's Triton implementation of FlashAttention. The backward pass cannot do this symmetrically, because $dK$ and $dV$ must accumulate across all row blocks, so instead each thread block takes one block of columns and loops over rows, updating $dQ$ - which accumulates across columns - with atomic adds. The third change is work partitioning within a thread block. FlashAttention-1 split the $K$/$V$ block across the block's four warps ('split-K'): each warp computed a partial output that then had to be written to shared memory, synchronized, and summed. FlashAttention-2 splits $Q$ across the warps instead - every warp holds its own slice of query rows and iterates over the shared $K$/$V$ blocks, producing complete rows of output with no inter-warp communication at all. Two more refinements round this out. For causal masking, blocks whose keys lie entirely in the masked region are skipped outright, and only the diagonal blocks need element-wise masking - worth a 1.7-1.8x speedup; and multi-query / grouped-query attention is handled by implicit head indexing in the forward pass, while the backward pass sums $dK$/$dV$ across the duplicated heads. Memory behavior is unchanged from FlashAttention-1: $O(N)$ extra memory beyond the inputs and output (just the logsumexp $L$), versus $O(N^2)$ for naive attention, with $S$ and $P$ recomputed from $Q$, $K$, $V$, and $L$ during the backward pass, which performs 5 matmuls versus the forward pass's 2. Block sizes are drawn from $\\{64, 128\\} \\times \\{64, 128\\}$ and manually tuned per head dimension, since there are only four combinations. The payoff, measured on an A100 80GB SXM4: 1.7-3.0x faster than FlashAttention-1, 1.3-2.5x faster than FlashAttention-in-Triton, and 3-10x faster than a standard attention implementation; the forward pass reaches up to 73% of theoretical peak (230 TFLOPs/s) and the backward up to 63%; and end-to-end GPT-style training of 1.3B and 2.7B models on 8xA100 GPUs reaches up to 225 TFLOPs/s per GPU (72% model FLOPs utilization), up to 1.3x over FlashAttention and 2.8x over the no-FlashAttention baseline. Two design decisions deserve emphasis. First, none of the changes alters the numerical output: every tweak is algebraically exact, so a model trained with FlashAttention-2 computes the same attention as with FlashAttention-1 - only faster. Second, the optimizations are layered and independently useful: an implementer can adopt the algorithmic tweaks alone, the parallelization alone, or all three; the paper presents the combination of these improvements as yielding a 2-3x speedup over FlashAttention-1, as validated in Section 4.",
+  "key_equations": [
+    {
+      "latex": "O = \\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d}}\\right) V",
+      "explanation": "Scaled dot-product attention (Section 2.1): each query row scores all key rows, softmax normalizes the scores, and the output is the weighted average of values. The $N \\times N$ score and probability matrices are what FlashAttention refuses to materialize.",
+      "intuition": "Softmax turns similarity scores into weights; attention output is a weighted average of values, so distant-but-similar tokens contribute more.",
+      "symbols": [
+        {
+          "symbol": "Q, K, V \\in \\mathbb{R}^{N \\times d}",
+          "meaning": "query, key, value matrices for one head"
+        },
+        {
+          "symbol": "N",
+          "meaning": "sequence length (number of tokens)"
+        },
+        {
+          "symbol": "d",
+          "meaning": "head dimension"
+        },
+        {
+          "symbol": "S = QK^{\\top}/\\sqrt{d}",
+          "meaning": "N × N score matrix (omitted scaling in paper's Eq. derivations)"
+        },
+        {
+          "symbol": "P",
+          "meaning": "softmax of S; the attention weights"
+        },
+        {
+          "symbol": "O",
+          "meaning": "output, N × d"
+        }
+      ]
+    },
+    {
+      "latex": "m = \\max(m^{(1)}, m^{(2)}), \\quad \\ell = e^{m^{(1)}-m}\\, \\ell^{(1)} + e^{m^{(2)}-m}\\, \\ell^{(2)}",
+      "explanation": "The online-softmax merge from FlashAttention-1 (Section 2.3): two blocks' running maxima and exponent sums are combined into the exact maximum and sum for the concatenation, without ever seeing the full row at once.",
+      "intuition": "Rescale each block's exponentials to the new global max before adding - the softmax stays exact although rows are processed in pieces.",
+      "symbols": [
+        {
+          "symbol": "m",
+          "meaning": "row-wise max of the scores so far"
+        },
+        {
+          "symbol": "\\ell",
+          "meaning": "row sum of $e^{S - m}$ (softmax denominator)"
+        },
+        {
+          "symbol": "m^{(1)}, \\ell^{(1)}",
+          "meaning": "running state after the first block"
+        },
+        {
+          "symbol": "m^{(2)}, \\ell^{(2)}",
+          "meaning": "state after merging the second block"
+        }
+      ]
+    },
+    {
+      "latex": "\\tilde{O}^{(2)} = \\mathrm{diag}\\!\\left(e^{m^{(1)}-m^{(2)}}\\right)\\tilde{O}^{(1)} + e^{S^{(2)}-m^{(2)}} V^{(2)}, \\qquad O = \\mathrm{diag}(\\ell)^{-1}\\, \\tilde{O}",
+      "explanation": "The FlashAttention-2 tweak (Section 3.1.1): keep the output accumulator unscaled - rescale only by the max shift, never divide by $\\ell$ each step - and apply the single $\\mathrm{diag}(\\ell)^{-1}$ division once at the end of the loop.",
+      "intuition": "Dividing by ℓ at every block is wasted work; postpone it, and the loop does fewer of the GPU's 16x-costlier non-matmul FLOPs.",
+      "symbols": [
+        {
+          "symbol": "\\tilde{O}",
+          "meaning": "un-scaled output accumulator, Bᵣ × d"
+        },
+        {
+          "symbol": "S^{(2)}, V^{(2)}",
+          "meaning": "score and value blocks of the newly merged column block"
+        },
+        {
+          "symbol": "m^{(1)} \\to m^{(2)}",
+          "meaning": "old vs new running row maximum"
+        },
+        {
+          "symbol": "\\ell",
+          "meaning": "final row sum of exponentials; divides once at the end"
+        },
+        {
+          "symbol": "B_r",
+          "meaning": "row block size (64 or 128)"
+        }
+      ]
+    },
+    {
+      "latex": "L = m + \\log \\ell, \\qquad P = \\exp(S - L)",
+      "explanation": "Only the logsumexp $L$ (Section 3.1.1, tweak 2) is stored for the backward pass instead of both $m$ and $\\ell$; the attention probabilities are then recoverable from any recomputed score block.",
+      "intuition": "One number per row replaces two, halving the saved softmax statistics and making backward recomputation of P a single exponential.",
+      "symbols": [
+        {
+          "symbol": "L",
+          "meaning": "logsumexp per row, length-N vector (the only extra memory)"
+        },
+        {
+          "symbol": "m",
+          "meaning": "row-wise max of scores"
+        },
+        {
+          "symbol": "\\ell",
+          "meaning": "row sum of $e^{S}$-m"
+        },
+        {
+          "symbol": "P",
+          "meaning": "recomputed attention probabilities in the backward pass"
+        },
+        {
+          "symbol": "S",
+          "meaning": "recomputed score block $QK^{ᵀ}$/√(d)"
+        }
+      ]
+    },
+    {
+      "latex": "D = \\mathrm{rowsum}(dO \\circ O)",
+      "explanation": "Backward pass helper (Section 3.2): the row sums of the elementwise product of the output gradient and the output; it folds the softmax derivative's first term into one cheap reduction.",
+      "intuition": "The softmax Jacobian needs Σⱼ Pᵢⱼ dPᵢⱼ-type terms; D precomputes the row-wise part so no full N × N intermediate is needed.",
+      "symbols": [
+        {
+          "symbol": "D",
+          "meaning": "length-N vector, one value per row"
+        },
+        {
+          "symbol": "dO",
+          "meaning": "gradient w.r.t. the output O"
+        },
+        {
+          "symbol": "\\circ",
+          "meaning": "elementwise (Hadamard) product"
+        },
+        {
+          "symbol": "\\mathrm{rowsum}",
+          "meaning": "sum along each row"
+        }
+      ]
+    },
+    {
+      "latex": "dS = P \\circ (dP - D), \\qquad dP = dO\\, V^{\\top}",
+      "explanation": "The tiled backward gradient of the scores (Section 3.2): softmax backward reduces to an elementwise formula once $P$, $dP$, and $D$ are available, so $dQ = dS\\, K$, $dK = dS^{\\top} Q$, $dV = P^{\\top} dO$ follow as three matmuls (5 matmuls total in backward).",
+      "intuition": "Subtracting the row-mean-like term D from dP implements 'softmax backward' exactly, letting gradients flow block by block.",
+      "symbols": [
+        {
+          "symbol": "dS",
+          "meaning": "gradient w.r.t. scores, block by block"
+        },
+        {
+          "symbol": "dP = dO V^{\\top}",
+          "meaning": "gradient w.r.t. attention weights"
+        },
+        {
+          "symbol": "dQ, dK, dV",
+          "meaning": "gradients w.r.t. inputs; dQ accumulated via atomicAdd across column blocks"
+        },
+        {
+          "symbol": "P",
+          "meaning": "recomputed attention weights"
+        },
+        {
+          "symbol": "D",
+          "meaning": "row-sum vector from the previous equation"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{FLOPs}_{\\text{attn, fwd}} = 4 \\cdot \\text{seqlen}^2 \\cdot \\text{head\\,dim} \\cdot \\text{n\\,heads}",
+      "explanation": "Counting rule used for the benchmarks (Section 4): the forward attention pass does two $N^2 d$ matmuls per head ($QK^{\\top}$ and $PV$), each $2N^2 d$ FLOPs; halve it under a causal mask. Backward costs 2.5x the forward.",
+      "intuition": "Attention FLOPs grow quadratically with sequence length - which is why every constant-factor kernel win compounds so strongly at long context.",
+      "symbols": [
+        {
+          "symbol": "\\text{seqlen}",
+          "meaning": "sequence length N (varied 512 to 16k in benchmarks)"
+        },
+        {
+          "symbol": "\\text{head\\,dim}",
+          "meaning": "d, either 64 or 128"
+        },
+        {
+          "symbol": "\\text{n\\,heads}",
+          "meaning": "number of attention heads (hidden dim 2048)"
+        },
+        {
+          "symbol": "4 \\cdot",
+          "meaning": "two matmuls, each 2 FLOPs per MAC"
+        },
+        {
+          "symbol": "2.5\\times",
+          "meaning": "backward-pass FLOPs relative to forward"
+        }
+      ]
+    },
+    {
+      "latex": "\\text{FLOPs}_{\\text{e2e}} = 6 \\cdot \\text{seqlen} \\cdot \\text{params} + 12 \\cdot \\text{layers} \\cdot \\text{hidden\\,dim} \\cdot \\text{seqlen}^2",
+      "explanation": "End-to-end training FLOP accounting (Section 4.2, following Megatron-LM): the linear term is the usual $6NP$ per token; the quadratic term is attention's sequence-length cost, the part FlashAttention attacks.",
+      "intuition": "Model FLOPs utilization (MFU) divides achieved throughput by this formula - the 72% figure says attention is no longer the excuse for idle GPUs.",
+      "symbols": [
+        {
+          "symbol": "\\text{params}",
+          "meaning": "model parameter count (1.3B or 2.7B in Table 1)"
+        },
+        {
+          "symbol": "\\text{layers}",
+          "meaning": "number of transformer layers"
+        },
+        {
+          "symbol": "\\text{hidden\\,dim}",
+          "meaning": "model width"
+        },
+        {
+          "symbol": "\\text{seqlen}",
+          "meaning": "context length (2k or 8k in Table 1)"
+        },
+        {
+          "symbol": "6 \\cdot",
+          "meaning": "forward + backward for linear layers (3 FLOPs/param fwd, 2x for bwd... per Megatron-LM)"
+        }
+      ]
+    }
+  ],
+  "experiments": "Two experimental tracks on A100 80GB SXM4 GPUs. (1) Attention-kernel benchmarks (Section 4.1, Figures 4-6): sequence length varied over 512, 1k, ..., 16k with batch size set so total tokens = 16k, hidden dimension 2048, head dimension 64 or 128, reported with and without causal mask, comparing FlashAttention-2 against FlashAttention (CUDA), FlashAttention in Triton, and a standard attention implementation. (2) End-to-end training (Section 4.2, Table 1): GPT-style models of 1.3B and 2.7B parameters, 2k and 8k context, on 8xA100-80GB, throughput in TFLOPs/s per GPU against no-FlashAttention and FlashAttention baselines, with FLOPs computed by the Megatron-LM formula. A short H100 study (Figure 7) reports up to 335 TFLOPs/s without using H100-specific instructions.",
+  "limitations": "The paper is a systems paper, so its limits are engineering limits. It stays at the level of a single attention-kernel rewrite: block sizes are hand-tuned (only 4 combinations exist), and the authors note the techniques are hard to program generally - they call for compiler research to make them easy to write. The H100 results deliberately avoid new hardware features; the authors expect 1.5-2x more from TMA, 4th-gen Tensor Cores, and FP8, meaning the reported numbers underuse H100 rather than overclaim. Backward $dQ$ accumulation uses atomic adds, which are non-deterministic in floating-point order. And the quadratic FLOP count of attention itself is untouched - FlashAttention-2 makes the hardware chew those FLOPs faster, it does not remove any of them; sub-quadratic alternatives (sparse or linear attention) are listed as future combinations, not results.",
+  "impact": "FlashAttention-2 became the default attention kernel for modern LLM training and inference: it ships inside PyTorch's scaled_dot_product_attention, Hugging Face Transformers, vLLM, and essentially every serious training stack, and Tri Dao's flash-attention repository is one of the most-starred ML infrastructure repos. Its 225 TFLOPs/s end-to-end numbers made 8k-16k context affordable on one node, feeding directly into the long-context models that followed. More broadly, it is the canonical worked example of GPU-aware algorithm design: three small, measurable changes - fewer non-matmul FLOPs, more parallelism, less shared-memory traffic - doubled the speed of the most important kernel in deep learning without altering the mathematics.",
+  "reading_guide": "Read Section 2.3 (online softmax and tiling) with Figure 1 if FlashAttention-1 is new; then Section 3.1 for the two algorithm tweaks (the paper's own Algorithms 1-2 are the ground truth), Section 3.2 with Figure 2 for the thread-block parallelization, and Section 3.3 with Figure 3 for warp-level work partitioning. Section 4 is short: Figure 4 is the headline kernel result, Table 1 the end-to-end result. Skippable for a first pass: the causal-mask and MQA/GQA paragraphs in Section 3 (but know they exist - they are why the kernel works for today's LLMs).",
+  "discussion_questions": [
+    "Why does removing the per-step $\\mathrm{diag}(\\ell)^{-1}$ division matter so much, given that a division is cheap in isolation? (Hint: non-matmul FLOPs are 16x more expensive on the A100, and the loop runs once per block pair.)",
+    "The forward pass parallelizes over row blocks with no communication, but the backward pass must use atomic adds for $dQ$. What property of the forward computation makes the two directions asymmetric?",
+    "Split-K (FlashAttention-1) and split-Q (FlashAttention-2) both give each warp work within a block. Why does splitting $Q$ eliminate shared-memory writes and synchronization, while splitting $K$/$V$ cannot?",
+    "Causal masking skips whole blocks and only masks diagonal ones, worth 1.7-1.8x. How much of that speedup would remain if every block still ran but masked entries were set to $-\\infty$ elementwise?",
+    "Table 1 shows FlashAttention-2 at 220-225 TFLOPs/s for 8k context but only 196-205 for 2k. Why does the advantage grow with context length, and what does that imply for MFU as sequences get longer?"
+  ],
+  "glossary": [
+    {
+      "term": "HBM",
+      "explanation": "high bandwidth memory - the GPU's large but relatively slow main memory (40-80GB, 1.5-2.0TB/s on A100)"
+    },
+    {
+      "term": "SRAM / shared memory",
+      "explanation": "tiny but extremely fast on-chip memory (192KB per SM on A100, ~19TB/s aggregate); FlashAttention lives here"
+    },
+    {
+      "term": "online softmax",
+      "explanation": "computing softmax over a row in pieces, rescaling running max and exponent sum so the final result is exact"
+    },
+    {
+      "term": "thread block / warp",
+      "explanation": "hierarchy of GPU execution groups; a block maps to one SM, a warp is 32 threads executing in lockstep"
+    },
+    {
+      "term": "SM (streaming multiprocessor)",
+      "explanation": "one compute unit of the GPU; the A100 has 108, and idle SMs are wasted throughput"
+    },
+    {
+      "term": "matmul vs non-matmul FLOPs",
+      "explanation": "tensor-core matrix multiplies (312 TFLOPs/s) versus everything else (19.5 TFLOPs/s) - a 16x cost ratio on A100"
+    },
+    {
+      "term": "logsumexp L",
+      "explanation": "$m + \\log \\ell$ per row; the only softmax statistic FlashAttention-2 stores for the backward pass"
+    },
+    {
+      "term": "atomicAdd",
+      "explanation": "hardware operation that safely adds to a shared memory location from multiple thread blocks - used for $dQ$ accumulation"
+    },
+    {
+      "term": "MFU (model FLOPs utilization)",
+      "explanation": "achieved TFLOPs/s divided by the theoretical maximum counted by the Megatron-LM formula"
+    },
+    {
+      "term": "MQA / GQA",
+      "explanation": "multi-query / grouped-query attention: several query heads share key/value heads; handled by implicit head indexing"
+    },
+    {
+      "term": "occupancy",
+      "explanation": "fraction of GPU resources (SMs, warps) actually kept busy; parallelizing over sequence length raises it"
+    },
+    {
+      "term": "causal mask",
+      "explanation": "attention restriction where token $i$ may only attend to tokens $j \\le i$; enables skipping fully-masked blocks"
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/2307.08691",
+    "https://github.com/Dao-AILab/flash-attention"
+  ],
+  "verified": true,
+  "one_liner": "Same attention math, twice the speed: fewer non-matmul FLOPs, sequence-length parallelism, and split-Q warp layout reach 73% of A100 peak.",
+  "keywords": [
+    {
+      "term": "FlashAttention",
+      "meaning": "IO-aware tiled attention that never materializes the N × N score matrix",
+      "foundation": "flash-attention-io"
+    },
+    {
+      "term": "online softmax",
+      "meaning": "block-wise exact softmax via running max and exponent-sum rescaling",
+      "foundation": "softmax"
+    },
+    {
+      "term": "work partitioning",
+      "meaning": "how threads, blocks, and warps divide the attention computation"
+    },
+    {
+      "term": "Tensor Cores",
+      "meaning": "GPU units making matmul 16x cheaper per FLOP than FP32 non-matmul ops"
+    },
+    {
+      "term": "MFU",
+      "meaning": "model FLOPs utilization; FlashAttention-2 hits 72% end-to-end"
+    },
+    {
+      "term": "long context",
+      "meaning": "training at 8k-16k tokens where quadratic attention dominates cost"
+    }
+  ],
+  "time_to_read": {
+    "quick": 5,
+    "full": 20
+  },
+  "read_first": [
+    "flashattention-neurips2022 — the IO-aware original: online softmax, tiling, and why never writing the $N \\times N$ matrices changes everything"
+  ],
+  "read_next": [
+    "llama2-arxiv2023 — a production LLM whose training and inference stacks are built on exactly these attention kernels"
+  ],
+  "diagram": {
+    "mermaid": "flowchart TD\n  QKV[\"Q, K, V blocks loaded to SRAM\"] --> S[\"score block S = QK^T (matmul)\"]\n  S --> ML[\"merge running m, l, unscaled O~ (no l-division)\"]\n  ML --> SKIP{\"causal?\"}\n  SKIP -->|\"fully masked block\"| SKIPB[\"skip entirely\"]\n  SKIP -->|\"not masked\"| NEXT[\"next K/V block\"]\n  NEXT --> S\n  SKIP -->|\"last block\"| FIN[\"O = diag(l)^-1 O~, store O and L = m + log l\"]\n  FIN --> BW[\"backward: 1 block per column, recompute P = exp(S - L)\"]\n  BW --> GRAD[\"dS = P o (dP - D); dK, dV local; dQ via atomicAdd\"]"
+  },
+  "idea_in_5": "FlashAttention-1 made attention IO-aware but still ran at 25-40% of peak throughput. The gap: non-matmul work - rescaling, exponentials, reductions - costs 16x a matmul FLOP on the A100. FlashAttention-2 cuts that work by keeping the output accumulator unscaled and storing only a logsumexp. It parallelizes over sequence length in both passes and splits query rows across warps. The result: about twice as fast, up to 73% of peak, and 16k-context training at 8k-era prices.",
+  "analogy": "A kitchen where prep (chopping = matmul) is fast but plating (rescaling = non-matmul) is 16x slower per unit. FlashAttention-2 stops re-plating the dish after every ingredient - it plates once, at the end - and assigns each cook (warp) their own rows so nobody has to talk across stations.",
+  "toy_example": "Take one query row and four keys, split into two blocks $\\{k_1, k_2\\}$ and $\\{k_3, k_4\\}$ with scores $[2, 0]$ and $[3, 1]$. Block 1 gives $m^{(1)} = 2$, $\\ell^{(1)} = e^{0} + e^{-2} \\approx 1.135$, and un-scaled accumulator $\\tilde{O}^{(1)} = v_1 + e^{-2} v_2$. Merging block 2: $m^{(2)} = \\max(2, 3) = 3$, $\\ell^{(2)} = e^{2-3}(1.135) + e^{0} + e^{-2} \\approx 1.553$, and $\\tilde{O}^{(2)} = e^{2-3}\\tilde{O}^{(1)} + v_3 + e^{-2} v_4$ - note: no division by $\\ell$ here, that is the whole trick. At the end, one division gives $O = \\tilde{O}^{(2)} / 1.553$, and the backward pass needs only $L = 3 + \\log 1.553 \\approx 3.440$ to recover every softmax weight via $P = \\exp(S - L)$.",
+  "walkthrough": [
+    {
+      "title": "Tile into SRAM",
+      "what": "One thread block owns a block of $B_r$ query rows; load $Q_i$ once, then load each $K_j$, $V_j$ block ($B_c$ columns) from HBM into the GPU's on-chip SRAM.",
+      "why": "SRAM is ~19TB/s versus 1.5-2.0TB/s for HBM; keeping tiles on-chip is the entire IO-awareness trick inherited from FlashAttention-1."
+    },
+    {
+      "title": "Score block via matmul",
+      "what": "Compute the score block $S^{(ij)} = Q_i K_j^{\\top}/\\sqrt{d}$ entirely on Tensor Cores.",
+      "why": "Matmuls are the cheap FLOPs on the A100 (312 vs 19.5 TFLOPs/s), so the algorithm is shaped to push work here."
+    },
+    {
+      "title": "Merge running statistics",
+      "what": "Update the row maximum $m \\leftarrow \\max(m, \\mathrm{rowmax}(S))$ and the exponent sum $\\ell$ with the rescaling factor $e^{m_{old}-m_{new}}$.",
+      "why": "This is online softmax: it keeps the per-row normalization exact while the row is still incomplete."
+    },
+    {
+      "title": "Accumulate unscaled output",
+      "what": "Add $e^{S-m_{new}} V_j$ into the accumulator $\\tilde{O}$ after rescaling it by $\\mathrm{diag}(e^{m_{old}-m_{new}})$ - and do NOT divide by $\\ell$.",
+      "why": "FlashAttention-2's first tweak: deferring the $\\mathrm{diag}(\\ell)^{-1}$ division removes a batch of the GPU's 16x-costlier non-matmul FLOPs from the loop."
+    },
+    {
+      "title": "Skip masked blocks (causal)",
+      "what": "For causal attention, test each block pair: blocks whose keys are all in the future are skipped; only diagonal blocks get elementwise $-\\infty$ masking.",
+      "why": "Half the attention matrix is masked in autoregressive training; skipping whole blocks is worth 1.7-1.8x."
+    },
+    {
+      "title": "Finish the row",
+      "what": "After the last column block, divide once: $O_i = \\mathrm{diag}(\\ell)^{-1}\\tilde{O}_i$, and write $O_i$ plus the logsumexp $L_i = m + \\log \\ell_i$ to HBM.",
+      "why": "One division per row instead of one per block-merge, and one stored vector ($L$) instead of two ($m$, $\\ell$) - the second tweak."
+    },
+    {
+      "title": "Backward over columns",
+      "what": "A second kernel assigns one thread block per block of columns, loops over rows, recomputes $S$ and $P = \\exp(S - L)$, and accumulates $dK_j$, $dV_j$ locally.",
+      "why": "Recomputation from $L$ costs 2 extra matmuls but keeps memory $O(N)$; column ownership matches how $dK$/$dV$ accumulate."
+    },
+    {
+      "title": "Gradients and atomics",
+      "what": "Form $D = \\mathrm{rowsum}(dO \\circ O)$, then $dS = P \\circ (dP - D)$; update $dQ_i$ with atomicAdd across blocks, and finish with $dQ = dS K$, $dK = dS^{\\top} Q$, $dV = P^{\\top} dO$.",
+      "why": "$dQ$ accumulates across columns, which column-parallel blocks cannot own - atomic adds are the price of the layout; 5 matmuls total in backward."
+    }
+  ],
+  "pseudocode": {
+    "lang": "python",
+    "code": "# flashattention2-arxiv2023: forward pass, one thread block per row block\n# Step 1: tile into SRAM\nload Q_i [B_r x d] from HBM to SRAM; init m = -inf, l = 0, O~ = 0\nfor j in range(Tc):                      # loop over column blocks of K, V\n    load K_j, V_j [B_c x d] from HBM to SRAM\n    # Step 2: score block via matmul (Tensor Cores)\n    S = Q_i @ K_j.T / sqrt(d)\n    # Step 3: merge running statistics (online softmax)\n    m_new = max(m, rowmax(S))\n    l = exp(m - m_new) * l + rowsum(exp(S - m_new))\n    # Step 4: accumulate unscaled output - no division by l!\n    O~ = diag(exp(m - m_new)) @ O~ + exp(S - m_new) @ V_j\n    m = m_new\n    # Step 5: (causal) skip fully-masked blocks; mask only diagonal blocks\n# Step 6: finish the row\nO_i = diag(l)^-1 @ O~                    # the single deferred division\nL_i = m + log(l)                         # logsumexp: the only saved statistic\nwrite O_i, L_i to HBM\n\n# backward pass: one thread block per column block\n# Step 7: backward over columns\nD = rowsum(dO * O)                       # helper vector, computed first\nfor j in range(Tc):                      # this thread block owns column block j\n    load K_j, V_j to SRAM; init dK_j = 0, dV_j = 0\n    for i in range(Tr):                  # loop over rows\n        load Q_i, O_i, dO_i, dQ_i, L_i, D_i from HBM to SRAM\n        S = Q_i @ K_j.T / sqrt(d)        # recompute scores\n        P = exp(S - L_i)                 # recompute probabilities from L\n        dV_j += P.T @ dO_i\n        dP = dO_i @ V_j.T\n        dS = P * (dP - D_i)              # softmax backward\n# Step 8: gradients and atomics\n        dQ_i += dS @ K_j                 # atomicAdd: dQ spans column blocks\n        dK_j += dS.T @ Q_i\nreturn dQ, dK, dV                        # 5 matmuls vs 2 in forward"
+  },
+  "results_tables": [
+    {
+      "caption": "Training speed (TFLOPs/s/GPU) of GPT-style models on 8xA100-80GB GPUs; FlashAttention-2 reaches up to 225 TFLOPs/s (72% model FLOPs utilization). Baseline runs without FlashAttention.",
+      "columns": [
+        "Model",
+        "Without FlashAttention",
+        "FlashAttention",
+        "FlashAttention-2"
+      ],
+      "rows": [
+        [
+          "GPT3-1.3B, 2k context",
+          "142 TFLOPs/s",
+          "189 TFLOPs/s",
+          "196 TFLOPs/s"
+        ],
+        [
+          "GPT3-1.3B, 8k context",
+          "72 TFLOPs/s",
+          "170 TFLOPs/s",
+          "220 TFLOPs/s"
+        ],
+        [
+          "GPT3-2.7B, 2k context",
+          "149 TFLOPs/s",
+          "189 TFLOPs/s",
+          "205 TFLOPs/s"
+        ],
+        [
+          "GPT3-2.7B, 8k context",
+          "80 TFLOPs/s",
+          "175 TFLOPs/s",
+          "225 TFLOPs/s"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "Attention forward + backward kernel speed on A100 80GB SXM4 (sequence length 512 to 16k, total tokens 16k, hidden dim 2048, head dim 64 or 128, with and without causal mask), summarized from Figures 4-6.",
+      "columns": [
+        "Comparison",
+        "Speedup of FlashAttention-2",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "vs FlashAttention (CUDA)",
+          "1.7-3.0x faster",
+          "consistent across all sequence lengths and head dims"
+        ],
+        [
+          "vs FlashAttention in Triton",
+          "1.3-2.5x faster",
+          "Triton impl already had the loop-swap idea"
+        ],
+        [
+          "vs standard attention implementation",
+          "3-10x faster",
+          "naive PyTorch-style matmul + softmax + matmul"
+        ],
+        [
+          "causal-mask block skipping",
+          "1.7-1.8x",
+          "vs running all blocks with elementwise masking"
+        ]
+      ],
+      "source": "Section 4.1, Figures 4-6"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "TFLOPs/s (kernel)",
+      "meaning": "achieved throughput of the attention forward+backward kernel against the A100 theoretical maximum",
+      "better": "higher",
+      "context": "forward up to 230 TFLOPs/s = 73% of peak; backward up to 63%; FlashAttention-1 was at 25-40%."
+    },
+    {
+      "name": "Speedup vs FlashAttention",
+      "meaning": "wall-clock ratio of the attention kernels on the benchmark suite (seqlen 512-16k)",
+      "better": "higher",
+      "context": "1.7-3.0x faster than FlashAttention CUDA, 1.3-2.5x vs the Triton version, 3-10x vs standard implementation."
+    },
+    {
+      "name": "MFU (model FLOPs utilization)",
+      "meaning": "end-to-end training throughput divided by theoretical peak, counting FLOPs via the Megatron-LM formula",
+      "better": "higher",
+      "context": "up to 72% on GPT-style 1.3B/2.7B models (225 TFLOPs/s per A100); up to 2.8x vs the no-FlashAttention baseline."
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "About 2x over FlashAttention-1 with identical math.",
+      "evidence": "1.7-3.0x on the kernel benchmark suite; forward reaches 73% of A100 peak (230 TFLOPs/s) vs FlashAttention-1's 25-40%.",
+      "source": "Section 4.1, Figures 4-6"
+    },
+    {
+      "claim": "End-to-end gains grow with context length.",
+      "evidence": "At 8k context FlashAttention-2 hits 220-225 TFLOPs/s vs 170-175 for FlashAttention and 72-80 without it; at 2k the gap is smaller (196-205 vs 189).",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Long context becomes affordable.",
+      "evidence": "2.8x end-to-end speedup means training 16k-context models 'for the same price as previously training a 8k context model'.",
+      "source": "Section 5 (Discussion)"
+    }
+  ],
+  "remember": [
+    "Three exact tweaks: unscaled accumulator, sequence-length parallelism, split-Q warps.",
+    "Non-matmul FLOPs cost 16x matmuls on A100 - the whole motivation.",
+    "73% of A100 peak; 225 TFLOPs/s end-to-end; 16k context at 8k price."
+  ],
+  "self_check": [
+    {
+      "q": "Why is removing the per-step division by $\\ell$ a big deal when division itself is cheap?",
+      "a": "Because on the A100 every non-matmul FLOP is 16x more expensive than a matmul FLOP (19.5 vs 312 TFLOPs/s), and the rescale runs inside the hot loop once per block pair - across a full attention pass those 'cheap' ops were what kept FlashAttention-1 at 25-40% of peak."
+    },
+    {
+      "q": "Why does the backward pass parallelize over columns while the forward pass parallelizes over rows?",
+      "a": "In the backward pass $dK_j$ and $dV_j$ accumulate across all row blocks, so a block that owns column $j$ can keep them in registers/SRAM; $dQ$ instead spans columns and is accumulated across blocks with atomicAdd. The forward pass has no such accumulation - output rows are independent - so row ownership needs no communication at all."
+    },
+    {
+      "q": "What exactly is stored for the backward pass, and why is that an improvement?",
+      "a": "Only the logsumexp $L = m + \\log \\ell$, one scalar per row ($O(N)$ memory). FlashAttention-1 stored both $m$ and $\\ell$; the backward pass recomputes $P = \\exp(S - L)$ from $L$ alone, trading a few extra matmuls (5 vs 2) for halved saved statistics and fewer non-matmul ops."
+    }
+  ],
+  "animation": {
+    "src": "assets/anim/flashattention2-arxiv2023.js",
+    "caption": "Five scenes: FlashAttention-1 stuck at 25-40% of peak while GEMMs hit 80-90%; the 16x non-matmul cost and the unscaled-accumulator + logsumexp tweaks; parallelism over the sequence (forward rows, backward columns with atomic dQ); split-K vs split-Q warp layouts; and the headline results (2x, 73% of peak, 225 TFLOPs/s, 16k-for-the-price-of-8k)."
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/flashattention2-arxiv2023/fig2.png",
+      "label": "Figure 2",
+      "section": "method",
+      "what_to_see": "Left (Forward pass): five colored row bands — Worker 1 to Worker 5 labeled at right. Right (Backward pass): five colored column bands, Worker 1 to Worker 5 labeled below.",
+      "caption": "Figure 2: In the forward pass (left), we parallelize the workers (thread blocks) where each worker takes care of a block of rows of the attention matrix. In the backward pass (right), each worker takes care of a block of columns of the attention matrix."
+    },
+    {
+      "file": "assets/figs/flashattention2-arxiv2023/fig3.png",
+      "label": "Figure 3",
+      "section": "method",
+      "what_to_see": "(a) FlashAttention: blue Q accessed by all warps; orange $K^{T}$ and V split across Warp 1-4. (b) FlashAttention-2 reverses it: orange Q split by warp, blue $K^{T}$ and V shared.",
+      "caption": "Figure 3: Work partitioning between different warps in the forward pass"
+    },
+    {
+      "file": "assets/figs/flashattention2-arxiv2023/fig4.png",
+      "label": "Figure 4",
+      "section": "results",
+      "what_to_see": "Speed (TFLOPs/s) vs sequence length 512-16k on A100; legend: PyTorch, FlashAttention, xformers, FlashAttention Triton, FlashAttention-2. Purple FA2 reaches 203 (top panel) and 189 (bottom, causal mask) at 16k, far above the others.",
+      "caption": "Figure 4: Attention forward + backward speed on A100 GPU"
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/flashattention2-arxiv2023/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Paper Figure 2: FlashAttention-2 splits the attention matrix across workers (thread blocks); each owns a block of rows in the forward pass (left) and a block of columns in the backward pass (right)."
+      },
+      {
+        "caption": "Forward pass: each worker takes one block of query rows and loops over every block of columns of $K$ and $V$; rows are independent, so no communication between blocks is needed.",
+        "focus": [[0.02, 0.21, 0.5, 0.78]]
+      },
+      {
+        "caption": "Worker 1 owns the first row block and computes it start to finish alone, with no synchronization against the other workers.",
+        "focus": [[0.02, 0.22, 0.5, 0.35]]
+      },
+      {
+        "caption": "The backward pass cannot be symmetric: $dK$ and $dV$ must accumulate across all row blocks, so each worker instead takes a block of columns and loops over rows.",
+        "focus": [[0.59, 0.21, 0.99, 0.99]]
+      },
+      {
+        "caption": "Why bother? FlashAttention-1 gave one thread block per (batch, head) pair, which starved the 108 SMs of the A100 whenever batch size or head count was small.",
+        "focus": [[0.02, 0.08, 0.5, 0.78]]
+      },
+      {
+        "caption": "With this parallelism, plus fewer non-matmul FLOPs and the split-$Q$ warp layout, FlashAttention-2 reaches 73% of A100 peak."
+      }
+    ]
+  }
+}

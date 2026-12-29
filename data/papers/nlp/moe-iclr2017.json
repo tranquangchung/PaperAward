@@ -1,0 +1,798 @@
+{
+  "id": "moe-iclr2017",
+  "title": "Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer",
+  "authors": [
+    "Noam Shazeer",
+    "Azalia Mirhoseini",
+    "Krzysztof Maziarz",
+    "Andy Davis",
+    "Quoc Le",
+    "Geoffrey Hinton",
+    "Jeff Dean"
+  ],
+  "year": 2017,
+  "conference": "ICLR",
+  "venue": "ICLR 2017",
+  "domain": "nlp",
+  "award": null,
+  "tags": [
+    "mixture of experts",
+    "conditional computation",
+    "sparse gating",
+    "language modeling",
+    "machine translation",
+    "distributed training"
+  ],
+  "difficulty": 3,
+  "arxiv_id": "1701.06538",
+  "pdf_url": "https://arxiv.org/pdf/1701.06538",
+  "code_url": null,
+  "tldr": "Insert a sparsely-gated mixture-of-experts layer between LSTM layers: a trainable gate picks k of up to thousands of feed-forward experts per token, so a 137-billion-parameter model trains at roughly 8-million-ops-per-timestep and beats state-of-the-art language modeling and translation.",
+  "why_it_matters": "Every scaling-law argument runs into one wall: doubling parameters doubles compute if every parameter touches every example. This paper breaks the wall with routing. Conditional computation, long promising in theory, finally worked at scale because the authors solved the unglamorous parts - gate collapse, shrinking expert batches, and GPU bandwidth. Every MoE large language model that followed, including Switch Transformers and Mixtral, inherits this design: top-k gating, noise, and load-balancing losses.",
+  "prerequisites": "You should be comfortable with:\n\n- **LSTM language models**: stacked recurrent layers that predict the next token; the paper's backbone is two LSTMs with an MoE layer between them.\n- **Softmax and cross-entropy**: gate weights come from a softmax over logit scores; perplexity is the evaluation metric.\n- **Back-propagation**: the gate and all experts train jointly; the noise term exists precisely to make the discontinuous top-k choice differentiable.\n- **Basic distributed training**: data-parallel replicas and parameter servers, which the paper mixes with model-parallel expert shards.",
+  "problem": "Model capacity is what lets a network absorb a billion-word corpus, but in a dense model every parameter is used for every example, so training cost grows quadratically with data and model size. Conditional computation - activating only part of the network per example - descends from a mixture-of-experts idea more than two decades old, yet no work to date had demonstrated massive improvements: GPUs are fast at arithmetic and slow at branching, sparse routing shrinks each expert's effective batch, expert activations cross the network bottleneck, gating needs extra loss terms to stay sparse and balanced, and prior work was tested on datasets too small to train billions of parameters. The question: can conditional computation give a >1000x capacity win at only minor compute overhead on modern GPU clusters?",
+  "method": "The Sparsely-Gated Mixture-of-Experts layer is a drop-in component that decouples a network's parameter count from its per-example compute. It holds n expert networks $E_1, \\dots, E_n$, each a plain feed-forward net with its own parameters, plus one trainable gating network $G$. For an input $x$ the gate produces a sparse n-dimensional weight vector $G(x)$, and the layer output is the weighted sum $y = \\sum_i G(x)_i E_i(x)$ (Eq. 1). Wherever a gate entry is zero the corresponding expert is never evaluated, so a layer with thousands of experts costs only a handful of expert evaluations per example. The paper's language models stack two LSTM layers and insert one MoE layer between them, called once per text position, so different positions can route to different experts; the machine-translation model inserts MoE layers inside a reduced GNMT encoder and decoder.\n\nGating design is the core contribution. Plain softmax gating $G_\\sigma(x) = \\mathrm{Softmax}(x W_g)$ is dense and wastes the sparsity trick. Noisy top-k gating adds two ingredients. First, sparsity: a KeepTopK operator keeps only the k largest gate logits and sets every other logit to $-\\infty$, which after the softmax makes exactly k experts active per example and the rest exactly zero (Eqs. 3-5). Second, noise: before truncation each logit is perturbed by StandardNormal() scaled by Softplus$((x W_{noise})_i)$, where $W_{noise}$ is a second trainable matrix (Eq. 4). The noise is what makes the discontinuous top-k choice trainable: it smooths the gate so back-propagation through $G$ has usable gradients, and it randomizes expert choice enough to explore. Everything, gate and experts alike, trains jointly by ordinary back-propagation; with $k > 1$ the kept gate values have nonzero derivatives, so the gate learns which experts suit which inputs.\n\nA pathology follows: gates collapse. The gating network converges to a state where a few experts win every competition, and the rich get richer because favored experts train faster and win more. Two soft losses fight this. The importance of an expert over a batch is the sum of its gate values across the batch (Eq. 6); an added loss penalizes the squared coefficient of variation of those importances, scaled by a hand-tuned weight $w_{importance}$ (Eq. 7), pushing every expert to receive equal total gate mass. Because equal importance still allows one expert to take a few examples with large weight and another many with small weight, a second loss balances expected loads: $P(x,i)$ is the probability that expert i's gate is nonzero under fresh noise, computed as a standard-normal CDF of the logit gap over the k-th largest excluding i (Eqs. 8-9), Load sums P over the batch (Eq. 10), and $L_{load}$ penalizes the squared coefficient of variation of the load vector (Eq. 11). $W_g$ and $W_{noise}$ are initialized to zero so training starts with equal load and no signal.\n\nPerformance engineering makes the layer practical on GPUs, which are fast at arithmetic and slow at branching. The shrinking-batch problem: with n experts and k active, each expert sees only about $kb/n$ of a batch b. The fix mixes data and model parallelism: standard layers and gates replicate across d devices (data parallel), each expert exists once (model parallel), and the d device batches are combined synchronously at the MoE layer so every expert sees about $kbd/n$ examples, a factor d gain. A second trick exploits convolutionality: the MoE is applied to every unrolled timestep of the previous layer, so all timesteps form one giant batch for the gate and experts. A third concern is bandwidth: expert inputs and outputs cross the network, so the expert's compute-to-message ratio must exceed the device's compute-to-bandwidth ratio, roughly a thousand for GPUs; one-hidden-layer experts with thousands of ReLU units make the ratio equal to the hidden size, raised at will. For very large n a two-level hierarchical MoE (Eq. 12) reduces the branching factor: a primary gate picks groups, each group is itself a secondary MoE.\n\nFinally the paper validates at scales where capacity matters: an 829M-word news corpus and Google's internal 100B-word corpus for language modeling, WMT'14 En-Fr/En-De and a Google production pair for translation, with up to 131,072 experts (137B parameters), and 65,536-expert models still running at 0.72 TFLOPS/GPU at 99.994% layer sparsity.",
+  "key_equations": [
+    {
+      "latex": "y = \\sum_{i=1}^{n} G(x)_i \\, E_i(x)",
+      "explanation": "Equation 1. The MoE layer output is a gate-weighted sum of all expert outputs. An expert with gate value zero contributes nothing and, crucially, is not even computed.",
+      "intuition": "A committee vote weighted by the gate: only the members whose weight is nonzero do any work.",
+      "symbols": [
+        {
+          "symbol": "y",
+          "meaning": "output vector of the MoE layer"
+        },
+        {
+          "symbol": "n",
+          "meaning": "number of experts in the layer (up to 131,072 in the paper)"
+        },
+        {
+          "symbol": "G(x)_i",
+          "meaning": "gate weight for expert i on input x; zero for all but k experts"
+        },
+        {
+          "symbol": "E_i(x)",
+          "meaning": "output of expert i, a feed-forward network with its own parameters"
+        }
+      ]
+    },
+    {
+      "latex": "G_\\sigma(x) = \\mathrm{Softmax}(x \\cdot W_g)",
+      "explanation": "Equation 2. Classic softmax gating: multiply the input by a trainable matrix and softmax. Every expert gets a nonzero weight, so this baseline spends compute on all n experts.",
+      "intuition": "The dense reference point that noisy top-k gating is built to replace.",
+      "symbols": [
+        {
+          "symbol": "G_\\sigma(x)",
+          "meaning": "dense n-dimensional gate vector"
+        },
+        {
+          "symbol": "x",
+          "meaning": "input to the gate (the previous layer's activation, 512-dim)"
+        },
+        {
+          "symbol": "W_g",
+          "meaning": "trainable gating weight matrix, input_size x n"
+        }
+      ]
+    },
+    {
+      "latex": "G(x) = \\mathrm{Softmax}(\\mathrm{KeepTopK}(H(x), k))",
+      "explanation": "Equation 3. Noisy top-k gating: first truncate the gate logits H(x) to their k largest entries, then softmax. Truncated entries become exactly zero weight, giving hard sparsity per example.",
+      "intuition": "Pick the k loudest opinions, then split the vote only among them.",
+      "symbols": [
+        {
+          "symbol": "G(x)",
+          "meaning": "sparse gate vector; exactly k nonzero entries"
+        },
+        {
+          "symbol": "H(x)",
+          "meaning": "pre-softmax gate logits including noise (Eq. 4)"
+        },
+        {
+          "symbol": "k",
+          "meaning": "number of active experts per example; k = 4 in all language-model experiments"
+        }
+      ]
+    },
+    {
+      "latex": "H(x)_i = (x \\cdot W_g)_i + \\mathrm{StandardNormal}() \\cdot \\mathrm{Softplus}((x \\cdot W_{noise})_i)",
+      "explanation": "Equation 4. Each logit is the deterministic score plus Gaussian noise whose scale is a second trainable projection. The noise smooths the top-k discontinuity so gradients flow, and diversifies expert selection.",
+      "intuition": "Add a learned amount of dice-roll to each score before ranking, so routing stays trainable and exploratory.",
+      "symbols": [
+        {
+          "symbol": "H(x)_i",
+          "meaning": "noisy logit of expert i"
+        },
+        {
+          "symbol": "W_g",
+          "meaning": "trainable score matrix"
+        },
+        {
+          "symbol": "W_{noise}",
+          "meaning": "trainable matrix setting the noise scale per expert"
+        },
+        {
+          "symbol": "StandardNormal()",
+          "meaning": "fresh standard-normal sample per expert per example"
+        },
+        {
+          "symbol": "Softplus(z)",
+          "meaning": "log(1 + eᶻ), keeps the noise scale positive and smooth"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{KeepTopK}(v, k)_i = \\begin{cases} v_i & \\text{if } v_i \\text{ is in the top } k \\text{ elements of } v \\\\ -\\infty & \\text{otherwise} \\end{cases}",
+      "explanation": "Equation 5. The truncation operator: keep the k largest logits, send everything else to -infinity so the softmax maps it to gate weight exactly 0.",
+      "intuition": "A hard cutoff that turns a ranking into a sparse committee.",
+      "symbols": [
+        {
+          "symbol": "v",
+          "meaning": "the logit vector H(x)"
+        },
+        {
+          "symbol": "k",
+          "meaning": "cutoff rank; entries below it become -infinity"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Importance}(X) = \\sum_{x \\in X} G(x)",
+      "explanation": "Equation 6. Importance of each expert over a training batch X: the sum of its gate values across all examples. It measures total gate mass an expert receives, ignoring how it is split across examples.",
+      "intuition": "Total votes won over the batch, regardless of whether they arrive as many small or few large weights.",
+      "symbols": [
+        {
+          "symbol": "X",
+          "meaning": "a training batch of inputs"
+        },
+        {
+          "symbol": "G(x)",
+          "meaning": "sparse gate vector for one example"
+        }
+      ]
+    },
+    {
+      "latex": "L_{importance}(X) = w_{importance} \\cdot CV(\\mathrm{Importance}(X))^2",
+      "explanation": "Equation 7. Added training loss penalizing the squared coefficient of variation of expert importances, with hand-tuned weight $w_{importance}$. Zero loss means every expert receives equal total gate mass.",
+      "intuition": "Tax the star experts until the whole roster gets a fair share of the gate mass.",
+      "symbols": [
+        {
+          "symbol": "CV(z)",
+          "meaning": "coefficient of variation: std(z) divided by mean(z), scale-free imbalance measure"
+        },
+        {
+          "symbol": "w_{importance}",
+          "meaning": "hand-tuned scaling factor; 0.01-1.0 explored in Table 6"
+        }
+      ]
+    },
+    {
+      "latex": "P(x, i) = \\Phi\\left( \\frac{(x \\cdot W_g)_i - \\mathrm{kth\\_excluding}(H(x), k, i)}{\\mathrm{Softplus}((x \\cdot W_{noise})_i)} \\right)",
+      "explanation": "Equation 9. Probability that expert i's gate is nonzero under a fresh noise draw: the standard-normal CDF of the gap between expert i's clean score and the k-th best score excluding i, scaled by i's noise width.",
+      "intuition": "How likely is expert i to crack the top-k if we re-roll the dice?",
+      "symbols": [
+        {
+          "symbol": "P(x, i)",
+          "meaning": "probability gate i is nonzero for example x"
+        },
+        {
+          "symbol": "\\Phi",
+          "meaning": "standard-normal cumulative distribution function"
+        },
+        {
+          "symbol": "\\text{kth\\_excl}(H, k, i)",
+          "meaning": "k-th largest logit of H excluding component i"
+        }
+      ]
+    },
+    {
+      "latex": "\\mathrm{Load}(X)_i = \\sum_{x \\in X} P(x, i)",
+      "explanation": "Equation 10. Expected load of expert i over batch X: sum of the probabilities that its gate is nonzero. Unlike Importance it counts examples selected, not gate mass, which is what memory and scheduling on distributed hardware care about.",
+      "intuition": "Expected number of patients the specialist will actually see per batch.",
+      "symbols": [
+        {
+          "symbol": "Load(X)_i",
+          "meaning": "expected example count routed to expert i over batch X"
+        },
+        {
+          "symbol": "P(x, i)",
+          "meaning": "selection probability from Eq. 9"
+        }
+      ]
+    },
+    {
+      "latex": "L_{load}(X) = w_{load} \\cdot CV(\\mathrm{Load}(X))^2",
+      "explanation": "Equation 11. Second added loss: squared coefficient of variation of the expected load vector, scaled by $w_{load}$. Keeps the most-overloaded expert close to average so no device runs out of memory.",
+      "intuition": "Balance the actual workload, not just the vote totals.",
+      "symbols": [
+        {
+          "symbol": "w_{load}",
+          "meaning": "hand-tuned scaling factor for the load penalty"
+        },
+        {
+          "symbol": "CV",
+          "meaning": "coefficient of variation of the Load vector across experts"
+        }
+      ]
+    },
+    {
+      "latex": "y_H = \\sum_{i=1}^{a} \\sum_{j=1}^{b} G_{primary}(x)_i \\cdot G_i(x)_j \\cdot E_{i,j}(x)",
+      "explanation": "Equation 12. Hierarchical MoE for very large expert counts: a primary gate picks among a groups, each group is itself a secondary MoE of b experts with its own gate, and outputs multiply gate weights down the tree.",
+      "intuition": "Hospitals within a hospital: the front desk picks a hospital, then that hospital's triage picks specialists.",
+      "symbols": [
+        {
+          "symbol": "a, b",
+          "meaning": "group count and experts per group; 256-h/1024-h/4096-h models use branching 16"
+        },
+        {
+          "symbol": "G_{primary}(x)_i",
+          "meaning": "primary gate weight for group i"
+        },
+        {
+          "symbol": "G_i(x)_j",
+          "meaning": "secondary gate weight of expert j inside group i"
+        },
+        {
+          "symbol": "E_{i,j}(x)",
+          "meaning": "output of expert j in group i"
+        }
+      ]
+    }
+  ],
+  "experiments": "Four experiment families, all on Google clusters of Tesla K40 GPUs with TensorFlow.\n\n**1B-word language modeling.** On the 829M-word, 793,471-vocabulary news corpus: models of two stacked 512-unit LSTMs with one MoE layer between. All compute-matched models hold ~8M forward multiply-adds per example per timestep. Flat MoEs with 4/32/256 experts and hierarchical MoEs with 256/1024/4096 experts (1M parameters each, k = 4 active): the 4096-expert model cuts test perplexity 24% over the compute-matched baseline. High-capacity 4.3B-parameter models at 8.9M / 33.8M / 142.7M ops/timestep reach test perplexities 34.1 / 31.3 / 28.0 (10 epochs) against 34.7 for the best published 151M-parameter LSTM at the same epoch count - the fastest uses 6% of the baseline computation. Efficiency: 0.74-1.56 TFLOPS/GPU versus 1.07-1.29 for non-MoE baselines, with experts holding 37-46% of all floating point operations.\n\n**100B-word Google news corpus.** Same ~8M-ops budget, MoE layers with 32 to 131,072 experts (up to 137B parameters in the layer). Test perplexity keeps improving to 65,536 experts (68B parameters), 39% below the matched baseline, then degrades at 131,072 - plausibly too much sparsity. At 65,536 experts (99.994% layer sparsity) efficiency is still 0.72 TFLOPS/GPU.\n\n**WMT'14 translation.** A reduced GNMT (3-layer encoder, 2-layer decoder) with 2048-expert MoE layers (~8B added parameters, 85M ops/timestep) reaches 40.56 BLEU En->Fr and 26.03 En->De on newstest2014, gains of 1.34 and 1.12 BLEU over GNMT with no RL refinement, and +1.01 test BLEU on a Google production pair after 1/6 of the training time.\n\n**Multilingual translation.** One MoE-augmented model over twelve language pairs (~3B sentence pairs): 19% lower dev perplexity than the multilingual GNMT, better BLEU on 11 of 12 pairs (up to +5.84 Korean->English) and better than 12 monolingual GNMTs on 8 of 12.\n\n**Ablations.** Load-loss study (Table 6): with no auxiliary losses test perplexity 39.8 and max/mean load ratio 17.8; any importance or load loss lands near 35.6-35.7 with ratio 1.07-1.47. Expert inspection (Table 9) shows gates specializing by syntax and semantics.",
+  "limitations": "The paper itself flags several. Quality degrades at 131,072 experts, likely because top-4 sparsity becomes too harsh at extreme expert counts. The two balancing losses are soft and hand-weighted, so load balance is encouraged rather than guaranteed, and the load loss needs an expected-load estimate (Eq. 9) that only exists because of the noise term. The top-k truncation creates discontinuities the authors say they have not seen hurt in practice but have not analyzed theoretically. Efficiency results rest on one GPU generation (K40) and on synchronous data+model parallelism; the shrinking-batch fix needs large batches and many devices, so the design presumes cluster-scale training. Validation covers text only - language modeling and translation - and the authors note the recipe needs sufficiently large training sets to help at all. Finally, expert routing is per example, not per batch: inference on one sequence still touches only k experts, but serving thousands of experts raises memory and bandwidth questions the paper only skims.",
+  "impact": "This is the paper that made conditional computation real. Its noisy top-k gate, importance/load losses, and data-plus-model-parallel expert sharding are the direct ancestors of GShard, Switch Transformers, Mixtral and the MoE layers inside frontier models, where the same trade - trillion-scale parameters, billion-scale active compute - is now standard. It also normalized the vocabulary of the field: ops/timestep as a compute budget, expert load balancing as a first-class training loss, and perplexity-per-parameter curves measured on 100B-word corpora.",
+  "reading_guide": "Read Sections 2 and 2.1 first: Eq. 1 tells you what the layer computes, Eqs. 3-5 how routing becomes sparse. Section 3 (performance) and Section 4 (balancing) are the engineering heart - read them as one story about why GPUs forced the design. Then jump to Section 5.1 with Figure 2 for the capacity-versus-compute argument, and skim 5.2-5.4 for scale. Appendix A (load loss and Table 6) fully defines the load loss; Appendices C-E give the architecture and training details; Appendix E Table 9 is the fun part - what individual experts actually fire on.",
+  "discussion_questions": [
+    "Why does adding Gaussian noise to gate logits make a discontinuous top-k selection trainable, and what would break if the noise scale were fixed instead of learned?",
+    "Importance and load balance different things (gate mass vs example counts). In your own MoE, which failure would you rather debug: one expert holding 10x average gate mass, or one device holding 10x average examples?",
+    "The 131,072-expert model is worse than the 65,536-expert one. Is that a sparsity limit (k = 4 too small), a load-balancing limit, or a data limit? What experiment would separate them?",
+    "Experts specialize by syntax and semantics (Table 9). Would you rather have 2048 shallow specialized experts or 64 deep general ones at equal parameter count, and why?",
+    "Switch Transformers later moved to k = 1. Which of this paper's engineering problems does top-1 gating remove, and which does it make worse?"
+  ],
+  "glossary": [
+    {
+      "term": "mixture-of-experts (MoE) layer",
+      "explanation": "A layer holding n feed-forward expert networks plus a trainable gate that outputs a sparse weight vector; the layer returns the gate-weighted sum of the selected experts' outputs."
+    },
+    {
+      "term": "gating network",
+      "explanation": "The small trainable network that scores every expert for one input and, after noise and top-k truncation plus softmax, decides which experts run."
+    },
+    {
+      "term": "noisy top-k gating",
+      "explanation": "Gate logits perturbed by learned-scale Gaussian noise, truncated to the k largest, then softmaxed; the paper's default routing."
+    },
+    {
+      "term": "conditional computation",
+      "explanation": "The idea that only parts of a network activate per example, decoupling parameter count from per-example compute."
+    },
+    {
+      "term": "shrinking batch problem",
+      "explanation": "With n experts and k active per example, each expert sees only about kb/n of a batch, starving GPU arithmetic efficiency; fixed by combining d data-parallel batches at the MoE layer."
+    },
+    {
+      "term": "importance loss",
+      "explanation": "Added penalty on the squared coefficient of variation of batch-wise gate-mass sums, pushing equal total gate weight to every expert."
+    },
+    {
+      "term": "load loss",
+      "explanation": "Added penalty on the squared coefficient of variation of expected example counts per expert, balancing physical workload across devices."
+    },
+    {
+      "term": "hierarchical MoE",
+      "explanation": "Two-level routing for huge expert counts: a primary gate selects among groups, each group a secondary MoE with its own gate."
+    },
+    {
+      "term": "ops/timestep",
+      "explanation": "Forward-pass multiply-adds per training example per timestep; the paper's compute-budget unit (~8M for the compute-matched model family)."
+    },
+    {
+      "term": "expert specialization",
+      "explanation": "Emergent division of labor: individual experts fire on consistent syntactic or semantic contexts, e.g. one expert fires when 'a' introduces a direct object of importance or leadership."
+    }
+  ],
+  "sources": [
+    "https://arxiv.org/abs/1701.06538",
+    "https://arxiv.org/pdf/1701.06538"
+  ],
+  "verified": true,
+  "one_liner": "A sparsely-gated mixture-of-experts layer lets a 137-billion-parameter network train like a small one: the gate picks four experts per token.",
+  "keywords": [
+    {
+      "term": "mixture-of-experts layer",
+      "meaning": "many small feed-forward experts plus a gate that picks a few per input",
+      "foundation": null
+    },
+    {
+      "term": "noisy top-k gating",
+      "meaning": "add Gaussian noise to gate logits, keep top k, softmax the rest to zero",
+      "foundation": null
+    },
+    {
+      "term": "conditional computation",
+      "meaning": "only part of the network runs per example, so capacity and compute decouple",
+      "foundation": null
+    },
+    {
+      "term": "load-balancing loss",
+      "meaning": "penalty on coefficient of variation of expert importance or expected load",
+      "foundation": null
+    },
+    {
+      "term": "shrinking batch problem",
+      "meaning": "each expert sees only kb/n of the batch, starving GPU efficiency",
+      "foundation": null
+    },
+    {
+      "term": "ops/timestep",
+      "meaning": "multiply-adds per example per timestep; the paper's compute-budget unit",
+      "foundation": null
+    }
+  ],
+  "time_to_read": {
+    "quick": 6,
+    "full": 30
+  },
+  "read_first": [
+    "bahdanau-iclr2015",
+    "seq2seq-nips2014"
+  ],
+  "read_next": [
+    "switch-transformers-jmlr2022",
+    "mixtral-arxiv2024",
+    "scaling-laws-arxiv2020"
+  ],
+  "diagram": {
+    "mermaid": "flowchart LR\n  X[\"token state x from LSTM layer 1 (512-dim)\"] --> G[\"gating network: x W_g + noise, KeepTopK k=4, Softmax\"]\n  G -->|\"G(x)_i > 0 for k experts\"| E1[\"expert i (512-1024-512 FFN)\"]\n  G -->|\"gate = 0: never computed\"| EX[\"other n-k experts idle\"]\n  E1 --> SUM[\"weighted sum y = sum G(x)_i E_i(x), sigmoid + dropout + residual\"]\n  SUM --> L2[\"LSTM layer 2 -> softmax\"]\n  LOSS[\"added losses: L_importance + L_load on batch gate mass\"] -.-> G"
+  },
+  "animation": {
+    "src": "assets/anim/moe-iclr2017.js",
+    "caption": "Five steps: the MoE layer sandwiched between two LSTMs; noisy top-k gating turning 8 logits into 4 live experts; the shrinking-batch fix that combines d device batches and unrolled timesteps; the load-balancing losses in action (CV 3.04 to 0.06, perplexity 39.8 to 35.6); and the headline results (24% lower perplexity, 137B parameters, +1.34 BLEU)."
+  },
+  "idea_in_5": "Capacity grows quadratically with cost when every parameter touches every example. Conditional computation instead activates only a few experts per example. The MoE layer pairs thousands of tiny feed-forward experts with a trainable gate that keeps only the top k. Noise plus load-balancing losses keep all experts busy on GPUs. The result: 137B parameters trained at 8M ops per timestep.",
+  "analogy": "A hospital with thousands of sub-specialists and one triage nurse: every patient (token) sees only the four specialists the nurse picks, so the hospital can be enormous while each visit costs like a small clinic.",
+  "toy_example": "Take $x$ (512-dim) and 8 toy experts with $k = 2$. Gate logits $x \\cdot W_g = [0.2, 1.1, -0.3, 2.0, 0.7, -1.0, 0.4, 1.6]$; noise pushes them to $H(x) = [0.3, 1.2, -0.2, 2.1, 0.6, -0.9, 0.5, 1.7]$. KeepTopK keeps experts 4 and 8: $H = [\\dots, 2.1, \\dots, 1.7]$ with $-\\infty$ elsewhere. Softmax gives $G(x)_4 = e^{2.1}/(e^{2.1}+e^{1.7}) = 0.60$ and $G(x)_8 = 0.40$, all other gates exactly 0. Output $y = 0.60 E_4(x) + 0.40 E_8(x)$ - six experts never ran.",
+  "walkthrough": [
+    {
+      "title": "Receive one token state",
+      "what": "The previous LSTM layer hands the MoE layer its 512-dim activation for one text position; the same MoE will be reused at every unrolled timestep.",
+      "why": "Routing is per position, so different tokens can consult different experts."
+    },
+    {
+      "title": "Score every expert, with noise",
+      "what": "Compute logits $(x \\cdot W_g)_i$ and add StandardNormal() times Softplus$((x \\cdot W_{noise})_i)$ per expert (Eq. 4).",
+      "why": "The learned noise smooths the later cutoff so back-prop through the gate stays usable."
+    },
+    {
+      "title": "Keep only the top k",
+      "what": "KeepTopK keeps the k = 4 largest logits and sets all others to $-\\infty$ (Eq. 5).",
+      "why": "Hard sparsity: the rest of the experts will not be evaluated at all, which is where the compute saving lives."
+    },
+    {
+      "title": "Softmax the survivors",
+      "what": "Softmax over the kept logits yields gate weights summing to 1 on exactly k experts (Eq. 3).",
+      "why": "Turns the selection into a convex combination so expert outputs can be summed meaningfully."
+    },
+    {
+      "title": "Run only the selected experts",
+      "what": "Evaluate $E_i(x)$ for the k winners - each a 512-1024-512 ReLU feed-forward net with 1M parameters - and skip everyone else.",
+      "why": "Capacity (n experts) is now decoupled from compute (k expert evaluations)."
+    },
+    {
+      "title": "Combine, then pass on",
+      "what": "Form $y = \\sum_i G(x)_i E_i(x)$ (Eq. 1), apply sigmoid, dropout, residual add, and feed LSTM layer 2.",
+      "why": "The MoE layer is a drop-in component; everything around it trains as before."
+    },
+    {
+      "title": "Balance the batch, back-prop everything",
+      "what": "Add $L_{importance}$ and $L_{load}$ on batch gate mass and expected loads (Eqs. 7, 11), then back-prop gate and experts jointly.",
+      "why": "Without the penalties a few experts win everything and the cluster idles; with them all experts stay useful."
+    }
+  ],
+  "pseudocode": "# One forward pass of a Sparsely-Gated MoE layer (n experts, k active)\n# Step 1: x = activation of previous LSTM layer for this position\n# Step 2: H = x * Wg + standard_normal() * softplus(x * Wnoise)   # Eq. 4\n# Step 3: H = KeepTopK(H, k)   # k = 4 largest logits survive, rest -inf (Eq. 5)\n# Step 4: G = softmax(H)   # sparse gate: exactly k nonzero weights (Eq. 3)\n# Step 5: y = 0; for i in argsort_topk(G): y += G[i] * Ei(x)   # Eq. 1, only k experts run\n# Step 6: y = sigmoid(y); y = dropout(y) + x_prev   # residual added after dropout, into LSTM layer 2\n# Step 7: loss += w_imp * CV(importance(X))^2 + w_load * CV(load(X))^2   # Eqs. 7, 11; back-prop gate and experts jointly",
+  "results_tables": [
+    {
+      "caption": "1-Billion-Word Benchmark: high-capacity MoE models vs best published LSTM results (perplexity: lower is better)",
+      "columns": [
+        "Model",
+        "Test PP, 10 epochs",
+        "Test PP, 100 epochs",
+        "Params excl. emb+softmax",
+        "ops/timestep",
+        "Training time",
+        "TFLOPS/GPU"
+      ],
+      "rows": [
+        [
+          "Best published results",
+          "34.7",
+          "30.6",
+          "151M",
+          "151M",
+          "59 hours, 32 k40s",
+          "1.09"
+        ],
+        [
+          "Low-Budget MoE Model",
+          "34.1",
+          "-",
+          "4303M",
+          "8.9M",
+          "15 hours, 16 k40s",
+          "0.74"
+        ],
+        [
+          "Medium-Budget MoE Model",
+          "31.3",
+          "-",
+          "4313M",
+          "33.8M",
+          "17 hours, 32 k40s",
+          "1.22"
+        ],
+        [
+          "High-Budget MoE Model",
+          "28.0",
+          "-",
+          "4371M",
+          "142.7M",
+          "47 hours, 32 k40s",
+          "1.56"
+        ]
+      ],
+      "source": "Table 1"
+    },
+    {
+      "caption": "WMT'14 En->Fr newstest2014: 2048-expert MoE GNMT vs published baselines",
+      "columns": [
+        "Model",
+        "Test perplexity",
+        "Test BLEU",
+        "ops/timestep",
+        "Total params",
+        "Training time"
+      ],
+      "rows": [
+        [
+          "MoE with 2048 experts",
+          "2.69",
+          "40.35",
+          "85M",
+          "8.7B",
+          "3 days/64 k40s"
+        ],
+        [
+          "MoE with 2048 experts (longer training)",
+          "2.63",
+          "40.56",
+          "85M",
+          "8.7B",
+          "6 days/64 k40s"
+        ],
+        [
+          "GNMT (Wu et al., 2016)",
+          "2.79",
+          "39.22",
+          "214M",
+          "278M",
+          "6 days/96 k80s"
+        ],
+        [
+          "GNMT+RL (Wu et al., 2016)",
+          "2.96",
+          "39.92",
+          "214M",
+          "278M",
+          "6 days/96 k80s"
+        ]
+      ],
+      "source": "Table 2"
+    },
+    {
+      "caption": "Multilingual machine translation over 12 language pairs: one MoE model vs monolingual and multilingual GNMT",
+      "columns": [
+        "Metric",
+        "GNMT-Mono",
+        "GNMT-Multi",
+        "MoE-Multi",
+        "MoE vs GNMT-Multi"
+      ],
+      "rows": [
+        [
+          "Parameters",
+          "278M / model",
+          "278M",
+          "8.7B",
+          "-"
+        ],
+        [
+          "ops/timestep",
+          "212M",
+          "212M",
+          "102M",
+          "-"
+        ],
+        [
+          "Perplexity (dev)",
+          "4.14",
+          "3.35",
+          "-",
+          "-19%"
+        ],
+        [
+          "Korean->English test BLEU",
+          "25.42",
+          "22.87",
+          "28.71",
+          "+5.84"
+        ],
+        [
+          "Japanese->English test BLEU",
+          "23.41",
+          "21.62",
+          "25.91",
+          "+4.29"
+        ],
+        [
+          "French->English test BLEU",
+          "36.47",
+          "34.40",
+          "37.46",
+          "+3.06"
+        ],
+        [
+          "English->Korean test BLEU",
+          "19.75",
+          "18.41",
+          "16.62",
+          "-1.79"
+        ]
+      ],
+      "source": "Table 5"
+    },
+    {
+      "caption": "Load-balancing ablation on the 256-expert model: auxiliary losses fix gate collapse (1B-word test perplexity)",
+      "columns": [
+        "w_importance",
+        "w_load",
+        "Test perplexity",
+        "CV(Importance)",
+        "CV(Load)",
+        "max(Load)/mean(Load)"
+      ],
+      "rows": [
+        [
+          "0.0",
+          "0.0",
+          "39.8",
+          "3.04",
+          "3.01",
+          "17.80"
+        ],
+        [
+          "0.2",
+          "0.0",
+          "35.6",
+          "0.06",
+          "0.17",
+          "1.47"
+        ],
+        [
+          "0.0",
+          "0.2",
+          "35.7",
+          "0.22",
+          "0.04",
+          "1.15"
+        ],
+        [
+          "0.1",
+          "0.1",
+          "35.6",
+          "0.06",
+          "0.05",
+          "1.14"
+        ],
+        [
+          "1.0",
+          "1.0",
+          "35.7",
+          "0.03",
+          "0.02",
+          "1.07"
+        ]
+      ],
+      "source": "Table 6"
+    }
+  ],
+  "metrics": [
+    {
+      "name": "Test perplexity",
+      "meaning": "exponentiated cross-entropy of next-token prediction on held-out text",
+      "better": "lower",
+      "context": "1B-word benchmark: 28.0 (high-budget MoE) vs 34.7 best published, both 10 epochs"
+    },
+    {
+      "name": "BLEU",
+      "meaning": "n-gram overlap score for translation quality against reference",
+      "better": "higher",
+      "context": "WMT'14 En->Fr newstest2014: 40.56 vs 39.22 for GNMT, no RL"
+    },
+    {
+      "name": "ops/timestep",
+      "meaning": "forward-pass multiply-adds per training example per timestep; the compute-budget knob",
+      "better": "lower",
+      "context": "compute-matched MoE family held at ~8M-142.7M vs 151M for the LSTM baseline"
+    }
+  ],
+  "results_takeaways": [
+    {
+      "claim": "At equal compute, raw capacity alone buys large perplexity gains.",
+      "evidence": "All ~8M-ops/timestep models: the 4096-expert hierarchical MoE reaches 24% lower test perplexity than the compute-matched baseline on the 1B-word benchmark.",
+      "source": "Figure 2, Sec. 5.1"
+    },
+    {
+      "claim": "MoE models beat the best published results using a fraction of the computation.",
+      "evidence": "The low-budget MoE (8.9M ops/timestep, ~6% of the baseline's 151M) reaches test perplexity 34.1 vs 34.7 at 10 epochs; the high-budget MoE reaches 28.0.",
+      "source": "Table 1"
+    },
+    {
+      "claim": "Routing scales to translation without RL refinement.",
+      "evidence": "2048-expert MoE GNMT scores 40.56 BLEU En->Fr and 26.03 En->De (+1.34 and +1.12 over GNMT), and 19% lower dev perplexity than multilingual GNMT while winning 11 of 12 pairs.",
+      "source": "Tables 2, 3, 5"
+    }
+  ],
+  "remember": [
+    "Sparsity lives in the gate: noise, top-k truncation, then softmax.",
+    "Gate collapse is real; importance and load losses keep experts busy.",
+    "Parameters set capacity; active experts set compute."
+  ],
+  "self_check": [
+    {
+      "q": "Why does the paper add Gaussian noise to gate logits before top-k truncation?",
+      "a": "The noise smooths the discontinuous keep-top-k choice so back-propagation through the gate has usable gradients, and it randomizes routing enough to explore experts; its scale is learned via W_noise."
+    },
+    {
+      "q": "With 4096 experts and k = 4, what fraction of the MoE layer's parameters does one example touch?",
+      "a": "About 4/4096 ~ 0.1%: only the four selected experts are evaluated, which is why a 137B-parameter layer trains at ~8M ops/timestep."
+    },
+    {
+      "q": "What happens to test perplexity if you remove both balancing losses?",
+      "a": "It degrades sharply: 39.8 vs ~35.6-35.7 with losses, with gate-importance CV exploding to 3.04 and the most overloaded expert taking 17.8x average load (Table 6)."
+    }
+  ],
+  "prerequisites_v2": [
+    {
+      "concept": "LSTM language models",
+      "one_line": "Stacked recurrent layers predict the next token; quality grows with parameter count.",
+      "learn": "https://colah.github.io/posts/2015-08-Understanding-LSTMs/"
+    },
+    {
+      "concept": "Softmax over scores",
+      "one_line": "Converts logits to weights; truncating logits to top-k before softmax yields sparse weights.",
+      "learn": null
+    },
+    {
+      "concept": "Data vs model parallelism",
+      "one_line": "Replicas hold full models for different batches; shards hold subsets of parameters for one model.",
+      "learn": null
+    },
+    {
+      "concept": "Coefficient of variation",
+      "one_line": "Standard deviation over mean: a scale-free measure of imbalance across experts.",
+      "learn": null
+    }
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/moe-iclr2017/fig1.png",
+    "source": "Figure 1 of the paper",
+    "steps": [
+      {
+        "caption": "Figure 1 shows a Mixture-of-Experts (MoE) layer embedded in a recurrent language model, expanded on the right. The sparse gating function selects two experts, whose outputs are modulated by the gate.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "On the left, the recurrent language model runs one timestep at a time. Blue MoE layers are inserted into the chain, so every text position is routed through one.",
+        "focus": [
+          [
+            0.01,
+            0.2,
+            0.34,
+            0.86
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Zoom in: the MoE layer receives the input state at the bottom. The gating network reads it and outputs a weight $G(x)$ for every expert — nearly all zero.",
+        "focus": [
+          [
+            0.611,
+            0.744,
+            0.677,
+            0.833
+          ],
+          [
+            0.682,
+            0.928,
+            0.738,
+            0.994
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "The gate selects only two experts here — the dark-shaded Expert 2 and Expert n−1. Experts whose weight is zero are never run, so per-token cost stays low.",
+        "focus": [
+          [
+            0.546,
+            0.514,
+            0.628,
+            0.58
+          ],
+          [
+            0.792,
+            0.514,
+            0.874,
+            0.58
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Each chosen expert's output is scaled by its gate weight $G(x)_i$ at the × symbols, then all results are added at the + to form the output state on top.",
+        "focus": [
+          [
+            0.587,
+            0.335,
+            0.833,
+            0.514
+          ],
+          [
+            0.677,
+            0.218,
+            0.735,
+            0.319
+          ]
+        ],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Takeaway: sparse gating decouples parameters from per-token compute — the layer can hold thousands of experts, but each token only evaluates a couple of them.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  },
+  "paper_figures": [
+    {
+      "file": "assets/figs/moe-iclr2017/fig1.png",
+      "label": "Figure 1",
+      "section": "idea",
+      "what_to_see": "Left: an RNN with two MoE layers inserted. Right: the gating network scores Expert 1..n, Experts 2 and n-1 darken, and their outputs are multiplied by gate weights, then summed at the plus node.",
+      "caption": "Figure 1: A Mixture of Experts (MoE) layer embedded within a recurrent language model. In this case, the sparse gating function selects two experts to perform computations. Their outputs are modulated by the outputs of the gating network."
+    },
+    {
+      "file": "assets/figs/moe-iclr2017/fig2.png",
+      "label": "Figure 2",
+      "section": "results",
+      "what_to_see": "Left: perplexity vs parameters (excluding embedding/softmax): flat MoE (green F) and hierarchical MoE (red H) descend to about 34. Right: MoE (green M) sits far under LSTM (blue L) at equal compute budget.",
+      "caption": "Figure 2: Model comparison on 1-Billion-Word Language-Modeling Benchmark. On the left, we plot test perplexity as a function of model capacity for models with similar computational budgets of approximately 8-million-ops-per-timestep. On the right, we plot test perplexity as a function of computational budget. The top line represents the LSTM models from (Jozefowicz et al., 2016). The bottom line represents 4-billion parameter MoE models with different computational budgets."
+    },
+    {
+      "file": "assets/figs/moe-iclr2017/fig3.png",
+      "label": "Figure 3",
+      "section": "results",
+      "what_to_see": "Perplexity vs parameters, trained on 10B or 100B words. Green (100B) falls to about 28.5, then ticks up slightly at the far right. Blue (10B) flattens near 38, then ticks up at the far right.",
+      "caption": "Figure 3: Language modeling on a 100 billion word corpus. Models have similar computational budgets (8 million ops/timestep)."
+    }
+  ]
+}

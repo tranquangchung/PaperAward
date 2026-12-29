@@ -1,0 +1,933 @@
+{
+ "id": "improvedddpm-icml2021",
+ "title": "Improved Denoising Diffusion Probabilistic Models",
+ "authors": [
+  "Alex Nichol",
+  "Prafulla Dhariwal"
+ ],
+ "year": 2021,
+ "conference": "ICML",
+ "venue": "ICML 2021",
+ "domain": "vision",
+ "award": null,
+ "tags": [
+  "diffusion",
+  "generative-models",
+  "likelihood",
+  "noise-schedule",
+  "image-synthesis"
+ ],
+ "difficulty": 3,
+ "arxiv_id": "2102.09672",
+ "pdf_url": "https://arxiv.org/pdf/2102.09672",
+ "code_url": "https://github.com/openai/improved-diffusion",
+ "tldr": "Fixes four DDPM weaknesses - learned reverse variance, importance-sampled bound, cosine noise schedule, subsequence fast sampling - lifting ImageNet $64\\times64$ likelihood to 3.53 bits/dim and class-conditional FID to 2.92, beating BigGAN-deep.",
+ "why_it_matters": "DDPM (Ho et al., 2020) produced beautiful samples but weak log-likelihoods, and the field needed to know whether that gap was fundamental or fixable. This paper showed it was a collection of four fixable engineering choices: too few diffusion steps, an unlearned reverse variance, a high-variance bound estimator, and a linear noise schedule that wastes its tail steps. After the fixes, diffusion models are competitive with the best convolutional likelihood models on ImageNet $64\\times64$ (3.53 vs 3.43 bits/dim) and beat BigGAN-deep on class-conditional FID (2.92 vs 4.06), which killed the suspicion that diffusion models cover modes poorly. Two ideas from the paper became standard practice: the cosine noise schedule (later the default in most diffusion codebases, including the original Stable Diffusion release) and learned variance interpolation. The paper is also the canonical demonstration that diffusion and likelihood-based modeling are compatible, and its subsequence-sampling analysis prefigures the fast-sampler literature (DDIM, PLMS) that followed.",
+ "prerequisites": "- **DDPM and the forward/reverse Markov chains**: what $q(x_t|x_{t-1})$, $p_\\theta(x_{t-1}|x_t)$, $\\bar{\\alpha}_t$ and $\\varepsilon$-prediction are; read ddpm-neurips2020 first.\n- **Variational bounds (ELBO) and Gaussian KL divergences**: the objective is a sum of closed-form KL terms $L_T, L_{t-1}, L_0$; you need to know why each is tractable.\n- **Importance sampling and gradient variance**: the fix for the noisy $\\mathcal{L}_{\\mathrm{vlb}}$ gradient reweights timestep sampling; knowing $\\mathrm{Var}$ vs mean estimators helps.\n- **Noise schedules**: how $\\beta_t$ and $\\bar{\\alpha}_t$ parameterize the forward process, and why their shape controls how much information each step carries.\n- **Generative-model metrics**: bits/dim (NLL), FID, and precision/recall, and what each is blind to.\n- **U-Net denoisers with self-attention**: the architecture is DDPM's, scaled by first-layer channel count.",
+ "problem": "Ho et al. (2020)'s DDPM recipe - optimize $L_{\\mathrm{simple}}$ with $\\sigma_t^2 = \\beta_t$ and $T = 1000$ - reaches FID-quality samples but a log-likelihood of only 3.99 bits/dim on ImageNet $64\\times64$ after 200K iterations, far behind normalizing flows and autoregressive models (3.4-3.6 bits/dim). Since optimizing likelihood is believed to force mode coverage, the gap suggested diffusion models might simply cover data poorly. The paper's problem is to diagnose why the bound is weak and fix it without sacrificing sample quality. Four candidate culprits are examined: the number of diffusion steps, the unlearned reverse variance $\\Sigma_\\theta$, the variance of the gradient of the variational lower bound $\\mathcal{L}_{\\mathrm{vlb}}$ (whose terms differ by orders of magnitude across $t$), and the linear $\\beta_t$ schedule, whose tail steps carry almost no information at $64\\times64$ resolution. A secondary problem is practical: a model trained with $T=4000$ needs minutes per sample, so sampling must be accelerated without fine-tuning.",
+ "method": "**Starting point.** The paper works inside the DDPM framework: a fixed forward chain $q(x_{1:T}|x_0) = \\prod_t q(x_t|x_{t-1})$ that adds Gaussian noise with variances $\\beta_t$, and a learned reverse chain $p_\\theta(x_{t-1}|x_t) = \\mathcal{N}(\\mu_\\theta(x_t,t), \\Sigma_\\theta(x_t,t))$ started from $\\mathcal{N}(0, I)$. The baseline setup (optimize $L_{\\mathrm{simple}}$, fix $\\sigma_t^2 = \\beta_t$, $T = 1000$) scores 3.99 bits/dim on ImageNet $64\\times64$ after 200K iterations. The paper then makes four modifications, each targeting one observed weakness.\n\n**1. More diffusion steps.** With the linear schedule, late forward steps are nearly pure noise and contribute little. Raising $T$ from 1000 to 4000 at fixed architecture and 200K iterations improves NLL from 3.99 to 3.77 bits/dim, so $T = 4000$ is used for all experiments.\n\n**2. Learning the reverse variance.** $L_{\\mathrm{simple}}$ gives no signal to $\\Sigma_\\theta$, and DDPM fixed it to $\\sigma_t^2 I$ because learning it was unstable. But Figure 2 shows the first few reverse steps contribute most of the code length, so the variance choice matters for likelihood. The network outputs one vector $v$ per dimension, and the variance is parameterized as an interpolation in log space, $\\Sigma_\\theta(x_t,t) = \\exp(v \\log \\beta_t + (1-v) \\log \\tilde{\\beta}_t)$, between the two extremes $\\beta_t$ and $\\tilde{\\beta}_t$ that bracket the true posterior variance. Because the reasonable range is narrow, interpolating is far easier to learn than predicting $\\Sigma_\\theta$ directly. To train it, the full bound is added as a hybrid objective $L_{\\mathrm{hybrid}} = L_{\\mathrm{simple}} + \\lambda L_{\\mathrm{vlb}}$ with $\\lambda = 0.001$ (small enough that $L_{\\mathrm{vlb}}$ cannot overwhelm $L_{\\mathrm{simple}}$), and a stop-gradient is applied to the $\\mu_\\theta$ output inside the $L_{\\mathrm{vlb}}$ term so the bound guides only $\\Sigma_\\theta$.\n\n**3. Importance sampling for $L_{\\mathrm{vlb}}$.** Gradient-noise-scale measurements (Figure 7) show the $L_{\\mathrm{vlb}}$ gradient is much noisier than the hybrid's, because term magnitudes span orders of magnitude (Figure 2): uniform $t$ sampling spends most gradient on near-zero terms. The fix samples $t \\sim p_t \\propto \\sqrt{\\mathbb{E}[L_t^2]}$ with the importance-weighted estimator $L_{\\mathrm{vlb}} = \\mathbb{E}_{t \\sim p_t}[L_t / p_t]$. Since $\\mathbb{E}[L_t^2]$ is unknown and drifting, a history of the previous 10 values of each term is maintained and the proposal updated dynamically during training.\n\n**4. Cosine noise schedule.** At $64\\times64$ and $32\\times32$, the linear schedule's $\\bar{\\alpha}_t$ collapses too early: the last quarter of the forward chain is essentially pure noise (Figure 3), and skipping up to 20% of the reverse process barely changes FID (Figure 4) - those steps carry almost no signal. The schedule is therefore defined directly on $\\bar{\\alpha}_t = f(t)/f(0)$ with $f(t) = \\cos\\left(\\frac{t/T + s}{1+s} \\cdot \\frac{\\pi}{2}\\right)^2$ and $s = 0.008$, giving a near-linear drop-off in the middle of diffusion and a slow tail; per-step variances follow from $\\beta_t = 1 - \\bar{\\alpha}_t / \\bar{\\alpha}_{t-1}$, clipped at 0.999 to avoid singularities near $t = T$.\n\n**Faster sampling.** Models trained at $T = 4000$ take minutes per sample. The paper shows a trained $L_{\\mathrm{hybrid}}$ model can instead run on an evenly spaced subsequence $S$ of timesteps: the sampling schedule $\\bar{\\alpha}_{S_t}$ is recomputed and the sampling variances $\\beta_{S_t} = 1 - \\bar{\\alpha}_{S_t}/\\bar{\\alpha}_{S_{t-1}}$ and $\\tilde{\\beta}_{S_t} = \\frac{1-\\bar{\\alpha}_{S_{t-1}}}{1-\\bar{\\alpha}_{S_t}} \\beta_{S_t}$ rescaled; because $\\Sigma_\\theta$ is parameterized between exactly these two quantities, it rescales automatically. Empirically $L_{\\mathrm{hybrid}}$ models reach near-optimal FID at around 100 sampling steps; below 50 steps DDIM-style striding wins and above 50 the full schedule wins (Figure 8).\n\n**Architecture and setup.** The denoiser is DDPM's U-Net with self-attention at $16\\times16$ features, class-conditional on ImageNet. Scaling studies vary first-layer channels 64/96/128/192 (30M/68M/120M/270M parameters) with learning rate proportional to $1/\\sqrt{\\text{channel multiplier}}$ (128 channels gives 0.0001). $L_0$ evaluates the discrete decoder by assuming 256 bins per color channel and using the Gaussian CDF. Results: 3.53-3.57 bits/dim on ImageNet $64\\times64$ (vs 3.77 for DDPM), 2.94 on CIFAR-10 (vs 3.70), class-conditional FID 2.92 with the 270M model at 250 sampling steps vs 4.06 for BigGAN-deep, and FID 12.3 on ImageNet $256\\times256$ with a two-stage setup.\n\n**Training and evaluation details.** Each mini-batch samples one timestep per image; the importance proposal is refreshed from a rolling 10-value history of each bound term, so early training (when the terms are near-uniform) behaves like uniform sampling and later training concentrates on the few dominant steps. $L_0$ is evaluated with 256 bins per color channel via the Gaussian CDF, and $L_T$ is monitored as a sanity check that the forward chain fully destroys the data distribution. NLL is measured in bits/dim on held-out images; FID uses 50K generated samples with Inception-V3 features, and precision/recall use K = 5. The authors report that gradient-noise-scale measurements confirm the hybrid objective's gradient is markedly less noisy than pure $L_{\\mathrm{vlb}}$ (Figure 7), which is why the hybrid, rather than either term alone, is used for all main results.",
+ "key_equations": [
+  {
+   "latex": "q(x_1, \\dots, x_T \\mid x_0) := \\prod_{t=1}^{T} q(x_t \\mid x_{t-1}), \\quad q(x_t \\mid x_{t-1}) := \\mathcal{N}(x_t; \\sqrt{1-\\beta_t}\\, x_{t-1}, \\beta_t I)",
+   "explanation": "Equation 1-2. The forward noising process: a fixed Markov chain that shrinks the image by $\\sqrt{1-\\beta_t}$ and adds Gaussian noise of variance $\\beta_t$ at each of the $T$ steps. Nothing here is learned; $\\beta_t \\in (0,1)$ is the schedule.",
+   "intuition": "Repeated tiny blurs: each step keeps a fraction of the image and adds a little static.",
+   "symbols": [
+    {
+     "symbol": "x_0",
+     "meaning": "the clean image, scaled to [-1, 1]"
+    },
+    {
+     "symbol": "x_t",
+     "meaning": "image after t noising steps"
+    },
+    {
+     "symbol": "\\beta_t",
+     "meaning": "noise variance added at step t (the schedule)"
+    },
+    {
+     "symbol": "T",
+     "meaning": "total number of diffusion steps (4000 here)"
+    },
+    {
+     "symbol": "q",
+     "meaning": "the fixed forward process, not learned"
+    }
+   ]
+  },
+  {
+   "latex": "q(x_t \\mid x_0) = \\mathcal{N}(x_t; \\sqrt{\\bar{\\alpha}_t}\\, x_0, (1-\\bar{\\alpha}_t) I), \\quad x_t = \\sqrt{\\bar{\\alpha}_t}\\, x_0 + \\sqrt{1-\\bar{\\alpha}_t}\\, \\epsilon",
+   "explanation": "Equations 8-9. The marginal of the forward process at any step, with $\\alpha_t = 1-\\beta_t$ and $\\bar{\\alpha}_t = \\prod_{s=0}^{t} \\alpha_s$. Any noise level can be sampled directly from $x_0$ in one shot, which is what makes stochastic training cheap.",
+   "intuition": "Skip the chain: shrink the image and add noise in a single step.",
+   "symbols": [
+    {
+     "symbol": "\\bar{\\alpha}_t",
+     "meaning": "fraction of signal surviving at step t"
+    },
+    {
+     "symbol": "\\alpha_t",
+     "meaning": "1 - beta_t, signal kept per step"
+    },
+    {
+     "symbol": "\\epsilon",
+     "meaning": "standard Gaussian noise, N(0, I)"
+    },
+    {
+     "symbol": "1-\\bar{\\alpha}_t",
+     "meaning": "noise variance at step t; equivalently defines the schedule"
+    }
+   ]
+  },
+  {
+   "latex": "p_\\theta(x_{t-1} \\mid x_t) := \\mathcal{N}(x_{t-1}; \\mu_\\theta(x_t, t), \\Sigma_\\theta(x_t, t))",
+   "explanation": "Equation 3. The learned reverse process: one Gaussian transition per step whose mean and covariance are produced by the network. Stacking these from $p(x_T) = \\mathcal{N}(0,I)$ defines the generative model $p_\\theta(x_{0:T})$.",
+   "intuition": "A learned denoiser chain: guess the cleaner image and its uncertainty, step, repeat.",
+   "symbols": [
+    {
+     "symbol": "\\theta",
+     "meaning": "network parameters (U-Net)"
+    },
+    {
+     "symbol": "\\mu_\\theta(x_t, t)",
+     "meaning": "predicted mean of the reverse step"
+    },
+    {
+     "symbol": "\\Sigma_\\theta(x_t, t)",
+     "meaning": "predicted reverse covariance (learned in this paper)"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L}_{\\mathrm{vlb}} := L_0 + L_1 + \\dots + L_{T-1} + L_T",
+   "explanation": "Equation 4. The variational lower bound on negative log-likelihood decomposes into T+1 terms, one per transition plus the decoder term. Training the bound means minimizing this sum; Figure 2 shows its terms are wildly unequal in magnitude across t.",
+   "intuition": "The code length of the whole chain is the sum of per-step costs.",
+   "symbols": [
+    {
+     "symbol": "\\mathcal{L}_{\\mathrm{vlb}}",
+     "meaning": "variational lower bound on -log p(x_0)"
+    },
+    {
+     "symbol": "L_t",
+     "meaning": "per-step term of the bound"
+    },
+    {
+     "symbol": "L_0",
+     "meaning": "decoder term, reconstruction of x_0 from x_1"
+    }
+   ]
+  },
+  {
+   "latex": "L_0 := -\\log p_\\theta(x_0 \\mid x_1)",
+   "explanation": "Equation 5. The final decoder term: likelihood of the clean image given the least-noised latent. For images it is computed by assuming each color channel has 256 bins and evaluating the Gaussian CDF at the correct bin.",
+   "intuition": "How well the last reverse step lands exactly on the real pixels.",
+   "symbols": [
+    {
+     "symbol": "x_1",
+     "meaning": "least-noised latent, one step from data"
+    },
+    {
+     "symbol": "p_\\theta(x_0 \\mid x_1)",
+     "meaning": "decoder Gaussian evaluated at the true pixel bin"
+    }
+   ]
+  },
+  {
+   "latex": "L_{t-1} := D_{\\mathrm{KL}}(q(x_{t-1} \\mid x_t, x_0) \\parallel p_\\theta(x_{t-1} \\mid x_t))",
+   "explanation": "Equation 6. Each intermediate term is a KL divergence between the tractable forward posterior and the model's reverse transition; both are Gaussian, so it has a closed form. This is the term whose gradient noise the importance-sampling fix targets.",
+   "intuition": "Charge the model for every step where its guess is off from the truth we can compute.",
+   "symbols": [
+    {
+     "symbol": "D_{\\mathrm{KL}}",
+     "meaning": "Kullback-Leibler divergence"
+    },
+    {
+     "symbol": "q(x_{t-1} \\mid x_t, x_0)",
+     "meaning": "exact posterior, computable via equations 10-12"
+    },
+    {
+     "symbol": "p_\\theta(x_{t-1} \\mid x_t)",
+     "meaning": "model's Gaussian transition"
+    }
+   ]
+  },
+  {
+   "latex": "L_T := D_{\\mathrm{KL}}(q(x_T \\mid x_0) \\parallel p(x_T))",
+   "explanation": "Equation 7. The first term of the bound compares the fully-noised data to the prior $\\mathcal{N}(0,I)$. It does not depend on $\\theta$, but stays near zero only if the forward process destroys the data completely.",
+   "intuition": "A check that the noise chain really erases everything by step T.",
+   "symbols": [
+    {
+     "symbol": "x_T",
+     "meaning": "final latent, ideally pure noise"
+    },
+    {
+     "symbol": "p(x_T)",
+     "meaning": "prior, standard normal"
+    }
+   ]
+  },
+  {
+   "latex": "\\tilde{\\beta}_t := \\frac{1-\\bar{\\alpha}_{t-1}}{1-\\bar{\\alpha}_t} \\beta_t",
+   "explanation": "Equation 10. The variance of the exact posterior $q(x_{t-1}|x_t,x_0)$: how much randomness remains when conditioning on both the noised image and the clean one. Together with $\\beta_t$ it brackets every reasonable choice of reverse variance (Figure 1).",
+   "intuition": "The true uncertainty of one reverse step when the clean image is known.",
+   "symbols": [
+    {
+     "symbol": "\\tilde{\\beta}_t",
+     "meaning": "posterior variance at step t (lower bound on reverse variance)"
+    },
+    {
+     "symbol": "\\beta_t",
+     "meaning": "forward noise variance (upper bound on reverse variance)"
+    }
+   ]
+  },
+  {
+   "latex": "\\tilde{\\mu}_t(x_t, x_0) := \\frac{\\sqrt{\\bar{\\alpha}_{t-1}}\\, \\beta_t}{1-\\bar{\\alpha}_t} x_0 + \\frac{\\sqrt{\\alpha_t}(1-\\bar{\\alpha}_{t-1})}{1-\\bar{\\alpha}_t} x_t",
+   "explanation": "Equation 11, used with $q(x_{t-1}|x_t,x_0) = \\mathcal{N}(\\tilde{\\mu}(x_t,x_0), \\tilde{\\beta}_t I)$ (equation 12). The posterior mean is a weighted blend of the clean image and the noised one; substituting the noise reparameterization turns it into the $\\varepsilon$-prediction form below.",
+   "intuition": "Optimal one-step denoising: interpolate between now and the original.",
+   "symbols": [
+    {
+     "symbol": "\\tilde{\\mu}_t",
+     "meaning": "posterior mean given x_t and x_0"
+    },
+    {
+     "symbol": "x_0",
+     "meaning": "clean image endpoint of the blend"
+    }
+   ]
+  },
+  {
+   "latex": "\\mu_\\theta(x_t, t) = \\frac{1}{\\sqrt{\\alpha_t}} \\left( x_t - \\frac{\\beta_t}{\\sqrt{1-\\bar{\\alpha}_t}} \\epsilon_\\theta(x_t, t) \\right)",
+   "explanation": "Equation 13. The reverse mean expressed through a noise-predicting network: subtract the estimated noise (scaled by how much noise there was) from the noised image. Predicting $\\epsilon$ instead of $\\mu$ or $x_0$ empirically works best.",
+   "intuition": "Remove the guessed noise from the noisy image to step backward.",
+   "symbols": [
+    {
+     "symbol": "\\epsilon_\\theta(x_t, t)",
+     "meaning": "network's estimate of the added noise"
+    },
+    {
+     "symbol": "\\sqrt{\\alpha_t}",
+     "meaning": "per-step signal factor, 1 - beta_t under the root"
+    }
+   ]
+  },
+  {
+   "latex": "L_{\\mathrm{simple}} = \\mathbb{E}_{t, x_0, \\epsilon} \\left[ \\| \\epsilon - \\epsilon_\\theta(x_t, t) \\|^2 \\right]",
+   "explanation": "Equation 14. DDPM's reweighted objective: plain mean-squared error on the noise, with the per-step weighting factors of $\\mathcal{L}_{\\mathrm{vlb}}$ dropped. It gives better sample quality than the true bound but no likelihood signal for $\\Sigma_\\theta$ - the gap this paper closes.",
+   "intuition": "A noise-guessing game at a random noise level, scored by plain MSE.",
+   "symbols": [
+    {
+     "symbol": "t",
+     "meaning": "randomly sampled diffusion step (importance-sampled here)"
+    },
+    {
+     "symbol": "\\| \\cdot \\|^2",
+     "meaning": "squared Euclidean error on the noise"
+    }
+   ]
+  },
+  {
+   "latex": "\\Sigma_\\theta(x_t, t) = \\exp\\!\\big(v \\log \\beta_t + (1-v) \\log \\tilde{\\beta}_t\\big)",
+   "explanation": "Equation 15. The learned reverse variance: the network outputs one $v$ per dimension and the variance interpolates in log space between $\\beta_t$ and $\\tilde{\\beta}_t$. Interpolating inside a narrow, known range is what makes learning the variance stable, unlike predicting it directly.",
+   "intuition": "Let the net slide a dial between two known extremes instead of guessing a variance from scratch.",
+   "symbols": [
+    {
+     "symbol": "v",
+     "meaning": "per-dimension network output, unconstrained in practice"
+    },
+    {
+     "symbol": "\\exp",
+     "meaning": "turns the log-space interpolation back into a variance"
+    },
+    {
+     "symbol": "\\beta_t, \\tilde{\\beta}_t",
+     "meaning": "the two bracketing variance extremes"
+    }
+   ]
+  },
+  {
+   "latex": "L_{\\mathrm{hybrid}} = L_{\\mathrm{simple}} + \\lambda L_{\\mathrm{vlb}}, \\quad \\lambda = 0.001",
+   "explanation": "Equation 16. The training objective: the sample-friendly simple loss plus a small weight on the full bound. With a stop-gradient on $\\mu_\\theta$ inside $L_{\\mathrm{vlb}}$, the bound term influences only $\\Sigma_\\theta$ while $L_{\\mathrm{simple}}$ keeps driving the mean.",
+   "intuition": "Two teachers, one loud (samples) and one quiet (likelihood), and the quiet one only grades the variance.",
+   "symbols": [
+    {
+     "symbol": "\\lambda",
+     "meaning": "0.001, keeps Lvlb from overwhelming Lsimple"
+    },
+    {
+     "symbol": "L_{\\mathrm{vlb}}",
+     "meaning": "full bound with learned Sigma_theta and importance sampling"
+    }
+   ]
+  },
+  {
+   "latex": "\\bar{\\alpha}_t = \\frac{f(t)}{f(0)}, \\quad f(t) = \\cos\\left( \\frac{t/T + s}{1+s} \\cdot \\frac{\\pi}{2} \\right)^2, \\quad s = 0.008",
+   "explanation": "Equation 17. The cosine noise schedule: defined directly on $\\bar{\\alpha}_t$ rather than $\\beta_t$, with a near-linear drop-off mid-process and a slow tail. Per-step variances come from $\\beta_t = 1 - \\bar{\\alpha}_t/\\bar{\\alpha}_{t-1}$, clipped at 0.999 near $t=T$ to avoid singularities.",
+   "intuition": "Spend the noise budget evenly instead of dumping it all in the last quarter.",
+   "symbols": [
+    {
+     "symbol": "f(t)",
+     "meaning": "cosine-squared shaping function"
+    },
+    {
+     "symbol": "s",
+     "meaning": "0.008, pushes the endpoint to pure noise at t = T"
+    },
+    {
+     "symbol": "t/T",
+     "meaning": "normalized diffusion time"
+    }
+   ]
+  },
+  {
+   "latex": "\\mathcal{L}_{\\mathrm{vlb}} = \\mathbb{E}_{t \\sim p_t} \\left[ \\frac{L_t}{p_t} \\right], \\quad \\text{where } p_t \\propto \\sqrt{\\mathbb{E}[L_t^2]}, \\; \\sum p_t = 1",
+   "explanation": "Equation 18. Importance sampling for the bound: sample timestep $t$ proportionally to the root second moment of its loss term and divide by the proposal. Because $\\mathbb{E}[L_t^2]$ drifts during training, a history of the previous 10 values per term is kept and the proposal updated dynamically.",
+   "intuition": "Spend gradient samples where the bound terms are actually big, not uniformly.",
+   "symbols": [
+    {
+     "symbol": "p_t",
+     "meaning": "sampling distribution over timesteps"
+    },
+    {
+     "symbol": "\\mathbb{E}[L_t^2]",
+     "meaning": "second moment of term t, tracked over a 10-value history"
+    },
+    {
+     "symbol": "L_t / p_t",
+     "meaning": "importance-weighted unbiased estimator"
+    }
+   ]
+  },
+  {
+   "latex": "\\beta_{S_t} = 1 - \\frac{\\bar{\\alpha}_{S_t}}{\\bar{\\alpha}_{S_{t-1}}}, \\quad \\tilde{\\beta}_{S_t} = \\frac{1-\\bar{\\alpha}_{S_{t-1}}}{1-\\bar{\\alpha}_{S_t}} \\beta_{S_t}",
+   "explanation": "Equation 19. Sampling variances for a subsequence $S$ of timesteps: recompute both bracketing extremes on the shorter chain. Since $\\Sigma_\\theta$ interpolates between exactly these two, the learned variance rescales automatically and no fine-tuning is needed for fast sampling.",
+   "intuition": "Re-derive the two variance bounds on the shorter schedule and the model adapts for free.",
+   "symbols": [
+    {
+     "symbol": "S",
+     "meaning": "evenly spaced subsequence of timesteps, K of them"
+    },
+    {
+     "symbol": "\\bar{\\alpha}_{S_t}",
+     "meaning": "training schedule sampled at subsequence indices"
+    },
+    {
+     "symbol": "K",
+     "meaning": "number of sampling steps (e.g. 100 instead of 4000)"
+    }
+   ]
+  }
+ ],
+ "experiments": "Ablations on ImageNet $64\\times64$ and CIFAR-10 with fixed architectures and hyperparameters (Table 1, Table 2): at 200K iterations, raising $T$ from 1K to 4K moves NLL 3.99 to 3.77; the cosine schedule alone reaches 3.68 NLL / 27.0 FID with $L_{\\mathrm{simple}}$; the hybrid objective on cosine reaches 3.62 / 28.0; pure $L_{\\mathrm{vlb}}$ with learned variance reaches the best NLL, 3.57, but a terrible FID of 56.7 - sample quality and likelihood pull in different directions, which motivates the hybrid. Scaling to 1.5M iterations on ImageNet gives 3.57 bits/dim with $L_{\\mathrm{hybrid}}$ and FID 19.2; CIFAR-10 reaches 2.94 bits/dim with cosine $L_{\\mathrm{vlb}}$. Comparisons against likelihood-based models (Table 3) put Improved DDPM at 3.53 bits/dim on ImageNet $64\\times64$, competitive with convolutional state of the art but behind transformers (3.43-3.48), and 2.94 on CIFAR-10, ahead of every prior diffusion/flow result. Sample quality (Table 4, class-conditional ImageNet $64\\times64$, 50K samples, Inception-V3 K=5): the 270M-parameter model reaches FID 2.92 with precision 0.82 / recall 0.71, beating BigGAN-deep's 4.06 (precision 0.86 / recall 0.59) at higher recall. Scaling study (Figure 10): first-layer channels 64/96/128/192 give 30M-270M parameters; FID follows a power-law trend line in compute/size, while NLL fits it less cleanly. Sampling speed (Figure 8): FID versus number of sampling steps for 25 to 4000 steps; $L_{\\mathrm{hybrid}}$ models are near-optimal at about 100 steps, DDIM-style striding wins below 50. ImageNet $256\\times256$ (Table 5): FID 31.5 single-stage, 12.3 with a two-stage setup, versus 7.0-7.7 for BigGAN - still far behind GANs at high resolution, which the authors state plainly.",
+ "limitations": "Likelihood remains behind fully transformer-based autoregressive models on ImageNet $64\\times64$ (3.53 vs 3.43 bits/dim for Routing Transformer, Table 3), so diffusion still does not dominate the likelihood axis. Sample quality at higher resolution is weak: on ImageNet $256\\times256$ the two-stage FID of 12.3 is much worse than BigGAN's 7.0 (Table 5), and the linear schedule remains better than cosine at that resolution. Training with $T=4000$ is expensive, and even with subsequence sampling a sample takes seconds rather than the milliseconds of a GAN. The learned-variance story is subtle: pure $L_{\\mathrm{vlb}}$ gives the best NLL but FID 56.7 (Table 1), so the hybrid is a compromise, and $\\lambda = 0.001$ is a tuned constant. Precision-recall shows the 270M model at 0.82/0.71 versus BigGAN-deep 0.86/0.59 - better coverage but slightly lower precision. Finally, the scaling trends (Figure 10) are empirical power-law fits over only four model sizes, not a validated law.",
+ "impact": "This paper is the reference point for 'diffusion models can do likelihood'. By fixing the variance learning, the bound estimator, and the schedule, it removed the main theoretical objection to diffusion (poor mode coverage implied by weak NLL) and moved the field's default design: the cosine schedule it introduced became the default in most later diffusion codebases, and learned-variance interpolation is standard in modern implementations. Its FID 2.92 on class-conditional ImageNet $64\\times64$ beat BigGAN-deep and was among the best numbers of 2021, feeding directly into the text-to-image wave (Imagen, DALL-E 2, Stable Diffusion all descend from this recipe lineage). The subsequence-sampling analysis of Section 4 is an early, clean statement of the fast-sampler trade-off later formalized by DDIM and diffusion solvers. For students, it is the canonical example of ablation-driven research: four small, separately measured changes (Table 1, Table 2) whose combination changes the standing of an entire model family.",
+ "reading_guide": "Read ddpm-neurips2020 first: every symbol here carries over. Then read this paper in order of its structure: Section 2.1 for the definitions (equations 1-12), Section 3 for the four fixes - spend most time on 3.1 (learned $\\Sigma_\\theta$ and the hybrid objective, equations 15-16) and 3.2 (cosine schedule, equation 17). Look at Figure 2 before Section 3.1: the term-magnitude plot is the entire motivation for learning the variance and for importance sampling. Figure 4 explains the cosine schedule better than the text. Section 4 (equation 19, Figure 8) is optional but explains why fast samplers work. If you only have an hour: abstract, Figure 2, Figure 4, Table 1, Table 4, and equation 15.",
+ "discussion_questions": [
+  "Pure $L_{\\mathrm{vlb}}$ training gives the best NLL (3.57) but FID 56.7 (Table 1). What does this say about using likelihood as a proxy for sample quality, and why does the hybrid objective restore balance?",
+  "The cosine schedule helps at $64\\times64$ and $32\\times32$ but the linear schedule wins at $256\\times256$ (Table 5). Hypothesize why the optimal noise budget depends on resolution.",
+  "Importance sampling reweights timesteps by $\\sqrt{\\mathbb{E}[L_t^2]}$ over a 10-value history. What could go wrong if the history were longer, or if $L_t$ had heavy tails?",
+  "Equation 15 lets the network output unconstrained $v$, in principle predicting variances outside $[\\tilde{\\beta}_t, \\beta_t]$. What regularization would you add, and what would it cost?",
+  "Subsequence sampling rescales the variance bounds but not the network. Why might a model trained at $T=4000$ still misbehave at $K=25$ steps, and what would fine-tuning at the short schedule change?"
+ ],
+ "glossary": [
+  {
+   "term": "Noise schedule",
+   "explanation": "The sequence of variances $\\beta_t$ (or equivalently $\\bar{\\alpha}_t$) that controls how fast the forward process destroys signal; its shape decides how informative each step is."
+  },
+  {
+   "term": "Variational lower bound (VLB)",
+   "explanation": "The bound $\\mathcal{L}_{\\mathrm{vlb}} = L_0 + \\dots + L_T$ on negative log-likelihood; its per-step terms are Gaussian KL divergences."
+  },
+  {
+   "term": "Importance sampling",
+   "explanation": "Estimating an expectation by sampling from a proposal distribution and dividing by its density; here $t \\propto \\sqrt{\\mathbb{E}[L_t^2]}$ de-noises the bound's gradient."
+  },
+  {
+   "term": "Subsequence sampling",
+   "explanation": "Running the trained reverse chain on an evenly spaced subset of timesteps, with schedule and variances rescaled, to sample faster without fine-tuning."
+  },
+  {
+   "term": "bits/dim",
+   "explanation": "Negative log-likelihood per image dimension in bits; the standard likelihood metric for generative image models."
+  },
+  {
+   "term": "Hybrid objective",
+   "explanation": "$L_{\\mathrm{simple}} + \\lambda L_{\\mathrm{vlb}}$ with $\\lambda = 0.001$ and a stop-gradient on $\\mu_\\theta$: sample quality and likelihood trained together."
+  }
+ ],
+ "sources": [
+  "https://arxiv.org/abs/2102.09672",
+  "https://proceedings.mlr.press/v139/nichol21a.html",
+  "https://github.com/openai/improved-diffusion"
+ ],
+ "verified": true,
+ "one_liner": "Four small fixes to DDPM - longer chain, learned variance, importance sampling, cosine schedule - make diffusion competitive on likelihood and samples.",
+ "keywords": [
+  {
+   "term": "cosine schedule",
+   "meaning": "noise schedule defined on ᾱₜ via a cosine-squared function",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "learned variance",
+   "meaning": "Σ_θ interpolated in log space between βₜ and β̃ₜ",
+   "foundation": "diffusion"
+  },
+  {
+   "term": "hybrid objective",
+   "meaning": "Lₛᵢₘₚₗₑ plus a small weighted L_vlb"
+  },
+  {
+   "term": "importance sampling",
+   "meaning": "timestep proposal pₜ ∝ √(𝔼[Lₜ²])"
+  },
+  {
+   "term": "bits/dim",
+   "meaning": "likelihood metric in bits per image dimension"
+  },
+  {
+   "term": "subsequence sampling",
+   "meaning": "fast sampling on K evenly spaced timesteps"
+  }
+ ],
+ "time_to_read": {
+  "quick": 12,
+  "full": 30
+ },
+ "read_first": [
+  "ddpm-neurips2020",
+  "ddim-iclr2021"
+ ],
+ "read_next": [
+  "edm-neurips2022",
+  "dit-iccv2023"
+ ],
+ "diagram": {
+  "mermaid": "flowchart TD\n  X0[\"x_0 clean image\"] --> FWD[\"forward: x_t = sqrt(abar_t) x_0 + sqrt(1-abar_t) eps\"]\n  SCH[\"cosine schedule: abar_t = f(t)/f(0), beta_t clipped at 0.999\"] --> FWD\n  FWD --> NET[\"U-Net predicts eps_theta and v\"]\n  NET --> LS[\"Lsimple = ||eps - eps_theta||^2\"]\n  NET --> SIG[\"Sigma_theta = exp(v log beta_t + (1-v) log betatilde_t)\"]\n  IMP[\"importance sampling: t ~ p_t proportional to sqrt(E[L_t^2])\"] --> LV[\"Lvlb terms with learned Sigma_theta\"]\n  SIG --> LV\n  LS --> HYB[\"Lhybrid = Lsimple + 0.001 Lvlb, stop-grad on mu_theta in Lvlb\"]\n  LV --> HYB\n  HYB --> REV[\"reverse chain on subsequence S: rescaled beta_St, betatilde_St\"]",
+  "caption": "Training and sampling pipeline: the cosine schedule feeds the forward process; the U-Net's noise and variance heads feed both objectives; the hybrid loss trains the reverse chain that sampling then runs on a short subsequence."
+ },
+ "idea_in_5": "DDPM optimizes a simplified loss that ignores the reverse variance, so its likelihood lags flows by a full bit. The true bound shows the first reverse steps dominate the code length, so learning $\\Sigma_\\theta$ there is what moves bits/dim. Uniform timestep sampling spends gradient on near-zero bound terms; importance sampling fixes that. A cosine schedule keeps mid-process steps informative instead of burning the last quarter on pure noise. Combined, these reach 3.53 bits/dim and FID 2.92 on ImageNet $64\\times64$.",
+ "analogy": "Like a photographer re-blurring one image: DDPM wastes its last quarter of steps on pure static. This paper redistributes effort - slower noise early, a learned blur size per step - so every level earns its keep; the restoration costs fewer bits and looks sharper.",
+ "toy_example": "In one dimension, the KL of equation 6 between the true posterior $\\mathcal{N}(\\tilde{\\mu}_t, \\tilde{\\beta}_t)$ and the model $\\mathcal{N}(\\mu_\\theta, \\sigma_\\theta^2)$ is $\\log \\frac{\\sigma_\\theta}{\\sqrt{\\tilde{\\beta}_t}} + \\frac{\\tilde{\\beta}_t + (\\mu_\\theta - \\tilde{\\mu}_t)^2}{2 \\sigma_\\theta^2} - \\frac{1}{2}$. Substituting the $\\epsilon$-parameterization turns the mean part into $w_t \\|\\epsilon - \\epsilon_\\theta\\|^2$ with weight $w_t = \\frac{\\beta_t^2}{2 \\sigma_t^2 \\alpha_t (1-\\bar{\\alpha}_{t-1})}$. With $\\sigma_t^2 = \\beta_t$, $\\alpha_t = 0.9$, $\\beta_t = 0.1$ and $1-\\bar{\\alpha}_{t-1} = 0.5$ that weight is $0.1 / (2 \\cdot 0.9 \\cdot 0.5) \\approx 0.111$; near $t = 1$, where $1-\\bar{\\alpha}_{t-1} \\to 0$, it explodes. $L_{\\mathrm{simple}}$ sets every weight to 1 - which is exactly why it trades exact likelihood for stable training.",
+ "walkthrough": [
+  {
+   "title": "Pick the cosine noise schedule",
+   "what": "Define $\\bar{\\alpha}_t = f(t)/f(0)$ with a cosine-squared $f$ and $s = 0.008$; get $\\beta_t = 1 - \\bar{\\alpha}_t/\\bar{\\alpha}_{t-1}$ and clip it at 0.999 near $t = T$.",
+   "why": "Keeps mid-process steps informative; the linear schedule's last quarter is pure noise."
+  },
+  {
+   "title": "Build a noisy latent in one shot",
+   "what": "Sample $x_0$, a timestep $t$, and $\\epsilon \\sim \\mathcal{N}(0, I)$; form $x_t = \\sqrt{\\bar{\\alpha}_t}\\, x_0 + \\sqrt{1-\\bar{\\alpha}_t}\\, \\epsilon$ from the closed-form marginal.",
+   "why": "Equation 9 makes any noise level cheap to sample, so SGD training stays simple."
+  },
+  {
+   "title": "Run the U-Net once for noise and variance",
+   "what": "The network reads $x_t$ and $t$ and outputs $\\epsilon_\\theta$ plus a per-dimension vector $v$; $\\Sigma_\\theta = \\exp(v \\log \\beta_t + (1-v) \\log \\tilde{\\beta}_t)$ and $\\mu_\\theta$ follow in closed form.",
+   "why": "Predicting $\\epsilon$ works best; interpolating log-variances keeps learned $\\Sigma_\\theta$ stable."
+  },
+  {
+   "title": "Score the noise guess with $L_{\\mathrm{simple}}$",
+   "what": "$L_{\\mathrm{simple}} = \\|\\epsilon - \\epsilon_\\theta\\|^2$ with $t$ drawn uniformly at first; this reweighted bound drives sample quality but says nothing about $\\Sigma_\\theta$.",
+   "why": "Plain MSE weights every timestep equally, which empirically beats the true bound's weighting."
+  },
+  {
+   "title": "Estimate the bound with importance-sampled timesteps",
+   "what": "Sample $t \\sim p_t \\propto \\sqrt{\\mathbb{E}[L_t^2]}$ using a 10-value history per term and use $L_t / p_t$; this de-noises the gradient of $L_{\\mathrm{vlb}}$.",
+   "why": "Bound terms span orders of magnitude (Figure 2); uniform $t$ wastes gradient on near-zero terms."
+  },
+  {
+   "title": "Take one hybrid gradient step",
+   "what": "Minimize $L_{\\mathrm{hybrid}} = L_{\\mathrm{simple}} + 0.001 \\cdot L_{\\mathrm{vlb}}$ with a stop-gradient on $\\mu_\\theta$ inside the bound term; update $\\theta$ by Adam.",
+   "why": "Small $\\lambda$ keeps the noisy bound from swamping $L_{\\mathrm{simple}}$; the stop-grad aims it only at $\\Sigma_\\theta$."
+  },
+  {
+   "title": "Sample on a short subsequence",
+   "what": "Start from $x \\sim \\mathcal{N}(0, I)$; run $K$ evenly spaced timesteps $S$, rescaling $\\beta_{S}$ and $\\tilde{\\beta}_{S}$ by equation 19; $\\Sigma_\\theta$ rescales for free.",
+   "why": "Near-optimal FID at about 100 steps instead of 4000, with no fine-tuning (Figure 8)."
+  }
+ ],
+ "pseudocode": "# Step 1: cosine noise schedule\nabar(t) = cos((t/T + s)/(1+s) * pi/2)^2 / cos((s)/(1+s) * pi/2)^2   # s = 0.008\nbeta(t) = min(1 - abar(t)/abar(t-1), 0.999)\n# Step 2: forward latent in one shot\nx0 ~ data;  t ~ p_t;  eps ~ N(0, I)\nxt = sqrt(abar(t)) * x0 + sqrt(1 - abar(t)) * eps\n# Step 3: one U-Net pass for noise and variance\nv, eps_theta = unet(xt, t)\nSigma_theta = exp(v * log beta(t) + (1 - v) * log betatilde(t))\nmu_theta = (xt - beta(t)/sqrt(1 - abar(t)) * eps_theta) / sqrt(alpha(t))\n# Step 4: simple noise loss\nLsimple = ||eps - eps_theta||^2\n# Step 5: importance-weighted bound term\nLt = kl(gaussian_posterior(xt, x0), gaussian(mu_theta, Sigma_theta))   # per term\np_t proportional to sqrt(E[L_t^2])   # over 10-value history per term\nLvlb = Lt / p_t\n# Step 6: hybrid gradient step\nloss = Lsimple + 0.001 * Lvlb   # stop-gradient on mu_theta inside Lvlb\ntheta = theta - lr * grad(loss)\n# Step 7: fast sampling on subsequence S\nx ~ N(0, I)\nfor St in reversed(S):   # K evenly spaced timesteps\n    beta_St = 1 - abar(St)/abar(S_prev)\n    betatilde_St = (1 - abar(S_prev))/(1 - abar(St)) * beta_St\n    x = sample(N(mu_theta(x, St), Sigma_theta(x, St)))",
+ "results_tables": [
+  {
+   "caption": "Table 1. Ablating schedule and objective on ImageNet 64 × 64.",
+   "columns": [
+    "Iters",
+    "T",
+    "Schedule",
+    "Objective",
+    "NLL",
+    "FID"
+   ],
+   "rows": [
+    [
+     "200K",
+     "1K",
+     "linear",
+     "Lsimple",
+     "3.99",
+     "32.5"
+    ],
+    [
+     "200K",
+     "4K",
+     "linear",
+     "Lsimple",
+     "3.77",
+     "31.3"
+    ],
+    [
+     "200K",
+     "4K",
+     "linear",
+     "Lhybrid",
+     "3.66",
+     "32.2"
+    ],
+    [
+     "200K",
+     "4K",
+     "cosine",
+     "Lsimple",
+     "3.68",
+     "27.0"
+    ],
+    [
+     "200K",
+     "4K",
+     "cosine",
+     "Lhybrid",
+     "3.62",
+     "28.0"
+    ],
+    [
+     "200K",
+     "4K",
+     "cosine",
+     "Lvlb",
+     "3.57",
+     "56.7"
+    ],
+    [
+     "1.5M",
+     "4K",
+     "cosine",
+     "Lhybrid",
+     "3.57",
+     "19.2"
+    ],
+    [
+     "1.5M",
+     "4K",
+     "cosine",
+     "Lvlb",
+     "3.53",
+     "40.1"
+    ]
+   ],
+   "source": "Table 1"
+  },
+  {
+   "caption": "Table 2. Ablating schedule and objective on CIFAR-10.",
+   "columns": [
+    "Iters",
+    "T",
+    "Schedule",
+    "Objective",
+    "NLL",
+    "FID"
+   ],
+   "rows": [
+    [
+     "500K",
+     "1K",
+     "linear",
+     "Lsimple",
+     "3.73",
+     "3.29"
+    ],
+    [
+     "500K",
+     "4K",
+     "linear",
+     "Lsimple",
+     "3.37",
+     "2.90"
+    ],
+    [
+     "500K",
+     "4K",
+     "linear",
+     "Lhybrid",
+     "3.26",
+     "3.07"
+    ],
+    [
+     "500K",
+     "4K",
+     "cosine",
+     "Lsimple",
+     "3.26",
+     "3.05"
+    ],
+    [
+     "500K",
+     "4K",
+     "cosine",
+     "Lhybrid",
+     "3.17",
+     "3.19"
+    ],
+    [
+     "500K",
+     "4K",
+     "cosine",
+     "Lvlb",
+     "2.94",
+     "11.47"
+    ]
+   ],
+   "source": "Table 2"
+  },
+  {
+   "caption": "Table 3. Comparison of DDPMs to other likelihood-based models on CIFAR-10 and Unconditional ImageNet 64 × 64. NLL is reported in bits/dim. On ImageNet 64 × 64, our model is competitive with the best convolutional models, but is worse than fully transformer-based architectures.",
+   "columns": [
+    "Model",
+    "ImageNet",
+    "CIFAR"
+   ],
+   "rows": [
+    [
+     "Glow",
+     "3.81",
+     "3.35"
+    ],
+    [
+     "Flow++",
+     "3.69",
+     "3.08"
+    ],
+    [
+     "PixelCNN",
+     "3.57",
+     "3.14"
+    ],
+    [
+     "SPN",
+     "3.52",
+     "-"
+    ],
+    [
+     "NVAE",
+     "-",
+     "2.91"
+    ],
+    [
+     "Very Deep VAE",
+     "3.52",
+     "2.87"
+    ],
+    [
+     "PixelSNAIL",
+     "3.52",
+     "2.85"
+    ],
+    [
+     "Image Transformer",
+     "3.48",
+     "2.90"
+    ],
+    [
+     "Sparse Transformer",
+     "3.44",
+     "2.80"
+    ],
+    [
+     "Routing Transformer",
+     "3.43",
+     "-"
+    ],
+    [
+     "DDPM",
+     "3.77",
+     "3.70"
+    ],
+    [
+     "DDPM (cont flow)",
+     "-",
+     "2.99"
+    ],
+    [
+     "Improved DDPM (ours)",
+     "3.53",
+     "2.94"
+    ]
+   ],
+   "source": "Table 3"
+  },
+  {
+   "caption": "Table 4. Sample quality comparison on class-conditional ImageNet 64 × 64. Precision and recall (Kynkääniemi et al., 2019) are measured using Inception-V3 features and K = 5. We trained BigGAN-deep for 125K iterations, and did not use truncation for sampling to maximize recall for the GAN.",
+   "columns": [
+    "Model",
+    "FID",
+    "Precision",
+    "Recall"
+   ],
+   "rows": [
+    [
+     "BigGAN-deep (125K iters, no truncation)",
+     "4.06",
+     "0.86",
+     "0.59"
+    ],
+    [
+     "Improved Diffusion (100M params, 1.7M steps)",
+     "6.92",
+     "0.77",
+     "0.72"
+    ],
+    [
+     "Improved Diffusion (270M params, 250K steps)",
+     "2.92",
+     "0.82",
+     "0.71"
+    ]
+   ],
+   "source": "Table 4"
+  },
+  {
+   "caption": "Table 5. Sample quality comparison on class conditional ImageNet 256 × 256. BigGAN FIDs are reported for the truncation that results in the best FID.",
+   "columns": [
+    "Model",
+    "FID"
+   ],
+   "rows": [
+    [
+     "VQ-VAE-2",
+     "38.1"
+    ],
+    [
+     "Improved DDPM (single-stage)",
+     "31.5"
+    ],
+    [
+     "Improved DDPM (two-stage)",
+     "12.3"
+    ],
+    [
+     "BigGAN",
+     "7.7"
+    ],
+    [
+     "BigGAN-deep",
+     "7.0"
+    ]
+   ],
+   "source": "Table 5"
+  }
+ ],
+ "metrics": [
+  {
+   "name": "NLL (bits/dim)",
+   "meaning": "Negative log-likelihood per image dimension; the likelihood axis of generative modeling.",
+   "better": "lower",
+   "context": "ImageNet 64×64: 3.53 for Improved DDPM vs 3.77 for DDPM (Table 3)."
+  },
+  {
+   "name": "FID",
+   "meaning": "Fréchet distance between Inception feature distributions of real and generated images.",
+   "better": "lower",
+   "context": "Class-conditional ImageNet 64×64: 2.92 at 250 sampling steps vs 4.06 for BigGAN-deep (Table 4)."
+  },
+  {
+   "name": "Precision / Recall",
+   "meaning": "Sample fidelity and mode coverage measured with Inception-V3 features at K = 5.",
+   "better": "both higher",
+   "context": "270M model scores 0.82 / 0.71 vs BigGAN-deep 0.86 / 0.59 (Table 4)."
+  }
+ ],
+ "results_takeaways": [
+  {
+   "claim": "Cosine schedule plus hybrid objective beat the linear schedule on both likelihood and FID.",
+   "evidence": "Table 1 at 200K iters: cosine Lhybrid 3.62 NLL / 28.0 FID vs linear Lsimple 3.77 / 31.3.",
+   "source": "Table 1"
+  },
+  {
+   "claim": "Improved DDPM reaches competitive likelihood and FID beating BigGAN-deep on ImageNet 64×64.",
+   "evidence": "Table 3: 3.53 bits/dim; Table 4: FID 2.92 vs 4.06 for BigGAN-deep.",
+   "source": "Table 3, Table 4"
+  },
+  {
+   "claim": "Models trained at T=4000 sample near-optimally at about 100 steps without fine-tuning.",
+   "evidence": "Figure 8: Lhybrid FID flattens near its optimum at ~100 sampling steps on ImageNet 64×64 and CIFAR-10.",
+   "source": "Figure 8"
+  }
+ ],
+ "remember": [
+  "Cosine schedule keeps mid-diffusion steps informative; linear wastes its tail on pure noise.",
+  "Sigma_theta interpolates $\\log \\beta_t$ and $\\log \\tilde{\\beta}_t$; hybrid loss weights Lvlb.",
+  "Importance-sample t proportional to sqrt(E[L_$t^{2}$]) to de-noise the Lvlb gradient."
+ ],
+ "self_check": [
+  {
+   "q": "Why does fixing Sigma_theta hurt likelihood but not sample quality?",
+   "a": "$\\beta_t$ and betatilde_t nearly coincide except near t = 0 (Figure 1), so the mean dominates samples; but the first few bound terms dominate the code length (Figure 2), so the variance choice moves bits/dim."
+  },
+  {
+   "q": "What does the cosine schedule change about where noise is added?",
+   "a": "abar_t falls near-linearly mid-process and slowly at the tail, so the last quarter of steps is no longer pure noise; skipping reverse prefixes then hurts FID much less (Figure 4)."
+  },
+  {
+   "q": "Why is Lhybrid = Lsimple + lambda*Lvlb with lambda = 0.001 and a stop-gradient on $\\mu_{\\theta}$?",
+   "a": "The Lvlb gradient is far noisier (Figure 7); the small lambda keeps it from overwhelming Lsimple, and the stop-gradient lets the bound guide only Sigma_theta."
+  }
+ ],
+ "prerequisites_v2": [
+  {
+   "concept": "DDPM forward and reverse chains",
+   "one_line": "Fixed Gaussian noising plus a learned Gaussian reverse chain from pure noise.",
+   "learn": "ddpm-neurips2020"
+  },
+  {
+   "concept": "Variational autoencoders and the ELBO",
+   "one_line": "Latent-variable models trained by maximizing a lower bound on log-likelihood.",
+   "learn": null
+  },
+  {
+   "concept": "Gaussian KL divergences",
+   "one_line": "Closed-form KL between Gaussians makes every bound term tractable.",
+   "learn": null
+  },
+  {
+   "concept": "Importance sampling",
+   "one_line": "Estimate expectations under one distribution by sampling from another and reweighting.",
+   "learn": null
+  },
+  {
+   "concept": "U-Net denoisers",
+   "one_line": "Convolutional nets with skip connections that predict noise at full resolution.",
+   "learn": null
+  }
+ ],
+ "animation": {
+  "src": "assets/anim/improvedddpm-icml2021.js",
+  "caption": "Watch the noise budget move: linear vs cosine schedules, the U-Net's two heads, the hybrid loss, and fast subsequence sampling at FID 2.92."
+ },
+ "figure_anim": {
+  "figure": "assets/figs/improvedddpm-icml2021/fig5.png",
+  "source": "Figure 5 of the paper",
+  "steps": [
+   {
+    "caption": "The plot tracks $\\bar{\\alpha}_t$ — how much signal survives — against the diffusion step $t/T$. The linear schedule (blue) collapses fast; the proposed cosine schedule (orange) declines slowly.",
+    "focus": [],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "Early in the chain both schedules keep nearly all signal: $\\bar{\\alpha}_t$ stays close to 1.0 for the first fraction of steps, where only a little noise has been added.",
+    "focus": [
+     [
+      0.14,
+      0.02,
+      0.45,
+      0.25
+     ],
+     [
+      0.76,
+      0.03,
+      1.0,
+      0.18
+     ]
+    ],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "The linear schedule then collapses: beyond roughly 60% of the chain its $\\bar{\\alpha}_t$ is already near zero, so the last steps act on almost pure noise.",
+    "focus": [
+     [
+      0.25,
+      0.1,
+      0.72,
+      0.87
+     ]
+    ],
+    "arrows": [],
+    "labels": [
+     {
+      "x": 0.74,
+      "y": 0.8,
+      "text": "signal ≈ 0"
+     }
+    ]
+   },
+   {
+    "caption": "The cosine schedule instead declines near-linearly through the middle of the process and keeps a slow tail, preserving useful signal much longer.",
+    "focus": [
+     [
+      0.45,
+      0.18,
+      1.0,
+      0.87
+     ]
+    ],
+    "arrows": [],
+    "labels": []
+   },
+   {
+    "caption": "The takeaway: spending the noise budget more evenly keeps every step informative — one of the four fixes that make DDPM competitive again.",
+    "focus": [],
+    "arrows": [],
+    "labels": []
+   }
+  ]
+ },
+ "paper_figures": [
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig3.png",
+   "label": "Figure 3",
+   "section": "idea",
+   "what_to_see": "Top row linear schedule, bottom cosine: the last quarter of the linear chain is already pure noise while cosine stays informative.",
+   "caption": "Figure 3. Latent samples from linear (top) and cosine (bottom) schedules respectively at linearly spaced values of t from 0 to T. The latents in the last quarter of the linear schedule are almost purely noise, whereas the cosine schedule adds noise more slowly"
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig5.png",
+   "label": "Figure 5",
+   "section": "method",
+   "what_to_see": "abar_t vs t/T: linear collapses by t/T around 0.6, cosine drops near-linearly mid-process with a slow tail.",
+   "caption": "Figure 5. ¯αt throughout diffusion in the linear schedule and our proposed cosine schedule."
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig2.png",
+   "label": "Figure 2",
+   "section": "results",
+   "what_to_see": "VLB terms vs diffusion step on a log axis: the first few steps dominate the code length.",
+   "caption": "Figure 2. Terms of the VLB vs diffusion step. The ﬁrst few terms contribute most to NLL."
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig4.png",
+   "label": "Figure 4",
+   "section": "results",
+   "what_to_see": "FID vs fraction of reverse process skipped: cosine degrades sharply past 10% skipped, linear barely moves until 30%.",
+   "caption": "Figure 4. FID when skipping a preﬁx of the reverse diffusion process on ImageNet 64 × 64."
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig10.png",
+   "label": "Figure 10",
+   "section": "results",
+   "what_to_see": "FID and validation NLL vs model size: both fall along power-law trend lines as first-layer channels grow 64 to 192.",
+   "caption": "Figure 10. FID and validation NLL throughout training on ImageNet 64 × 64 for different model sizes. The constant for the FID trend line was approximated using the FID of in-distribution data. For the NLL trend line, the constant was approximated by rounding down the current state-of-the-art NLL (Roy et al., 2020) on this dataset."
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig8.png",
+   "label": "Figure 8",
+   "section": "results",
+   "what_to_see": "FID vs sampling steps (ImageNet 64x64 top, CIFAR-10 bottom): hybrid models flatten near-optimal at about 100 steps.",
+   "caption": "Figure 8. FID versus number of sampling steps, for models trained on ImageNet 64 × 64 (top) and CIFAR-10 (bottom). All models were trained with 4000 diffusion steps."
+  },
+  {
+   "file": "assets/figs/improvedddpm-icml2021/fig9.png",
+   "label": "Figure 9",
+   "section": "results",
+   "what_to_see": "Class-conditional ImageNet 64x64 samples from the hybrid model (FID 2.92) at 250 steps; high diversity within each class.",
+   "caption": "Figure 9. Class-conditional ImageNet 64 × 64 samples generated using 250 sampling steps from Lhybrid model (FID 2.92). The classes are 9: ostrich, 11: goldﬁnch, 130: ﬂamingo, 141: redshank, 154: pekinese, 157: papillon, 97: drake and 28: spotted salamander. We see that there is a high diversity in each class, suggesting good coverage of the target distribution"
+  }
+ ]
+}

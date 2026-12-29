@@ -29,22 +29,43 @@
   "code_url": "https://github.com/facebookresearch/fastText",
   "tldr": "fastText trains word2vec's skip-gram on a twist: each word is a bag of character n-grams whose vectors are summed. Rare and unseen words get embeddings for free, beating baselines on similarity and analogy in nine languages.",
   "why_it_matters": "word2vec made one-vector-per-word the default — and hit a wall the moment text left English newscorpa: every inflected French verb form (most verbs have more than forty), every German compound (Tischtennis for 'table tennis'), every rare spelling is a separate vocabulary entry that must be seen enough times to earn a vector, and unseen words get nothing. fastText removed that wall with a change small enough to be obvious in hindsight: stop treating the word as the unit; treat its spelling as the unit. A word becomes a bag of character n-grams (n = 3–6, wrapped in boundary symbols < >), each n-gram owns a vector, and the word's vector is just their sum. Everything else — skip-gram, negative sampling, SGD — is word2vec untouched. The consequences compound. Rare words inherit updates from every word sharing their pieces, so their vectors stabilize. Unseen words get vectors for free by summing n-grams they already know from other words — the paper's sisg beats its own zero-vector fallback sisg- on every dataset. And the gains concentrate exactly where morphology is heavy: Czech syntactic analogy accuracy jumps from 55.0% to 77.8%, German similarity correlation from 62 to 70, Russian from 60 to 66, while English common-word tasks barely move (WS353 even dips 73 → 71). The training cost is a modest 1.5× (105k vs 145k words/sec/thread), and the C++ implementation was open-sourced as fastText — which went on to become the default tool for training embeddings at internet scale. More importantly, the idea won: 'represent the unknown with the sums of known pieces' is the principle inside every BPE/WordPiece/SentencePiece tokenizer and byte-level model that followed. Modern LLMs have no <unk> token; that world starts with this paper.",
-  "prerequisites": "## Background needed\n\n- **Vectors and dot products**: a word as a list of numbers; similarity as direction alignment (cosine). The `embeddings` foundation page on this site covers this.\n- **Skip-gram with negative sampling**: the guessing game from the word2vec paper on this site — fastText changes only the input side (the word vector) and keeps the objective identical. If you know `s(w, c) = u_wᵀ v_c` and 'sample 5 random negatives', you are ready.\n- **Basic morphology**: stems, prefixes, suffixes, compounding (Tischtennis = 'table tennis'). No linguistics coursework needed — the paper only needs 'words are built from recurring pieces'.\n\nNo neural-network machinery beyond logistic regression is required; the model is one embedding table plus a dot product.",
+  "prerequisites": "## Background needed\n\n- **Vectors and dot products**: a word as a list of numbers; similarity as direction alignment (cosine). The `embeddings` foundation page on this site covers this.\n- **Skip-gram with negative sampling**: the guessing game from the word2vec paper on this site — fastText changes only the input side (the word vector) and keeps the objective identical. If you know `$s(w, c) = u_w$ᵀ $v_c$` and 'sample 5 random negatives', you are ready.\n- **Basic morphology**: stems, prefixes, suffixes, compounding (Tischtennis = 'table tennis'). No linguistics coursework needed — the paper only needs 'words are built from recurring pieces'.\n\nNo neural-network machinery beyond logistic regression is required; the model is one embedding table plus a dot product.",
   "problem": "How do you embed the words a model has never seen — and the ones it has barely seen? word2vec assigns each vocabulary word a distinct vector with no parameter sharing, which ignores the internal structure of words. That is a severe limitation for morphologically rich languages: in French or Spanish most verbs have more than forty different inflected forms, Finnish has fifteen noun cases, and German glues nouns into compounds ('table tennis' is one word: Tischtennis). Each form is a separate dictionary entry; rare forms occur few times (or not at all) in the training corpus, so their vectors are poorly trained — and out-of-vocabulary words have no vector at all, forcing fallbacks like <unk> or zero vectors that discard everything known about their spelling. Meanwhile word formation follows rules: 'kindness' and 'politeness' share the suffix '-ness', 'Autofahrer' contains 'Auto' and 'Fahrer'. Character-level information is sitting right there, unused. Prior fixes required morphological segmentors or annotated data — extra machinery, extra failure modes. This paper proposes the minimal alternative: learn a vector per character n-gram, represent each word as the sum of its n-grams, and let skip-gram training do the rest. No segmentation, no supervision, no preprocessing — and vocabulary words, rare words, and unseen words all get vectors from the same mechanism.",
-  "method": "## From one vector per word to a bag of pieces\n\nThe starting point is word2vec's skip-gram with negative sampling. Given a corpus and a scoring function s, the model maximizes the log-likelihood of observing each context word given the center word, Σₜ Σ_{c∈Cₜ} log p(w_c | w_t). Full softmax over the vocabulary is expensive, so context prediction is reframed as independent binary classification — for a true context word w_c and a set of random negatives N_{t,c}, the negative log-likelihood is logistic: log(1 + e^{−s(w_t,w_c)}) + Σ_{n∈N} log(1 + e^{s(w_t,n)}). The natural scoring function uses two vectors per word, an input vector u_w and an output vector v_w, with s(w_t, w_c) = u_{w_t}ᵀ v_{w_c}. This model has one weakness that matters for most of the world's languages: every word must own a distinct vector, and words absent from the vocabulary have nothing to score with.\n\n## Morphology is the problem\n\nIn French or Spanish most verbs have more than forty different inflected forms; Finnish has fifteen cases for nouns; German forms compounds (the nominal phrase 'table tennis' is written as one word, 'Tischtennis'). Each inflected form is a separate vocabulary entry that occurs rarely — or not at all — in the training corpus, making it difficult to learn good representations. Because word formations follow rules, character-level information can repair this: representations for morphologically related words can share parameters.\n\n## The subword model\n\nThe fix is one change to the input side of the scoring function. Each word w is represented as a bag of character n-grams:\n\n- Add special boundary symbols < and > at the beginning and end of the word, so prefixes and suffixes are distinguishable from other character sequences.\n- Extract all n-grams for n from 3 to 6.\n- Also include the word w itself in the set of its n-grams, so each word learns its own representation in addition to its character pieces.\n\nThe paper's example: 'where' with n = 3 is represented by the trigrams <wh, whe, her, ere, re> plus the special sequence <where>. The boundary symbols matter: the sequence <her>, corresponding to the word 'her', is different from the tri-gram 'her' inside 'where' — a word-internal fragment and a whole word never collide.\n\nEach n-gram g in the dictionary is associated with a vector z_g, and a word is represented by the sum of its n-gram vectors: u_w = Σ_{g∈G_w} z_g. The scoring function becomes s(w, c) = Σ_{g∈G_w} z_gᵀ v_c — the same negative-sampling objective, but the input vector is assembled from pieces shared across the whole vocabulary. Two consequences follow. First, parameter sharing: a suffix or root is learned once and reused by every word containing it, so rare words receive reliable updates from all their relatives. Second, unseen words get vectors for free: sum the z_g of their n-grams even if the word itself never appeared in training.\n\n## Bounding memory: the hashing trick\n\nThe dictionary of distinct 3–6 character sequences can be huge. To bound memory, the paper hashes character sequences with the Fowler–Noll–Vo hash (the FNV-1a variant) to integers in 1…K, setting K = 2·10⁶. A word is ultimately represented by its index in the word dictionary and the set of hashed n-grams it contains. Collisions between n-grams are accepted; the paper does not analyze them.\n\n## Training\n\nEverything else is inherited from word2vec. Optimization is stochastic gradient descent on the negative log-likelihood with linearly decaying step size γ₀(1 − t/(TP)) for T training words and P passes, run in parallel with Hogwild: all threads share parameters and update vectors asynchronously. Hyperparameters are the word2vec package defaults, which work well for this model too: word vectors of dimension d = 300; for each positive example, 5 negatives sampled with probability proportional to the square root of the unigram frequency; context window size c sampled uniformly between 1 and 5; subsampling rejection threshold 10⁻⁴; vocabulary keeps words appearing at least 5 times; γ₀ = 0.05 for the subword model and the cbow baseline (0.025 for the skip-gram baseline). Models train for five passes over normalized Wikipedia dumps in nine languages: Arabic, Czech, German, English, Spanish, French, Italian, Romanian, and Russian. Cost: the subword model processes about 105k words/second/thread versus 145k for the skip-gram baseline — roughly 1.5× slower to train, still fast enough for large corpora.\n\n## Evaluation design\n\nThe evaluation datasets contain words that are not part of the training set. The paper distinguishes two ways to handle them: sisg- assigns null (zero) vectors to out-of-vocabulary words, the fair-comparison baseline; sisg computes their vectors by summing n-gram vectors. Word similarity is measured as Spearman's rank correlation between human judgements and cosine similarity; analogy questions are scored by exact match, excluding questions that contain words absent from the training corpus.",
+  "method": "## From one vector per word to a bag of pieces\n\nThe starting point is word2vec's skip-gram with negative sampling. Given a corpus and a scoring function s, the model maximizes the log-likelihood of observing each context word given the center word, $\\sum_t \\sum_{c\\in C_t} \\log p(w_c \\mid w_t)$. Full softmax over the vocabulary is expensive, so context prediction is reframed as independent binary classification — for a true context word $w_c$ and a set of random negatives $N_{t,c}$, the negative log-likelihood is logistic: $\\log(1 + e^{-s(w_t,w_c)}) + \\sum_{n\\in N} \\log(1 + e^{s(w_t,n)})$. The natural scoring function uses two vectors per word, an input vector $u_w$ and an output vector $v_w$, with $s(w_t, w_c) = u_{w_t}^\\top v_{w_c}$. This model has one weakness that matters for most of the world's languages: every word must own a distinct vector, and words absent from the vocabulary have nothing to score with.\n\n## Morphology is the problem\n\nIn French or Spanish most verbs have more than forty different inflected forms; Finnish has fifteen cases for nouns; German forms compounds (the nominal phrase 'table tennis' is written as one word, 'Tischtennis'). Each inflected form is a separate vocabulary entry that occurs rarely — or not at all — in the training corpus, making it difficult to learn good representations. Because word formations follow rules, character-level information can repair this: representations for morphologically related words can share parameters.\n\n## The subword model\n\nThe fix is one change to the input side of the scoring function. Each word $w$ is represented as a bag of character n-grams:\n\n- Add special boundary symbols < and > at the beginning and end of the word, so prefixes and suffixes are distinguishable from other character sequences.\n- Extract all n-grams for $n$ from 3 to 6.\n- Also include the word w itself in the set of its n-grams, so each word learns its own representation in addition to its character pieces.\n\nThe paper's example: 'where' with $n = 3$ is represented by the trigrams <wh, whe, her, ere, re> plus the special sequence <where>. The boundary symbols matter: the sequence <her>, corresponding to the word 'her', is different from the tri-gram 'her' inside 'where' — a word-internal fragment and a whole word never collide.\n\nEach n-gram $g$ in the dictionary is associated with a vector $z_g$, and a word is represented by the sum of its n-gram vectors: $u_w = \\sum_{g\\in G_w} z_g$. The scoring function becomes $s(w, c) = \\sum_{g\\in G_w} z_g^\\top v_c$ — the same negative-sampling objective, but the input vector is assembled from pieces shared across the whole vocabulary. Two consequences follow. First, parameter sharing: a suffix or root is learned once and reused by every word containing it, so rare words receive reliable updates from all their relatives. Second, unseen words get vectors for free: sum the $z_g$ of their n-grams even if the word itself never appeared in training.\n\n## Bounding memory: the hashing trick\n\nThe dictionary of distinct 3–6 character sequences can be huge. To bound memory, the paper hashes character sequences with the Fowler–Noll–Vo hash (the FNV-1a variant) to integers in $1\\dots K$, setting $K = 2\\cdot 10^6$. A word is ultimately represented by its index in the word dictionary and the set of hashed n-grams it contains. Collisions between n-grams are accepted; the paper does not analyze them.\n\n## Training\n\nEverything else is inherited from word2vec. Optimization is stochastic gradient descent on the negative log-likelihood with linearly decaying step size $\\gamma_0 (1 - t/(TP))$ for $T$ training words and $P$ passes, run in parallel with Hogwild: all threads share parameters and update vectors asynchronously. Hyperparameters are the word2vec package defaults, which work well for this model too: word vectors of dimension $d = 300$; for each positive example, 5 negatives sampled with probability proportional to the square root of the unigram frequency; context window size c sampled uniformly between 1 and 5; subsampling rejection threshold $10^{-4}$; vocabulary keeps words appearing at least 5 times; $\\gamma_0 = 0.05$ for the subword model and the cbow baseline (0.025 for the skip-gram baseline). Models train for five passes over normalized Wikipedia dumps in nine languages: Arabic, Czech, German, English, Spanish, French, Italian, Romanian, and Russian. Cost: the subword model processes about 105k words/second/thread versus 145k for the skip-gram baseline — roughly $1.5\\times$ slower to train, still fast enough for large corpora.\n\n## Evaluation design\n\nThe evaluation datasets contain words that are not part of the training set. The paper distinguishes two ways to handle them: sisg- assigns null (zero) vectors to out-of-vocabulary words, the fair-comparison baseline; sisg computes their vectors by summing n-gram vectors. Word similarity is measured as Spearman's rank correlation between human judgements and cosine similarity; analogy questions are scored by exact match, excluding questions that contain words absent from the training corpus.",
   "key_equations": [
     {
       "latex": "\\sum_{t=1}^{T} \\sum_{c \\in \\mathcal{C}_t} \\log p(w_c \\mid w_t)",
-      "explanation": "The skip-gram goal inherited from word2vec (paper §3.1): maximize the log-likelihood of every context word w_c around each word w_t in the corpus sequence w_1…w_T. C_t is the set of context positions surrounding t. fastText keeps this objective and only redefines p and s.",
+      "explanation": "The skip-gram goal inherited from word2vec (paper §3.1): maximize the log-likelihood of every context word $w_c$ around each word $w_t$ in the corpus sequence $w_1$…$w_T. C_t$ is the set of context positions surrounding t. fastText keeps this objective and only redefines p and s.",
       "intuition": "Score every pair that really occurs in the corpus highly: the objective adds up log-probabilities of exactly those (word, context) pairs.",
       "symbols": [
-        {"symbol": "T", "meaning": "Number of words in the training corpus"},
-        {"symbol": "t", "meaning": "Position index of a word in the corpus"},
-        {"symbol": "w_t", "meaning": "Word at position t (the center word)"},
-        {"symbol": "C_t", "meaning": "Set of positions of words surrounding w_t (the context)"},
-        {"symbol": "c", "meaning": "A context position around t"},
-        {"symbol": "w_c", "meaning": "Context word at position c"},
-        {"symbol": "p(w_c | w_t)", "meaning": "Model probability of seeing context w_c given center w_t"}
+        {
+          "symbol": "T",
+          "meaning": "Number of words in the training corpus"
+        },
+        {
+          "symbol": "t",
+          "meaning": "Position index of a word in the corpus"
+        },
+        {
+          "symbol": "w_t",
+          "meaning": "Word at position t (the center word)"
+        },
+        {
+          "symbol": "C_t",
+          "meaning": "Set of positions of words surrounding w_t (the context)"
+        },
+        {
+          "symbol": "c",
+          "meaning": "A context position around t"
+        },
+        {
+          "symbol": "w_c",
+          "meaning": "Context word at position c"
+        },
+        {
+          "symbol": "p(w_c | w_t)",
+          "meaning": "Model probability of seeing context w_c given center w_t"
+        }
       ]
     },
     {
@@ -52,40 +73,85 @@
       "explanation": "One way to turn scores into a probability: the exponentiated score of the true context over the sum over all W vocabulary words j. The paper notes it is ill-suited here — the denominator costs a full vocabulary pass and it predicts only one context word at a time — which is why negative sampling follows.",
       "intuition": "The true context gets a share of the softmax proportional to its score; every other word competes for the rest in the denominator.",
       "symbols": [
-        {"symbol": "p(w_c | w_t)", "meaning": "Probability assigned to context word w_c given center w_t"},
-        {"symbol": "s(w_t, w_c)", "meaning": "Scoring function for the (center, context) pair"},
-        {"symbol": "W", "meaning": "Vocabulary size (number of words in the dictionary)"},
-        {"symbol": "j", "meaning": "Dummy index running over all vocabulary words"},
-        {"symbol": "e^{s(w_t, j)}", "meaning": "Exponentiated score of candidate context j with center w_t"}
+        {
+          "symbol": "p(w_c | w_t)",
+          "meaning": "Probability assigned to context word w_c given center w_t"
+        },
+        {
+          "symbol": "s(w_t, w_c)",
+          "meaning": "Scoring function for the (center, context) pair"
+        },
+        {
+          "symbol": "W",
+          "meaning": "Vocabulary size (number of words in the dictionary)"
+        },
+        {
+          "symbol": "j",
+          "meaning": "Dummy index running over all vocabulary words"
+        },
+        {
+          "symbol": "e^{s(w_t, j)}",
+          "meaning": "Exponentiated score of candidate context j with center w_t"
+        }
       ]
     },
     {
       "latex": "\\log(1 + e^{-s(w_t, w_c)}) + \\sum_{n \\in \\mathcal{N}_{t,c}} \\log(1 + e^{s(w_t, n)})",
-      "explanation": "Negative-sampling loss for one (t, c) pair: a logistic term raises the true context's score, and one logistic term per sampled negative n raises the score of a fake pair's complement — i.e. pushes every fake pair's score down. N_{t,c} holds the sampled negatives (5 per positive in the experiments). This replaces the W-way softmax with independent binary decisions.",
+      "explanation": "Negative-sampling loss for one $(t, c)$ pair: a logistic term raises the true context's score, and one logistic term per sampled negative n raises the score of a fake pair's complement — i.e. pushes every fake pair's score down. $N_{t,c}$ holds the sampled negatives (5 per positive in the experiments). This replaces the W-way softmax with independent binary decisions.",
       "intuition": "Push the real pair's score up and a handful of random fake pairs' scores down — a cheap stand-in for the full softmax.",
       "symbols": [
-        {"symbol": "s(w_t, w_c)", "meaning": "Score of the true (center, context) pair"},
-        {"symbol": "N_{t,c}", "meaning": "Set of negative examples sampled from the vocabulary for pair (t, c)"},
-        {"symbol": "n", "meaning": "One sampled negative (fake) context word"},
-        {"symbol": "s(w_t, n)", "meaning": "Score of the fake pair; the plus sign inside the log makes its loss push it down"}
+        {
+          "symbol": "s(w_t, w_c)",
+          "meaning": "Score of the true (center, context) pair"
+        },
+        {
+          "symbol": "N_{t,c}",
+          "meaning": "Set of negative examples sampled from the vocabulary for pair (t, c)"
+        },
+        {
+          "symbol": "n",
+          "meaning": "One sampled negative (fake) context word"
+        },
+        {
+          "symbol": "s(w_t, n)",
+          "meaning": "Score of the fake pair; the plus sign inside the log makes its loss push it down"
+        }
       ]
     },
     {
       "latex": "\\sum_{t=1}^{T} \\left[ \\sum_{c \\in \\mathcal{C}_t} \\ell(s(w_t, w_c)) + \\sum_{n \\in \\mathcal{N}_{t,c}} \\ell(-s(w_t, n)) \\right]",
-      "explanation": "The objective actually minimized by SGD, with the logistic loss ℓ(x) = log(1 + e^{-x}): positive pairs enter with +s (their score is raised) and negatives with −s (their score is lowered), summed over the whole corpus. With fastText's parameterization every gradient lands in the n-gram vectors z_g through u_w = Σ z_g.",
+      "explanation": "The objective actually minimized by SGD, with the logistic loss $\\ell(x) = \\log(1 + e^{-x})$: positive pairs enter with $+s$ (their score is raised) and negatives with $-s$ (their score is lowered), summed over the whole corpus. With fastText's parameterization every gradient lands in the n-gram vectors $z_g$ through $u_w = \\sum z_g$.",
       "intuition": "Add up 'push true pairs up' and 'push fake pairs down' logistic losses over the entire corpus.",
       "symbols": [
-        {"symbol": "ℓ(x)", "meaning": "Logistic loss log(1 + e^{-x}); small when x is large"},
-        {"symbol": "T, t", "meaning": "Corpus length and position index"},
-        {"symbol": "C_t", "meaning": "Context positions around t (positives enter as ℓ(s(w_t, w_c)))"},
-        {"symbol": "N_{t,c}", "meaning": "Sampled negatives (enter as ℓ(−s(w_t, n)))"},
-        {"symbol": "n", "meaning": "One sampled negative context word"},
-        {"symbol": "s(w_t, ·)", "meaning": "Score of a (center, context) pair, here u_wᵀ v_c"}
+        {
+          "symbol": "ℓ(x)",
+          "meaning": "Logistic loss log(1 + e⁻ˣ); small when x is large"
+        },
+        {
+          "symbol": "T, t",
+          "meaning": "Corpus length and position index"
+        },
+        {
+          "symbol": "C_t",
+          "meaning": "Context positions around t (positives enter as ℓ(s(w_t, w_c)))"
+        },
+        {
+          "symbol": "N_{t,c}",
+          "meaning": "Sampled negatives (enter as ℓ(−s(w_t, n)))"
+        },
+        {
+          "symbol": "n",
+          "meaning": "One sampled negative context word"
+        },
+        {
+          "symbol": "s(w_t, ·)",
+          "meaning": "Score of a (center, context) pair, here u_wᵀ v_c"
+        }
       ]
     },
     {
       "latex": "u_w = \\sum_{g \\in \\mathcal{G}_w} z_g",
-      "explanation": "The word's vector is the sum of its n-gram vectors. G_w is the bag of character n-grams of w (n = 3…6, with boundary symbols < >, plus the whole word <w> itself); z_g is the learned vector of n-gram g. This single substitution replaces word2vec's free row u_w in the input matrix.",
+      "explanation": "The word's vector is the sum of its n-gram vectors. $G_w$ is the bag of character n-grams of w (n = 3…6, with boundary symbols < >, plus the whole word <w> itself); $z_g$ is the learned vector of n-gram g. This single substitution replaces word2vec's free row $u_w$ in the input matrix.",
       "intuition": "Meaning is inherited from pieces: words that look alike share n-grams, so their sums land close together.",
       "symbols": [
         {
@@ -104,7 +170,7 @@
     },
     {
       "latex": "s(w, c) = \\sum_{g \\in \\mathcal{G}_w} z_g^{\\top} v_c",
-      "explanation": "The skip-gram score: dot product between the summed subword input vector and the context word's output vector v_c. Trained with negative sampling (5 random negatives per positive), logistic loss, linearly decaying SGD. Only the input side changed — the objective is word2vec's.",
+      "explanation": "The skip-gram score: dot product between the summed subword input vector and the context word's output vector $v_c$. Trained with negative sampling (5 random negatives per positive), logistic loss, linearly decaying SGD. Only the input side changed — the objective is word2vec's.",
       "intuition": "The guessing game is unchanged; the word just shows up assembled from its spelling pieces.",
       "symbols": [
         {
@@ -141,7 +207,7 @@
     },
     {
       "term": "Bag of n-grams",
-      "explanation": "The unordered set of a word's n-grams; the word's vector is the sum of the pieces' vectors, u_w = Σ z_g."
+      "explanation": "The unordered set of a word's n-grams; the word's vector is the sum of the pieces' vectors, $u_w =$ Σ $z_g$."
     },
     {
       "term": "OOV (out-of-vocabulary)",
@@ -227,7 +293,7 @@
   },
   "idea_in_5": "word2vec gives every known word one vector — unseen words get nothing. fastText's fix looks at spelling: chop each word into character n-grams, wrapped in boundary symbols. Every n-gram owns a vector; a word's vector is simply the sum of its pieces. Words that look alike share pieces, so rare and unseen words inherit meaning from known words. Trained on nine Wikipedias, it beats word2vec baselines on similarity and analogy — biggest gains in morphologically rich languages.",
   "analogy": "Like recognizing 'unbelievable' from its parts: you know 'un-', 'believe', '-able', so a new word is already half-understood. fastText does the same with spelling — character pieces are the bridge from known words to unknown ones.",
-  "toy_example": "## Assembling one word (toy numbers)\n\nThe paper's example: word `where`, wrapped → `<where>`.\n\n1. **Chop** (n=3): pieces `<wh`, `whe`, `her`, `ere`, `re` — plus the whole word `<where>`.\n2. **Look up** toy 2-D vectors: (0.1, 0.4), (0.3, 0.2), (0.2, 0.1), (0.1, 0.1), (0.2, 0.0), (0.2, 0.1).\n3. **Sum** all six → u = (1.1, 0.9).\n4. **Score** contexts: u · v_context — 'sat' in 'the cat sat near where' scores high, random negatives low.\n5. An unseen `whereas` contains all five of the same pieces → it has a vector immediately.\n\n(Toy numbers; the paper uses d=300, n=3…6, K=2·10⁶ buckets.)",
+  "toy_example": "## Assembling one word (toy numbers)\n\nThe paper's example: word `where`, wrapped → `<where>`.\n\n1. **Chop** (n=3): pieces `<wh`, `whe`, `her`, `ere`, `re>` — plus the whole word `<where>`.\n2. **Look up** toy 2-D vectors: (0.1, 0.4), (0.3, 0.2), (0.2, 0.1), (0.1, 0.1), (0.2, 0.0), (0.2, 0.1).\n3. **Sum** all six → u = (1.1, 0.9).\n4. **Score** contexts: u · v_context — 'sat' in 'the cat sat near where' scores high, random negatives low.\n5. An unseen `whereas` contains four of the same five pieces (not `re>`, which needs the word to end in `re`) → it has a vector immediately.\n\n(Toy numbers; the paper uses d=300, n=3…6, K=2·10⁶ buckets.)",
   "walkthrough": [
     {
       "title": "Wrap and chop",
@@ -236,12 +302,12 @@
     },
     {
       "title": "Hash the pieces",
-      "what": "Map each n-gram with FNV-1a into one of K = 2,000,000 buckets; every bucket owns a vector z_g.",
+      "what": "Map each n-gram with FNV-1a into one of K = 2,000,000 buckets; every bucket owns a vector $z_g$.",
       "why": "Memory stays bounded — no giant n-gram dictionary to store."
     },
     {
       "title": "Sum into a word vector",
-      "what": "u_w = Σ z_g over the word's pieces; score contexts with s(w, c) = u_wᵀ v_c.",
+      "what": "$u_w =$ Σ $z_g$ over the word's pieces; score contexts with $s(w, c) = u_w$ᵀ $v_c$.",
       "why": "Pieces are shared: rare words inherit gradient updates from every relative."
     },
     {
@@ -313,7 +379,7 @@
       "name": "Word similarity",
       "meaning": "Spearman ρ (×100) between human judgements and vector cosine similarity",
       "better": "higher",
-      "context": "Table 1: sisg wins on 8 of 9 language-dataset pairs; English WS353 is the one loss."
+      "context": "Table 1: sisg wins on 9 of 10 language-dataset pairs; English WS353 is the one loss."
     },
     {
       "name": "Analogy accuracy",
@@ -357,7 +423,7 @@
     },
     {
       "q": "How does the model vectorize a word it has never seen?",
-      "a": "The word's n-grams were seen inside known words. Summing their z_g places the new word near words sharing pieces — the paper shows chip matching microcircuit through the micro-/circuit- n-grams, and preadolescent matching young via '-adolesc-'."
+      "a": "The word's n-grams were seen inside known words. Summing their $z_g$ places the new word near words sharing pieces — the paper shows chip matching microcircuit through the micro-/circuit- n-grams, and preadolescent matching young via '-adolesc-'."
     },
     {
       "q": "Where do n-grams hurt, and why?",
@@ -405,5 +471,48 @@
       "what_to_see": "Left and right: as training data grows from 0 to 100% of Wikipedia, sisg (red) stays above cbow (blue) — on German Gur350, sisg at ~5% already beats cbow on the full dump.",
       "caption": "Figure 1: Influence of size of the training data on performance. We compute word vectors following the proposed model using datasets of increasing size. In this experiment, we train models on a fraction of the full Wikipedia dump."
     }
-  ]
+  ],
+  "figure_anim": {
+    "figure": "assets/figs/fasttext-tacl2017/fig2.png",
+    "source": "Figure 2 of the paper",
+    "steps": [
+      {
+        "caption": "Six heatmaps compare character n-gram vectors of word pairs. In each pair only one word is out-of-vocabulary, shown on the x axis; red is positive cosine, blue negative.",
+        "focus": [],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "Known word 'rarity' (rows) versus the unseen word 'scarceness' on the axis: shared fragments light up red — strongest where 'ness' meets 'ess' — so the unseen word still scores as similar.",
+        "focus": [[0.02, 0.0, 0.46, 0.295]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "'young' versus unseen 'preadolescent': the shared young-family fragments stay red, so the model still ranks the unseen word close to its known relative.",
+        "focus": [[0.54, 0.0, 0.995, 0.2]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "'chip' versus unseen 'microcircuit': the overlapping character fragments are what make the two words resemble each other, even though microcircuit never appeared in training.",
+        "focus": [[0.54, 0.225, 0.995, 0.405]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "'spiciness' versus unseen 'piquancy': the bright red blocks mark the character fragments the two words share, most strongly 'spic' against 'piqua'.",
+        "focus": [[0.54, 0.425, 0.995, 0.995]],
+        "arrows": [],
+        "labels": []
+      },
+      {
+        "caption": "'connect' versus unseen 'interlink': because a word is just the sum of its n-gram vectors, unseen words get embeddings for free — biggest gains in morphologically rich languages.",
+        "focus": [[0.02, 0.625, 0.46, 0.995]],
+        "arrows": [],
+        "labels": []
+      }
+    ]
+  }
 }
+
