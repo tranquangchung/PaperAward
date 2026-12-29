@@ -107,3 +107,42 @@ Owner: "read the paper and present it — you don't have to follow the template;
 (main benchmark, ablation, scaling, efficiency, human eval ...). Every number copied from the paper (cite "Table N").
 The old single "results_table" still works; when results_tables exists it is used instead.
 Plots of results: use the paper's own figure in paper_figures with section "results".
+
+## v3 FREESTYLE PAGE (owner-approved direction, 2026-12-24)
+Page = hero (one_liner, keywords, animation) → **Understand in 5 minutes** (The key idea, An analogy, A tiny worked example, Remember — owner's favourite part, ALWAYS keep) → **article** → Results tables → Check your understanding → Read the paper.
+article rules (owner: "cut the text a bit more, keep it tight, but everyone must understand"):
+- Prose 400-600 words (figures, equations, code, tables NOT counted). Short sentences, plain words, ≤ 3 sentences per paragraph.
+- Follow the paper's own logic: problem → why old methods fail → key insight → method → why it works → evidence → limits. Headings fit the paper.
+- Do not repeat what The key idea / analogy / toy example already said — build on them.
+- Figures [[fig:N]] with VERBATIM captions, ALL important equations ($$, each symbol explained once), code where it clarifies.
+
+## CONFERENCE FIELD — bare venue name only (owner request)
+`conference` = the short venue name with NO year: "Interspeech", "ICASSP", "ICLR", "NeurIPS" (also for NIPS-era papers), "CVPR", "ACL", "TACL", "TASLP", "arXiv".
+Never "Interspeech 2023", never the long official name. The year lives in `year`; the full name + year may go in `venue`.
+
+## PDF-EXTRACTION GLYPH TRAP
+PDF text often turns a hat accent into a stray letter: $\hat{d}$ → "bd", $\hat{s}_k$ → "bs_k", $\hat{y}$ → "by". Check every symbol against the paper's typeset equation; write `\hat{d}`, never "bd". In code use `d_hat`.
+
+## SYMBOLS ARE LaTeX
+`key_equations[].symbols[].symbol` is rendered by KaTeX. Write `t_{\text{model stop}}`, `\hat{X}`, `\pi_{\theta}`, `D_{\mathrm{KL}}`, `A_{ij}` — never plain `t_model_stop`, `X_hat`, `pi_theta` (KaTeX shows t_model_stop as t subscript m + "odel_stop"). Use the same notation as the `latex` field.
+
+## ANIMATION FIELD FORMAT
+`"animation": {"src": "assets/anim/<id>.js", "caption": "..."}` — exactly this shape. Not a bare string, not {"file": ...}.
+
+## WRITER LESSONS FROM AUDITS (v1, 2026-12-26: distilled from 76 strict audit comments; re-read before every paper)
+1. Every number comes from the exact sentence or table cell that defines it. Read the row label, column header and markers (‡, *, pretraining, resolution, dev/test) first. Copy values exactly (83.3, not 83.4; 118.8M, not 118M).
+2. Every number keeps its unit and its baseline: "16.5 points" (absolute) vs "16.5%" (relative); write the baseline first and divide by it. Name the setting (standard vs CoT, test-clean AND test-other, with SVD, excluding proposal time).
+3. Headline ratios from the abstract (e.g. "10,000x") must be checked against the table; if they differ, give both.
+4. Never invent: no system names the paper does not use, no latencies, dimensions, compute or size words ("small", "standard a decade later") the paper does not state. If a detail is unknown, say it is unknown or drop it.
+5. No "This proves". Use the paper's own hedge and the scope of the evidence ("on MATH", "on dev", "average over 7 languages"). Claim per-item wins only after reading every row.
+6. A value the paper only suggests (a threshold, a recommended setting) is a suggestion, not a result.
+7. Figures: render the page and LOOK before describing a shape or quoting axis values. A figure without printed values gives no numeric labels.
+8. Toy numbers: label EVERY illustrative value as toy (bars, counters, cells). Tie a toy to the real mechanism ("0.5 = the paper's half-step residual") and use the paper's real hyperparameters when it has a table for them.
+9. Define every table marker and every coined term ("curse of multilinguality") once, where first used. Define N for each average ("model-level = over 17 systems").
+10. Say when ablation rows are cumulative (each row removes one more thing), so readers do not read them as independent effects.
+11. State the paper's own caveats (tiny test set, single dataset, features from an ImageNet model).
+12. No repetition: each number appears once. Long multi-model or multi-benchmark results go in a small table, not a paragraph. Check the tldr is 40 words or fewer BEFORE validating.
+13. Awards come from an award source, not the PDF. Animation usage path is exactly `assets/anim/<id>.js` (no "OUT", no ".js.js").
+
+## NO HAND-DRAWN ANIMATIONS (owner, 2026-12-26) — overrides every earlier animation rule
+The hand-drawn SVG animations (assets/anim/<id>.js) looked templated and ugly; the site no longer shows them. Do NOT write new assets/anim files and do NOT add an "animation" field. Spend that effort on paper_figures instead: crop the paper's best overview figure (usually Figure 1 or the architecture figure, section "idea" or "method") with its verbatim caption — it is the page's hero picture. The figanim team animates on that figure later.

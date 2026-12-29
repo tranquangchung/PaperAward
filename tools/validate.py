@@ -34,7 +34,7 @@ import re
 import sys
 from pathlib import Path
 
-VALID_DOMAINS = {"speech", "nlp", "vision"}
+VALID_DOMAINS = {"speech", "nlp", "vision", "ml"}  # ml = general machine learning (owner: good papers welcome in any group)
 
 # Plain string fields.
 STRING_FIELDS = [
@@ -461,6 +461,16 @@ FO_LEARN_MORE_RANGE = (1, 3)
 FO_LEARN_MORE_TYPES = {"article", "video", "course"}
 FO_DIAGRAM_MAX_NODES = 8
 
+DATASETS_DIR = ROOT / "data" / "datasets"
+PAPERS_DIR = ROOT / "data" / "papers"
+DATASET_GROUPS = {"speech", "nlp", "vision", "ml"}  # accepted case-insensitively
+DS_ONE_LINER_MAX_WORDS = 25
+DS_WHY_MAX_WORDS = 60
+DS_PITFALLS_MAX = 3
+DS_PITFALL_MAX_WORDS = 20
+DS_SOTA_MAX = 5
+DS_GET_IT_RANGE = (1, 3)
+
 
 def check_foundation(data: dict, err, warn) -> None:
     """SPEC_FOUNDATIONS checks for one data/foundations/<id>.json. Structural
@@ -724,6 +734,219 @@ def check_foundation_file(path: Path):
     check_foundation(data, err, warn)
 
     # id must match the file name (foundation.html?id=<stem> resolves here).
+    fid = data.get("id")
+    if isinstance(fid, str) and fid != path.stem:
+        err(f"'id' ('{fid}') does not match file name ('{path.stem}.json')")
+
+    return errors, warnings
+
+
+def check_dataset(data: dict, err, warn) -> None:
+    """SPEC_DATASETS.md rules for one data/datasets/<id>.json."""
+    def plain_str(field, required=True):
+        v = data.get(field)
+        if v is None:
+            if required:
+                err(f"'{field}' is missing")
+            return None
+        if not isinstance(v, str) or not v.strip():
+            err(f"'{field}' must be a non-empty string")
+            return None
+        return v
+
+    fid = plain_str("id")
+    if fid is not None:
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", fid):
+            err(f"id '{fid}' must be a lowercase slug (letters/digits, dashes)")
+        if not plain_str("title"):
+            pass
+    group = data.get("group")
+    if not isinstance(group, str) or group.strip().lower() not in DATASET_GROUPS:
+        err(f"'group' must be one of Speech/NLP/Vision/ML (got {group!r})")
+
+    aliases = data.get("aliases")
+    if not isinstance(aliases, list) or not aliases or not all(
+            isinstance(a, str) and a.strip() for a in aliases):
+        err("'aliases' must be a non-empty list of strings")
+
+    one_liner = plain_str("one_liner")
+    if one_liner is not None:
+        n = count_words(one_liner)
+        if n > DS_ONE_LINER_MAX_WORDS:
+            err(f"one_liner has {n} words (max {DS_ONE_LINER_MAX_WORDS})")
+
+    facts = data.get("facts")
+    if facts is not None and not isinstance(facts, dict):
+        err("'facts' must be a JSON object (keys optional)")
+    elif isinstance(facts, dict):
+        for k, v in facts.items():
+            if not isinstance(v, (str, int, float)):
+                err(f"facts.{k} must be a string or number")
+
+    # Owner 2026-12-28: no why_it_matters / sota_snapshot / pitfalls on dataset pages
+    # ("tao ghét cái template này"): honest facts and sizes only.
+    for k in ("why_it_matters", "sota_snapshot", "pitfalls"):
+        if k in data:
+            err(f"'{k}' was removed by the owner: delete it (facts and sizes only)")
+
+    origin = data.get("origin")
+    if not isinstance(origin, dict):
+        err("'origin' must be an object with 'paper' and 'url'")
+    else:
+        paper = origin.get("paper")
+        if not isinstance(paper, str) or not paper.strip():
+            err("origin.paper must be a non-empty string")
+        url = origin.get("url")
+        if not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()):
+            err("origin.url must be an http(s) URL")
+
+    get_it = data.get("get_it")
+    lo, hi = DS_GET_IT_RANGE
+    if not isinstance(get_it, list) or not (lo <= len(get_it) <= hi):
+        err(f"'get_it' must be a list of {lo}-{hi} entries")
+    elif isinstance(get_it, list):
+        for i, g in enumerate(get_it):
+            # writers vary: plain "https://..." strings or {title, url} objects
+            if isinstance(g, str):
+                if not re.match(r"^https?://\S+$", g.strip()):
+                    err(f"get_it[{i}] must be an http(s) URL string")
+            elif isinstance(g, dict):
+                url = g.get("url")
+                if not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()):
+                    err(f"get_it[{i}].url must be an http(s) URL")
+                if not isinstance(g.get("title"), str) or not g["title"].strip():
+                    warn(f"get_it[{i}] has no 'title' (spec suggests one)")
+            else:
+                err(f"get_it[{i}] must be a URL string or an object with 'url'")
+
+
+def check_dataset_file(path: Path):
+    """Return (errors, warnings) for one data/datasets/<id>.json."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return [f"cannot parse JSON: {exc}"], []
+    if not isinstance(data, dict):
+        return ["top-level value is not a JSON object"], []
+
+    errors = []
+    warnings = []
+
+    def err(msg):
+        errors.append(msg)
+
+    def warn(msg):
+        warnings.append(msg)
+
+    check_dataset(data, err, warn)
+
+    # id must match the file name (dataset.html?id=<stem> resolves here).
+    fid = data.get("id")
+    if isinstance(fid, str) and fid != path.stem:
+        err(f"'id' ('{fid}') does not match file name ('{path.stem}.json')")
+
+    return errors, warnings
+
+
+def check_arena(data, err, warn):
+    """One Arena leaderboard file (data/arena/<id>.json)."""
+    def plain_str(field, required=True):
+        val = data.get(field)
+        if val is None:
+            if required:
+                err(f"'{field}' is missing")
+            return ""
+        if not isinstance(val, str) or not val.strip():
+            err(f"'{field}' must be a non-empty string")
+            return ""
+        return val.strip()
+
+    fid = plain_str("id")
+    if fid and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", fid):
+        err(f"'id' ('{fid}') is not a slug (lowercase letters, digits, hyphens)")
+
+    plain_str("dataset")
+    domain = plain_str("domain")
+    if domain and domain.lower() not in DATASET_GROUPS:
+        warn(f"'domain' ('{domain}') is not one of speech/nlp/vision/ml")
+    plain_str("title")
+    plain_str("metric")
+    better = plain_str("better")
+    if better and better not in ("lower", "higher"):
+        err(f"'better' must be 'lower' or 'higher' (got '{better}')")
+    setting = plain_str("setting")
+    if setting and count_words(setting) > 30:
+        err(f"'setting' is longer than 30 words ({count_words(setting)})")
+
+    entries = data.get("entries")
+    if entries is None:
+        err("'entries' is missing")
+        return
+    if not isinstance(entries, list):
+        err("'entries' must be a list")
+        return
+    if not entries:
+        err("'entries' is empty")
+    elif len(entries) < 5:
+        warn(f"board has only {len(entries)} entries (aim for at least 5)")
+
+    for i, e in enumerate(entries):
+        tag = f"entries[{i}]"
+        if not isinstance(e, dict):
+            err(f"{tag} is not an object")
+            continue
+        system = e.get("system")
+        if not isinstance(system, str) or not system.strip():
+            err(f"{tag}: 'system' must be a non-empty string")
+        value = e.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            err(f"{tag}: 'value' must be a number (got {value!r})")
+        year = e.get("year")
+        if year is not None and not isinstance(year, int):
+            warn(f"{tag}: 'year' is {year!r} (expected an integer year or null)")
+        paper_id = e.get("paper_id")
+        if paper_id is not None:
+            if not isinstance(paper_id, str) or not paper_id.strip():
+                err(f"{tag}: 'paper_id' must be a string or null")
+            elif not list(PAPERS_DIR.glob(f"*/{paper_id.strip()}.json")):
+                err(f"{tag}: 'paper_id' ('{paper_id}') does not match any paper in data/papers/")
+        url = e.get("url")
+        if paper_id is None:
+            if isinstance(url, str) and re.match(r"^https?://\S+$", url.strip()):
+                pass
+            elif url is None:
+                warn(f"{tag}: no 'paper_id' and no 'url' (entry has no paper link)")
+            else:
+                err(f"{tag}: 'url' must be an http(s) URL when there is no paper_id")
+        verified = e.get("verified")
+        if verified is not None and verified not in ("pdf", "pwc"):
+            err(f"{tag}: 'verified' must be 'pdf', 'pwc' or omitted (got '{verified}')")
+        for opt in ("source", "notes"):
+            v = e.get(opt)
+            if v is not None and not isinstance(v, str):
+                err(f"{tag}: '{opt}' must be a string or omitted")
+
+
+def check_arena_file(path):
+    """Parse and validate one data/arena/<id>.json leaderboard file."""
+    errors, warnings = [], []
+
+    def err(msg):
+        errors.append(msg)
+
+    def warn(msg):
+        warnings.append(msg)
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"cannot parse JSON: {exc}"], []
+
+    if not isinstance(data, dict):
+        return ["top-level value is not a JSON object"], []
+
+    check_arena(data, err, warn)
+
     fid = data.get("id")
     if isinstance(fid, str) and fid != path.stem:
         err(f"'id' ('{fid}') does not match file name ('{path.stem}.json')")
@@ -1033,6 +1256,10 @@ def main(argv) -> int:
             continue
         if path.parent.name == "foundations":
             errors, warnings = check_foundation_file(path)
+        elif path.parent.name == "datasets":
+            errors, warnings = check_dataset_file(path)
+        elif path.parent.name == "arena":
+            errors, warnings = check_arena_file(path)
         else:
             errors, warnings = check_file(path)
             # Foundation links from this paper: a link to a foundation whose

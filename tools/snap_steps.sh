@@ -1,8 +1,8 @@
 #!/bin/bash
-# Usage: bash tools/snap_steps.sh <paper-id> <nsteps> [port]
-# Snaps .cache/anim-test-p.html at every step into .cache/pa-<id>-s<i>.png
-ID=$1; N=$2; P=${3:-8123}
-cd "$(dirname "$0")/.." || exit 1
+# Usage: bash tools/snap_steps.sh <page-url-without-step> <out-prefix> <n-steps> [height]
+# Snapshots ?step=1..N of an animation test page.
+PAGE="$1"; PREFIX="$2"; N="${3:-6}"; H="${4:-800}"
+if [[ "$PAGE" == *"?"* ]]; then SEP="&"; else SEP="?"; fi
 for i in $(seq 1 "$N"); do
-  bash tools/snap.sh "http://localhost:$P/.cache/anim-test-p.html?js=/assets/anim/$ID.js&step=$i" ".cache/pa-$ID-s$i.png" 800
+  bash tools/snap.sh "${PAGE}${SEP}step=${i}" ".cache/${PREFIX}-step${i}.png" "$H"
 done

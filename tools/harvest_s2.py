@@ -6,7 +6,15 @@ OUT = os.path.join(os.path.dirname(__file__), '..', '.cache', 'harvest')
 VENUES = {'speech': ['Interspeech', 'ICASSP', 'IEEE/ACM Transactions on Audio, Speech, and Language Processing'],
           'nlp': ['ACL', 'EMNLP', 'NAACL', 'Transactions of the Association for Computational Linguistics'],
           'vision': ['CVPR', 'ICCV', 'ECCV'],
-          'ml': ['NeurIPS', 'ICML', 'ICLR']}
+          'ml': ['NeurIPS', 'ICML', 'ICLR'],
+          # added 2026-12-26 (owner: CORE/CCF top AI, CV, ML venues; no paper limit; quality "other" papers welcome)
+          'speech2': ['ASRU', 'SLT', 'Speech Communication', 'Computer Speech & Language'],
+          'nlp2': ['COLING', 'EACL', 'CoNLL', 'Computational Linguistics'],
+          'vision2': ['BMVC', 'WACV', 'ACCV', 'IEEE Transactions on Pattern Analysis and Machine Intelligence',
+                      'International Journal of Computer Vision', 'IEEE Transactions on Image Processing', 'MICCAI'],
+          'ml2': ['AAAI', 'IJCAI', 'ECAI', 'AISTATS', 'UAI', 'COLT', 'Journal of Machine Learning Research',
+                  'Artificial Intelligence', 'IEEE Transactions on Neural Networks and Learning Systems'],
+          'other': ['KDD', 'SIGIR', 'WWW', 'SIGGRAPH', 'ICRA', 'IROS', 'Robotics: Science and Systems', 'CoRL']}
 FIELDS = 'title,externalIds,citationCount,year,venue,publicationVenue'
 def get(url):
     for i in range(12):

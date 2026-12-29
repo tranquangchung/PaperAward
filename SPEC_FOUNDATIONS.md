@@ -61,6 +61,7 @@ code over text, tables over prose. All English, plain words, for a final-year un
 | multitask-learning | Multi-task learning | Training |
 | reinforcement-learning | Reinforcement learning basics (policy, reward, PPO) | Training |
 | teacher-forcing | Teacher forcing & exposure bias | Training |
+| jepa | JEPA (Joint-Embedding Predictive Architecture) | Training |
 | mixed-precision | Mixed precision (fp16/bf16) training | Efficiency |
 | distributed-training | Data / tensor / pipeline parallelism | Efficiency |
 | quantization | Model quantization (int8, int4) | Efficiency |

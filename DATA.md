@@ -17,7 +17,7 @@ Tools: `python3 tools/db_query.py "<words>"` (search) / `--sql "..."` / `--stats
 ## 1. Source content — PRECIOUS (back this up)
 | Path | One file per | Notes |
 |---|---|---|
-| `data/papers/<domain>/<paper-id>.json` | paper | domain = speech / nlp / vision. File name == `id`. Schema: SPEC.md + SPEC_V2.md |
+| `data/papers/<domain>/<paper-id>.json` | paper | domain = speech / nlp / vision / ml. File name == `id`. Schema: SPEC.md + SPEC_V2.md |
 | `data/foundations/<id>.json` | AI Foundation concept | Schema: SPEC_FOUNDATIONS.md |
 | `assets/anim/<paper-id>.js`, `assets/anim/f-<id>.js` | animation | referenced by the item's `animation.src` |
 | `assets/figs/<paper-id>/fig<N>.png` | figure cropped from the paper | referenced by `paper_figures[].file`; caption kept verbatim in the JSON |

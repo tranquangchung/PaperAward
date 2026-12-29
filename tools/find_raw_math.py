@@ -2,7 +2,7 @@
 """List prose fields that contain LaTeX-looking math OUTSIDE $...$ (renders as raw text).
 Usage: python3 tools/find_raw_math.py [files...]   (default: all papers + foundations)"""
 import glob, json, re, sys
-PAT = re.compile(r'(\\(frac|sum|log|exp|sqrt|alpha|beta|theta|sigma|lambda|mathbf|mathrm|cdot|times|le|ge|in|mid|hat)\b|[A-Za-z0-9)\]]\^\{|[A-Za-z]_\{)')
+PAT = re.compile(r'(\\(frac|sum|log|exp|sqrt|alpha|beta|theta|sigma|lambda|mathbf|mathrm|cdot|times|le|ge|in|mid|hat)\b|[A-Za-z0-9)\]]\^[\(\{]|[A-Za-z]_\{)')
 SKIP_KEYS = {'latex', 'mermaid', 'code', 'symbol', 'diagram', 'pseudocode'}
 def strip_math(s):
     s = re.sub(r'\$\$.*?\$\$', ' ', s, flags=re.S)

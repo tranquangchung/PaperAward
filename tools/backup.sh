@@ -16,6 +16,7 @@ tar czf "$DEST/$NAME" \
   $( [ -f data/test_of_time.json ] && echo data/test_of_time.json ) \
   $( [ -f data/citations.json ] && echo data/citations.json ) \
   data/queue_backlog.json \
+  $( for x in data/audits data/reviews_claude; do [ -d $x ] && echo $x; done ) \
   assets .cache/texts \
   index.html paper.html foundations.html foundation.html about.html \
   tools prompts SPEC.md SPEC_V2.md SPEC_FOUNDATIONS.md DATA.md README.md run_worker.sh

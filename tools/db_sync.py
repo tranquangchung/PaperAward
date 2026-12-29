@@ -18,7 +18,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 DB = os.path.join(ROOT, 'db', 'paperaward.sqlite')
 
 SCHEMA = """
-PRAGMA journal_mode=WAL;
+PRAGMA journal_mode=DELETE;  -- WAL needs shared memory; on the quarkfs network FS it read 200+ GB per sync
 CREATE TABLE IF NOT EXISTS papers (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, year INTEGER, conference TEXT, venue TEXT,
   domain TEXT, award TEXT, arxiv_id TEXT, pdf_url TEXT, code_url TEXT,
@@ -56,6 +56,10 @@ CREATE INDEX IF NOT EXISTS ix_papers_year ON papers(year);
 """
 
 
+def _sc(v):
+    return v if v is None or isinstance(v, (str, int, float)) else json.dumps(v, ensure_ascii=False)
+
+
 def txt(v):
     if v is None: return ''
     if isinstance(v, str): return v
@@ -65,9 +69,15 @@ def txt(v):
 
 
 def main():
+    # one sync at a time (autosync loop, deploys, manual runs): skip if another is running
+    import fcntl
+    _lk = open(os.path.join(ROOT, 'db/.sync.pylock'), 'w')
+    try: fcntl.flock(_lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print('db_sync: another sync is running, skipped'); return
     quiet = '--quiet' in sys.argv
     os.makedirs(os.path.dirname(DB), exist_ok=True)
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(DB, timeout=300)
     con.executescript(SCHEMA)
     now = datetime.datetime.now().isoformat(timespec='seconds')
     cits = {}
@@ -96,9 +106,8 @@ def main():
         first = con.execute('SELECT first_seen FROM papers WHERE id=?', (pid,)).fetchone()
         con.execute('DELETE FROM papers WHERE id=?', (pid,))
         con.execute('INSERT INTO papers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
-            pid, d.get('title'), d.get('year'), d.get('conference'), d.get('venue'), d.get('domain'),
-            d.get('award'), d.get('arxiv_id'), d.get('pdf_url'), d.get('code_url'),
-            d.get('one_liner'), d.get('idea_in_5'), d.get('difficulty'),
+            pid, *[_sc(d.get(k)) for k in ('title', 'year', 'conference', 'venue', 'domain',
+            'award', 'arxiv_id', 'pdf_url', 'code_url', 'one_liner', 'idea_in_5', 'difficulty')],
             c.get('count'), c.get('checked'), int(anim), len(figs),
             os.path.relpath(f, ROOT), h, first[0] if first else now, now, canon))
         for t in ('authors', 'keywords', 'awards', 'figures', 'sources'):
@@ -165,6 +174,25 @@ def main():
             con.execute('INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?,?,?)', (
                 pid, int(m.group(1)), m.group(2), r.get('verdict'), len(r.get('issues') or []),
                 json.dumps(r.get('scores'), ensure_ascii=False), json.dumps(r, ensure_ascii=False)))
+    # every other site/review JSON: keep a versioned snapshot (kind, id) in `versions`
+    EXTRA = [('dataset', 'data/datasets/*.json'), ('arena_board', 'data/arena/*.json'),
+             ('review_qwen', 'data/reviews_claude/*.json'), ('review_round2', 'data/reviews_round2/*.json'),
+             ('audit_paper', 'data/audits/*.json'), ('audit_dataset', 'data/audits_datasets/*.json'),
+             ('audit_foundation', 'data/audits_foundations/*.json'),
+             ('site_file', 'data/challenges.json'), ('site_file', 'data/deadlines.json'),
+             ('site_file', 'data/test_of_time.json'), ('site_file', 'data/paths.json'),
+             ('site_file', 'data/queue_backlog.json'), ('site_file', 'data/queue_new.json')]
+    stats.setdefault('extra', 0)
+    for kind, pat in EXTRA:
+        for f in sorted(glob.glob(os.path.join(ROOT, pat))):
+            try: d = json.load(open(f, encoding='utf-8'))
+            except Exception: stats['skipped'] += 1; continue
+            iid = os.path.basename(f)[:-5]
+            canon = json.dumps(d, ensure_ascii=False, sort_keys=True)
+            h = hashlib.sha256(canon.encode()).hexdigest()[:16]
+            if con.execute('INSERT OR IGNORE INTO versions VALUES (?,?,?,?,?)', (kind, iid, h, now, canon)).rowcount:
+                stats['new_versions'] += 1
+            stats['extra'] += 1
     # items whose JSON file was deleted stay in `versions` (history) but leave the live tables
     gone = [r[0] for r in con.execute('SELECT id FROM papers') if r[0] not in seen]
     for pid in gone:
@@ -172,10 +200,11 @@ def main():
             for t, col in (('papers', 'id'), ('authors', 'paper_id'), ('keywords', 'paper_id'), ('awards', 'paper_id'),
                            ('figures', 'paper_id'), ('sources', 'paper_id'), ('search', 'paper_id'), ('paper_links', 'src')):
                 con.execute(f'DELETE FROM {t} WHERE {col}=?', (pid,))
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     if not quiet or stats['new_versions']:
         print('db_sync: {papers} papers, {foundations} foundations, {new_versions} new version(s), '
-              '{skipped} file(s) skipped (unreadable / being written)'.format(**stats))
+              '{extra} other file(s), {skipped} file(s) skipped (unreadable / being written)'.format(**stats))
 
 
 if __name__ == '__main__':

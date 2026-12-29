@@ -1,92 +1,124 @@
 # PaperAward
 
-A static website that helps PhD students worldwide **read and deeply understand**
-valuable papers from top AI conferences — award winners plus must-read classics
-in **Speech**, **NLP**, and **Vision**. All UI text and analyses are in clear,
-precise English.
+**https://paperaward.pages.dev** — clear, verified explanations of valuable AI papers for PhD students worldwide.
 
-No build step, no dependencies: plain HTML/CSS/JS plus JSON data files.
-Markdown is rendered with [marked.js](https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js)
-and math with [KaTeX](https://katex.org/) (both loaded from a CDN).
+- Four domains: **Speech**, **NLP**, **Vision**, **ML** (general machine learning), plus an **AI Foundations** tab for core concepts (CTC, attention, …).
+- Papers from top venues, 2012 onward (focus on 2020+): award winners, Test-of-Time winners, and highly cited papers.
+- Every page is checked against the real paper text. Figures are cropped from the paper with their **original captions, verbatim**.
+- No limit on the number of papers (create `data/PAPER_CAP` to set one). See [Adding new papers](#4-adding-new-papers).
 
-## Run the site
+---
 
+## 1. What a paper page contains
+
+| Part | What it is |
+|---|---|
+| Hero picture | An **animation on the paper's own figure** (boxes, arrows and captions step by step), or the paper's best overview figure if no animation exists yet. Hand-drawn SVG animations are disabled (`SHOW_HAND_ANIM = false` in `assets/app.js`). |
+| Understand in 5 minutes | The key idea, an analogy, a tiny worked example |
+| Step-by-step method | Short steps with pseudocode |
+| Key equations | Every important equation, with intuition and all symbols explained (LaTeX / KaTeX) |
+| Results | One small table per key experiment, numbers copied from the paper |
+| The paper in figures | Paper figures with verbatim captions + a plain-words hint |
+| Reader tools | Favourite / read again / "I know this", private notes, BibTeX, a scratchpad (draw, math, text) and side-by-side compare with another paper |
+
+Reader marks and notes stay in the browser (localStorage); the home page has **Export / Import** to move them.
+
+---
+
+## 2. Project layout
+
+```
+index.html  paper.html  foundations.html  foundation.html  about.html     site pages
+assets/app.js  assets/style.css                                           site code
+assets/figanim.js                       animation player on the paper's figure
+assets/reader-tools.js                  scratchpad + compare drawers
+assets/figs/<paper-id>/*.png            figures cropped from the paper (no PDFs here!)
+data/papers/<domain>/<paper-id>.json    ONE FILE PER PAPER (domain = speech | nlp | vision | ml)
+data/foundations/<id>.json              one file per AI Foundation concept
+data/queue_backlog.json                 papers waiting to be written
+data/PAPER_CAP                          optional max number of papers (absent = no limit)
+data/reviews_claude/<id>.json           first review log (fixes with evidence)
+data/audits/<id>.json                   strict audit log (fixes, open issues, writer_feedback)
+data/test_of_time.json                  Test-of-Time awards with official sources
+db/paperaward.sqlite                    SQLite database (all papers + every past version)
+.cache/                                 downloaded PDFs and extracted texts (training corpus, never delete)
+corpus/manifest.json                    which PDF / text belongs to which paper
+tools/                                  build, deploy, validate, backup, queue and worker tools
+prompts/                                instructions for each worker role
+SPEC.md  SPEC_V2.md  SPEC_FOUNDATIONS.md  writing rules (SPEC_V2 is the current one)
+ADDING_PAPERS.md  DATA.md  REVIEW_PROCESS.md                     detailed guides
+```
+
+Generated (never edit by hand): `data/index.json`, `data/foundations_index.json`, `data/citations.json`, `dist/`, `.dist-deploy/`.
+
+---
+
+## 3. Everyday commands
+
+| Task | Command |
+|---|---|
+| View the site locally | `bash tools/build_dist.sh && cd dist && python3 -m http.server 8765` → http://localhost:8765 |
+| Deploy to Cloudflare Pages | `bash tools/deploy.sh` (builds into `.dist-deploy/` under a lock, then uploads; token in `/root/.cf_token`) |
+| Check one paper file | `python3 tools/validate.py data/papers/nlp/<id>.json` |
+| Check all data | `python3 tools/check_data.py` |
+| Search the database | `python3 tools/db_query.py "speech enhancement"` · `--stats` · `--sql "..."` |
+| Restore an old version | `python3 tools/db_restore.py --history <id>` then `--item <id> --version <hash>` |
+| Back up site + DB | `bash tools/backup.sh` → `backups/paperaward-<date>.tar.gz` + `.sha256` |
+| Back up PDF corpus | `python3 tools/build_corpus.py`, then tar `.cache` PDFs/texts + `corpus/manifest.json` → `backups/corpus-<date>.tar` |
+
+---
+
+## 4. Adding new papers
+
+Full guide: [ADDING_PAPERS.md](ADDING_PAPERS.md).
+
+**A few specific papers** (most common):
 ```bash
-cd PaperAward
-python3 -m http.server 8765
-# open http://localhost:8765/index.html
+python3 tools/add_paper.py "Paper title"
+python3 tools/add_paper.py 2306.15687 --domain speech --note "why it matters"
+python3 tools/add_paper.py --file my_list.txt        # one title or arXiv id per line
+```
+Duplicates are skipped; manual items go to the front of the queue.
+
+**A new conference year** (e.g. ICLR 2027):
+```bash
+python3 tools/harvest_s2.py      # top-cited papers per venue-year from Semantic Scholar
+python3 tools/merge_harvest.py   # up to 10 per venue-year above an age-scaled citation threshold
 ```
 
-Any static file server works (`npx serve`, nginx, GitHub Pages, …); the site
-must be served over HTTP(S), not opened as `file://`, because it loads JSON
-with `fetch`.
+**Paper limit:** none by default; write a number into `data/PAPER_CAP` to stop the writers at that count.
 
-- `index.html` — card grid with filters (domain, conference, year, award
-  winners only), search (title / authors / tags), and sorting by year or
-  title. Press `/` to jump to the search box; the current filters live in the
-  URL, so any view can be bookmarked or shared.
-- `paper.html?id=<slug>` — one paper, rendered from its JSON file: sticky
-  table of contents, arXiv/PDF/code links, key equations (KaTeX), glossary,
-  discussion questions, sources, and prev/next links to the neighbouring
-  papers (newest ↔ oldest).
-- `about.html` — the site's purpose (deep explanations of top-venue papers
-  for PhD students worldwide), how content is verified against the real
-  paper text, and the arXiv link that serves as ground truth.
+---
 
-Light/dark mode follows the OS preference (applied before the first paint, so
-there is no flash of the wrong theme); the button in the header overrides and
-remembers your choice. Paper pages also print cleanly (Ctrl/Cmd+P). The theme
-button and every UI icon are inline SVG, so the site never depends on an
-emoji font; card TL;DRs and the “Why this paper matters” sections render
-inline Markdown (bold/italic) with KaTeX math.
-
-## Project layout
+## 5. How content is produced (pipeline)
 
 ```
-index.html  paper.html  about.html  site pages
-assets/style.css  assets/app.js   site code (only the SITE worker edits these)
-data/papers/<domain>/<id>.json    one file per paper (domain workers write only
-                                 in their own folder: speech/ nlp/ vision/)
-data/index.json                   GENERATED — do not edit by hand
-tools/build_index.py              scans data/papers/*/*.json → data/index.json
-tools/validate.py                 schema + quality checks per SPEC.md
-SPEC.md                           shared spec: schema, anti-hallucination rules
+queue_backlog.json ──► Writer (Qwen) ──► Figure cropper ──► Figure-animation team ──► Qwen reviewer ──► Haiku auditor ──► hourly deploy
+                        reads the PDF      verbatim captions   steps on the paper's figure  fixes + evidence   strict check + writer_feedback
 ```
 
-## Add a paper
+- **Workers** are Claude Code sessions driven by a local Qwen model (vLLM on port 8100), started with `bash run_worker.sh <prompt-name>` inside the tmux session `PaperAward`. One strict auditor runs on Claude Haiku.
+- **Claims:** a worker takes an item with `mkdir .claims/<key>` (atomic) and writes `DONE` or `SKIP` into `.claims/<key>/status`, so two workers never write the same paper.
+- **Writing rules:** `SPEC_V2.md`, including "WRITER LESSONS FROM AUDITS", rules distilled from the auditor's `writer_feedback`.
+- **Worker control:** `bash tools/workers.sh list | send N "msg" | nudge | compact 15` and `bash tools/pending_prompts.sh`.
+- The model server restarts often; after it comes back, `bash tools/workers.sh nudge` wakes idle workers.
 
-1. **Read `SPEC.md` first.** It defines the JSON schema and the mandatory
-   anti-hallucination rules (fetch real arXiv metadata, read the paper body,
-   every number must appear in the paper text, verify awards with a source).
-2. Create `data/papers/<domain>/<id>.json` where `<id>` is a lowercase slug
-   matching the file name (e.g. `resnet-cvpr2016.json` has
-   `"id": "resnet-cvpr2016"`). `<domain>` is `speech`, `nlp`, or `vision`.
-3. Validate the file:
+---
 
-   ```bash
-   python3 -m json.tool data/papers/vision/resnet-cvpr2016.json > /dev/null
-   python3 tools/validate.py data/papers/vision/resnet-cvpr2016.json
-   ```
+## 6. Database and backups
 
-   `validate.py` checks required fields, types, the `id`/file-name match,
-   valid domain, difficulty 1–5, that `venue` has the form
-   `<CONFERENCE NAME> <YEAR>` (e.g. `NAACL 2019`; journal names like
-   IEEE/ACM TASLP are allowed), that `award` is null or a short label
-   (≤ 60 chars, no URL) backed by an official URL in `sources`, and that
-   `method` has ≥ 600 words (Markdown/math stripped before counting).
-   It exits 1 on any error.
-4. Rebuild the index so the site picks the paper up:
+`db/paperaward.sqlite` holds every paper and foundation, normalised tables (authors, keywords, awards, figures with verbatim captions, sources, links), citation history, review status, a full-text search index and **every past version** of every item (table `versions`), so nothing is ever lost. It is filled from the JSON files by `tools/db_sync.py` (automatically and at every build). Details: [DATA.md](DATA.md).
 
-   ```bash
-   python3 tools/build_index.py
-   ```
+Back up two things:
+1. `bash tools/backup.sh`: site, data, DB, figures, review/audit logs (about 2 GB).
+2. The PDF / text corpus (`backups/corpus-*.tar`, about 4 GB). It is kept to train a paper-analysis model later.
 
-   Broken or unparseable files are skipped with a warning on stderr.
+---
 
-## Tools
+## 7. Rules that matter
 
-| Command | Purpose |
-| --- | --- |
-| `python3 tools/build_index.py` | Regenerate `data/index.json` from all paper files; warns (stderr) about unparseable files, empty summary fields and duplicate ids. |
-| `python3 tools/validate.py <file.json> [...]` | Validate one or more paper files against the SPEC (schema, venue format, short award labels + official source URL, method depth); with 2+ files also checks that no two share an `id`. |
-| `node --check assets/app.js` | Syntax-check the site JavaScript (optional). |
+- Numbers, equations and claims must come from the paper text. Figure captions are verbatim.
+- `conference` holds the bare venue name (`ICLR`, `Interspeech`); the year goes only in `year`.
+- Equation symbols are written in LaTeX (`\hat{d}`, not `d_hat`); beware of PDF glyph errors (`\hat{d}` extracted as "bd").
+- Never put PDFs or files over 20 MB in `assets/` (Cloudflare limit 25 MiB; the build removes them).
+- Never delete files in `.cache/` (training corpus).

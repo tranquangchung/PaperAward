@@ -1,0 +1,14 @@
+import json
+P = "data/papers/ml/chebnet-nips2016.json"
+d = json.load(open(P))
+d["figure_anim"] = {"figure": "assets/figs/chebnet-nips2016/fig1.png", "source": "Figure 1 of the paper", "steps": [
+    {"caption": "The ChebNet architecture for graphs, laid out left to right. Signals defined on graph nodes flow through alternating stages of feature extraction on the graph and classification with fully connected layers, ending in output signals such as class labels. The two lower panels zoom into what happens inside each stage."},
+    {"caption": "Input graph signals. The data lives on a graph — here nodes shaded in different tones carry different signal values, and the edges define which nodes interact. Examples include bags of words linked into a document graph, but the framework accepts any signal on any graph structure.", "focus": [[0.0, 0.03, 0.3, 0.63]]},
+    {"caption": "Feature extraction. Convolutional layers operate directly on the graph: each node is updated from a convolution of its neighborhood, followed by a non-linear activation. Unlike images, graphs have no regular grid, so a convolution must be defined through the graph's own structure rather than sliding a fixed window.", "focus": [[0.3, 0.03, 0.58, 0.55]]},
+    {"caption": "Graph signal filtering — the first ingredient. Chebyshev convolution filters the signal by combining a small set of polynomial basis filters of the graph operator. The inset plot shows these bases: smooth filters ordered by increasing frequency, from zero frequency up to the highest eigenvalue of the graph. A layer applies a weighted sum of just a few of them, keeping the number of parameters tiny and the computation efficient.", "focus": [[0.13, 0.6, 0.53, 1.0]]},
+    {"caption": "Graph coarsening — the second ingredient. To pool over an irregular graph, the paper alternates sub-sampling and pooling, shown as the graph shrinking in stages. Sub-sampling reduces the graph to a coarser version, pooling aggregates signal within each local neighborhood, and repeating this gives a hierarchy — the graph analogue of strided convolutions and max pooling on images.", "focus": [[0.42, 0.52, 1.0, 1.0]]},
+    {"caption": "Classification. After enough alternating stages, the graph has been coarsened into a small set of super-nodes carrying rich, whole-graph summaries. Fully connected layers — drawn here as the dense blue network on the right — read these summaries and produce the output signals, e.g. labels for the nodes or for the entire graph."}
+]}
+with open(P, "w") as f:
+    f.write(json.dumps(d, indent=1, ensure_ascii=False) + "\n")
+print("written")
