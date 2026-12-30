@@ -10,7 +10,7 @@ Goal: move to a new machine and keep everything working: the website, the worker
 | Content: `data/` (papers, foundations, datasets, arena, challenges, deadlines, reviews, audits) | yes | arrives with the clone |
 | Figures `assets/` | yes | arrives with the clone (~3 GB) |
 | **DB** `db/paperaward.sqlite` (~0.9 GB) | **no** (`db/` is gitignored) | copy the file, or rebuild it from JSON: `python3 tools/db_sync.py` |
-| **PDF/text corpus** `.cache/` | **no** | copy `.cache/` or `backups/corpus-*.tar`. **Never delete it**: it is kept to train a paper-analysis model. |
+| **PDF/text corpus** `.cache/` | **no** | copy `.cache/` (~41 GB) or `backups/corpus-*.tar`; `backups/` is ~20 GB. **Never delete it**: it is kept to train a paper-analysis model. |
 | Backups `backups/` | no | copy |
 | Cloudflare token `/root/.cf_token` | no (secret) | the owner copies it by hand; never commit it |
 | GitHub SSH key | no | the owner sets it up |
