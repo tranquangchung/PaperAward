@@ -4,6 +4,9 @@ Updated 2026-12-29. Read this first when a new coordinator session starts.
 
 ## Resume
 
+Moving to another server: see `MIGRATION.md` (what is and is not in git, setup, DB assessment).
+
+
 - **Resume the old chat:** `cd /data/tranquangchung/workspace/My_App/PaperAward && claude --resume 7cf2d8cc-edf5-46bb-b703-032d7d7ac909`
   - Or run `claude --resume` and pick it from the list.
 - **Fresh session:** say "đọc SESSION_HANDOFF.md và tiếp tục điều phối PaperAward".
@@ -79,6 +82,8 @@ tmux capture-pane -pt PaperAward:reviewers.1 | tail -5   # Haiku idle? nudge it 
 **Round-2 loop**
 - Prompt: `prompts/qwen-review2.txt`.
 - Picker: `tools/review2_next.py`, which claims `.claims/review2-<id>`.
+
+**Round-2 queue is empty (2444 done) and Haiku has no unreviewed papers left (2026-12-30). Waiting for the owner: weekly N, next job for Haiku, round 3?**
 
 **Quality phase**
 - `data/PAPER_CAP` = 0, so no new papers are written.

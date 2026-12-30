@@ -16,10 +16,10 @@ tar czf "$DEST/$NAME" \
   $( [ -f data/test_of_time.json ] && echo data/test_of_time.json ) \
   $( [ -f data/citations.json ] && echo data/citations.json ) \
   data/queue_backlog.json \
-  $( for x in data/audits data/reviews_claude; do [ -d $x ] && echo $x; done ) \
+  $( for x in data/audits data/reviews_claude data/reviews_round2 data/audits_datasets data/audits_foundations \
+             data/datasets data/arena data/challenges.json data/deadlines.json data/queue_new.json data/PAPER_CAP; do [ -e $x ] && echo $x; done ) \
   assets .cache/texts \
-  index.html paper.html foundations.html foundation.html about.html \
-  tools prompts SPEC.md SPEC_V2.md SPEC_FOUNDATIONS.md DATA.md README.md run_worker.sh
+  *.html tools prompts *.md run_worker.sh .gitignore
 rm -f db/snapshot.sqlite
 ( cd "$DEST" && sha256sum "$NAME" > "$NAME.sha256" )
 echo "backup: $DEST/$NAME ($(du -h "$DEST/$NAME" | cut -f1)), sha256 in $NAME.sha256"
